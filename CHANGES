@@ -1,6 +1,12 @@
 
 Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
+    *) Feature: an access log "format" of "json" writes one JSON object per
+       request with the names of the OpenTelemetry semantic conventions,
+       such as "http.request.method", "url.path" and
+       "http.response.status_code"; the values of signature keys in
+       "url.query" are written as "REDACTED".
+
     *) Change: with a PCRE2 library built with Unicode support, route
        regexes match in UTF-8 mode: "." and a character class match one
        whole UTF-8 character, not one byte, and "\xHH" is a code point, so

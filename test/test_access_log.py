@@ -1,4 +1,5 @@
 import json
+import re
 import time
 
 import pytest
@@ -324,6 +325,232 @@ def test_access_log_format(wait_for_record):
         'uri': '$uri'
     }
     check_format(log_format, '{"status":"200","uri":"/"}')
+
+
+JSON_FIELDS = [
+    'timestamp',
+    'severity_text',
+    'severity_number',
+    'http.request.method',
+    'url.scheme',
+    'url.path',
+    'network.protocol.version',
+    'server.address',
+    'client.address',
+    'http.response.status_code',
+    'http.response.body.size',
+    'unit.request.id',
+    'unit.request.duration',
+]
+
+
+def get_json_record(wait_for_record, path):
+    found = wait_for_record(
+        fr'^\{{.*"url.path":"{re.escape(path)}".*\}}$', 'access.log'
+    )
+    assert found is not None, 'json record'
+
+    return json.loads(found.group(0))
+
+
+def test_access_log_json(wait_for_record):
+    load('empty')
+    set_format('json')
+
+    assert (
+        client.get(
+            url='/json_fmt?a=1',
+            headers={
+                'Host': 'localhost',
+                'Connection': 'close',
+                'User-Agent': 'unit/test',
+                'Referer': 'http://example.com/from',
+            },
+        )['status']
+        == 200
+    )
+
+    entry = get_json_record(wait_for_record, '/json_fmt')
+
+    assert set(entry) == set(JSON_FIELDS) | {
+        'url.query',
+        'user_agent.original',
+        'http.request.header.referer',
+    }, 'field set'
+
+    assert re.match(
+        r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$', entry['timestamp']
+    ), 'timestamp'
+    assert entry['severity_text'] == 'info'
+    assert entry['severity_number'] == 9
+    assert entry['http.request.method'] == 'GET'
+    assert entry['url.scheme'] == 'http'
+    assert entry['url.query'] == 'a=1'
+    assert entry['network.protocol.version'] == '1.1'
+    assert entry['server.address'] == 'localhost'
+    assert entry['client.address'] == '127.0.0.1'
+    assert entry['user_agent.original'] == 'unit/test'
+    assert entry['http.request.header.referer'] == ['http://example.com/from']
+    assert entry['http.response.status_code'] == 200
+    assert entry['http.response.body.size'] == 0
+    assert isinstance(entry['unit.request.duration'], float), 'duration'
+    assert re.match(r'^[0-9a-f]{32}$', entry['unit.request.id']), 'request id'
+
+
+def test_access_log_json_absent(wait_for_record):
+    load('empty')
+    set_format('json')
+
+    # An absent or empty value is left out.
+
+    assert (
+        client.get(
+            url='/json_bare',
+            headers={
+                'Host': 'localhost',
+                'Connection': 'close',
+                'User-Agent': '',
+            },
+        )['status']
+        == 200
+    )
+
+    entry = get_json_record(wait_for_record, '/json_bare')
+
+    assert list(entry.keys()) == JSON_FIELDS, 'field set'
+
+
+def test_access_log_json_escape(wait_for_record):
+    load('empty')
+    set_format('json')
+
+    user_agent = 'evil", "injected": "yes'
+    referer = 'back\\slash"'
+
+    assert (
+        client.get(
+            url='/json_esc',
+            headers={
+                'Host': 'localhost',
+                'Connection': 'close',
+                'User-Agent': user_agent,
+                'Referer': referer,
+            },
+        )['status']
+        == 200
+    )
+
+    entry = get_json_record(wait_for_record, '/json_esc')
+
+    assert 'injected' not in entry, 'no injected member'
+    assert entry['user_agent.original'] == user_agent, 'escaped user agent'
+    assert entry['http.request.header.referer'] == [referer], 'escaped referer'
+
+
+@pytest.mark.parametrize(
+    'query,logged',
+    [
+        ('sig=abc', 'sig=REDACTED'),
+        ('a=1&Signature=x&b=2', 'a=1&Signature=REDACTED&b=2'),
+        (
+            'X-Amz-Signature=1&X-Goog-Signature=2&',
+            'X-Amz-Signature=REDACTED&X-Goog-Signature=REDACTED&',
+        ),
+        ('sig=1&sig=2', 'sig=REDACTED&sig=REDACTED'),
+        ('signature=x&design=y&sig&sig=', 'signature=x&design=y&sig&sig='),
+    ],
+)
+def test_access_log_json_redact(wait_for_record, query, logged):
+    load('empty')
+    set_format('json')
+
+    assert client.get(url=f'/json_sig?{query}')['status'] == 200
+
+    entry = get_json_record(wait_for_record, '/json_sig')
+
+    assert entry['url.query'] == logged
+
+
+def test_access_log_json_literal(wait_for_record):
+    load('empty')
+
+    # Only the exact "json" string selects the JSON format; any other
+    # string stays a literal log format.
+
+    def check_literal(log_format):
+        set_format(log_format)
+
+        assert client.get()['status'] == 200
+        assert (
+            wait_for_record(fr'^{re.escape(log_format)}$', 'access.log')
+            is not None
+        ), 'literal format'
+
+    check_literal('jsonx')
+    check_literal('json ')
+    check_literal('JSON')
+
+
+def test_access_log_json_status_bytes(wait_for_record):
+    load('mirror')
+    set_format('json')
+
+    # The status and the size must follow the response, not be constant.
+
+    assert client.post(url='/json_body', body='01234')['status'] == 200
+
+    entry = get_json_record(wait_for_record, '/json_body')
+
+    assert entry['http.request.method'] == 'POST'
+    assert entry['http.response.status_code'] == 200
+    assert entry['http.response.body.size'] == 5
+
+    assert 'success' in client.conf(
+        [{"action": {"return": 404}}], 'routes'
+    ), 'routes'
+    assert 'success' in client.conf(
+        {"*:8080": {"pass": "routes"}}, 'listeners'
+    ), 'listeners'
+
+    resp = client.get(url='/json_404')
+    assert resp['status'] == 404
+
+    entry = get_json_record(wait_for_record, '/json_404')
+
+    assert entry['http.response.status_code'] == 404
+    assert entry['http.response.body.size'] == len(resp['body'])
+    assert entry['http.response.body.size'] != 0
+
+
+def test_access_log_json_bad_request(wait_for_record):
+    load('empty')
+    set_format('json')
+
+    # A request that failed before it was parsed has few values.
+
+    assert client.http(b'GET\n\n', raw=True)['status'] == 400
+
+    found = wait_for_record(r'^\{.*"http.response.status_code":400.*\}$',
+                            'access.log')
+    assert found is not None, 'record'
+
+    json.loads(found.group(0))
+
+
+def test_access_log_json_if(search_in_file, wait_for_record):
+    load('empty')
+    set_format('json')
+    set_if('$arg_log')
+
+    assert client.get(url='/json_if_skip')['status'] == 200
+    assert client.get(url='/json_if_log?log=1')['status'] == 200
+
+    entry = get_json_record(wait_for_record, '/json_if_log')
+
+    assert entry['url.query'] == 'log=1'
+    assert (
+        search_in_file(r'/json_if_skip', 'access.log') is None
+    ), 'if skips record'
 
 
 def _read_log_lines():
