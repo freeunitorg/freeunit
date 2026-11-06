@@ -217,7 +217,12 @@ nxt_conn_io_sendfile(nxt_task_t *task, nxt_sendbuf_t *sb)
     b = sb->buf;
 
     for ( ;; ) {
-        size = b->file_end - b->file_pos;
+        /*
+         * A result above sb->limit wraps the limit in nxt_conn_io_write().
+         * Compare unsigned: a limit above the nxt_off_t range is not negative.
+         */
+        size = nxt_min((uint64_t) (b->file_end - b->file_pos),
+                       (uint64_t) sb->limit);
 
         n = nxt_sendfile(b->file->fd, sb->socket, b->file_pos, size);
 
