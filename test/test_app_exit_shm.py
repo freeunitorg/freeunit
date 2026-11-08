@@ -127,10 +127,13 @@ def _setup(skip_alert):
     if not sys.platform.startswith('linux') or sys.maxsize < 2**32:
         pytest.skip('requires 64-bit Linux')
 
+    # A process killed before it answered anything counts for the restart
+    # back-off, and the router logs an alert.
     skip_alert(
         r'process \d+ exited on signal 9',
         r'sendmsg.+failed',
         r'last message send failed',
+        r'a process exited before it answered anything',
     )
 
 

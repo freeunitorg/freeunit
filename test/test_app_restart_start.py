@@ -38,7 +38,13 @@ def wait_for(check, timeout=10):
 def test_app_restart_during_start(skip_alert, unit_pid):
     """Main is stopped, so that a new worker waits for the reply of main."""
 
-    skip_alert(r'exited on signal 9', r'sendmsg.*failed')
+    # The killed worker got no request, so its exit counts for the restart
+    # back-off and the next start waits.
+    skip_alert(
+        r'exited on signal 9',
+        r'sendmsg.*failed',
+        r"app 'empty': a process exited before it answered anything",
+    )
 
     client.load('empty', processes=2)
 
