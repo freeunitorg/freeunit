@@ -175,6 +175,7 @@ nxt_port_release_test_free_app(void *data)
     joint->app = app;
     joint->use_count = 1;
     joint->idle_timer.task = task;
+    app->backoff_timer.task = task;
 
     for (i = 0; i < 3; i++) {
         port[i] = nxt_runtime_process_port_create(task, rt, pid, i,
@@ -199,6 +200,9 @@ nxt_port_release_test_free_app(void *data)
 
     nxt_queue_insert_tail(&app->ports, &port[0]->app_link);
     nxt_port_use(task, port[0], 2);
+
+    /* As nxt_router_app_unlink() leaves it; the free asserts on it. */
+    app->unlinked = 1;
 
     nxt_router_test_free_app(task, joint);
 
