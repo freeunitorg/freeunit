@@ -81,7 +81,7 @@ tools/unitctl/CHANGELOG.md	changelog-md
 SECURITY.md	security-md
 CHANGES	changes	docs/changes.xml
 
-# Pin "rust": the Rust release of rust-toolchain.toml.  The 29 generated
+# Pin "rust": the Rust release of rust-toolchain.toml.  The 32 generated
 # Dockerfiles get it through "make dockerfiles".  The builder images are
 # tagged with it, and the files below name those tags or install the same
 # Rust.
