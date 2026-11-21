@@ -101,12 +101,25 @@ typedef enum {
 } nxt_openssl_io_t;
 
 
+/* What a digest in the session id context is the digest of. */
+
+typedef enum {
+    NXT_OPENSSL_SID_BUNDLE = 0,     /* The first certificate of a bundle. */
+    NXT_OPENSSL_SID_CERTIFICATE,    /* One more certificate of the bundle. */
+    NXT_OPENSSL_SID_CHAIN,
+} nxt_openssl_sid_cert_t;
+
+
 static nxt_int_t nxt_openssl_library_init(nxt_task_t *task);
 static void nxt_openssl_library_free(nxt_task_t *task);
 static nxt_int_t nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     nxt_tls_init_t *tls_init, nxt_bool_t last);
 static nxt_int_t nxt_openssl_chain_file(nxt_task_t *task, SSL_CTX *ctx,
     nxt_tls_conf_t *conf, nxt_mp_t *mp, nxt_bool_t single);
+static nxt_int_t nxt_openssl_session_id_context(nxt_task_t *task,
+    nxt_tls_conf_t *conf);
+static nxt_int_t nxt_openssl_session_id_cert(EVP_MD_CTX *md, X509 *cert,
+    nxt_openssl_sid_cert_t type);
 #if (NXT_HAVE_OPENSSL_CONF_CMD)
 static nxt_int_t nxt_ssl_conf_commands_check(nxt_task_t *task,
     nxt_tls_init_t *tls_init, nxt_mp_t *mp);
@@ -306,6 +319,7 @@ nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     {
         goto fail;
     }
+
 /*
     key = conf->certificate_key;
 
@@ -380,6 +394,13 @@ nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     }
 
     if (last) {
+        /* All bundles are linked, and their conf_commands are applied. */
+        if (tls_init->sid_ctx_certificate
+            && nxt_openssl_session_id_context(task, conf) != NXT_OK)
+        {
+            goto fail;
+        }
+
         if (bundle->next != NULL) {
             SSL_CTX_set_tlsext_servername_callback(ctx, nxt_openssl_servername);
         }
@@ -511,6 +532,157 @@ clean:
     X509_free(cert);
 
     return ret;
+}
+
+
+/*
+ * A resumed handshake has no certificate exchange, so a session must only be
+ * resumed while the listener serves the certificates it was established with.
+ * OpenSSL treats a session of another session id context as a cache miss and
+ * does a full handshake.
+ *
+ * OpenSSL uses the context of the default bundle before the servername
+ * callback selects another one, so every SSL_CTX of the listener gets the same
+ * context: the SHA-256 digest, which is SSL_MAX_SID_CTX_LENGTH bytes, over the
+ * digests of the certificates and their chains of all bundles in the order of
+ * the configuration.  A byte before each digest says what it is, so the same
+ * certificates in another arrangement make another context.
+ *
+ * The client certificate is not asked for in a resumed handshake either.  So
+ * if the listener verifies clients, random bytes join the digest, and no
+ * session outlives the configuration: the next one can have other CAs.
+ */
+
+static nxt_int_t
+nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
+{
+    int                     i;
+    long                    more;
+    SSL_CTX                 *ctx;
+    EVP_MD_CTX              *md;
+    nxt_bool_t              verify;
+    unsigned int            len;
+    unsigned char           digest[EVP_MAX_MD_SIZE];
+    STACK_OF(X509)          *chain;
+    nxt_tls_bundle_conf_t   *bundle;
+    nxt_openssl_sid_cert_t  type;
+
+    verify = 0;
+
+    md = EVP_MD_CTX_new();
+
+    if (md == NULL || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+        goto fail;
+    }
+
+    for (bundle = conf->bundle; bundle != NULL; bundle = bundle->next) {
+        ctx = bundle->ctx;
+
+        if (SSL_CTX_get_verify_mode(ctx) != SSL_VERIFY_NONE) {
+            verify = 1;
+        }
+
+        /*
+         * An SSL_CTX can serve a certificate of each key type: "Certificate"
+         * in conf_commands replaces the one of the bundle or adds another.
+         */
+#ifdef SSL_CERT_SET_FIRST
+        if (SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_FIRST) != 1) {
+            goto fail;
+        }
+#endif
+
+        type = NXT_OPENSSL_SID_BUNDLE;
+
+        do {
+            if (nxt_openssl_session_id_cert(md, SSL_CTX_get0_certificate(ctx),
+                                            type)
+                != NXT_OK)
+            {
+                goto fail;
+            }
+
+            chain = NULL;
+
+            if (SSL_CTX_get0_chain_certs(ctx, &chain) != 1) {
+                goto fail;
+            }
+
+            /* sk_X509_num() of no chain is -1. */
+            for (i = 0; i < sk_X509_num(chain); i++) {
+                if (nxt_openssl_session_id_cert(md, sk_X509_value(chain, i),
+                                                NXT_OPENSSL_SID_CHAIN)
+                    != NXT_OK)
+                {
+                    goto fail;
+                }
+            }
+
+            type = NXT_OPENSSL_SID_CERTIFICATE;
+
+#ifdef SSL_CERT_SET_FIRST
+            more = SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_NEXT);
+#else
+            more = 0;
+#endif
+        } while (more == 1);
+    }
+
+    if (verify
+        && (RAND_bytes(digest, 32) != 1
+            || EVP_DigestUpdate(md, digest, 32) != 1))
+    {
+        goto fail;
+    }
+
+    if (EVP_DigestFinal_ex(md, digest, &len) != 1) {
+        goto fail;
+    }
+
+    EVP_MD_CTX_free(md);
+
+    len = nxt_min(len, SSL_MAX_SID_CTX_LENGTH);
+
+    for (bundle = conf->bundle; bundle != NULL; bundle = bundle->next) {
+        if (SSL_CTX_set_session_id_context(bundle->ctx, digest, len) != 1) {
+            nxt_openssl_log_error(task, NXT_LOG_ALERT,
+                                  "SSL_CTX_set_session_id_context() failed");
+            return NXT_ERROR;
+        }
+    }
+
+    return NXT_OK;
+
+fail:
+
+    nxt_openssl_log_error(task, NXT_LOG_ALERT,
+                          "digest of the listener certificates failed");
+
+    EVP_MD_CTX_free(md);
+
+    return NXT_ERROR;
+}
+
+
+static nxt_int_t
+nxt_openssl_session_id_cert(EVP_MD_CTX *md, X509 *cert,
+    nxt_openssl_sid_cert_t type)
+{
+    u_char         tag;
+    unsigned int   len;
+    unsigned char  digest[EVP_MAX_MD_SIZE];
+
+    tag = type;
+
+    if (cert == NULL
+        || X509_digest(cert, EVP_sha256(), digest, &len) != 1
+        || EVP_DigestUpdate(md, &tag, 1) != 1
+        || EVP_DigestUpdate(md, digest, len) != 1)
+    {
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
 }
 
 
