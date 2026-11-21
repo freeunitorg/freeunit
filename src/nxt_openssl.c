@@ -107,6 +107,8 @@ static nxt_int_t nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     nxt_tls_init_t *tls_init, nxt_bool_t last);
 static nxt_int_t nxt_openssl_chain_file(nxt_task_t *task, SSL_CTX *ctx,
     nxt_tls_conf_t *conf, nxt_mp_t *mp, nxt_bool_t single);
+static nxt_int_t nxt_openssl_session_id_context(nxt_task_t *task,
+    nxt_tls_conf_t *conf);
 #if (NXT_HAVE_OPENSSL_CONF_CMD)
 static nxt_int_t nxt_ssl_conf_commands_check(nxt_task_t *task,
     nxt_tls_init_t *tls_init, nxt_mp_t *mp);
@@ -306,6 +308,7 @@ nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     {
         goto fail;
     }
+
 /*
     key = conf->certificate_key;
 
@@ -380,6 +383,13 @@ nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     }
 
     if (last) {
+        /* All bundles are linked, and their conf_commands are applied. */
+        if (tls_init->sid_ctx_certificate
+            && nxt_openssl_session_id_context(task, conf) != NXT_OK)
+        {
+            goto fail;
+        }
+
         if (bundle->next != NULL) {
             SSL_CTX_set_tlsext_servername_callback(ctx, nxt_openssl_servername);
         }
@@ -511,6 +521,95 @@ clean:
     X509_free(cert);
 
     return ret;
+}
+
+
+/*
+ * A resumed handshake has no certificate exchange, so a session must only be
+ * resumed while the listener serves the certificates it was established with.
+ * OpenSSL treats a session of another session id context as a cache miss and
+ * does a full handshake.
+ *
+ * OpenSSL uses the context of the default bundle before the servername
+ * callback selects another one, so every SSL_CTX of the listener gets the same
+ * context: the SHA-256 digest, which is SSL_MAX_SID_CTX_LENGTH bytes, over the
+ * certificate digests of all bundles in the order of the configuration.
+ */
+
+static nxt_int_t
+nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
+{
+    long                   more;
+    X509                   *cert;
+    SSL_CTX                *ctx;
+    EVP_MD_CTX             *md;
+    unsigned int           len;
+    unsigned char          digest[EVP_MAX_MD_SIZE];
+    nxt_tls_bundle_conf_t  *bundle;
+
+    md = EVP_MD_CTX_new();
+
+    if (md == NULL || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+        goto fail;
+    }
+
+    for (bundle = conf->bundle; bundle != NULL; bundle = bundle->next) {
+        ctx = bundle->ctx;
+
+        /*
+         * An SSL_CTX can serve a certificate of each key type: "Certificate"
+         * in conf_commands replaces the one of the bundle or adds another.
+         */
+#ifdef SSL_CERT_SET_FIRST
+        more = SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_FIRST);
+#else
+        more = 1;
+#endif
+
+        while (more == 1) {
+            cert = SSL_CTX_get0_certificate(ctx);
+
+            if (cert == NULL
+                || X509_digest(cert, EVP_sha256(), digest, &len) != 1
+                || EVP_DigestUpdate(md, digest, len) != 1)
+            {
+                goto fail;
+            }
+
+#ifdef SSL_CERT_SET_FIRST
+            more = SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_NEXT);
+#else
+            more = 0;
+#endif
+        }
+    }
+
+    if (EVP_DigestFinal_ex(md, digest, &len) != 1) {
+        goto fail;
+    }
+
+    EVP_MD_CTX_free(md);
+
+    len = nxt_min(len, SSL_MAX_SID_CTX_LENGTH);
+
+    for (bundle = conf->bundle; bundle != NULL; bundle = bundle->next) {
+        if (SSL_CTX_set_session_id_context(bundle->ctx, digest, len) != 1) {
+            nxt_openssl_log_error(task, NXT_LOG_ALERT,
+                                  "SSL_CTX_set_session_id_context() failed");
+            return NXT_ERROR;
+        }
+    }
+
+    return NXT_OK;
+
+fail:
+
+    nxt_openssl_log_error(task, NXT_LOG_ALERT,
+                          "digest of the listener certificates failed");
+
+    EVP_MD_CTX_free(md);
+
+    return NXT_ERROR;
 }
 
 
