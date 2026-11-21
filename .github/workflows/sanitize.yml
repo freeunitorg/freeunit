@@ -214,6 +214,7 @@ jobs:
             # crash.
             tests: >-
               test/test_graceful_reload.py
+              test/test_graceful_quit_drain.py
               test/test_state_store.py
               test/test_listener_drain.py
               test/test_static.py
