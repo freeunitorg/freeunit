@@ -8572,10 +8572,13 @@ components:
         detached:
           type: integer
           format: int64
-          description: "App processes that answered a request and kept
-            running, such as a PHP script after `fastcgi_finish_request()`.
-            They are counted in `running`, never in `idle`, and hold their
-            slot under `processes/max` until the work ends."
+          description: "App processes that run work which Unit no longer
+            counts as a request: a PHP script after
+            `fastcgi_finish_request()`, a request whose `limits/timeout`
+            deadline has passed, a request whose client has closed the
+            connection, or a request whose response Unit has refused.  They
+            are counted in `running`, never in `idle`, and hold their slot
+            under `processes/max` until the work ends."
 
         idle:
           type: integer

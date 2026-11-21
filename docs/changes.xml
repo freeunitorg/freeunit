@@ -90,6 +90,18 @@ the peers that it accepts.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+an application process could be counted as idle while it still ran a
+request that the router had given up on, because the client had closed the
+connection or because the router had refused the response.  idle_timeout
+could then stop the process during the request.  Now the process is not idle,
+and "/status" reports it as "detached", until its last message for the
+request or until it exits.  A request that never ends keeps its process, and
+after a configuration change its application, until the process exits.
+</para>
+</change>
+
 </changes>
 
 
