@@ -69,6 +69,14 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+the PHP module did not build with PHP 8.6 and GCC 15 on x86_64 and aarch64.
+The PHP 8.6 headers use the "preserve_none" attribute, which GCC ignores
+with a warning, and the build made the warning an error.
+</para>
+</change>
+
 </changes>
 
 

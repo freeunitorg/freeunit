@@ -47,6 +47,11 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: the PHP module did not build with PHP 8.6 and GCC 15 on
+       x86_64 and aarch64. The PHP 8.6 headers use the "preserve_none"
+       attribute, which GCC ignores with a warning, and the build made the
+       warning an error.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
