@@ -39,9 +39,30 @@ typedef struct {
 } nxt_module_t;
 
 
+/*
+ * A discovery child sends less than NXT_DISCOVERY_RECORD_MAX bytes.  The
+ * parent stops a child that sends nothing for NXT_DISCOVERY_TIMEOUT ms.
+ * A child that skipped its module, and logged why, exits with
+ * NXT_DISCOVERY_SKIPPED.
+ */
+#define NXT_DISCOVERY_RECORD_MAX  (64 * 1024)
+#define NXT_DISCOVERY_TIMEOUT     (60 * 1000)
+#define NXT_DISCOVERY_SKIPPED     2
+
+
 static nxt_int_t nxt_discovery_start(nxt_task_t *task,
     nxt_process_data_t *data);
 static nxt_buf_t *nxt_discovery_modules(nxt_task_t *task, const char *path);
+static nxt_int_t nxt_discovery_fork(nxt_task_t *task, nxt_mp_t *mp,
+    nxt_array_t *objs, const char *name, u_char *buf);
+static nxt_int_t nxt_discovery_read(nxt_task_t *task, nxt_fd_t fd,
+    const char *name, u_char *buf, size_t *size);
+static nxt_bool_t nxt_discovery_duplicate(nxt_task_t *task, nxt_array_t *objs,
+    nxt_conf_value_t *obj, const char *name);
+static void nxt_discovery_child(nxt_task_t *task, nxt_fd_t fd,
+    const char *name);
+static nxt_buf_t *nxt_discovery_json(nxt_task_t *task, nxt_mp_t *mp,
+    nxt_array_t *modules);
 static nxt_int_t nxt_discovery_module(nxt_task_t *task, nxt_mp_t *mp,
     nxt_array_t *modules, const char *name);
 static void nxt_discovery_completion_handler(nxt_task_t *task, void *obj,
@@ -373,13 +394,105 @@ nxt_discovery_modules(nxt_task_t *task, const char *path)
 {
     char              *name;
     size_t            size;
+    u_char            *buf;
     glob_t            glb;
     nxt_mp_t          *mp;
-    nxt_str_t         str;
     nxt_buf_t         *b;
     nxt_int_t         ret;
+    nxt_uint_t        i, n;
+    nxt_array_t       *objs;
+    nxt_conf_value_t  *root, **obj;
+
+    b = NULL;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (mp == NULL) {
+        return b;
+    }
+
+    buf = nxt_malloc(NXT_DISCOVERY_RECORD_MAX);
+    if (nxt_slow_path(buf == NULL)) {
+        nxt_mp_destroy(mp);
+        return b;
+    }
+
+    ret = glob(path, 0, NULL, &glb);
+
+    n = glb.gl_pathc;
+
+    if (ret != 0) {
+        nxt_log(task, NXT_LOG_NOTICE,
+                "no modules matching: \"%s\" found", path);
+        n = 0;
+    }
+
+    objs = nxt_array_create(mp, n, sizeof(nxt_conf_value_t *));
+    if (objs == NULL) {
+        goto fail;
+    }
+
+    for (i = 0; i < n; i++) {
+        name = glb.gl_pathv[i];
+
+        ret = nxt_discovery_fork(task, mp, objs, name, buf);
+        if (ret != NXT_OK) {
+            goto fail;
+        }
+    }
+
+    obj = objs->elts;
+    n = objs->nelts;
+
+    root = nxt_conf_create_array(mp, n);
+    if (nxt_slow_path(root == NULL)) {
+        goto fail;
+    }
+
+    for (i = 0; i < n; i++) {
+        nxt_conf_set_element(root, i, obj[i]);
+    }
+
+    size = nxt_conf_json_length(root, NULL);
+
+    b = nxt_buf_mem_alloc(mp, size, 0);
+    if (b == NULL) {
+        goto fail;
+    }
+
+    b->completion_handler = nxt_discovery_completion_handler;
+
+    b->mem.free = nxt_conf_json_print(b->mem.free, root, NULL);
+
+fail:
+
+    /*
+     * This is the success path too -- b is NULL only if one of the allocations
+     * above failed.  Say so: the caller turns a NULL into NXT_ERROR, and the
+     * main process then starts the controller and the router with no language
+     * modules registered, so without a line here the only symptom an operator
+     * sees is every application type reported as "not found".
+     */
+    if (nxt_slow_path(b == NULL)) {
+        nxt_alert(task, "discovery failed to build the module list");
+        nxt_mp_destroy(mp);
+    }
+
+    nxt_free(buf);
+
+    globfree(&glb);
+
+    return b;
+}
+
+
+static nxt_buf_t *
+nxt_discovery_json(nxt_task_t *task, nxt_mp_t *mp, nxt_array_t *modules)
+{
+    size_t            size;
+    nxt_str_t         str;
+    nxt_buf_t         *b;
     nxt_uint_t        i, n, j;
-    nxt_array_t       *modules, *mounts;
+    nxt_array_t       *mounts;
     nxt_module_t      *module;
     nxt_fs_mount_t    *mnt;
     nxt_conf_value_t  *root, *obj, *array, *mount;
@@ -395,35 +508,6 @@ nxt_discovery_modules(nxt_task_t *task, const char *path)
     static const nxt_str_t  data_str = nxt_string("data");
 
     b = NULL;
-
-    mp = nxt_mp_create(1024, 128, 256, 32);
-    if (mp == NULL) {
-        return b;
-    }
-
-    ret = glob(path, 0, NULL, &glb);
-
-    n = glb.gl_pathc;
-
-    if (ret != 0) {
-        nxt_log(task, NXT_LOG_NOTICE,
-                "no modules matching: \"%s\" found", path);
-        n = 0;
-    }
-
-    modules = nxt_array_create(mp, n, sizeof(nxt_module_t));
-    if (modules == NULL) {
-        goto fail;
-    }
-
-    for (i = 0; i < n; i++) {
-        name = glb.gl_pathv[i];
-
-        ret = nxt_discovery_module(task, mp, modules, name);
-        if (ret != NXT_OK) {
-            goto fail;
-        }
-    }
 
     module = modules->elts;
     n = modules->nelts;
@@ -501,27 +585,317 @@ nxt_discovery_modules(nxt_task_t *task, const char *path)
         goto fail;
     }
 
-    b->completion_handler = nxt_discovery_completion_handler;
-
     b->mem.free = nxt_conf_json_print(b->mem.free, root, NULL);
 
 fail:
 
-    /*
-     * This is the success path too -- b is NULL only if one of the allocations
-     * above failed.  Say so: the caller turns a NULL into NXT_ERROR, and the
-     * main process then starts the controller and the router with no language
-     * modules registered, so without a line here the only symptom an operator
-     * sees is every application type reported as "not found".
-     */
-    if (nxt_slow_path(b == NULL)) {
-        nxt_alert(task, "discovery failed to build the module list");
-        nxt_mp_destroy(mp);
+    return b;
+}
+
+
+/*
+ * Loads one module in a child process.  On musl, dlclose() does not unload
+ * a library, and musl loads a DT_NEEDED name only once: a library that is
+ * already loaded under the same file name is used again.  glibc does the
+ * same with a library that it does not unload (DF_1_NODELETE).  So in one
+ * process, a module that is loaded second can bind to the library of the
+ * first one, and its relocation fails.  An example is php85.unit.so after
+ * php84.unit.so on Alpine Linux: both need "libphp.so".
+ *
+ * Returns NXT_ERROR only when an allocation in this process fails.  A
+ * module that does not load is logged and skipped.
+ */
+
+static nxt_int_t
+nxt_discovery_fork(nxt_task_t *task, nxt_mp_t *mp, nxt_array_t *objs,
+    const char *name, u_char *buf)
+{
+    int               status, code;
+    size_t            size;
+    nxt_fd_t          fd[2];
+    nxt_int_t         ret;
+    nxt_pid_t         pid;
+    nxt_conf_value_t  *root, *obj, **slot;
+
+    if (nxt_pipe_create(task, fd, 0, 0) != NXT_OK) {
+        nxt_alert(task, "module \"%s\" is skipped", name);
+        return NXT_OK;
     }
 
-    globfree(&glb);
+    pid = fork();
 
-    return b;
+    if (pid == -1) {
+        nxt_alert(task, "fork() failed %E, module \"%s\" is skipped",
+                  nxt_errno, name);
+        nxt_pipe_close(task, fd);
+        return NXT_OK;
+    }
+
+    if (pid == 0) {
+        nxt_fd_close(fd[0]);
+        nxt_discovery_child(task, fd[1], name);
+    }
+
+    nxt_fd_close(fd[1]);
+
+    ret = nxt_discovery_read(task, fd[0], name, buf, &size);
+
+    nxt_fd_close(fd[0]);
+
+    /*
+     * After a timeout, the child can have sent all of its record and exited.
+     * Then its exit status and the record decide.
+     */
+
+    if (ret != NXT_OK) {
+        (void) kill(pid, SIGKILL);
+    }
+
+    /* The SIGCHLD handler of this process does not reap, so wait here. */
+
+    while (waitpid(pid, &status, 0) == -1) {
+        if (nxt_errno != NXT_EINTR) {
+            nxt_alert(task, "waitpid(%PI) failed %E, module \"%s\" is skipped",
+                      pid, nxt_errno, name);
+            return NXT_OK;
+        }
+    }
+
+    if (WIFSIGNALED(status)) {
+        nxt_alert(task, "discovery child %PI of module \"%s\" was killed by "
+                  "signal %d, the module is skipped",
+                  pid, name, WTERMSIG(status));
+        return NXT_OK;
+    }
+
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    if (code == NXT_DISCOVERY_SKIPPED) {
+        return NXT_OK;
+    }
+
+    if (code != 0) {
+        nxt_alert(task, "discovery child %PI of module \"%s\" exited with "
+                  "code %d, the module is skipped", pid, name, code);
+        return NXT_OK;
+    }
+
+    if (ret == NXT_ERROR) {
+        return NXT_OK;
+    }
+
+    /* The child sends an array of one module, or nothing if code exits. */
+
+    root = nxt_conf_json_parse(mp, buf, buf + size, NULL);
+
+    obj = (root != NULL && nxt_conf_type(root) == NXT_CONF_ARRAY
+           && nxt_conf_array_elements_count(root) == 1)
+          ? nxt_conf_get_array_element(root, 0) : NULL;
+
+    if (obj == NULL || nxt_conf_type(obj) != NXT_CONF_OBJECT) {
+        nxt_alert(task, "discovery child %PI of module \"%s\" exited with "
+                  "code 0 and sent %uz bytes that are not a module, "
+                  "the module is skipped", pid, name, size);
+        return NXT_OK;
+    }
+
+    if (nxt_discovery_duplicate(task, objs, obj, name)) {
+        return NXT_OK;
+    }
+
+    slot = nxt_array_add(objs);
+    if (nxt_slow_path(slot == NULL)) {
+        return NXT_ERROR;
+    }
+
+    *slot = obj;
+
+    return NXT_OK;
+}
+
+
+/*
+ * Reads from a discovery child until the end of file.  Returns NXT_ERROR on
+ * a read error and on NXT_DISCOVERY_RECORD_MAX bytes or more.  Returns
+ * NXT_AGAIN when the child sends nothing for NXT_DISCOVERY_TIMEOUT ms.
+ */
+
+static nxt_int_t
+nxt_discovery_read(nxt_task_t *task, nxt_fd_t fd, const char *name,
+    u_char *buf, size_t *size)
+{
+    int            n;
+    ssize_t        len;
+    struct pollfd  pfd;
+
+    *size = 0;
+
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+
+    for ( ;; ) {
+        n = poll(&pfd, 1, NXT_DISCOVERY_TIMEOUT);
+
+        if (n == 0) {
+            nxt_alert(task, "discovery child of module \"%s\" sent nothing "
+                      "in %d ms", name, NXT_DISCOVERY_TIMEOUT);
+            return NXT_AGAIN;
+        }
+
+        len = (n > 0) ? read(fd, buf + *size, NXT_DISCOVERY_RECORD_MAX - *size)
+                      : -1;
+
+        if (len == 0) {
+            return NXT_OK;
+        }
+
+        if (len == -1) {
+            if (nxt_errno == NXT_EINTR) {
+                continue;
+            }
+
+            nxt_alert(task, "poll() or read() failed %E, module \"%s\" is "
+                      "skipped", nxt_errno, name);
+            return NXT_ERROR;
+        }
+
+        *size += len;
+
+        /* A record is shorter than the buffer, so a full buffer is an error. */
+
+        if (*size == NXT_DISCOVERY_RECORD_MAX) {
+            nxt_alert(task, "discovery child of module \"%s\" sent %d bytes "
+                      "or more, the module is skipped",
+                      name, NXT_DISCOVERY_RECORD_MAX);
+            return NXT_ERROR;
+        }
+    }
+}
+
+
+/*
+ * Returns 1 when "obj" has no valid type, name, version or file, or when
+ * "objs" has a module of the same type and version.  The first file in glob
+ * order wins, as before.
+ */
+
+static nxt_bool_t
+nxt_discovery_duplicate(nxt_task_t *task, nxt_array_t *objs,
+    nxt_conf_value_t *obj, const char *name)
+{
+    nxt_str_t         str[4], ver, file;
+    nxt_uint_t        i, k;
+    nxt_conf_value_t  *value[4], **old;
+
+    static const nxt_str_t  members[4] = {
+        nxt_string("type"), nxt_string("name"),
+        nxt_string("version"), nxt_string("file"),
+    };
+
+    for (k = 0; k < 4; k++) {
+        value[k] = nxt_conf_get_object_member(obj, &members[k], NULL);
+
+        if (value[k] == NULL
+            || nxt_conf_type(value[k])
+               != ((k == 0) ? NXT_CONF_INTEGER : NXT_CONF_STRING))
+        {
+            nxt_alert(task, "the record of module \"%s\" has no valid \"%V\", "
+                      "the module is skipped", name, &members[k]);
+            return 1;
+        }
+
+        if (k > 0) {
+            nxt_conf_get_string(value[k], &str[k]);
+        }
+    }
+
+    old = objs->elts;
+
+    for (i = 0; i < objs->nelts; i++) {
+        nxt_conf_get_string(nxt_conf_get_object_member(old[i], &members[2],
+                                                       NULL), &ver);
+
+        if (nxt_conf_get_number(nxt_conf_get_object_member(old[i],
+                                                           &members[0], NULL))
+            == nxt_conf_get_number(value[0])
+            && nxt_strstr_eq(&ver, &str[2]))
+        {
+            nxt_conf_get_string(nxt_conf_get_object_member(old[i], &members[3],
+                                                           NULL), &file);
+
+            nxt_log(task, NXT_LOG_NOTICE,
+                    "ignoring %s module with the same "
+                    "application language version %V %V as in %V",
+                    name, &str[1], &str[2], &file);
+
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Runs in the discovery child.  The child uses no port.  It writes the JSON
+ * object of its module to "fd" and calls _exit(), so no atexit() handler
+ * and no library destructor of the parent runs.
+ */
+
+static void
+nxt_discovery_child(nxt_task_t *task, nxt_fd_t fd, const char *name)
+{
+    u_char       *p;
+    ssize_t      n;
+    nxt_mp_t     *mp;
+    nxt_buf_t    *b;
+    nxt_array_t  *modules;
+
+    nxt_ppid = nxt_pid;
+    nxt_pid = getpid();
+    task->thread->tid = 0;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(mp == NULL)) {
+        _exit(1);
+    }
+
+    modules = nxt_array_create(mp, 1, sizeof(nxt_module_t));
+
+    if (nxt_slow_path(modules == NULL
+                      || nxt_discovery_module(task, mp, modules, name)
+                         != NXT_OK))
+    {
+        _exit(1);
+    }
+
+    /* nxt_discovery_module() logs why it skips a module. */
+
+    if (modules->nelts == 0) {
+        _exit(NXT_DISCOVERY_SKIPPED);
+    }
+
+    b = nxt_discovery_json(task, mp, modules);
+    if (nxt_slow_path(b == NULL)) {
+        _exit(1);
+    }
+
+    for (p = b->mem.pos; p < b->mem.free; p += n) {
+        n = write(fd, p, b->mem.free - p);
+
+        if (n == -1) {
+            if (nxt_errno == NXT_EINTR) {
+                n = 0;
+                continue;
+            }
+
+            nxt_alert(task, "write() failed %E, module \"%s\"",
+                      nxt_errno, name);
+            _exit(1);
+        }
+    }
+
+    _exit(0);
 }
 
 
@@ -532,7 +906,7 @@ nxt_discovery_module(nxt_task_t *task, nxt_mp_t *mp, nxt_array_t *modules,
     void                  *dl;
     nxt_str_t             version;
     nxt_int_t             ret;
-    nxt_uint_t            i, j, n;
+    nxt_uint_t            j;
     nxt_array_t           *mounts;
     nxt_module_t          *module;
     nxt_app_type_t        type;
@@ -575,24 +949,8 @@ nxt_discovery_module(nxt_task_t *task, nxt_mp_t *mp, nxt_array_t *modules,
             goto done;
         }
 
-        module = modules->elts;
-        n = modules->nelts;
-
         version.start = (u_char *) app->version;
         version.length = nxt_strlen(app->version);
-
-        for (i = 0; i < n; i++) {
-            if (type == module[i].type
-                && nxt_strstr_eq(&module[i].version, &version))
-            {
-                nxt_log(task, NXT_LOG_NOTICE,
-                        "ignoring %s module with the same "
-                        "application language version %V %V as in %V",
-                        name, &app->type, &version, &module[i].file);
-
-                goto done;
-            }
-        }
 
         module = nxt_array_add(modules);
         if (module == NULL) {
