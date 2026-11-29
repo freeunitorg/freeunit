@@ -77,6 +77,18 @@ with a warning, and the build made the warning an error.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+on musl, a second PHP module did not load when a module for another PHP
+version was installed, as on Alpine Linux.  There every libphp has the same
+file name, "libphp.so".  The PHP 8.5 module failed next to the PHP 8.4 module
+with "php_child_init: symbol not found".  The bug had appeared in 1.37.3.  The
+PHP 8.6 module failed next to the PHP 8.4 or the PHP 8.5 module with
+"php_stream_stat: symbol not found".  Now the discovery process loads each
+module in its own process.
+</para>
+</change>
+
 </changes>
 
 
