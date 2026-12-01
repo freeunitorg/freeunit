@@ -69,6 +69,16 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+a process stopped reading a port for good when a message with a file
+descriptor to it was refused, because too many such messages were queued or
+memory ran out: a mark that the message was on the socket stayed in the port
+queue with no message behind it.  The message is now refused before the mark
+is set.
+</para>
+</change>
+
 </changes>
 
 
