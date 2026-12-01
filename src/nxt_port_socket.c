@@ -35,6 +35,10 @@ static nxt_int_t nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port,
 static nxt_int_t nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     nxt_port_send_msg_t *msg, nxt_bool_t skip_backlogged);
 static nxt_port_send_msg_t *nxt_port_msg_alloc(const nxt_port_send_msg_t *m);
+static nxt_port_send_msg_t *nxt_port_msg_prepare(nxt_task_t *task,
+    nxt_port_t *port, const nxt_port_send_msg_t *m);
+static void nxt_port_msg_unprepare(nxt_port_t *port, nxt_port_send_msg_t *msg,
+    nxt_bool_t close_fds);
 static nxt_int_t nxt_port_msg_dup_fds(nxt_port_send_msg_t *msg);
 static nxt_int_t nxt_port_write_msgs(nxt_task_t *task, void *obj,
     void *data, nxt_bool_t *send_failed);
@@ -42,6 +46,8 @@ static void nxt_port_write_handler(nxt_task_t *task, void *obj, void *data);
 static nxt_port_send_msg_t *nxt_port_msg_first(nxt_port_t *port);
 nxt_inline nxt_bool_t nxt_port_msg_has_fd(const nxt_port_send_msg_t *msg);
 nxt_inline void nxt_port_msg_fd_uncount_locked(nxt_port_t *port,
+    nxt_port_send_msg_t *msg);
+nxt_inline void nxt_port_msg_fd_count_locked(nxt_port_t *port,
     nxt_port_send_msg_t *msg);
 static void nxt_port_msg_fd_uncount(nxt_port_t *port,
     nxt_port_send_msg_t *msg);
@@ -321,7 +327,7 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
     uint8_t              qmsg_size;
     nxt_int_t            res;
     nxt_bool_t           enqueued, send_failed, can_enqueue;
-    nxt_port_send_msg_t  msg;
+    nxt_port_send_msg_t  msg, *pmsg;
     struct {
         nxt_port_msg_t   pm;
         uint8_t          buf[NXT_PORT_MAX_ENQUEUE_BUF_SIZE];
@@ -329,6 +335,7 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
 
     enqueued = 0;
     send_failed = 0;
+    pmsg = NULL;
 
     msg.link.next = NULL;
     msg.link.prev = NULL;
@@ -339,6 +346,7 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
     msg.fd[1] = fd2;
     msg.close_fd = (type & NXT_PORT_MSG_CLOSE_FD) != 0;
     msg.allocated = 0;
+    msg.fd_reserved = 0;
 
     /*
      * Set the flag here, from the type the caller asked for.  The shared
@@ -438,6 +446,30 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
             msg.buf = NULL;
 
         } else {
+            /*
+             * The message goes to the socket, and a READ_SOCKET mark in
+             * the shared queue tells the reader to take it from there.
+             * The reader then takes nothing more from the queue until
+             * that datagram comes (nxt_port_queue_read_handler(), and
+             * nxt_unit_ctx_port_recv() in src/nxt_unit.c).  A mark with no
+             * datagram behind it stops the port: every later queue message
+             * waits behind it.  A READ_QUEUE wake-up does not help, the
+             * readers do not count it against a mark.
+             *
+             * So everything that can refuse the message is done before
+             * the mark is published.  nxt_port_msg_prepare() checks
+             * NXT_PORT_MAX_FD_MSGS and takes a place under it, allocates
+             * the copy the queue would need and duplicates the descriptors.
+             * With that copy neither nxt_port_msg_chk_insert() nor the
+             * EAGAIN exit of nxt_port_write_msgs() can refuse the message.
+             * After the mark, only a send that fails outright can.
+             */
+
+            pmsg = nxt_port_msg_prepare(task, port, &msg);
+            if (nxt_slow_path(pmsg == NULL)) {
+                return NXT_ERROR;
+            }
+
             qmsg.buf[0] = _NXT_PORT_MSG_READ_SOCKET;
 
             res = nxt_port_queue_send(port->queue, qmsg.buf, 1, &notify);
@@ -446,17 +478,22 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
                       (int) port->pid, (int) port->id, port->socket.fd,
                       notify, res);
 
-            if (nxt_slow_path(res == NXT_ERROR)) {
-                goto queue_broken;
-            }
+            if (nxt_slow_path(res != NXT_OK)) {
+                /* No mark was published, and the caller owns everything. */
 
-            if (nxt_slow_path(res == NXT_AGAIN)) {
+                nxt_port_msg_unprepare(port, pmsg, !msg.close_fd);
+
+                if (res == NXT_ERROR) {
+                    goto queue_broken;
+                }
+
                 return NXT_AGAIN;
             }
         }
     }
 
-    res = nxt_port_msg_chk_insert(task, port, &msg, skip_backlogged);
+    res = nxt_port_msg_chk_insert(task, port, (pmsg != NULL) ? pmsg : &msg,
+                                  skip_backlogged);
     if (nxt_fast_path(res == NXT_DECLINED)) {
         /*
          * Inline, with this stack copy: the answer is whether the port took
@@ -464,8 +501,22 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
          * was consumed, so the caller still owns fd, fd2 and b -- the
          * contract in src/nxt_port.h, and the same state this function
          * already answers for the allocation failure above.
+         *
+         * A message with a READ_SOCKET mark goes inline as its prepared
+         * copy.  If the socket answers EAGAIN, the copy is queued as it is.
+         * NXT_ERROR is then left for a send that failed outright, and the
+         * copy was neither queued nor released.  Release it here, with the
+         * duplicates it holds: the caller keeps its own descriptors.  The
+         * mark stays in the queue with no datagram.  That errno is not a
+         * transient one (see the comment on "send_failed" below), and
+         * nxt_port_write_msgs() has raised the error handler for the port.
          */
-        res = nxt_port_write_msgs(task, &port->socket, &msg, &send_failed);
+        res = nxt_port_write_msgs(task, &port->socket,
+                                  (pmsg != NULL) ? pmsg : &msg, &send_failed);
+
+        if (nxt_slow_path(res == NXT_ERROR && pmsg != NULL)) {
+            nxt_port_msg_unprepare(port, pmsg, !msg.close_fd);
+        }
     }
 
     if (nxt_slow_path(res != NXT_OK && enqueued)) {
@@ -600,7 +651,7 @@ nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
         /* Backlogged: see nxt_port_socket_doorbell(). */
         res = NXT_DONE;
 
-    } else if (nxt_slow_path(has_fd
+    } else if (nxt_slow_path(has_fd && !msg->fd_reserved
                              && port->fd_messages >= NXT_PORT_MAX_FD_MSGS))
     {
         /*
@@ -618,14 +669,17 @@ nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
         res = NXT_ERROR;
 
     } else {
-        msg = nxt_port_msg_alloc(msg);
+        /* A prepared message cannot fail here: it is the copy already. */
+
+        if (!msg->allocated) {
+            msg = nxt_port_msg_alloc(msg);
+        }
 
         if (nxt_fast_path(msg != NULL)) {
             nxt_queue_insert_tail(&port->messages, &msg->link);
 
             if (has_fd) {
-                port->fd_messages++;
-                port->fd_refusing = 0;
+                nxt_port_msg_fd_count_locked(port, msg);
             }
 
             nxt_port_use(task, port, 1);
@@ -646,6 +700,99 @@ nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     }
 
     return res;
+}
+
+
+/*
+ * Make the copy of a message that has to be accepted once its READ_SOCKET
+ * mark is in the shared queue: see the comment at the call.
+ *
+ * The copy is what nxt_port_msg_chk_insert() and nxt_port_msg_insert_tail()
+ * would make, only earlier.  A message with a descriptor also takes its
+ * place under NXT_PORT_MAX_FD_MSGS here and carries ->fd_reserved, so
+ * queueing it later neither tests the bound nor counts it twice.  The
+ * place is taken first and under the lock, so the bound holds for senders
+ * on other threads; malloc() and the dups run outside the lock.
+ *
+ * NULL means the message is refused and nothing of it was consumed, for
+ * the two reasons nxt_port_msg_chk_insert() has.  The bound is logged the
+ * same way, once per stall.
+ */
+
+static nxt_port_send_msg_t *
+nxt_port_msg_prepare(nxt_task_t *task, nxt_port_t *port,
+    const nxt_port_send_msg_t *m)
+{
+    nxt_bool_t           has_fd, over_bound;
+    nxt_port_send_msg_t  *msg;
+
+    has_fd = nxt_port_msg_has_fd(m);
+
+    if (has_fd) {
+        nxt_thread_mutex_lock(&port->write_mutex);
+
+        over_bound = (port->fd_messages >= NXT_PORT_MAX_FD_MSGS);
+
+        if (nxt_slow_path(over_bound)) {
+            over_bound = !port->fd_refusing;
+            port->fd_refusing = 1;
+
+            nxt_thread_mutex_unlock(&port->write_mutex);
+
+            if (over_bound) {
+                nxt_alert(task, "port{%d,%d} %d: %d queued messages already "
+                          "hold a descriptor, refusing to queue another",
+                          (int) port->pid, (int) port->id, port->socket.fd,
+                          NXT_PORT_MAX_FD_MSGS);
+            }
+
+            return NULL;
+        }
+
+        port->fd_messages++;
+
+        nxt_thread_mutex_unlock(&port->write_mutex);
+    }
+
+    msg = nxt_port_msg_alloc(m);
+
+    if (nxt_slow_path(msg == NULL)) {
+        if (has_fd) {
+            nxt_thread_mutex_lock(&port->write_mutex);
+
+            port->fd_messages--;
+
+            nxt_thread_mutex_unlock(&port->write_mutex);
+        }
+
+        return NULL;
+    }
+
+    msg->fd_reserved = has_fd;
+
+    return msg;
+}
+
+
+/*
+ * Release a prepared message that was neither queued nor sent: give its
+ * place under the bound back, and free the copy.  "close_fds" tells that
+ * the copy holds duplicates nxt_port_msg_alloc() made.  Otherwise the
+ * caller passed NXT_PORT_MSG_CLOSE_FD, the copy names the caller's own
+ * descriptors, and a refused message leaves them open.
+ */
+
+static void
+nxt_port_msg_unprepare(nxt_port_t *port, nxt_port_send_msg_t *msg,
+    nxt_bool_t close_fds)
+{
+    nxt_port_msg_fd_uncount(port, msg);
+
+    if (close_fds) {
+        nxt_port_close_fds(msg->fd);
+    }
+
+    nxt_free(msg);
 }
 
 
@@ -1268,6 +1415,19 @@ next_fragment:
             if (nxt_slow_path((size_t) n != sb.size + iov[0].iov_len)) {
                 nxt_alert(task, "port %d: short write: %z instead of %uz",
                           port->socket.fd, n, sb.size + iov[0].iov_len);
+
+                /*
+                 * A prepared copy sent inline is in no queue, so the error
+                 * handler does not find it.  The port answers NXT_OK for
+                 * it, so finish it here.
+                 */
+
+                if (msg->link.next == NULL && msg->allocated) {
+                    nxt_port_msg_fd_uncount(port, msg);
+
+                    nxt_port_msg_drop(task, msg);
+                }
+
                 goto fail;
             }
 
@@ -1693,6 +1853,11 @@ nxt_port_msg_has_fd(const nxt_port_send_msg_t *msg)
  * "is it in the list" marker, which keeps the inline stack copy in
  * nxt_port_socket_write2() out of the count.
  *
+ * One more kind of message is counted: a copy nxt_port_msg_prepare() made,
+ * from then until it is queued, sent or released.  It is not in the queue
+ * yet and ->fd_reserved marks it.  Queueing it clears the flag and keeps
+ * the count, see nxt_port_msg_fd_count_locked().
+ *
  * The _locked form is for the callers that already hold port->write_mutex.
  */
 
@@ -1706,11 +1871,31 @@ nxt_port_msg_fd_uncount_locked(nxt_port_t *port, nxt_port_send_msg_t *msg)
      * refuse every descriptor for the rest of its life.
      */
 
-    if (msg->link.next != NULL && nxt_port_msg_has_fd(msg)
+    if ((msg->link.next != NULL || msg->fd_reserved)
+        && nxt_port_msg_has_fd(msg)
         && nxt_fast_path(port->fd_messages != 0))
     {
         port->fd_messages--;
     }
+
+    msg->fd_reserved = 0;
+}
+
+
+/*
+ * Count a message with a descriptor that has just gone into port->messages.
+ * A prepared one was counted when it took its place under the bound.
+ */
+
+nxt_inline void
+nxt_port_msg_fd_count_locked(nxt_port_t *port, nxt_port_send_msg_t *msg)
+{
+    if (!msg->fd_reserved) {
+        port->fd_messages++;
+    }
+
+    msg->fd_reserved = 0;
+    port->fd_refusing = 0;
 }
 
 
@@ -1724,7 +1909,9 @@ nxt_port_msg_fd_uncount_locked(nxt_port_t *port, nxt_port_send_msg_t *msg)
 static void
 nxt_port_msg_fd_uncount(nxt_port_t *port, nxt_port_send_msg_t *msg)
 {
-    if (msg->link.next == NULL || !nxt_port_msg_has_fd(msg)) {
+    if ((msg->link.next == NULL && !msg->fd_reserved)
+        || !nxt_port_msg_has_fd(msg))
+    {
         return;
     }
 
@@ -1832,6 +2019,10 @@ nxt_port_buf_completion(nxt_task_t *task, nxt_work_queue_t *wq, nxt_buf_t *b,
  * has to be held for a later attempt.  Answering NULL is what an allocation
  * failure already answers, and nxt_port_write_msgs() turns both into the same
  * "nothing was consumed" NXT_ERROR for a first fragment.
+ *
+ * Neither happens to a copy nxt_port_msg_prepare() made: it is allocated
+ * and has its place under the bound.  That is what keeps this exit from
+ * refusing a message whose READ_SOCKET mark is already in the shared queue.
  */
 
 static nxt_port_send_msg_t *
@@ -1843,7 +2034,9 @@ nxt_port_msg_insert_tail(nxt_port_t *port, nxt_port_send_msg_t *msg)
 
     nxt_thread_mutex_lock(&port->write_mutex);
 
-    if (nxt_slow_path(has_fd && port->fd_messages >= NXT_PORT_MAX_FD_MSGS)) {
+    if (nxt_slow_path(has_fd && !msg->fd_reserved
+                      && port->fd_messages >= NXT_PORT_MAX_FD_MSGS))
+    {
         log = !port->fd_refusing;
         port->fd_refusing = 1;
 
@@ -1872,8 +2065,7 @@ nxt_port_msg_insert_tail(nxt_port_t *port, nxt_port_send_msg_t *msg)
     nxt_queue_insert_tail(&port->messages, &msg->link);
 
     if (has_fd) {
-        port->fd_messages++;
-        port->fd_refusing = 0;
+        nxt_port_msg_fd_count_locked(port, msg);
     }
 
     nxt_thread_mutex_unlock(&port->write_mutex);

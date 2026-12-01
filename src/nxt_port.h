@@ -291,6 +291,12 @@ typedef struct {
     uint8_t             allocated;  /* 1 bit */
 
     /*
+     * The message is counted in port->fd_messages, but is not in
+     * port->messages yet: nxt_port_msg_prepare() in src/nxt_port_socket.c.
+     */
+    uint8_t             fd_reserved;  /* 1 bit */
+
+    /*
      * The message is a QUIT, so its peer can have exited already.
      * A send that fails because the peer is gone is logged at info, not
      * as an alert.  The flag is local to this process.  It is not on the
@@ -420,7 +426,8 @@ struct nxt_port_s {
     nxt_thread_mutex_t  write_mutex;
 
     /*
-     * How many entries of ->messages still carry a file descriptor.
+     * How many entries of ->messages still carry a file descriptor, plus
+     * the messages that took a place in advance (->fd_reserved).
      *
      * A queued message owns the descriptors it names, so each such entry
      * holds up to two of this process's descriptors open for as long as it
