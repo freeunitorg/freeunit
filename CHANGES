@@ -47,6 +47,15 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Change: the router sends a new application process the shared memory
+       segments that already exist for its application, before the process
+       starts to take requests. The process no longer pauses its first
+       request to ask the router for a segment, and the "the first read
+       buffer waits for mmap segment" line, which every new process wrote to
+       the log, is gone. A segment created later, or one past the first 32
+       segments, is still asked for, as before; that is logged at debug
+       level only. Both sides work with an older router or an older libunit.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

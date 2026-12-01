@@ -1258,10 +1258,9 @@ nxt_unit_process_read_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
 
     pthread_mutex_lock(&ctx_impl->mutex);
 
-    wait = nxt_atomic_load(&ctx_impl->parked) > 0
-           || !nxt_queue_is_empty(&ctx_impl->pending_rbuf);
+    parked = nxt_atomic_load(&ctx_impl->parked);
 
-    parked = ctx_impl->parked;
+    wait = parked > 0 || !nxt_queue_is_empty(&ctx_impl->pending_rbuf);
 
     pthread_mutex_unlock(&ctx_impl->mutex);
 
@@ -6269,7 +6268,6 @@ nxt_unit_check_rbuf_mmap(nxt_unit_ctx_t *ctx, nxt_unit_mmaps_t *mmaps,
     nxt_unit_read_buf_t *rbuf)
 {
     int                  res, need_rbuf;
-    nxt_atomic_t         parked;
     nxt_queue_t          awaiting_rbuf;
     nxt_unit_mmap_t      *mm;
     nxt_unit_ctx_impl_t  *ctx_impl;
@@ -6296,7 +6294,7 @@ nxt_unit_check_rbuf_mmap(nxt_unit_ctx_t *ctx, nxt_unit_mmaps_t *mmaps,
     nxt_queue_insert_tail(&mm->awaiting_rbuf, &rbuf->link);
 
     /* Before the unlock: nxt_unit_unpark_rbufs() can take rbuf after it. */
-    parked = nxt_atomic_fetch_add(&rbuf->ctx_impl->parked, 1);
+    nxt_atomic_fetch_add(&rbuf->ctx_impl->parked, 1);
 
     pthread_mutex_unlock(&mmaps->mutex);
 
@@ -6308,13 +6306,13 @@ nxt_unit_check_rbuf_mmap(nxt_unit_ctx_t *ctx, nxt_unit_mmaps_t *mmaps,
         /*
          * The first buffer parked on this segment: the context reads
          * nothing until the segment arrives (the parked count gates
-         * nxt_unit_process_read_msg()), so this line and the one in
-         * nxt_unit_process_read_msg() say whether a connection that went
-         * quiet is waiting for a segment or for something else.
+         * nxt_unit_process_read_msg()).  The router sends a new process the
+         * segments that exist when it starts (before PORT_ACK), up to a
+         * bound, so this is a segment created later, one past that bound, or
+         * a router that predates that.
          */
-        nxt_unit_log(ctx, NXT_UNIT_LOG_INFO, "the first read buffer waits "
-                     "for mmap segment %u of port %d, reading paused, %u "
-                     "parked", (unsigned) id, (int) pid, (unsigned) parked + 1);
+        nxt_unit_debug(ctx, "read buffer parked on mmap segment %u of "
+                       "process %d, asking for it", (unsigned) id, (int) pid);
 
         res = nxt_unit_get_mmap(ctx, pid, id);
         if (nxt_slow_path(res == NXT_UNIT_ERROR)) {
