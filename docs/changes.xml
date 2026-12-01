@@ -69,6 +69,15 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+an application context stopped reading requests for good, and never quit
+gracefully, when the router refused its request for a shared memory segment:
+libunit ignored the answer.  Now the message that waits for the segment is
+dropped, and its request gets a 503 response.
+</para>
+</change>
+
 </changes>
 
 

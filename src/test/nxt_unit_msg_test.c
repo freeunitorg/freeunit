@@ -2070,6 +2070,281 @@ nxt_unit_msg_test_get_port_refused_case(void *data)
 }
 
 
+/* An RPC_ERROR with stream 0, as the router answers a refused GET_MMAP. */
+
+static int
+nxt_unit_msg_test_send_mmap_refused(nxt_unit_ctx_t *ctx)
+{
+    nxt_port_msg_t  msg;
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.type = _NXT_PORT_MSG_RPC_ERROR;
+    msg.last = 1;
+
+    return nxt_unit_test_process_msg(ctx, &msg, sizeof(msg), -1);
+}
+
+
+/* A request whose only record is in "segment", which may be unknown. */
+
+static int
+nxt_unit_msg_test_send_headers_in(nxt_unit_ctx_t *ctx, uint32_t segment)
+{
+    u_char               buf[sizeof(nxt_port_msg_t)
+                             + sizeof(nxt_port_mmap_msg_t)];
+    nxt_port_msg_t       msg;
+    nxt_port_mmap_msg_t  rec;
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = NXT_UNIT_MSG_TEST_STREAM;
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.reply_port = nxt_unit_msg_test_reply_port;
+    msg.type = _NXT_PORT_MSG_REQ_HEADERS;
+    msg.last = 1;
+    msg.mmap = 1;
+
+    rec.mmap_id = segment;
+    rec.chunk_id = 0;
+    rec.size = 100;
+
+    memcpy(buf, &msg, sizeof(msg));
+    memcpy(buf + sizeof(msg), &rec, sizeof(rec));
+
+    return nxt_unit_test_process_msg(ctx, buf, sizeof(buf), -1);
+}
+
+
+/*
+ * The router refused a GET_MMAP: it answers RPC_ERROR with stream 0 and no
+ * payload (nxt_router_get_mmap_handler()).  libunit ignored the answer, so
+ * the request stayed parked on the segment for ever, the context read no
+ * request after it, and a graceful quit never happened.  The request that
+ * cannot be read must be dropped, and the router told of it; the request
+ * read after it must run.
+ */
+
+static int
+nxt_unit_msg_test_get_mmap_refused_case(void *data)
+{
+    int     rc, handler_calls, rpc_errors;
+    size_t  parked;
+
+    struct {
+        nxt_port_msg_t  msg;
+        uint8_t         mode;
+    } nxt_packed quit;
+
+    struct {
+        nxt_port_msg_t           msg;
+        nxt_port_msg_get_port_t  port;
+    } port_refused;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_BODY;
+
+    /* A context that is not ready quits after its pending messages. */
+    nxt_unit_test_ctx_set_ready(nxt_unit_msg_test_ctx, 1);
+
+    /* Nothing waits for a segment: the answer is not ours. */
+
+    if (nxt_unit_msg_test_send_mmap_refused(nxt_unit_msg_test_ctx)
+        != NXT_UNIT_ERROR)
+    {
+        return 1;
+    }
+
+    nxt_unit_msg_test_get_mmaps = 0;
+
+    rc = nxt_unit_msg_test_send_headers_in(nxt_unit_msg_test_ctx, 20);
+
+    if (rc == NXT_UNIT_ERROR || nxt_unit_msg_test_get_mmaps != 1
+        || nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx) != 1)
+    {
+        return 1;
+    }
+
+    /* A request in segment 0 waits behind the parked one. */
+
+    rc = nxt_unit_msg_test_send_request(2, NULL);
+
+    if (rc == NXT_UNIT_ERROR || nxt_unit_msg_test_handler_calls != 0) {
+        return 1;
+    }
+
+    /* A refused GET_PORT is not the answer to GET_MMAP. */
+
+    memset(&port_refused, 0, sizeof(port_refused));
+
+    port_refused.msg.pid = nxt_unit_msg_test_pid;
+    port_refused.msg.type = _NXT_PORT_MSG_RPC_ERROR;
+    port_refused.msg.last = 1;
+    port_refused.port.pid = nxt_unit_msg_test_pid;
+    port_refused.port.id = 9;
+
+    (void) nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, &port_refused,
+                                     sizeof(port_refused), -1);
+
+    if (nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx) != 1) {
+        return 1;
+    }
+
+    alarm(10);
+
+    rc = nxt_unit_msg_test_send_mmap_refused(nxt_unit_msg_test_ctx);
+
+    alarm(0);
+
+    parked = nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx);
+    handler_calls = nxt_unit_msg_test_handler_calls;
+    rpc_errors = nxt_unit_msg_test_rpc_errors;
+
+    /*
+     * One RPC_ERROR for the dropped request, and one from the handler of
+     * the request after it, which ends with nxt_unit_request_done(ERROR).
+     */
+
+    if (rc != NXT_UNIT_OK || parked != 0 || handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok || rpc_errors != 2
+        || nxt_unit_msg_test_get_mmaps != 1)
+    {
+        printf("unit msg test: the refusal: rc %d, %d parked, handler %d, "
+               "%d RPC_ERROR messages, %d GET_MMAP, expected rc %d, "
+               "0 parked, handler 1, 2 RPC_ERROR, 1 GET_MMAP\n", rc,
+               (int) parked, handler_calls, rpc_errors,
+               nxt_unit_msg_test_get_mmaps, NXT_UNIT_OK);
+
+        /* The child ends with _exit(), which does not flush stdout. */
+        fflush(stdout);
+
+        return 2;
+    }
+
+    /* Park and refuse once more, then quit: nothing is left to wait for. */
+
+    rc = nxt_unit_msg_test_send_headers_in(nxt_unit_msg_test_ctx, 20);
+
+    if (rc == NXT_UNIT_ERROR || nxt_unit_msg_test_get_mmaps != 2
+        || nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx) != 1)
+    {
+        return 3;
+    }
+
+    memset(&quit, 0, sizeof(quit));
+
+    quit.msg.pid = getpid();
+    quit.msg.type = _NXT_PORT_MSG_QUIT;
+    quit.msg.last = 1;
+    quit.mode = NXT_PORT_QUIT_GRACEFUL;
+
+    (void) nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, &quit,
+                                     sizeof(nxt_port_msg_t) + 1, -1);
+
+    if (nxt_unit_msg_test_quit_called) {
+        return 4;
+    }
+
+    nxt_unit_msg_test_rpc_errors = 0;
+
+    (void) nxt_unit_msg_test_send_mmap_refused(nxt_unit_msg_test_ctx);
+
+    if (!nxt_unit_msg_test_quit_called || nxt_unit_msg_test_rpc_errors != 1) {
+        printf("unit msg test: a refused segment still holds the graceful "
+               "quit, or the router was not told: %d RPC_ERROR messages\n",
+               nxt_unit_msg_test_rpc_errors);
+        fflush(stdout);
+
+        return 5;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
+ * Two contexts park on the same unknown segment, and only the first asked
+ * the router for it.  The refusal reaches the first one.  The buffer of the
+ * second goes back to its context, which asks itself and gets its own
+ * refusal.
+ */
+
+static int
+nxt_unit_msg_test_get_mmap_refused_follower_case(void *data)
+{
+    int             rc;
+    size_t          parked;
+    nxt_port_msg_t  msg;
+    nxt_unit_ctx_t  *ctx2;
+
+    ctx2 = nxt_unit_ctx_alloc(nxt_unit_msg_test_ctx, NULL);
+    if (ctx2 == NULL) {
+        return 1;
+    }
+
+    nxt_unit_msg_test_follower = ctx2;
+    nxt_unit_msg_test_get_mmaps = 0;
+    nxt_unit_msg_test_rpc_errors = 0;
+
+    (void) nxt_unit_msg_test_send_headers_in(nxt_unit_msg_test_ctx, 21);
+
+    if (nxt_unit_msg_test_follower != NULL
+        || nxt_unit_msg_test_get_mmaps != 1
+        || nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx) != 2)
+    {
+        return 1;
+    }
+
+    alarm(10);
+
+    rc = nxt_unit_msg_test_send_mmap_refused(nxt_unit_msg_test_ctx);
+
+    alarm(0);
+
+    parked = nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx);
+
+    if (rc != NXT_UNIT_OK || parked != 0
+        || nxt_unit_msg_test_rpc_errors != 1)
+    {
+        printf("unit msg test: the refusal: rc %d, %d parked, %d RPC_ERROR "
+               "messages\n", rc, (int) parked, nxt_unit_msg_test_rpc_errors);
+        fflush(stdout);
+
+        return 2;
+    }
+
+    /* Any message makes the second context read its pending message. */
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = getpid();
+    msg.type = _NXT_PORT_MSG_RPC_READY;
+    msg.last = 1;
+
+    (void) nxt_unit_test_process_msg(ctx2, &msg, sizeof(msg), -1);
+
+    parked = nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx);
+
+    if (parked != 1 || nxt_unit_msg_test_get_mmaps != 2) {
+        printf("unit msg test: the second context: %d parked, %d GET_MMAP\n",
+               (int) parked, nxt_unit_msg_test_get_mmaps);
+        fflush(stdout);
+
+        return 3;
+    }
+
+    rc = nxt_unit_msg_test_send_mmap_refused(ctx2);
+
+    if (rc != NXT_UNIT_OK
+        || nxt_unit_test_parked_rbufs(nxt_unit_msg_test_ctx) != 0)
+    {
+        return 4;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
 /*
  * A request that fails before its acknowledgement while the GET_PORT of an
  * earlier request to the same reply port is still in flight.  The port is in
@@ -4562,6 +4837,15 @@ main(void)
                                "released",
                                nxt_unit_msg_test_get_port_refused_case, NULL,
                                NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("request whose GET_MMAP is refused is "
+                               "dropped",
+                               nxt_unit_msg_test_get_mmap_refused_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("refused GET_MMAP unparks the other contexts",
+                               nxt_unit_msg_test_get_mmap_refused_follower_case,
+                               NULL, NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("request that fails while its port is not "
                                "ready is reported as not ready",
