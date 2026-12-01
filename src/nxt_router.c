@@ -386,6 +386,8 @@ static void nxt_router_start_app_buf_completion(nxt_task_t *task, void *obj,
 
 static void nxt_router_app_port_ready(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static void nxt_router_app_port_send_mmaps(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port);
 static void nxt_router_app_port_error(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
@@ -7303,9 +7305,89 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
               nxt_atomic_load(&app->processes),
               nxt_atomic_load(&app->pending_processes));
 
+    nxt_router_app_port_send_mmaps(task, app, port);
+
     nxt_port_socket_write(task, port, NXT_PORT_MSG_PORT_ACK, -1, 0, 0, NULL);
 
     nxt_router_app_port_release(task, app, port, NXT_APR_NEW_PORT);
+}
+
+
+/*
+ * Sends a new process the descriptors of the segments of its application,
+ * before PORT_ACK and on the same port.  The process reads the shared queue
+ * only after PORT_ACK, and a port delivers its messages in order (a message
+ * with a descriptor leaves a READ_SOCKET mark in the port queue), so no
+ * request it reads is in a segment it has not mapped.  Without this, every
+ * new process parked its first read buffer and asked for the segment with
+ * GET_MMAP.
+ *
+ * A segment created after this still reaches the process through GET_MMAP.
+ * The message is the one nxt_router_get_mmap_handler() sends, so a libunit
+ * that predates this takes it as an ordinary answer.
+ *
+ * Every segment goes, not only one that holds a request now.  A segment is
+ * never removed, and nxt_port_mmap_get() takes the first one with room.  So
+ * a segment with nothing in it is where the next request goes: segment 0 of
+ * an idle application, which is the state in which a process that reached
+ * "limits": {"requests"} is replaced.
+ *
+ * The descriptors are copied under one lock and sent without it, borrowed:
+ * the port duplicates one only if it has to queue the message.  They stay
+ * open meanwhile.  app->outgoing holds a reference to every segment until
+ * nxt_router_free_app() releases it, and that runs on app->engine, as this
+ * function and nxt_router_get_mmap_handler() do; the references of the
+ * buffers, which other engines drop, are never the last.
+ *
+ * At most NXT_ROUTER_MMAPS_PUSH_MAX segments go, far below the
+ * NXT_PORT_MAX_FD_MSGS queued descriptor messages at which the port refuses
+ * one.  A refused descriptor message is worse than a segment not sent: its
+ * READ_SOCKET mark is already in the port queue when
+ * nxt_port_msg_chk_insert() refuses it, and the process stops at a mark that
+ * has no message behind it, before PORT_ACK.  A burst of every segment to a
+ * process that is slow to read could reach that limit; the bound keeps it
+ * away.  Every descriptor message to an application port, a GET_MMAP answer
+ * too, shares the hazard of a failed allocation.  The process asks for the
+ * segments past the bound with GET_MMAP, as before.
+ */
+
+#define NXT_ROUTER_MMAPS_PUSH_MAX  (NXT_PORT_MAX_FD_MSGS / 4)
+
+static void
+nxt_router_app_port_send_mmaps(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port)
+{
+    uint32_t          i, n;
+    nxt_fd_t          fds[NXT_ROUTER_MMAPS_PUSH_MAX];
+    nxt_int_t         res;
+    nxt_port_mmaps_t  *mmaps;
+
+    nxt_assert(task->thread->engine == app->engine);
+
+    mmaps = &app->outgoing;
+
+    nxt_thread_mutex_lock(&mmaps->mutex);
+
+    n = nxt_min(mmaps->size, NXT_ROUTER_MMAPS_PUSH_MAX);
+
+    for (i = 0; i < n; i++) {
+        fds[i] = mmaps->elts[i].mmap_handler->fd;
+    }
+
+    nxt_thread_mutex_unlock(&mmaps->mutex);
+
+    for (i = 0; i < n; i++) {
+        nxt_debug(task, "app '%V': send mmap #%uD to %PI",
+                  &app->name, i, port->pid);
+
+        res = nxt_port_socket_write(task, port, NXT_PORT_MSG_MMAP, fds[i],
+                                    0, 0, NULL);
+        if (nxt_slow_path(res != NXT_OK)) {
+            nxt_alert(task, "app '%V': failed to send mmap #%uD to %PI",
+                      &app->name, i, port->pid);
+            break;
+        }
+    }
 }
 
 
@@ -10512,6 +10594,8 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     nxt_debug(task, "get mmap %PI:%d found",
               msg->port_msg.pid, (int) get_mmap_msg->id);
+
+    /* Borrowed past the unlock: see nxt_router_app_port_send_mmaps(). */
 
     (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_MMAP, fd, 0, 0, NULL);
 }
