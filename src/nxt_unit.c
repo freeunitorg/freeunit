@@ -185,6 +185,7 @@ static void nxt_unit_unpark_rbufs(nxt_unit_ctx_t *ctx,
     nxt_queue_t *awaiting_rbuf);
 static void nxt_unit_take_awaiting_rbufs(nxt_queue_t *awaiting_rbuf,
     nxt_unit_mmap_t *mm);
+static int nxt_unit_process_mmap_refused(nxt_unit_ctx_t *ctx);
 static void nxt_unit_mmap_release(nxt_unit_ctx_t *ctx,
     nxt_port_mmap_header_t *hdr, void *start, uint32_t size);
 static int nxt_unit_send_shm_ack(nxt_unit_ctx_t *ctx, pid_t pid);
@@ -1490,6 +1491,17 @@ nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
         {
             nxt_unit_process_port_refused(ctx, &recv_msg);
 
+            rc = NXT_UNIT_OK;
+            break;
+        }
+
+        /*
+         * A refused GET_MMAP: the router answers with the stream of the
+         * request, which is 0, and no payload.
+         */
+        if (port_msg->stream == 0
+            && nxt_unit_process_mmap_refused(ctx) == NXT_UNIT_OK)
+        {
             rc = NXT_UNIT_OK;
             break;
         }
@@ -6167,6 +6179,127 @@ nxt_unit_take_awaiting_rbufs(nxt_queue_t *awaiting_rbuf, nxt_unit_mmap_t *mm)
 
     nxt_queue_add(awaiting_rbuf, &mm->awaiting_rbuf);
     nxt_queue_init(&mm->awaiting_rbuf);
+}
+
+
+/*
+ * The router refused a GET_MMAP (nxt_router_get_mmap_handler()): the
+ * segment is not known to it, or this process is no longer of an
+ * application.  Its RPC_ERROR does not name the segment, and it comes to
+ * the port of the context that asked.  The first buffer on the list of a
+ * segment asked for it, so the refusal is about the buffers of this context
+ * that are first.  No answer brings the segment, and asking again gets the
+ * same answer.  So each of these messages is dropped, and the router is told
+ * of a dropped request, as when the message cannot be read at all.  Before,
+ * the answer was ignored: the buffer stayed parked, and the context read no
+ * request after it and never quit gracefully.
+ *
+ * The buffers behind them go back to their contexts, which ask themselves,
+ * as in nxt_unit_check_rbuf_mmap().  With more than one segment asked for,
+ * which is possible only through nxt_unit_run_shared() and
+ * nxt_unit_dequeue_request(), the messages of all of them are dropped.
+ *
+ * NXT_UNIT_ERROR means that this context asked for no segment.
+ */
+
+static int
+nxt_unit_process_mmap_refused(nxt_unit_ctx_t *ctx)
+{
+    int                  fd[2];
+    uint32_t             id;
+    nxt_queue_t          others, refused;
+    nxt_port_msg_t       *port_msg;
+    nxt_unit_impl_t      *lib;
+    nxt_unit_mmap_t      *mm;
+    nxt_queue_link_t     *lnk;
+    nxt_unit_recv_msg_t  recv_msg;
+    nxt_unit_ctx_impl_t  *ctx_impl;
+    nxt_unit_read_buf_t  *rbuf;
+
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+    if (nxt_atomic_load(&ctx_impl->parked) == 0) {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_queue_init(&others);
+    nxt_queue_init(&refused);
+
+    pthread_mutex_lock(&lib->incoming.mutex);
+
+    for (id = 0; id < lib->incoming.size; id++) {
+        mm = &lib->incoming.elts[id];
+
+        if (nxt_queue_is_empty(&mm->awaiting_rbuf)) {
+            continue;
+        }
+
+        lnk = nxt_queue_first(&mm->awaiting_rbuf);
+        rbuf = nxt_queue_link_data(lnk, nxt_unit_read_buf_t, link);
+
+        if (rbuf->ctx_impl != ctx_impl) {
+            continue;
+        }
+
+        nxt_unit_warn(ctx, "mmap segment %"PRIu32" refused by the router, "
+                      "the message that waits for it is dropped", id);
+
+        nxt_queue_remove(lnk);
+        nxt_queue_insert_tail(&refused, lnk);
+
+        nxt_unit_take_awaiting_rbufs(&others, mm);
+    }
+
+    pthread_mutex_unlock(&lib->incoming.mutex);
+
+    if (nxt_queue_is_empty(&refused)) {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_queue_each(rbuf, &refused, nxt_unit_read_buf_t, link) {
+
+        nxt_queue_remove(&rbuf->link);
+
+        port_msg = (nxt_port_msg_t *) rbuf->buf;
+
+        if (port_msg->type == _NXT_PORT_MSG_REQ_HEADERS) {
+            recv_msg.stream = port_msg->stream;
+            recv_msg.pid = port_msg->pid;
+            recv_msg.reply_port = port_msg->reply_port;
+
+            nxt_unit_req_headers_fail(ctx, &recv_msg);
+        }
+
+        fd[0] = -1;
+        fd[1] = -1;
+
+        (void) nxt_socket_msg_oob_get_fds(&rbuf->oob, fd);
+
+        if (fd[0] != -1) {
+            nxt_unit_close(fd[0]);
+        }
+
+        if (fd[1] != -1) {
+            nxt_unit_close(fd[1]);
+        }
+
+        nxt_unit_read_buf_release(ctx, rbuf);
+
+        nxt_atomic_fetch_add(&ctx_impl->parked, -1);
+        nxt_atomic_fetch_add(&ctx_impl->wait_items, -1);
+
+    } nxt_queue_loop;
+
+    nxt_unit_unpark_rbufs(ctx, &others);
+
+    /* As after a pending message: a graceful quit may wait for this. */
+
+    if (!ctx_impl->ready) {
+        nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
+    }
+
+    return NXT_UNIT_OK;
 }
 
 
