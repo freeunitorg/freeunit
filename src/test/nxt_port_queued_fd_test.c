@@ -29,6 +29,19 @@
  * port to the cap, checks that the next descriptor-carrying send is
  * refused with nothing consumed, that a send with no descriptor is still
  * accepted, and that nothing is leaked either way.
+ *
+ * The last four legs are for a port with a shared queue.  There a message
+ * with a descriptor goes to the socket, and a one-byte READ_SOCKET mark in
+ * the queue tells the peer to read it from there.  The peer takes nothing
+ * more from the queue until that datagram comes.  The mark used to be
+ * published before the message was accepted, so a message refused at the
+ * bound, or for want of memory, left a mark with no datagram, and every
+ * later queue message waited behind it.  The legs refuse a message each of
+ * these ways, then read the port the way the peer does: a message that was
+ * refused must leave no mark, and the queue message sent after it must
+ * come out in its place.  They also send inline, where the copy made ahead
+ * of the mark is released again, and check that neither a place under the
+ * bound nor a descriptor is lost on that path.
  */
 
 #include <nxt_main.h>
@@ -43,9 +56,43 @@
 #include <sys/resource.h>
 
 
+/* What the peer of a port with a shared queue reads next. */
+
+#define NXT_PORT_QUEUED_FD_TEST_EMPTY   0
+#define NXT_PORT_QUEUED_FD_TEST_QUEUE   1
+#define NXT_PORT_QUEUED_FD_TEST_SOCKET  2
+#define NXT_PORT_QUEUED_FD_TEST_STUCK   3
+
+/* The stream of the queue message sent after a refused one. */
+
+#define NXT_PORT_QUEUED_FD_TEST_NEXT    1000
+
+
+typedef struct {
+    nxt_mp_t               *mp;
+    nxt_port_t             *port;
+    nxt_port_queue_t       *queue;
+    nxt_fd_t               pair[2];
+    nxt_event_engine_t     engine;
+    nxt_event_engine_t     *saved_engine;
+} nxt_port_queued_fd_test_fixture_t;
+
+
 static nxt_int_t nxt_port_queued_fd_test_owned(nxt_thread_t *thr);
 static nxt_int_t nxt_port_queued_fd_test_reused(nxt_thread_t *thr);
 static nxt_int_t nxt_port_queued_fd_test_bounded(nxt_thread_t *thr);
+static nxt_int_t nxt_port_queued_fd_test_mark_bound(nxt_thread_t *thr);
+static nxt_int_t nxt_port_queued_fd_test_mark_alloc(nxt_thread_t *thr);
+static nxt_int_t nxt_port_queued_fd_test_mark_again(nxt_thread_t *thr);
+static nxt_int_t nxt_port_queued_fd_test_mark_inline(nxt_thread_t *thr);
+static nxt_int_t nxt_port_queued_fd_test_fixture(nxt_thread_t *thr,
+    nxt_port_queued_fd_test_fixture_t *fx);
+static void nxt_port_queued_fd_test_fixture_close(nxt_thread_t *thr,
+    nxt_port_queued_fd_test_fixture_t *fx);
+static nxt_uint_t nxt_port_queued_fd_test_peer_next(nxt_task_t *task,
+    nxt_port_queued_fd_test_fixture_t *fx, nxt_port_msg_t *pm, nxt_fd_t *fd);
+static nxt_bool_t nxt_port_queued_fd_test_recv(nxt_fd_t sock,
+    nxt_port_msg_t *pm, nxt_fd_t *fd);
 static nxt_port_t *nxt_port_queued_fd_test_port(nxt_task_t *task,
     nxt_event_engine_t *engine);
 static void nxt_port_queued_fd_test_stub(nxt_event_engine_t *engine,
@@ -82,6 +129,22 @@ nxt_port_queued_fd_test(nxt_thread_t *thr)
     }
 
     if (nxt_port_queued_fd_test_bounded(thr) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    if (nxt_port_queued_fd_test_mark_bound(thr) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    if (nxt_port_queued_fd_test_mark_alloc(thr) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    if (nxt_port_queued_fd_test_mark_again(thr) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    if (nxt_port_queued_fd_test_mark_inline(thr) != NXT_OK) {
         return NXT_ERROR;
     }
 
@@ -941,6 +1004,882 @@ done:
 
 
 /*
+ * A port with a shared queue over a real socketpair, on the fixture engine
+ * of the legs above.  The queue is plain memory: only this process uses it.
+ * The port starts not writable, so a message for the socket is queued.
+ */
+
+static nxt_int_t
+nxt_port_queued_fd_test_fixture(nxt_thread_t *thr,
+    nxt_port_queued_fd_test_fixture_t *fx)
+{
+    nxt_task_t  *task;
+
+    task = thr->task;
+    task->thread = thr;
+
+    nxt_memzero(fx, sizeof(nxt_port_queued_fd_test_fixture_t));
+
+    fx->pair[0] = -1;
+    fx->pair[1] = -1;
+
+    nxt_work_queue_cache_create(&fx->engine.work_queue_cache, 1024);
+    fx->engine.fast_work_queue.cache = &fx->engine.work_queue_cache;
+    nxt_work_queue_name(&fx->engine.fast_work_queue, "fast");
+
+    fx->engine.event.enable_write = nxt_port_queued_fd_test_stub;
+    fx->engine.event.block_write = nxt_port_queued_fd_test_stub;
+    fx->engine.event.disable_write = nxt_port_queued_fd_test_stub;
+
+    fx->saved_engine = thr->engine;
+    thr->engine = &fx->engine;
+
+    fx->mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(fx->mp == NULL)) {
+        goto fail;
+    }
+
+    fx->port = nxt_port_queued_fd_test_port(task, &fx->engine);
+    if (nxt_slow_path(fx->port == NULL)) {
+        goto fail;
+    }
+
+    fx->queue = nxt_malloc(sizeof(nxt_port_queue_t));
+    if (nxt_slow_path(fx->queue == NULL)) {
+        goto fail;
+    }
+
+    nxt_port_queue_init(fx->queue);
+
+    if (nxt_slow_path(socketpair(AF_UNIX, SOCK_DGRAM, 0, fx->pair) != 0)) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: socketpair failed");
+        goto fail;
+    }
+
+    if (nxt_slow_path(fcntl(fx->pair[1], F_SETFL, O_NONBLOCK) == -1)) {
+        goto fail;
+    }
+
+#if (NXT_MACOSX)
+    {
+        int  size;
+
+        /* See nxt_port_queued_fd_test_bounded(). */
+
+        size = 256 * 1024;
+
+        if (nxt_slow_path(setsockopt(fx->pair[0], SOL_SOCKET, SO_RCVBUF,
+                                     &size, sizeof(size))
+                          == -1))
+        {
+            goto fail;
+        }
+    }
+#endif
+
+    fx->port->pair[0] = fx->pair[0];
+    fx->port->pair[1] = fx->pair[1];
+
+    nxt_port_write_enable(task, fx->port);
+
+    fx->port->socket.write_ready = 0;
+    fx->port->socket.write = NXT_EVENT_INACTIVE;
+
+    fx->port->queue = fx->queue;
+
+    return NXT_OK;
+
+fail:
+
+    nxt_port_queued_fd_test_fixture_close(thr, fx);
+
+    return NXT_ERROR;
+}
+
+
+static void
+nxt_port_queued_fd_test_fixture_close(nxt_thread_t *thr,
+    nxt_port_queued_fd_test_fixture_t *fx)
+{
+    nxt_fd_t        fd;
+    nxt_task_t      *task;
+    nxt_port_t      *port;
+    nxt_port_msg_t  pm;
+
+    task = thr->task;
+    port = fx->port;
+
+    if (port != NULL) {
+        if (!nxt_queue_is_empty(&port->messages)) {
+            nxt_port_test_run_error_handler(task, port);
+        }
+
+        nxt_port_queued_fd_test_drain_wq(&fx->engine.fast_work_queue);
+
+        /* The queue is not a mapping: keep nxt_port_close() off it. */
+
+        port->queue = NULL;
+
+        port->pair[0] = -1;
+        port->pair[1] = -1;
+        port->socket.fd = -1;
+    }
+
+    if (fx->pair[0] != -1) {
+        while (nxt_port_queued_fd_test_recv(fx->pair[0], &pm, &fd)) {
+            if (fd != -1) {
+                nxt_fd_close(fd);
+            }
+        }
+
+        nxt_fd_close(fx->pair[0]);
+    }
+
+    if (fx->pair[1] != -1) {
+        nxt_fd_close(fx->pair[1]);
+    }
+
+    if (port != NULL) {
+        nxt_port_use(task, port, -1);
+    }
+
+    if (fx->queue != NULL) {
+        nxt_free(fx->queue);
+    }
+
+    if (fx->mp != NULL) {
+        nxt_mp_destroy(fx->mp);
+    }
+
+    nxt_work_queue_cache_destroy(&fx->engine.work_queue_cache);
+    thr->engine = fx->saved_engine;
+}
+
+
+/*
+ * Read the next message the way the peer of the port does
+ * (nxt_port_queue_read_handler() in src/nxt_port_socket.c, and
+ * nxt_unit_ctx_port_recv() in src/nxt_unit.c): take an item from the shared
+ * queue, and if it is a READ_SOCKET mark, read the datagram it stands for.
+ * A READ_QUEUE wake-up on the socket is not that datagram, and is skipped.
+ *
+ * If no datagram is there, the write handler runs once to send what the
+ * port still holds.  STUCK means that there is still none: this is the
+ * mark with nothing behind it.  A real peer waits on the socket here, and
+ * takes no more queue items.
+ */
+
+static nxt_uint_t
+nxt_port_queued_fd_test_peer_next(nxt_task_t *task,
+    nxt_port_queued_fd_test_fixture_t *fx, nxt_port_msg_t *pm, nxt_fd_t *fd)
+{
+    ssize_t     n;
+    nxt_uint_t  tries;
+    nxt_port_t  *port;
+    uint8_t     qmsg[NXT_PORT_QUEUE_MSG_SIZE];
+
+    port = fx->port;
+
+    *fd = -1;
+
+    n = nxt_port_queue_recv(fx->queue, qmsg);
+
+    if (n < 0) {
+        return NXT_PORT_QUEUED_FD_TEST_EMPTY;
+    }
+
+    if (n != 1 || qmsg[0] != _NXT_PORT_MSG_READ_SOCKET) {
+        if (n < (ssize_t) sizeof(nxt_port_msg_t)) {
+            return NXT_PORT_QUEUED_FD_TEST_STUCK;
+        }
+
+        nxt_memcpy(pm, qmsg, sizeof(nxt_port_msg_t));
+
+        return NXT_PORT_QUEUED_FD_TEST_QUEUE;
+    }
+
+    tries = 0;
+
+    for ( ;; ) {
+        if (nxt_port_queued_fd_test_recv(fx->pair[0], pm, fd)) {
+            if (pm->type != _NXT_PORT_MSG_READ_QUEUE) {
+                return NXT_PORT_QUEUED_FD_TEST_SOCKET;
+            }
+
+            if (*fd != -1) {
+                nxt_fd_close(*fd);
+                *fd = -1;
+            }
+
+            continue;
+        }
+
+        if (tries++ != 0) {
+            return NXT_PORT_QUEUED_FD_TEST_STUCK;
+        }
+
+        port->socket.write_ready = 1;
+
+        port->socket.write_handler(task, &port->socket, NULL);
+
+        nxt_port_queued_fd_test_drain_wq(&fx->engine.fast_work_queue);
+    }
+}
+
+
+/*
+ * Refused at the bound.  The port is filled to NXT_PORT_MAX_FD_MSGS, one
+ * more message with a descriptor is refused, and a message with no
+ * descriptor then goes into the shared queue.  The peer must read the
+ * messages below the bound in the order they were sent, and then the queue
+ * message.
+ */
+
+static nxt_int_t
+nxt_port_queued_fd_test_mark_bound(nxt_thread_t *thr)
+{
+    nxt_fd_t                           fd, got;
+    nxt_int_t                          ret;
+    nxt_uint_t                         i, base, what;
+    nxt_task_t                         *task;
+    nxt_port_t                         *port;
+    struct stat                        st;
+    struct rlimit                      rlmt;
+    nxt_port_msg_t                     pm;
+    nxt_port_queued_fd_test_fixture_t  fx;
+
+    /* See nxt_port_queued_fd_test_bounded(). */
+
+    if (getrlimit(RLIMIT_NOFILE, &rlmt) == 0
+        && rlmt.rlim_cur != RLIM_INFINITY
+        && rlmt.rlim_cur < nxt_port_queued_fd_test_open_fds()
+                           + NXT_PORT_MAX_FD_MSGS + 16)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: mark at the bound leg skipped, "
+                      "RLIMIT_NOFILE %d is too low", (int) rlmt.rlim_cur);
+        return NXT_OK;
+    }
+
+    if (nxt_port_queued_fd_test_fixture(thr, &fx) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    task = thr->task;
+    port = fx.port;
+
+    ret = NXT_ERROR;
+    got = -1;
+
+    fd = open("/dev/null", O_RDONLY);
+    if (fd == -1 || fstat(fd, &st) != 0) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: failed to open /dev/null");
+        goto done;
+    }
+
+    base = nxt_port_queued_fd_test_open_fds();
+
+    for (i = 0; i < NXT_PORT_MAX_FD_MSGS; i++) {
+        if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                                   i, 0, NULL)
+            != NXT_OK)
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "port queued fd test: message %ui of %d was "
+                          "refused below the bound on a port with a queue",
+                          i, NXT_PORT_MAX_FD_MSGS);
+            goto done;
+        }
+    }
+
+    if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                               NXT_PORT_MAX_FD_MSGS, 0, NULL)
+        != NXT_ERROR)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message past the bound was "
+                      "accepted on a port with a queue");
+        goto done;
+    }
+
+    if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_DATA, -1, -1,
+                               NXT_PORT_QUEUED_FD_TEST_NEXT, 0, NULL)
+        != NXT_OK)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a queue message was refused "
+                      "on a port at the bound");
+        goto done;
+    }
+
+    for (i = 0; i < NXT_PORT_MAX_FD_MSGS; i++) {
+        what = nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got);
+
+        if (what != NXT_PORT_QUEUED_FD_TEST_SOCKET
+            || pm.type != _NXT_PORT_MSG_NEW_PORT || pm.stream != i
+            || !nxt_port_queued_fd_test_same_file(got, &st))
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "port queued fd test: the peer did not read "
+                          "message %ui queued below the bound (%ui)",
+                          i, what);
+            goto done;
+        }
+
+        nxt_fd_close(got);
+        got = -1;
+    }
+
+    what = nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got);
+
+    if (what == NXT_PORT_QUEUED_FD_TEST_STUCK) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the message refused at the "
+                      "bound left a READ_SOCKET mark with no datagram, the "
+                      "peer waits for it and reads nothing more");
+        goto done;
+    }
+
+    if (what != NXT_PORT_QUEUED_FD_TEST_QUEUE
+        || pm.type != _NXT_PORT_MSG_DATA
+        || pm.stream != NXT_PORT_QUEUED_FD_TEST_NEXT)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the peer did not read the "
+                      "queue message sent after the refused one (%ui)",
+                      what);
+        goto done;
+    }
+
+    if (nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got)
+        != NXT_PORT_QUEUED_FD_TEST_EMPTY)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the queue is not empty after "
+                      "the peer read everything that was accepted");
+        goto done;
+    }
+
+    if (nxt_port_queued_fd_test_open_fds() != base || port->fd_messages != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: %ui descriptors open and %uD "
+                      "counted after the drain, expected %ui and 0",
+                      nxt_port_queued_fd_test_open_fds(), port->fd_messages,
+                      base);
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    if (got != -1) {
+        nxt_fd_close(got);
+    }
+
+    nxt_port_queued_fd_test_fixture_close(thr, &fx);
+
+    if (fd != -1) {
+        nxt_fd_close(fd);
+    }
+
+    return ret;
+}
+
+
+/*
+ * Refused for want of memory: once with a descriptor, and once with a
+ * payload too large for a queue item and no descriptor.  Both go to the
+ * socket, so both need the copy that cannot be allocated.
+ */
+
+static nxt_int_t
+nxt_port_queued_fd_test_mark_alloc(nxt_thread_t *thr)
+{
+    nxt_fd_t                           fd, got;
+    nxt_buf_t                          *buf;
+    nxt_int_t                          ret, res;
+    nxt_uint_t                         base, what;
+    nxt_task_t                         *task;
+    nxt_port_t                         *port;
+    nxt_port_msg_t                     pm;
+    nxt_port_queued_fd_test_fixture_t  fx;
+
+    if (nxt_port_queued_fd_test_fixture(thr, &fx) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    task = thr->task;
+    port = fx.port;
+
+    ret = NXT_ERROR;
+    got = -1;
+
+    fd = open("/dev/null", O_RDONLY);
+    if (fd == -1) {
+        goto done;
+    }
+
+    buf = nxt_buf_mem_alloc(fx.mp, 64, 0);
+    if (nxt_slow_path(buf == NULL)) {
+        goto done;
+    }
+
+    nxt_memset(buf->mem.free, 'x', 64);
+    buf->mem.free += 64;
+
+    buf->completion_handler = nxt_port_queued_fd_test_completion;
+    nxt_port_queued_fd_test_completions = 0;
+
+    base = nxt_port_queued_fd_test_open_fds();
+
+    nxt_port_test_msg_alloc_failures(1);
+
+    res = nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                                 1, 0, NULL);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    if (res != NXT_ERROR) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message with a descriptor was "
+                      "accepted with no memory to queue it");
+        goto done;
+    }
+
+    nxt_port_test_msg_alloc_failures(1);
+
+    res = nxt_port_socket_write2(task, port, NXT_PORT_MSG_DATA, -1, -1,
+                                 2, 0, buf);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    if (res != NXT_ERROR) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message with a large payload "
+                      "was accepted with no memory to queue it");
+        goto done;
+    }
+
+    nxt_port_queued_fd_test_drain_wq(&fx.engine.fast_work_queue);
+
+    if (nxt_port_queued_fd_test_completions != 0
+        || !nxt_queue_is_empty(&port->messages)
+        || !nxt_test_fd_is_open(fd)
+        || nxt_port_queued_fd_test_open_fds() != base
+        || port->fd_messages != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the messages refused for want "
+                      "of memory were not refused whole");
+        goto done;
+    }
+
+    if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_DATA, -1, -1,
+                               NXT_PORT_QUEUED_FD_TEST_NEXT, 0, NULL)
+        != NXT_OK)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a queue message was refused "
+                      "after an allocation failure");
+        goto done;
+    }
+
+    what = nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got);
+
+    if (what == NXT_PORT_QUEUED_FD_TEST_STUCK) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the message refused for want of "
+                      "memory left a READ_SOCKET mark with no datagram, the "
+                      "peer waits for it and reads nothing more");
+        goto done;
+    }
+
+    if (what != NXT_PORT_QUEUED_FD_TEST_QUEUE
+        || pm.type != _NXT_PORT_MSG_DATA
+        || pm.stream != NXT_PORT_QUEUED_FD_TEST_NEXT)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the peer did not read the "
+                      "queue message sent after the allocation failure "
+                      "(%ui)", what);
+        goto done;
+    }
+
+    if (nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got)
+        != NXT_PORT_QUEUED_FD_TEST_EMPTY)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the queue holds more than the "
+                      "one message that was accepted");
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    if (got != -1) {
+        nxt_fd_close(got);
+    }
+
+    nxt_port_queued_fd_test_fixture_close(thr, &fx);
+
+    if (fd != -1) {
+        nxt_fd_close(fd);
+    }
+
+    return ret;
+}
+
+
+/*
+ * Refused on the inline path.  The port is writable and holds nothing, so
+ * the message is written at once; the socket is full and answers EAGAIN,
+ * and the message then has to be queued.  That allocation used to be made
+ * after the mark as well.
+ *
+ * The same send without the failure must then be accepted: the message
+ * waits in the port with one mark in the queue, and reaches the peer once
+ * the socket has room.
+ */
+
+static nxt_int_t
+nxt_port_queued_fd_test_mark_again(nxt_thread_t *thr)
+{
+    nxt_fd_t                           fd, got;
+    nxt_int_t                          ret, res;
+    nxt_uint_t                         base, what, fill;
+    nxt_task_t                         *task;
+    nxt_port_t                         *port;
+    struct stat                        st;
+    nxt_port_msg_t                     pm;
+    nxt_port_queued_fd_test_fixture_t  fx;
+    uint8_t                            qmsg[NXT_PORT_QUEUE_MSG_SIZE];
+    u_char                             filler[sizeof(nxt_port_msg_t)];
+
+    if (nxt_port_queued_fd_test_fixture(thr, &fx) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    task = thr->task;
+    port = fx.port;
+
+    ret = NXT_ERROR;
+    got = -1;
+
+    fd = open("/dev/null", O_RDONLY);
+    if (fd == -1 || fstat(fd, &st) != 0) {
+        goto done;
+    }
+
+    /* Fill the socket; the peer reads nothing yet. */
+
+    nxt_memzero(filler, sizeof(filler));
+
+    for (fill = 0; fill < 1024 * 1024; fill++) {
+        if (send(fx.pair[1], filler, sizeof(filler), 0) == -1) {
+            break;
+        }
+    }
+
+    if (fill == 1024 * 1024 || nxt_errno != NXT_EAGAIN) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: mark after EAGAIN leg skipped, "
+                      "the socket did not fill with EAGAIN (%E)", nxt_errno);
+        ret = NXT_OK;
+        goto done;
+    }
+
+    base = nxt_port_queued_fd_test_open_fds();
+
+    port->socket.write_ready = 1;
+
+    nxt_port_test_msg_alloc_failures(1);
+
+    res = nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                                 1, 0, NULL);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    nxt_port_queued_fd_test_drain_wq(&fx.engine.fast_work_queue);
+
+    if (res != NXT_ERROR) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message was accepted after "
+                      "EAGAIN with no memory to queue it");
+        goto done;
+    }
+
+    if (nxt_port_queue_recv(fx.queue, qmsg) != -1) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the message refused after "
+                      "EAGAIN left a READ_SOCKET mark with no datagram");
+        goto done;
+    }
+
+    if (!nxt_test_fd_is_open(fd)
+        || nxt_port_queued_fd_test_open_fds() != base
+        || port->fd_messages != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the message refused after "
+                      "EAGAIN was not refused whole");
+        goto done;
+    }
+
+    /* The same again with memory: accepted, and queued behind the mark. */
+
+    port->socket.write_ready = 1;
+
+    if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                               2, 0, NULL)
+        != NXT_OK)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message was refused after "
+                      "EAGAIN on a port below the bound");
+        goto done;
+    }
+
+    nxt_port_queued_fd_test_drain_wq(&fx.engine.fast_work_queue);
+
+    if (nxt_port_queued_fd_test_queued(port) != 1
+        || port->fd_messages != 1
+        || nxt_port_queued_fd_test_open_fds() != base + 1)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the message was not queued "
+                      "after EAGAIN: %ui queued, %uD counted, %ui open",
+                      nxt_port_queued_fd_test_queued(port), port->fd_messages,
+                      nxt_port_queued_fd_test_open_fds());
+        goto done;
+    }
+
+    /* The peer reads what filled the socket, then the message. */
+
+    while (fill != 0) {
+        if (recv(fx.pair[0], filler, sizeof(filler), MSG_DONTWAIT) == -1) {
+            break;
+        }
+
+        fill--;
+    }
+
+    what = nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got);
+
+    if (fill != 0
+        || what != NXT_PORT_QUEUED_FD_TEST_SOCKET
+        || pm.type != _NXT_PORT_MSG_NEW_PORT || pm.stream != 2
+        || !nxt_port_queued_fd_test_same_file(got, &st))
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the peer did not read the "
+                      "message queued after EAGAIN (%ui)", what);
+        goto done;
+    }
+
+    nxt_fd_close(got);
+    got = -1;
+
+    if (nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got)
+        != NXT_PORT_QUEUED_FD_TEST_EMPTY
+        || nxt_port_queued_fd_test_open_fds() != base
+        || port->fd_messages != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the message queued after EAGAIN "
+                      "left something behind");
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    if (got != -1) {
+        nxt_fd_close(got);
+    }
+
+    nxt_port_queued_fd_test_fixture_close(thr, &fx);
+
+    if (fd != -1) {
+        nxt_fd_close(fd);
+    }
+
+    return ret;
+}
+
+
+/*
+ * Sent inline.  The copy made ahead of the mark is released after the
+ * write, with its place under the bound and its duplicates: more messages
+ * than the bound must go through, one mark and one datagram each.
+ *
+ * Then the peer closes.  The send fails outright, which is the one refusal
+ * left after the mark.  The caller still owns its descriptors, borrowed or
+ * passed with NXT_PORT_MSG_CLOSE_FD, and nothing else stays open.
+ */
+
+static nxt_int_t
+nxt_port_queued_fd_test_mark_inline(nxt_thread_t *thr)
+{
+    nxt_fd_t                           fd, fd2, got;
+    nxt_int_t                          ret;
+    nxt_uint_t                         i, base, what;
+    nxt_task_t                         *task;
+    nxt_port_t                         *port;
+    struct stat                        st;
+    nxt_port_msg_t                     pm;
+    nxt_port_queued_fd_test_fixture_t  fx;
+
+    if (nxt_port_queued_fd_test_fixture(thr, &fx) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    task = thr->task;
+    port = fx.port;
+
+    ret = NXT_ERROR;
+    got = -1;
+    fd2 = -1;
+
+    fd = open("/dev/null", O_RDONLY);
+    if (fd == -1 || fstat(fd, &st) != 0) {
+        goto done;
+    }
+
+    fd2 = open("/dev/zero", O_RDONLY);
+    if (fd2 == -1) {
+        goto done;
+    }
+
+    base = nxt_port_queued_fd_test_open_fds();
+
+    port->socket.write_ready = 1;
+
+    for (i = 0; i < 2 * NXT_PORT_MAX_FD_MSGS + 2; i++) {
+        if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                                   i, 0, NULL)
+            != NXT_OK
+            || !nxt_queue_is_empty(&port->messages))
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "port queued fd test: inline message %ui was not "
+                          "sent", i);
+            goto done;
+        }
+
+        what = nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got);
+
+        if (what != NXT_PORT_QUEUED_FD_TEST_SOCKET
+            || pm.type != _NXT_PORT_MSG_NEW_PORT || pm.stream != i
+            || !nxt_port_queued_fd_test_same_file(got, &st))
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "port queued fd test: the peer did not read "
+                          "inline message %ui (%ui)", i, what);
+            goto done;
+        }
+
+        nxt_fd_close(got);
+        got = -1;
+    }
+
+    nxt_port_queued_fd_test_drain_wq(&fx.engine.fast_work_queue);
+
+    if (nxt_port_queued_fd_test_peer_next(task, &fx, &pm, &got)
+        != NXT_PORT_QUEUED_FD_TEST_EMPTY
+        || nxt_port_queued_fd_test_open_fds() != base
+        || port->fd_messages != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the inline messages left "
+                      "something behind: %ui open, expected %ui, %uD "
+                      "counted", nxt_port_queued_fd_test_open_fds(), base,
+                      port->fd_messages);
+        goto done;
+    }
+
+    /* The peer goes away. */
+
+    nxt_fd_close(fx.pair[0]);
+    fx.pair[0] = -1;
+    port->pair[0] = -1;
+
+    base--;
+
+    port->socket.write_ready = 1;
+
+    if (nxt_port_socket_write2(task, port, NXT_PORT_MSG_NEW_PORT, fd, -1,
+                               1, 0, NULL)
+        != NXT_ERROR)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message to a closed peer was "
+                      "accepted");
+        goto done;
+    }
+
+    port->socket.write_ready = 1;
+
+    if (nxt_port_socket_write2(task, port,
+                               NXT_PORT_MSG_NEW_PORT | NXT_PORT_MSG_CLOSE_FD,
+                               fd2, -1, 2, 0, NULL)
+        != NXT_ERROR)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: a message to a closed peer was "
+                      "accepted with NXT_PORT_MSG_CLOSE_FD");
+        fd2 = -1;
+        goto done;
+    }
+
+    nxt_port_queued_fd_test_drain_wq(&fx.engine.fast_work_queue);
+
+    if (!nxt_test_fd_is_open(fd) || !nxt_test_fd_is_open(fd2)
+        || nxt_port_queued_fd_test_open_fds() != base
+        || port->fd_messages != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "port queued fd test: the messages refused by a "
+                      "closed peer were not refused whole: %ui open, "
+                      "expected %ui, %uD counted",
+                      nxt_port_queued_fd_test_open_fds(), base,
+                      port->fd_messages);
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    if (got != -1) {
+        nxt_fd_close(got);
+    }
+
+    nxt_port_queued_fd_test_fixture_close(thr, &fx);
+
+    if (fd != -1 && nxt_test_fd_is_open(fd)) {
+        nxt_fd_close(fd);
+    }
+
+    if (fd2 != -1 && nxt_test_fd_is_open(fd2)) {
+        nxt_fd_close(fd2);
+    }
+
+    return ret;
+}
+
+
+/*
  * How many descriptors this process holds open.  Counted by probing numbers
  * rather than by reading /proc, which is not there on every platform the C
  * suite builds on.
@@ -1098,4 +2037,51 @@ nxt_port_queued_fd_test_recv_fd(nxt_fd_t sock)
     }
 
     return fd;
+}
+
+
+/*
+ * One datagram with its header and the first descriptor it carries, if any.
+ * False if none arrived.
+ */
+
+static nxt_bool_t
+nxt_port_queued_fd_test_recv(nxt_fd_t sock, nxt_port_msg_t *pm, nxt_fd_t *fd)
+{
+    ssize_t          n;
+    struct iovec     iov;
+    struct msghdr    mh;
+    struct cmsghdr   *cm;
+    u_char           payload[256];
+    union {
+        struct cmsghdr  align;
+        u_char          space[CMSG_SPACE(sizeof(int) * 2)];
+    } cbuf;
+
+    *fd = -1;
+
+    iov.iov_base = payload;
+    iov.iov_len = sizeof(payload);
+
+    nxt_memzero(&mh, sizeof(mh));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = &cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+
+    n = recvmsg(sock, &mh, MSG_DONTWAIT);
+    if (n < (ssize_t) sizeof(nxt_port_msg_t)) {
+        return 0;
+    }
+
+    nxt_memcpy(pm, payload, sizeof(nxt_port_msg_t));
+
+    for (cm = CMSG_FIRSTHDR(&mh); cm != NULL; cm = NXT_CMSG_NXTHDR(&mh, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            nxt_memcpy(fd, CMSG_DATA(cm), sizeof(int));
+            break;
+        }
+    }
+
+    return 1;
 }
