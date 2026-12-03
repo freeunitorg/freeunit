@@ -38,6 +38,7 @@ typedef struct {
     uint32_t          spare_processes;
     uint32_t          threads;
     nxt_msec_t        timeout;
+    nxt_msec_t        response_timeout;
     nxt_msec_t        idle_timeout;
     nxt_conf_value_t  *limits_value;
     nxt_conf_value_t  *processes_value;
@@ -430,6 +431,9 @@ static nxt_buf_t *nxt_router_prepare_msg(nxt_task_t *task,
     nxt_http_status_t *status);
 
 static void nxt_router_app_timeout(nxt_task_t *task, void *obj, void *data);
+static void nxt_router_app_answer_timer(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_request_rpc_data_t *req_rpc_data,
+    nxt_app_t *app);
 static void nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_app_idle_timeout(nxt_task_t *task, void *obj,
@@ -1437,6 +1441,58 @@ nxt_router_msg_retract(nxt_task_t *task, nxt_request_rpc_data_t *req_rpc_data)
     }
 
     return msg_info->cancel == NXT_MSG_RETRACTED;
+}
+
+
+/*
+ * Arm the deadline on a worker's answer, once a worker has acknowledged the
+ * request and again on every part of the answer that is not the last.  Two
+ * limits apply, and the timer takes the nearer one:
+ *
+ *   "timeout"           an idle deadline: it starts again with every part of
+ *                       the answer, so a stream that keeps sending is never
+ *                       cut by it;
+ *
+ *   "response_timeout"  a deadline on the whole answer, set once at the
+ *                       acknowledgement (->response_deadline): a stream that
+ *                       keeps sending is cut when it runs out.
+ *
+ * Either may be 0, and with both 0 nothing bounds the answer.  Both end in
+ * nxt_router_app_timeout(): a 503 before the response starts, a closed
+ * connection after it.  An upgraded WebSocket has neither, see the upgrade
+ * in nxt_router_response_ready_handler() (#422).
+ */
+
+static void
+nxt_router_app_answer_timer(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_request_rpc_data_t *req_rpc_data, nxt_app_t *app)
+{
+    nxt_msec_t  timeout, left;
+
+    timeout = app->timeout;
+
+    if (req_rpc_data->response_deadline_set) {
+        left = 0;
+
+        if (nxt_msec_diff(req_rpc_data->response_deadline,
+                          task->thread->engine->timers.now) > 0)
+        {
+            left = req_rpc_data->response_deadline
+                   - task->thread->engine->timers.now;
+        }
+
+        if (timeout == 0 || left < timeout) {
+            timeout = left;
+        }
+
+    } else if (timeout == 0) {
+        nxt_timer_disable(task->thread->engine, &r->timer);
+        return;
+    }
+
+    r->timer.handler = nxt_router_app_timeout;
+    r->timer_data = req_rpc_data;
+    nxt_timer_add(task->thread->engine, &r->timer, timeout);
 }
 
 
@@ -3065,6 +3121,12 @@ static nxt_conf_map_t  nxt_router_app_limits_conf[] = {
     },
 
     {
+        nxt_string("response_timeout"),
+        NXT_CONF_MAP_MSEC,
+        offsetof(nxt_router_app_conf_t, response_timeout),
+    },
+
+    {
         nxt_string("start_timeout"),
         NXT_CONF_MAP_MSEC,
         offsetof(nxt_router_app_conf_t, start_timeout),
@@ -3514,6 +3576,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             apcf.spare_processes = 0;
             apcf.threads = 1;
             apcf.timeout = 0;
+            apcf.response_timeout = 0;
             apcf.start_timeout = NXT_APP_START_TIMEOUT;
             apcf.idle_timeout = 15000;
             apcf.limits_value = NULL;
@@ -3628,6 +3691,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             app->max_pending_processes = apcf.spare_processes
                                          ? apcf.spare_processes : 1;
             app->timeout = apcf.timeout;
+            app->response_timeout = apcf.response_timeout;
             app->start_timeout = apcf.start_timeout;
             app->idle_timeout = apcf.idle_timeout;
 
@@ -6673,11 +6737,9 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             nxt_http_websocket_app_frame(r, b);
         }
 
-    } else if (app->timeout != 0) {
+    } else if (app->timeout != 0 || req_rpc_data->response_deadline_set) {
         /* The deadline bounds the worker's answer. */
-        r->timer.handler = nxt_router_app_timeout;
-        r->timer_data = req_rpc_data;
-        nxt_timer_add(task->thread->engine, &r->timer, app->timeout);
+        nxt_router_app_answer_timer(task, r, req_rpc_data, app);
     }
 
     if (b == NULL) {
@@ -7045,15 +7107,21 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
         }
     }
 
-    if (app->timeout != 0) {
-        r->timer.handler = nxt_router_app_timeout;
-        r->timer_data = req_rpc_data;
-        nxt_timer_add(task->thread->engine, &r->timer, app->timeout);
-
-    } else {
-        /* The acknowledgement deadline is met; nothing bounds the rest. */
-        nxt_timer_disable(task->thread->engine, &r->timer);
+    /*
+     * "response_timeout" counts from here: the worker has taken the request,
+     * and the answer it owes is what the deadline bounds.
+     */
+    if (app->response_timeout != 0) {
+        req_rpc_data->response_deadline = task->thread->engine->timers.now
+                                          + app->response_timeout;
+        req_rpc_data->response_deadline_set = 1;
     }
+
+    /*
+     * The acknowledgement deadline is met.  What bounds the rest, if
+     * anything, is the application's own limits.
+     */
+    nxt_router_app_answer_timer(task, r, req_rpc_data, app);
 }
 
 

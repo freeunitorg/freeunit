@@ -1425,6 +1425,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_app_limits_members[] = {
         .validator  = nxt_conf_vldt_msec,
         .u.string   = "timeout",
     }, {
+        .name       = nxt_string("response_timeout"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+        .validator  = nxt_conf_vldt_msec,
+        .u.string   = "response_timeout",
+    }, {
         .name       = nxt_string("start_timeout"),
         .type       = NXT_CONF_VLDT_INTEGER,
     }, {

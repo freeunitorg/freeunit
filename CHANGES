@@ -47,6 +47,16 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Feature: the "response_timeout" application limit bounds the whole
+       answer of an application, from the moment a process takes the request
+       to the last part of the response, however often the application
+       sends. "timeout" stays an idle deadline that starts again with each
+       part, so a streaming response that keeps sending is never cut by it;
+       the documentation now says so. When both are set, the nearer one
+       applies. The limit is off by default, and does not apply to a
+       WebSocket after the upgrade. See
+       https://github.com/nginx/unit/issues/1626.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
