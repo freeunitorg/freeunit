@@ -56,6 +56,34 @@ def test_wasm_component_cstring_nul():
     assert 'must not be empty' in resp.get('detail', ''), 'empty'
 
 
+
+def test_wasm_component_access_filesystem_invalid():
+    # Each entry is read as a string with no type check, and a NUL would
+    # cut the path short, so both are refused at validation.
+    def conf_filesystem(value):
+        return client.conf(
+            {
+                "app": {
+                    "type": "wasm-wasi-component",
+                    "processes": {"spare": 0},
+                    "component": "/x.wasm",
+                    "access": {"filesystem": value},
+                }
+            },
+            'applications',
+        )
+
+    for value in ([1], [True], [None], [["/tmp"]], [{}], ["/tmp", 1]):
+        resp = conf_filesystem(value)
+        assert 'only string values' in resp.get('detail', ''), value
+
+    resp = conf_filesystem(["/tmp\0/etc"])
+    assert 'null character' in resp.get('detail', ''), 'nul'
+
+    assert 'success' in conf_filesystem([]), 'empty array'
+    assert 'success' in conf_filesystem(["/tmp"]), 'string'
+
+
 def test_wasm_component_execution_timeout_invalid():
     # "execution_timeout" is seconds and reaches the module as a 32-bit
     # millisecond value, so both ends are bounded at validation.

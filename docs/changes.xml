@@ -69,6 +69,17 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+the "access" "filesystem" array of a "wasm" or "wasm-wasi-component"
+application accepted entries that are not strings, which the module then read
+as a path through the wrong part of the value, and strings with a NUL, which
+the "wasm" module cut short at the NUL and so preopened a different directory
+than the one configured.  Such a configuration is now rejected.
+Thanks to theraw.
+</para>
+</change>
+
 </changes>
 
 
