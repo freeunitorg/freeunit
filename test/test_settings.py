@@ -1,10 +1,14 @@
+import fcntl
 import json
 import re
+import select
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 from pathlib import Path
 
@@ -1168,18 +1172,26 @@ def test_settings_send_min_rate_stream_slow_read(
     system, temp_dir, wait_for_record
 ):
     # An application sends a stream in bursts, 2 s apart.  The client keeps
-    # the socket send buffer full.  Each 2 s it reads only one burst.  Then
+    # the socket send buffer full.  Each 2 s it reads about one burst.  Then
     # the parts of the burst that wait can go out before send_timeout.  Thus
     # each write event empties the router write queue, and each send period
     # stops there.  The router must check the rate at that point too.
     # Otherwise it never checks this client, and the client reads below the
     # floor for as long as the stream lasts.
     #
-    # The test uses a unix socket.  On Linux, the kernel takes a unix socket
-    # write of 32 KiB whole or not at all.  A write event comes when 3/4 of
-    # the send buffer is free.  Thus a part that does not fit waits whole,
-    # and the next write event sends all the parts that wait.  No write
-    # sends only some of the queued data.
+    # The test uses a unix socket.  At each read, the client reads all the
+    # data that the socket holds, and no more.  Thus the socket becomes
+    # empty.  The kernel reports the socket writable when at most 1/4 of
+    # the send buffer is in use, so the router sends all the parts that
+    # wait.  They fit, because at most 1/4 of the buffer was in use.
+    #
+    # The client must not read a fixed number of parts.  The kernel can put
+    # two parts of one write into one buffer, so the parts do not match its
+    # buffers.  The kernel reports the socket writable only when at most 1/4
+    # of the send buffer is in use.  With 64 KiB pages, one buffer with
+    # a 32 KiB part uses more than 1/4.  Then a part that stays in the socket
+    # stops all write events.  The send_timeout gap timer then closes the
+    # connection before the floor check runs.
     if system != 'Linux':
         pytest.skip('Linux unix socket buffers only')
 
@@ -1208,8 +1220,9 @@ def test_settings_send_min_rate_stream_slow_read(
     assert 2 <= fill < 1000, 'send buffer parts'
 
     # The first burst fills the send buffer, and 2 parts wait.  Each next
-    # burst is one full buffer.  The client reads one full buffer each time.
-    # Then 2 parts wait in each cycle, from the burst until the read.
+    # burst has as many parts as an empty buffer takes.  But the parts sent
+    # after the previous read are still in the socket.  Thus at least one
+    # part of each burst waits, from the burst until the read.
     first = fill + 2
     parts = fill
     bursts = 5
@@ -1258,6 +1271,14 @@ def test_settings_send_min_rate_stream_slow_read(
 
         return data
 
+    def queued():
+        # Returns the number of bytes that the socket holds now.  Linux 6.17
+        # to 7.0 also count the bytes already read from a partly read
+        # buffer.  Then the client reads a few bytes of the next parts too.
+        # The test still works: the socket still becomes empty.
+        buf = fcntl.ioctl(sock.fileno(), termios.FIONREAD, struct.pack('i', 0))
+        return struct.unpack('i', buf)[0]
+
     try:
         sock.settimeout(5)
         sock.connect(addr)
@@ -1294,7 +1315,17 @@ def test_settings_send_min_rate_stream_slow_read(
                 max(0, start + interval * burst + 1.25 - time.monotonic())
             )
 
-            size = parts * part if burst < bursts - 1 else length - total
+            # Test readability first.  Then data that comes between the two
+            # tests is not taken for the end of the connection.
+            readable = select.select([sock], [], [], 0)[0]
+            size = queued()
+
+            # The socket is readable but holds no data: the connection is
+            # closed.
+            if size == 0 and readable:
+                reads.append(f'end at {time.monotonic() - start:.2f} s')
+                break
+
             got = len(read(size))
             total += got
 
@@ -1302,8 +1333,13 @@ def test_settings_send_min_rate_stream_slow_read(
                 f'{got} of {size} bytes at {time.monotonic() - start:.2f} s'
             )
 
-            if got < size:
-                break
+        # Read the rest of the stream if the connection is still open.  Then
+        # a client that the floor did not stop gets the full length.
+        rest = len(read(length - total))
+        total += rest
+
+        if rest != 0:
+            reads.append(f'{rest} bytes after the schedule')
 
         assert total < length, (
             f'slow stream reader stopped: {fill} parts fill the buffer; '
