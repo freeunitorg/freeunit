@@ -69,6 +69,18 @@ than 8.1.
 </para>
 </change>
 
+<change type="feature">
+<para>
+the "response_timeout" application limit bounds the whole answer of an
+application, from the moment a process takes the request to the last part of
+the response, however often the application sends.  "timeout" stays an idle
+deadline that starts again with each part, so a streaming response that keeps
+sending is never cut by it; the documentation now says so.  When both are set,
+the nearer one applies.  The limit is off by default, and does not apply to a
+WebSocket after the upgrade.  See https://github.com/nginx/unit/issues/1626.
+</para>
+</change>
+
 </changes>
 
 
