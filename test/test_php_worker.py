@@ -367,6 +367,45 @@ def test_php_worker_large_body_no_fd_leak():
     assert seen[3]['mem'] - seen[1]['mem'] < 65536, 'no memory left behind'
 
 
+def test_php_worker_held_input_released():
+    if not os.path.isdir('/proc/self/fd'):
+        pytest.skip('no /proc/self/fd')
+
+    _load()
+
+    _json('/')
+    _, base = _json('/')
+
+    # A body over 16 KiB is kept in a temporary file, so each body that
+    # stays has a descriptor.
+    body = 'x' * 102400
+    seen = []
+
+    for _ in range(5):
+        resp = client.post(
+            url='/?do=hold',
+            headers={
+                'Host': 'localhost',
+                'Connection': 'close',
+                'Content-Type': 'text/plain',
+            },
+            body=body,
+        )
+        assert resp['body'] == '102400', 'php://input length'
+
+        _, data = _json('/')
+        seen.append((data['fds'], data['streams']))
+
+    assert seen == [seen[0]] * 5, 'only the body of the open handle stays'
+
+    assert client.get(url='/?do=drop')['body'] == 'dropped', 'drop'
+
+    _, data = _json('/')
+
+    assert data['fds'] == base['fds'], 'the body is freed with its handle'
+    assert data['streams'] == base['streams'], 'no stream left behind'
+
+
 def test_php_worker_upload(temp_dir):
     _load(options=_admin(upload_tmp_dir=temp_dir))
 

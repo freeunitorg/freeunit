@@ -314,8 +314,11 @@ application.
   are deleted at its end, as in classic mode.  Move a file with
   `move_uploaded_file()` inside the handler.
 - **Request body.**  `php://input` reads the body of the current request.
-  Unit frees the body at the end of the request, unless the application
-  still holds an open `php://input` handle.
+  Unit frees the body at the end of the request.  If the application
+  keeps a `php://input` handle open past the request, the body (and its
+  temporary file, for a body over 16 KiB) stays until the end of the
+  first request after the handle is closed.  Read `php://input` only in
+  the request that opened it.
 
 ## `unit_finish_request()` and work after the response
 

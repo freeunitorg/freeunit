@@ -94,6 +94,10 @@ typedef struct {
     nxt_unit_request_info_t  *parked;       /* FIFO of overflow requests */
     nxt_unit_request_info_t  **parked_tail;
 
+    zend_long                *held;         /* bodies php://input reads */
+    nxt_uint_t               nheld;
+    nxt_uint_t               held_size;
+
     int                      display_errors;
     int                      exit_status;
 
@@ -206,7 +210,9 @@ static void nxt_php_worker_deactivate(void);
 static void nxt_php_worker_request_info(nxt_unit_request_info_t *req);
 static void nxt_php_worker_import_globals(void);
 static nxt_bool_t nxt_php_worker_release_globals_once(void);
-static void nxt_php_worker_release_body(php_stream *body);
+static void nxt_php_worker_release_bodies(php_stream *body);
+static zend_long nxt_php_worker_body_handle(php_stream *body);
+static nxt_bool_t nxt_php_worker_release_body(zend_long handle);
 static void nxt_php_worker_modules_shutdown(void);
 static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
@@ -2956,19 +2962,102 @@ nxt_php_worker_request_info(nxt_unit_request_info_t *req)
 /*
  * sapi_deactivate() drops the request body stream without a close; in
  * classic mode the resource list frees it at the end of the PHP request,
- * which in a worker is the end of the process.  So the stream is deleted
+ * which in a worker is the end of the process.  So the body is deleted
  * here, unless a php://input stream that the script keeps still reads it.
- * The body is matched by its address: the script may have closed and freed
- * its own handle already.
+ * Such a body is held: it is tried again at the end of each later request
+ * and deleted once no stream reads it.  A body is held by its resource
+ * handle, which the PHP request never reuses, so a body that the script
+ * closed itself (through get_resources()) is not found and not freed
+ * twice.  At the end of the script the resource list frees what is left.
  */
 static void
-nxt_php_worker_release_body(php_stream *body)
+nxt_php_worker_release_bodies(php_stream *body)
 {
-    php_stream              *stream;
+    zend_long         handle, *held;
+    nxt_uint_t        i, n;
+    nxt_php_worker_t  *w;
+
+    w = &nxt_php_worker;
+
+    n = 0;
+
+    for (i = 0; i < w->nheld; i++) {
+        if (!nxt_php_worker_release_body(w->held[i])) {
+            w->held[n++] = w->held[i];
+        }
+    }
+
+    w->nheld = n;
+
+    if (body == NULL) {
+        return;
+    }
+
+    handle = nxt_php_worker_body_handle(body);
+
+    if (nxt_php_worker_release_body(handle)) {
+        return;
+    }
+
+    if (w->nheld == w->held_size) {
+        n = (w->held_size != 0) ? w->held_size * 2 : 4;
+
+        held = nxt_realloc(w->held, n * sizeof(zend_long));
+
+        /* Without memory the body stays until the script ends. */
+        if (nxt_slow_path(held == NULL)) {
+            return;
+        }
+
+        w->held = held;
+        w->held_size = n;
+    }
+
+    w->held[w->nheld++] = handle;
+}
+
+
+/*
+ * The resource handle of a body, or -1.  The body is matched by its
+ * address and not read: the script may have closed it.
+ */
+static zend_long
+nxt_php_worker_body_handle(php_stream *body)
+{
+    zend_resource  *res;
+
+    ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
+
+        if (res->type == php_file_le_stream() && res->ptr == body) {
+            return res->handle;
+        }
+
+    } ZEND_HASH_FOREACH_END();
+
+    return -1;
+}
+
+
+/*
+ * Deletes the body with the resource "handle" unless a php://input stream
+ * reads it.  The input stream is matched by the address of its body: the
+ * script may have closed and freed its own handle already.  Returns false
+ * for a body that stays.
+ */
+static nxt_bool_t
+nxt_php_worker_release_body(zend_long handle)
+{
+    php_stream              *body, *stream;
     zend_resource           *res, *body_res;
     nxt_php_stream_input_t  *input;
 
-    body_res = NULL;
+    body_res = zend_hash_index_find_ptr(&EG(regular_list), handle);
+
+    if (body_res == NULL || body_res->type != php_file_le_stream()) {
+        return 1;
+    }
+
+    body = body_res->ptr;
 
     ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
 
@@ -2978,11 +3067,6 @@ nxt_php_worker_release_body(php_stream *body)
 
         stream = res->ptr;
 
-        if (stream == body) {
-            body_res = res;
-            continue;
-        }
-
         if (stream->wrapper == &php_stream_php_wrapper
             && stream->abstract != NULL
             && strcmp(stream->ops->label, "Input") == 0)
@@ -2990,15 +3074,15 @@ nxt_php_worker_release_body(php_stream *body)
             input = stream->abstract;
 
             if (input->body == body) {
-                return;
+                return 0;
             }
         }
 
     } ZEND_HASH_FOREACH_END();
 
-    if (body_res != NULL) {
-        zend_list_delete(body_res);
-    }
+    zend_list_delete(body_res);
+
+    return 1;
 }
 
 
@@ -3124,9 +3208,7 @@ nxt_php_worker_deactivate(void)
     SG(request_info).current_user_length = 0;
 #endif
 
-    if (body != NULL) {
-        nxt_php_worker_release_body(body);
-    }
+    nxt_php_worker_release_bodies(body);
 
     /* As php_request_shutdown(): a handler of a memory error may raise it. */
     zend_set_memory_limit(PG(memory_limit));
@@ -3855,6 +3937,12 @@ nxt_php_worker_run(void)
     php_request_shutdown(NULL);
 
     SG(server_context) = NULL;
+
+    /* The resource list has freed the held bodies. */
+    nxt_free(w->held);
+    w->held = NULL;
+    w->nheld = 0;
+    w->held_size = 0;
 
     if (ctx->req != NULL) {
         nxt_unit_request_done(ctx->req, NXT_UNIT_OK);

@@ -9,6 +9,7 @@ $_ENV['WORKER_BOOT'] = 'boot';
 
 $count = 0;
 $prev_tmp = null;
+$held = null;
 
 $boot = [
     'pid' => getmypid(),
@@ -20,7 +21,7 @@ $boot = [
     'finish' => unit_finish_request(),
 ];
 
-$handler = static function () use (&$count, &$prev_tmp, $boot): void {
+$handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
     // The state of the response before this handler touched it.
     $start = [
         'headers_list' => headers_list(),
@@ -72,6 +73,17 @@ $handler = static function () use (&$count, &$prev_tmp, $boot): void {
             'prev_tmp_exists' => $prev_tmp !== null ? file_exists($prev_tmp)
                                                     : null,
         ]);
+        break;
+
+    case 'hold':
+        // A framework that keeps the request object keeps php://input.
+        $held = fopen('php://input', 'r');
+        echo strlen(stream_get_contents($held));
+        break;
+
+    case 'drop':
+        $held = null;
+        echo 'dropped';
         break;
 
     case 'leak':
