@@ -229,7 +229,9 @@ jobs:
             # The PHP worker tests are here because the worker loop calls
             # sapi_deactivate() many times in one PHP request, and before
             # PHP 8.6 that frees some request pointers without clearing
-            # them.  A sanitizer build is what sees a double free there.
+            # them.  A sanitizer build sees a double free there only when
+            # PHP frees with free(), which the step "Make PHP use the
+            # system allocator" below sets up.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
@@ -372,6 +374,19 @@ jobs:
         continue-on-error: ${{ matrix.experimental == true }}
         if: matrix.runtime == 'go'
         run: make go-install
+
+      # PHP's own allocator takes big blocks from the system and hands out
+      # pieces of them, so the sanitizer does not see PHP's frees.
+      # USE_ZEND_ALLOC=0 makes PHP call malloc() and free() for each
+      # allocation.  USE_TRACKED_ALLOC=1 keeps "memory_limit" in force with
+      # it, as php-src's own ASan runs do; the worker tests that end a
+      # request with a memory error need that limit.  The variables reach
+      # the steps after this one, and pytest passes them to unitd.
+      - name: Make PHP use the system allocator
+        if: matrix.runtime == 'php'
+        run: |
+          echo "USE_ZEND_ALLOC=0" >> "$GITHUB_ENV"
+          echo "USE_TRACKED_ALLOC=1" >> "$GITHUB_ENV"
 
       # ASAN_OPTIONS / UBSAN_OPTIONS are step-level env so pytest and every
       # forked unitd process inherit them.
