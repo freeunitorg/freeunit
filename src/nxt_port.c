@@ -13,8 +13,6 @@
 #include <nxt_span.h>
 
 
-static void nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid);
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 
 static nxt_atomic_uint_t nxt_port_last_id = 1;
@@ -1361,24 +1359,29 @@ nxt_port_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     nxt_memcpy(&pid, buf->mem.pos, sizeof(nxt_pid_t));
 
-    nxt_port_remove_pid(task, msg, pid);
+    msg->u.removed_pid = pid;
+
+    nxt_port_remove_pid(task, msg->port, pid);
 }
 
 
-static void
-nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid)
+/*
+ * "port" is the port the REMOVE_PID came in on.  The router calls this
+ * directly when it has delayed the message, see
+ * nxt_router_remove_pid_handler().
+ */
+
+void
+nxt_port_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid)
 {
     nxt_runtime_t  *rt;
     nxt_process_t  *process;
-
-    msg->u.removed_pid = pid;
 
     nxt_debug(task, "port remove pid %PI handler", pid);
 
     rt = task->thread->runtime;
 
-    nxt_port_rpc_remove_peer(task, msg->port, pid);
+    nxt_port_rpc_remove_peer(task, port, pid);
 
     /*
      * Referenced even though this only runs on main engines: the constraint
