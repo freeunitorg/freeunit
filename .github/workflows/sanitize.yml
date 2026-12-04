@@ -229,9 +229,9 @@ jobs:
             # The PHP worker tests are here because the worker loop calls
             # sapi_deactivate() many times in one PHP request, and before
             # PHP 8.6 that frees some request pointers without clearing
-            # them.  A sanitizer build sees a double free there only when
-            # PHP frees with free(), which the step "Make PHP use the
-            # system allocator" below sets up.
+            # them.  This leg catches such a double free, as an ASan
+            # report, only when PHP frees with free(), which the step
+            # "Make PHP use the system allocator" below sets up.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
