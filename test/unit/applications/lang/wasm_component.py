@@ -25,7 +25,11 @@ class ApplicationWasmComponent(ApplicationProto):
 
         app_path = f'{temp_dir}/{script}'
 
-        shutil.copytree(f'{option.test_dir}/wasm_component/{script}', app_path)
+        # A test that loads the same guest twice builds it once.
+        if not Path(app_path).exists():
+            shutil.copytree(
+                f'{option.test_dir}/wasm_component/{script}', app_path
+            )
 
         try:
             output = subprocess.check_output(
@@ -42,7 +46,13 @@ class ApplicationWasmComponent(ApplicationProto):
         return output
 
     def load(
-        self, script, execution_timeout=None, limits=None, access=None, **kwargs
+        self,
+        script,
+        execution_timeout=None,
+        limits=None,
+        access=None,
+        wasm=None,
+        **kwargs,
     ):
         self.prepare_env(script)
 
@@ -62,6 +72,9 @@ class ApplicationWasmComponent(ApplicationProto):
 
         if access is not None:
             app["access"] = access
+
+        if wasm is not None:
+            app["wasm"] = wasm
 
         self._load_conf(
             {

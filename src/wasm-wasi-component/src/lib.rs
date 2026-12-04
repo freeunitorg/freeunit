@@ -10,11 +10,12 @@ use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::process::exit;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime_wasi::p2::add_to_linker_async;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView,
                     WasiView};
@@ -105,10 +106,59 @@ unsafe extern "C" fn setup(
             component: component.to_string(),
             dirs,
             execution_timeout: wasm_conf.execution_timeout.into(),
+            max_memory: conf_bytes(wasm_conf.wasm, "max_memory")?,
+            max_stack: conf_bytes(wasm_conf.wasm, "max_stack")?,
         });
         assert!(result.is_ok());
         Ok(())
     })
+}
+
+/// Read a byte count from the "wasm" object, `None` if it is not set.
+///
+/// nxt_conf_validation.c has bounded the number already.  It still arrives
+/// as a double, and `as` would round or saturate without a word, so check
+/// again that it is a whole number in range before the cast.
+///
+/// # Safety
+///
+/// `wasm` is null or the "wasm" object of this application's configuration,
+/// which lives for the whole process.
+unsafe fn conf_bytes(
+    wasm: *mut bindings::nxt_conf_value_t,
+    name: &'static str,
+) -> Result<Option<usize>> {
+    // Every integer up to 2^53 is exact in a double.
+    const EXACT: f64 = 9007199254740992.0;
+
+    if wasm.is_null() {
+        return Ok(None);
+    }
+
+    let value = bindings::nxt_conf_get_object_member(
+        wasm,
+        &mut bindings::nxt_string(name),
+        ptr::null_mut(),
+    );
+    if value.is_null() {
+        return Ok(None);
+    }
+
+    if bindings::nxt_conf_type(value)
+        != bindings::nxt_conf_type_t_NXT_CONF_INTEGER as bindings::nxt_uint_t
+    {
+        bail!("\"wasm\": {{\"{name}\"}} is not an integer");
+    }
+
+    let n = bindings::nxt_conf_get_number(value);
+    if !(n >= 1.0 && n <= EXACT && n.fract() == 0.0) {
+        bail!("\"wasm\": {{\"{name}\"}} is out of range: {n}");
+    }
+
+    let n = usize::try_from(n as u64)
+        .with_context(|| format!("\"wasm\": {{\"{name}\"}} is too large"))?;
+
+    Ok(Some(n))
 }
 
 unsafe extern "C" fn start(
@@ -197,6 +247,11 @@ struct GlobalConfig {
     dirs: Vec<String>,
     /// "execution_timeout" in milliseconds, 0 for unbounded.
     execution_timeout: u64,
+    /// "wasm": {"max_memory"}, the most bytes that all linear memories of
+    /// one store may hold together.  `None` for no limit.
+    max_memory: Option<usize>,
+    /// "wasm": {"max_stack"} in bytes.  `None` for the Wasmtime default.
+    max_stack: Option<usize>,
 }
 
 struct GlobalState {
@@ -263,6 +318,30 @@ impl GlobalState {
 
         if bounded {
             config.epoch_interruption(true);
+        }
+
+        // Every guest call here is async, so wasm runs on a fiber stack of
+        // `async_stack_size`, and the host functions it calls get what wasm
+        // leaves of it.  Engine::new() refuses a `max_wasm_stack` above
+        // `async_stack_size`.
+        //
+        // In an async store Wasmtime sets a new stack limit, `max_wasm_stack`
+        // below the current stack pointer, on each entry into wasm.  A host
+        // call can enter the guest again on the same fiber: the canonical
+        // ABI calls the guest's realloc to pass it a list.  So wasm can use
+        // twice `max_wasm_stack` of the fiber.  It cannot nest deeper,
+        // because realloc runs with "may_leave" cleared and cannot call the
+        // host.  Past the end of the fiber the worker aborts, so the fiber
+        // holds both entries plus the host part of the Wasmtime defaults.
+        if let Some(max_stack) = global_config.max_stack {
+            let host = DEFAULT_ASYNC_STACK - DEFAULT_MAX_WASM_STACK;
+            let fiber = max_stack
+                .checked_mul(2)
+                .and_then(|wasm| wasm.checked_add(host))
+                .context("\"wasm\": {\"max_stack\"} is too large")?;
+
+            config.max_wasm_stack(max_stack);
+            config.async_stack_size(fiber.max(DEFAULT_ASYNC_STACK));
         }
 
         let engine = Engine::new(&config)?;
@@ -333,7 +412,29 @@ impl GlobalState {
     /// Every error below used to reach `.expect()` in `run()`, which under
     /// `panic = 'abort'` killed the worker and every other request on it.
     async fn handle(&'static self, mut info: NxtRequestInfo) {
-        match self.handle_inner(&mut info).await {
+        // Set by the store's limiter when it refuses a grow.  It is read
+        // here, after the guest is done, because only this side may use
+        // the request to write a log line.
+        let refused = self
+            .global_config
+            .max_memory
+            .map(|_| Arc::new(AtomicBool::new(false)));
+
+        let result = self.handle_inner(&mut info, refused.clone()).await;
+
+        if let (Some(max), Some(refused)) =
+            (self.global_config.max_memory, refused)
+        {
+            if refused.load(Ordering::Relaxed) {
+                info.log_err(&format!(
+                    "the guest was refused memory: all its linear memories \
+                     together would exceed \"wasm\": {{\"max_memory\"}} \
+                     of {max} bytes"
+                ));
+            }
+        }
+
+        match result {
             Ok(()) => info.request_done(),
             Err(e) => info.fail(&e),
         }
@@ -342,6 +443,7 @@ impl GlobalState {
     async fn handle_inner(
         &'static self,
         info: &mut NxtRequestInfo,
+        refused: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
         // Create a "Store" which is the unit of per-request isolation in
         // Wasmtime.
@@ -361,8 +463,18 @@ impl GlobalState {
             table: ResourceTable::default(),
             http: WasiHttpCtx::new(),
             hooks: DenyOutboundHttp,
+            limit: MemoryLimit {
+                max: self.global_config.max_memory.unwrap_or(usize::MAX),
+                used: 0,
+                refused,
+            },
         };
         let mut store = Store::new(&self.engine, data);
+
+        // Without "max_memory" there is no limiter, as before.
+        if self.global_config.max_memory.is_some() {
+            store.limiter(|data| &mut data.limit);
+        }
 
         // Convert the `nxt_*` representation into the representation required
         // by Wasmtime's `wasi-http` implementation using the Rust `http`
@@ -410,9 +522,12 @@ impl GlobalState {
                 .http()
                 .new_incoming_request(Scheme::Http, request)?;
             let out = store.data_mut().http().new_response_outparam(sender)?;
-            self.component
+            let proxy = self
+                .component
                 .instantiate_async(&mut store)
-                .await?
+                .await
+                .map_err(|e| store.data().limit.explain(e))?;
+            proxy
                 .wasi_http_incoming_handler()
                 .call_handle(&mut store, req, out)
                 .await
@@ -543,6 +658,90 @@ impl GlobalState {
                 }
             }
         }
+    }
+}
+
+/// The Wasmtime 48 defaults of `Config::async_stack_size` and
+/// `Config::max_wasm_stack` (crates/wasmtime/src/config.rs).
+const DEFAULT_ASYNC_STACK: usize = 2 << 20;
+const DEFAULT_MAX_WASM_STACK: usize = 512 << 10;
+
+/// Bounds the total size of all linear memories of one store.
+///
+/// The `StoreLimits` of Wasmtime checks each memory on its own.  A component
+/// composed of several components can hold several memories, so with a
+/// limit per memory one instance could hold a multiple of it.  (A component
+/// that `cargo component` builds has one memory today.)  This adds up
+/// every growth the store makes instead, starting with the initial size of
+/// each memory, which Wasmtime reports as a growth from 0.
+///
+/// A memory never shrinks, and the store ends with the request, so the sum
+/// only goes up.  A growth that this allows but that then fails for another
+/// reason stays counted: Wasmtime does not say which growth failed, and
+/// counting too much is safe where counting too little is not.
+struct MemoryLimit {
+    max: usize,
+    used: usize,
+    /// Set on the first refusal, so the request logs it once.
+    refused: Option<Arc<AtomicBool>>,
+}
+
+impl MemoryLimit {
+    /// Name the option when the instance cannot even start within it.
+    /// Wasmtime's own message only says that a minimum size exceeds "memory
+    /// limits".  The refusal is then reported here, and not again.
+    fn explain(&self, err: wasmtime::Error) -> wasmtime::Error {
+        match &self.refused {
+            Some(refused) if refused.swap(false, Ordering::Relaxed) => err
+                .context(format!(
+                    "the component needs more memory to start than \
+                     \"wasm\": {{\"max_memory\"}} of {} bytes allows",
+                    self.max
+                )),
+            _ => err,
+        }
+    }
+}
+
+impl ResourceLimiter for MemoryLimit {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // Wasmtime refuses a growth past the memory's own maximum after
+        // this returns.  Refuse it here, so that it is not counted.
+        if maximum.is_some_and(|maximum| desired > maximum) {
+            return Ok(false);
+        }
+
+        match self.used.checked_add(desired.saturating_sub(current)) {
+            Some(used) if used <= self.max => {
+                self.used = used;
+                Ok(true)
+            }
+            // Ok(false), not an error: memory.grow returns -1 to the guest.
+            // A guest that checks its allocations goes on.  Most guests
+            // abort on a failed allocation, which is their own trap.  An
+            // error here would trap every guest.
+            _ => {
+                if let Some(refused) = &self.refused {
+                    refused.store(true, Ordering::Relaxed);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Tables are not limited, as without a limiter.
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -941,6 +1140,7 @@ struct StoreState {
     http: WasiHttpCtx,
     table: ResourceTable,
     hooks: DenyOutboundHttp,
+    limit: MemoryLimit,
 }
 
 /// Guest-initiated outbound HTTP is deliberately not supported.

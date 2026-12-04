@@ -227,6 +227,10 @@ static nxt_int_t nxt_conf_vldt_c_string(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_wasm_wc_max_memory(
+    nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_wasm_wc_max_stack(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets_exclusive(
     nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets(nxt_conf_validation_t *vldt,
@@ -323,6 +327,7 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_php_common_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_php_options_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_php_target_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_access_members[];
+static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_wasm_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_common_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_app_limits_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_app_processes_members[];
@@ -1347,9 +1352,29 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_members[] = {
         .name       = nxt_string("execution_timeout"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .validator  = nxt_conf_vldt_wasm_wc_timeout,
+    }, {
+        .name       = nxt_string("wasm"),
+        .type       = NXT_CONF_VLDT_OBJECT,
+        .validator  = nxt_conf_vldt_object,
+        .u.members  = nxt_conf_vldt_wasm_wc_wasm_members,
     },
 
     NXT_CONF_VLDT_NEXT(nxt_conf_vldt_common_members)
+};
+
+
+static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_wasm_members[] = {
+    {
+        .name       = nxt_string("max_memory"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+        .validator  = nxt_conf_vldt_wasm_wc_max_memory,
+    }, {
+        .name       = nxt_string("max_stack"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+        .validator  = nxt_conf_vldt_wasm_wc_max_stack,
+    },
+
+    NXT_CONF_VLDT_END
 };
 
 
@@ -4624,6 +4649,73 @@ nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     }
 
     return NXT_OK;
+}
+
+
+/*
+ * "max_memory" is the most bytes that all linear memories of one component
+ * instance may hold together.  The smallest value is one WebAssembly page.
+ * The largest is 1 TiB: far above any single instance, and below 2^53, so
+ * the number is exact as a double.  The module reads it with
+ * nxt_conf_get_number(), so no larger integer type is involved.
+ *
+ * "max_stack" is the WebAssembly stack in bytes.  The module sizes the
+ * fiber stack that runs the guest at twice this plus 1.5 MiB, so the
+ * largest value is kept to 64 MiB: 129.5 MiB of address space per running
+ * request.
+ * A trivial Rust guest needs about 1 KiB and traps with less.  The smallest
+ * value, 16 KiB, leaves a margin above that, and it refuses a number that
+ * was meant in KiB, such as 512.
+ *
+ * Both numbers are compared as doubles: a conversion of a number out of
+ * range to an integer type is undefined.
+ */
+
+#define NXT_CONF_VLDT_WASM_MIN_MEMORY  65536
+#define NXT_CONF_VLDT_WASM_MAX_MEMORY  1099511627776ULL
+#define NXT_CONF_VLDT_WASM_MIN_STACK   16384
+#define NXT_CONF_VLDT_WASM_MAX_STACK   67108864
+
+
+static nxt_int_t
+nxt_conf_vldt_wasm_wc_max_memory(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    double  num;
+
+    num = nxt_conf_get_number(value);
+
+    if (num >= NXT_CONF_VLDT_WASM_MIN_MEMORY
+        && num <= (double) NXT_CONF_VLDT_WASM_MAX_MEMORY)
+    {
+        return NXT_OK;
+    }
+
+    return nxt_conf_vldt_error(vldt, "The \"max_memory\" number must be "
+                               "between %d and %uL.",
+                               NXT_CONF_VLDT_WASM_MIN_MEMORY,
+                               (uint64_t) NXT_CONF_VLDT_WASM_MAX_MEMORY);
+}
+
+
+static nxt_int_t
+nxt_conf_vldt_wasm_wc_max_stack(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    double  num;
+
+    num = nxt_conf_get_number(value);
+
+    if (num >= NXT_CONF_VLDT_WASM_MIN_STACK
+        && num <= NXT_CONF_VLDT_WASM_MAX_STACK)
+    {
+        return NXT_OK;
+    }
+
+    return nxt_conf_vldt_error(vldt, "The \"max_stack\" number must be "
+                               "between %d and %d.",
+                               NXT_CONF_VLDT_WASM_MIN_STACK,
+                               NXT_CONF_VLDT_WASM_MAX_STACK);
 }
 
 
