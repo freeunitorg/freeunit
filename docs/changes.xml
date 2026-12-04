@@ -69,6 +69,14 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+with an empty environment, as "env -i" gives, every process leaked a buffer
+the size of the command line at startup.
+Thanks to RanierV.
+</para>
+</change>
+
 </changes>
 
 
