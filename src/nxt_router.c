@@ -397,6 +397,7 @@ static void nxt_router_app_unaccounted_release(nxt_task_t *task,
     nxt_app_t *app);
 
 static void nxt_router_app_use(nxt_task_t *task, nxt_app_t *app, int i);
+static nxt_bool_t nxt_router_app_use_unless_zero(nxt_app_t *app);
 static void nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app);
 
 static void nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app,
@@ -7872,6 +7873,38 @@ nxt_router_app_use(nxt_task_t *task, nxt_app_t *app, int i)
 }
 
 
+/*
+ * Take a reference, but only if the application still has one, as
+ * nxt_port_use_unless_zero() does for a port.  The count reaching zero is
+ * what posts nxt_router_free_app() to app->engine, and the last drop can
+ * happen on a worker engine: the old configuration's reference, or a
+ * request's.  Until the posted free runs, the application can still be
+ * found with no reference: through port->app of one of its ports.  A plain
+ * increment from zero would bring it back, and the matching release would
+ * free it a second time; the posted free then finds app_joint->app already
+ * cleared.  A caller that found the application that way takes its
+ * reference here; zero means the application is going away.
+ */
+
+static nxt_bool_t
+nxt_router_app_use_unless_zero(nxt_app_t *app)
+{
+    nxt_atomic_int_t  c;
+
+    for ( ;; ) {
+        c = nxt_atomic_load(&app->use_count);
+
+        if (c == 0) {
+            return 0;
+        }
+
+        if (nxt_atomic_cmp_set(&app->use_count, c, c + 1)) {
+            return 1;
+        }
+    }
+}
+
+
 static void
 nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app)
 {
@@ -8303,7 +8336,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
 {
     nxt_app_t           *app;
     nxt_port_t          *shared_port;
-    nxt_bool_t          unchain, start_process, detached, rearm;
+    nxt_bool_t          unchain, start_process, detached, rearm, alive;
     nxt_uint_t          requeue;
     nxt_queue_link_t    *link;
     nxt_http_request_t  *r;
@@ -8376,7 +8409,23 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
         nxt_atomic_fetch_add(&app->detached_processes, -1);
     }
 
-    start_process = !task->thread->engine->shutdown
+    /*
+     * The replacement start takes a reference of its own and drops it once
+     * its message is sent.  A worker holds no reference to its application
+     * (a detached one aside), so once the application is removed or
+     * changed in the configuration its count can already be zero here,
+     * with the free posted and still queued.  The start would then take a
+     * reference from zero, and its drop would free the application before
+     * the posted free runs: with "processes": 1 and "limits": {"requests"},
+     * a worker that exited just after its application was removed crashed
+     * the router.
+     * So nothing starts unless this reference could be taken.
+     */
+
+    alive = nxt_router_app_use_unless_zero(app);
+
+    start_process = alive
+                    && !task->thread->engine->shutdown
                     && nxt_router_app_can_start(app)
                     && nxt_router_app_need_start(app);
 
@@ -8481,6 +8530,11 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
 
     nxt_debug(task, "app '%V' pid %PI closed", &app->name, port->pid);
 
+    if (!alive) {
+        nxt_debug(task, "app '%V' is being freed, no process starts",
+                  &app->name);
+    }
+
     if (requeue != 0) {
         nxt_debug(task, "app '%V': %ui unacknowledged requests to check "
                   "before a new process starts", &app->name, requeue);
@@ -8511,6 +8565,10 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
      */
 
     if (detached) {
+        nxt_router_app_use(task, app, -1);
+    }
+
+    if (alive) {
         nxt_router_app_use(task, app, -1);
     }
 }
@@ -10102,7 +10160,6 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
     nxt_bool_t         changed, start_process, adjust_idle_timer;
     const char         *alert;
     nxt_runtime_t      *rt;
-    nxt_atomic_int_t   c;
 
     rt = task->thread->runtime;
 
@@ -10136,18 +10193,10 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
      * free that is coming clears ->app and QUITs the worker.
      */
 
-    for ( ;; ) {
-        c = nxt_atomic_load(&app->use_count);
-
-        if (c == 0) {
-            nxt_debug(task, "detached_handler: app '%V' is being freed",
-                      &app->name);
-            return;
-        }
-
-        if (nxt_atomic_cmp_set(&app->use_count, c, c + 1)) {
-            break;
-        }
+    if (!nxt_router_app_use_unless_zero(app)) {
+        nxt_debug(task, "detached_handler: app '%V' is being freed",
+                  &app->name);
+        return;
     }
 
     nxt_debug(task, "app '%V' port %PI:%d detached state %d",
@@ -10266,8 +10315,9 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
     }
 
     /*
-     * Holding the reference taken above: this is the only caller that can
-     * reach nxt_router_start_app_process() with no reference of its own.
+     * Holding the reference taken above: without it this caller, like
+     * nxt_router_app_port_close(), would reach nxt_router_start_app_process()
+     * with no reference of its own.
      */
 
     if (start_process) {

@@ -47,6 +47,14 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: the router process could end with a segmentation fault when
+       an application process exited, for example at its "limits":
+       {"requests"}, just after its application was removed or changed, if
+       the application kept a spare process, as "processes": 1 does. The
+       router started a replacement process for the old application and
+       freed the application twice. Now no process is started for an
+       application that is being freed.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
