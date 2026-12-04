@@ -212,6 +212,8 @@ static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
 static nxt_unit_request_info_t *nxt_php_worker_unpark(void);
 static zend_long nxt_php_worker_max_execution_time(void);
+static void nxt_php_worker_add_response_header(sapi_header_struct *h,
+    zval *return_value);
 #endif
 
 
@@ -3748,9 +3750,9 @@ PHP_FUNCTION(unit_response_headers)
     array_init(return_value);
 
     zend_llist_apply_with_argument(&SG(sapi_headers).headers,
-                    (llist_apply_with_arg_func_t)
-                        nxt_php_worker_add_response_header,
-                    return_value);
+                                   (llist_apply_with_arg_func_t)
+                                   nxt_php_worker_add_response_header,
+                                   return_value);
 }
 
 
