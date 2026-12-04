@@ -1,10 +1,10 @@
 """The life of a PHP worker script: errors, exits, limits and reloads.
 
 Every application here uses "processes": {"spare": 0, "max": 1}.  A worker
-process that exits while its application is removed can crash the router
-of master f87172a, and "spare": 0 avoids that.  A test that ends a worker
-waits for the exit record before it returns, so that the next test does not
-remove the application under an exiting process.
+process that exits while its application is removed can crash the router,
+and "spare": 0 avoids that.  A test that ends a worker waits for the exit
+record before it returns, so that the next test does not remove the
+application under an exiting process.
 """
 
 import json
@@ -122,6 +122,25 @@ def test_php_worker_uncaught_exception(wait_for_record):
 
     # The reload ended the first worker.
     assert _exited(wait_for_record, first['pid'], 0), 'first worker exited'
+
+
+def test_php_worker_exception_handler_not_called(wait_for_record, findall):
+    _load(
+        environment={'WORKER_EXCEPTION_HANDLER': '1'},
+        options={'admin': {'display_errors': '0', 'log_errors': '1'}},
+    )
+
+    resp = client.get(url='/?do=exception')
+    assert resp['status'] == 500, 'uncaught exception gives 500'
+
+    _, info = _json()
+    assert info['count'] == 2, 'the loop continues'
+
+    assert (
+        wait_for_record(r'PHP Fatal error:  Uncaught RuntimeException: boom')
+        is not None
+    ), 'the exception is logged'
+    assert findall(r'worker: exception handler ran') == [], 'no handler'
 
 
 def test_php_worker_exception_in_to_string(wait_for_record):
@@ -351,16 +370,19 @@ def test_php_worker_max_execution_time_rearmed(wait_for_record):
 
     pids = []
 
-    # 2.0 s of CPU in total: only a timer that is armed again for each
-    # request lets all of them pass a limit of 1 s.
+    # Up to 2.0 s of CPU in total: only a timer that is armed again for
+    # each request lets all of them pass a limit of 1 s.  The timer of a
+    # non-thread-safe PHP on Linux counts CPU time, so the spin counts CPU
+    # time too: on a busy host a wall-clock spin gets less.  A thread-safe
+    # PHP counts wall-clock time, hence the cap of 0.6 s.
     for _ in range(5):
-        resp = client.get(url='/?do=spin&t=0.4')
+        resp = client.get(url='/?do=cpu&t=0.4&wall=0.6')
         assert resp['status'] == 200, 'each request has its own budget'
         pids.append(_header(resp, 'X-Pid'))
 
     assert len(set(pids)) == 1, 'one worker'
 
-    resp = client.get(url='/?do=spin&t=3')
+    resp = client.get(url='/?do=cpu&t=3', read_timeout=60)
     assert resp['status'] == 500, 'a request over the limit gives 500'
 
     _, info = _json()

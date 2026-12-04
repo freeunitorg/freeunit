@@ -72,6 +72,8 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
                             ? filter_input(INPUT_GET, 'a') : 'nofilter',
             'prev_tmp_exists' => $prev_tmp !== null ? file_exists($prev_tmp)
                                                     : null,
+            'precision' => ini_get('precision'),
+            'put' => getenv('WORKER_PUT'),
         ]);
         break;
 
@@ -84,6 +86,21 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
     case 'drop':
         $held = null;
         echo 'dropped';
+        break;
+
+    case 'rewrite':
+        output_add_rewrite_var($_GET['name'], $_GET['value']);
+        echo '<form action="/f"></form>';
+        break;
+
+    case 'form':
+        echo '<form action="/f"></form>';
+        break;
+
+    case 'iniset':
+        ini_set('precision', '5');
+        putenv('WORKER_PUT=put');
+        echo 'set';
         break;
 
     case 'leak':

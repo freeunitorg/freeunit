@@ -406,6 +406,39 @@ def test_php_worker_held_input_released():
     assert data['streams'] == base['streams'], 'no stream left behind'
 
 
+def test_php_worker_url_rewriter_reset():
+    _load(options={'user': {'url_rewriter.tags': 'form='}})
+
+    resp = client.get(url='/?do=rewrite&name=t&value=secret')
+    assert resp['body'] == (
+        '<form action="/f"><input type="hidden" name="t" value="secret" />'
+        '</form>'
+    ), 'output_add_rewrite_var()'
+
+    resp = client.get(url='/?do=form')
+    assert resp['body'] == '<form action="/f"></form>', 'the value is reset'
+
+    resp = client.get(url='/?do=rewrite&name=a&value=b')
+    assert resp['body'] == (
+        '<form action="/f"><input type="hidden" name="a" value="b" />'
+        '</form>'
+    ), 'output_add_rewrite_var() in a later request'
+
+
+def test_php_worker_ini_and_env_persist():
+    _load(options={'user': {'precision': '14'}})
+
+    _, data = _json('/')
+    assert data['precision'] == '14', 'precision before'
+    assert data['put'] is False, 'no WORKER_PUT before'
+
+    assert client.get(url='/?do=iniset')['body'] == 'set', 'iniset'
+
+    _, data = _json('/')
+    assert data['precision'] == '5', 'ini_set() stays'
+    assert data['put'] == 'put', 'putenv() stays'
+
+
 def test_php_worker_upload(temp_dir):
     _load(options=_admin(upload_tmp_dir=temp_dir))
 

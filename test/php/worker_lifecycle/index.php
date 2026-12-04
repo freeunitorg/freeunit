@@ -4,9 +4,10 @@
  * argument.  Each response carries the pid and the number of requests this
  * process handled, so a test sees when the worker is replaced.
  *
- * WORKER_BOOT_SLEEP: microseconds to sleep before the loop starts.
- * WORKER_MAX:        leave the loop after this many requests.
- * WORKER_GAP:        run code between two requests.
+ * WORKER_BOOT_SLEEP:        microseconds to sleep before the loop starts.
+ * WORKER_MAX:               leave the loop after this many requests.
+ * WORKER_GAP:               run code between two requests.
+ * WORKER_EXCEPTION_HANDLER: set an exception handler that logs.
  */
 
 /* An exception whose report throws again. */
@@ -28,6 +29,21 @@ function throwing_output_handler(string $message): callable
 
         return $buffer;
     };
+}
+
+/* The CPU time of the process in seconds. */
+function cpu_time(): float
+{
+    $u = getrusage();
+
+    return $u['ru_utime.tv_sec'] + $u['ru_utime.tv_usec'] / 1e6
+           + $u['ru_stime.tv_sec'] + $u['ru_stime.tv_usec'] / 1e6;
+}
+
+if (getenv('WORKER_EXCEPTION_HANDLER')) {
+    set_exception_handler(static function (Throwable $e): void {
+        error_log('worker: exception handler ran');
+    });
 }
 
 $count = 0;
@@ -72,6 +88,19 @@ $handler = static function () use (&$count, &$gap_throw): void {
         $end = microtime(true) + (float) ($_GET['t'] ?? 1);
 
         while (microtime(true) < $end) {
+        }
+
+        echo 'spun';
+        break;
+
+    case 'cpu':
+        // Burn "t" seconds of CPU time, or stop after "wall" seconds of
+        // wall-clock time: on a busy host a process gets less CPU time
+        // than wall-clock time.
+        $end = cpu_time() + (float) ($_GET['t'] ?? 1);
+        $wall = microtime(true) + (float) ($_GET['wall'] ?? 3600);
+
+        while (cpu_time() < $end && microtime(true) < $wall) {
         }
 
         echo 'spun';
