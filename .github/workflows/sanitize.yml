@@ -225,11 +225,19 @@ jobs:
             # test_php_script_open checks the debug record that says a fixed
             # script ran from OPcache without an open; it skips that check
             # without --debug.
+            #
+            # The PHP worker tests are here because the worker loop calls
+            # sapi_deactivate() many times in one PHP request, and before
+            # PHP 8.6 that frees some request pointers without clearing
+            # them.  A sanitizer build is what sees a double free there.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
               test/test_php_targets.py
               test/test_php_script_open.py
+              test/test_php_worker.py
+              test/test_php_worker_lifecycle.py
+              test/test_php_worker_conf.py
               test/test_app_lifecycle.py
           # Go is where the app-side port-fd double-close actually manifested
           # (a flaky "close(N) failed: Bad file descriptor" in the go isolation
