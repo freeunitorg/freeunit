@@ -1,0 +1,198 @@
+<?php
+/*
+ * The worker script of test_php_worker.py.  It boots once, then serves
+ * every request through unit_handle_request().  The "do" query argument
+ * picks the action; the default prints the state of the request as JSON.
+ */
+
+$_ENV['WORKER_BOOT'] = 'boot';
+
+$count = 0;
+$prev_tmp = null;
+
+$boot = [
+    'pid' => getmypid(),
+    'is_worker' => unit_is_worker(),
+    'script_filename' => $_SERVER['SCRIPT_FILENAME'] ?? null,
+    'document_root' => $_SERVER['DOCUMENT_ROOT'] ?? null,
+    'request_headers' => unit_request_headers(),
+    'response_headers' => unit_response_headers(),
+    'finish' => unit_finish_request(),
+];
+
+$handler = static function () use (&$count, &$prev_tmp, $boot): void {
+    // The state of the response before this handler touched it.
+    $start = [
+        'headers_list' => headers_list(),
+        'code' => http_response_code(),
+        'ob_level' => ob_get_level(),
+        'headers_sent' => headers_sent(),
+    ];
+
+    $count++;
+
+    header('X-Pid: ' . getmypid());
+    header('X-Count: ' . $count);
+
+    switch ($_GET['do'] ?? 'info') {
+    case 'info':
+        $input = file_get_contents('php://input');
+        $fds = is_dir('/proc/self/fd') ? count(scandir('/proc/self/fd'))
+                                       : null;
+
+        echo json_encode([
+            'pid' => getmypid(),
+            'count' => $count,
+            'boot' => $boot,
+            'start' => $start,
+            'get' => $_GET,
+            'post' => $_POST,
+            'cookie' => $_COOKIE,
+            'files' => array_keys($_FILES),
+            'request' => $_REQUEST,
+            'server' => [
+                'REQUEST_METHOD' => $_SERVER['REQUEST_METHOD'] ?? null,
+                'REQUEST_URI' => $_SERVER['REQUEST_URI'] ?? null,
+                'HTTP_X_CUSTOM' => $_SERVER['HTTP_X_CUSTOM'] ?? null,
+                'HTTP_COOKIE' => $_SERVER['HTTP_COOKIE'] ?? null,
+                'PHP_AUTH_USER' => $_SERVER['PHP_AUTH_USER'] ?? null,
+                'PHP_AUTH_PW' => $_SERVER['PHP_AUTH_PW'] ?? null,
+                'LEAK' => $_SERVER['LEAK'] ?? null,
+            ],
+            'env_boot' => $_ENV['WORKER_BOOT'] ?? null,
+            'session_set' => isset($_SESSION),
+            // A large body is checked by its length only.
+            'input' => strlen($input) <= 1024 ? $input : null,
+            'input_len' => strlen($input),
+            'streams' => count(get_resources('stream')),
+            'fds' => $fds,
+            'mem' => memory_get_usage(),
+            'filter_get' => function_exists('filter_input')
+                            ? filter_input(INPUT_GET, 'a') : 'nofilter',
+            'prev_tmp_exists' => $prev_tmp !== null ? file_exists($prev_tmp)
+                                                    : null,
+        ]);
+        break;
+
+    case 'leak':
+        // Data that must not reach the next request.
+        $_SERVER['LEAK'] = 'leaked';
+        $_GET['leaked'] = '1';
+        $_POST['leaked'] = '1';
+        $_COOKIE['leaked'] = '1';
+        $_REQUEST['leaked'] = '1';
+        $_FILES['leaked'] = '1';
+        $_SESSION['leaked'] = '1';
+
+        header('X-Leak: 1');
+        header('Content-Type: text/plain');
+        http_response_code(404);
+
+        echo 'leak';
+        break;
+
+    case 'flush':
+        // The body of test/php/flush/index.php.
+        header('X-Flush: 1');
+        header('X-OB-Level: ' . ob_get_level());
+
+        if (isset($_GET['part1'])) {
+            echo 'part1;';
+        }
+
+        flush();
+
+        $sent = headers_sent() ? 'true' : 'false';
+
+        sleep(isset($_GET['sleep']) ? (int) $_GET['sleep'] : 0);
+
+        echo "part2;headers_sent=$sent;";
+
+        flush();
+
+        echo 'part3;';
+        break;
+
+    case 'finish':
+        echo 'first;';
+        $a = unit_finish_request();
+        echo 'second;';
+        $b = unit_finish_request();
+
+        error_log('worker: finish ' . var_export($a, true) . ' '
+                  . var_export($b, true) . ' ' . $_SERVER['REQUEST_METHOD']);
+
+        sleep((int) ($_GET['sleep'] ?? 0));
+        break;
+
+    case 'fcgi':
+        echo 'first;';
+        $a = fastcgi_finish_request();
+        echo 'second;';
+        $b = fastcgi_finish_request();
+
+        error_log('worker: fcgi ' . var_export($a, true) . ' '
+                  . var_export($b, true) . ' ' . $_SERVER['REQUEST_METHOD']);
+
+        sleep((int) ($_GET['sleep'] ?? 0));
+        break;
+
+    case 'obstart':
+        // The buffer stays open: the end of the request must flush it.
+        ob_start();
+        echo 'buffered';
+        break;
+
+    case 'session':
+        if (!extension_loaded('session')) {
+            echo 'no session';
+            break;
+        }
+
+        session_start();
+        $_SESSION['n'] = ($_SESSION['n'] ?? 0) + 1;
+
+        echo session_id(), ' ', $_SESSION['n'];
+        break;
+
+    case 'upload':
+        $f = $_FILES['f'] ?? null;
+        $prev_tmp = $f['tmp_name'] ?? null;
+
+        echo json_encode([
+            'name' => $f['name'] ?? null,
+            'size' => $f['size'] ?? null,
+            'uploaded' => $prev_tmp !== null && is_uploaded_file($prev_tmp),
+        ]);
+        break;
+
+    case 'nested':
+        try {
+            unit_handle_request(function () {});
+            echo 'no exception';
+
+        } catch (Throwable $e) {
+            echo get_class($e), ': ', $e->getMessage();
+        }
+
+        break;
+
+    case 'headers':
+        header('X-A: 1');
+
+        echo json_encode([
+            'request_headers' => unit_request_headers(),
+            'response_headers' => unit_response_headers(),
+        ]);
+        break;
+
+    case 'big':
+        echo str_repeat('x', (int) $_GET['n']);
+        break;
+    }
+};
+
+while (unit_handle_request($handler)) {
+}
+
+error_log('worker: loop ended after ' . $count . ' requests');
