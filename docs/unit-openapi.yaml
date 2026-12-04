@@ -7620,6 +7620,37 @@ components:
                   $ref: "#/components/schemas/stringArray"
                   description:  "Host directories this application may have access to."
 
+                outbound:
+                  type: array
+                  items:
+                    type: string
+                  example:
+                    - "https://api.example.com"
+                    - "http://127.0.0.1:8081"
+                    - "https://*.example.org"
+                  description: "Origins the component may send HTTP requests
+                    to through wasi:http/outgoing-handler. Each entry is
+                    scheme://host or scheme://host:port; the scheme is http
+                    or https, and without a port the entry covers the
+                    default port of the scheme. The host is a DNS name, a
+                    name with one leading wildcard label (*.example.org, any
+                    name below example.org but not example.org itself), an
+                    IPv4 address, or an IPv6 address in brackets. The entry
+                    * covers every http and https origin. Unit resolves a
+                    name and connects only to an address the entry allows: a
+                    wildcard or * reaches public addresses only, an exact
+                    name also private ones, and an IP address or localhost
+                    any address. A cloud platform endpoint (169.254.169.254,
+                    fd00:ec2::254, 100.100.100.200, 168.63.129.16) needs an
+                    entry with its IP address. Without this option, or with
+                    an empty list, every request is refused. HTTPS uses the
+                    trust store of the system, or the files named by
+                    SSL_CERT_FILE and SSL_CERT_DIR in the application
+                    environment. A worker process has at most 64 outbound
+                    requests in flight. A component may shorten, not
+                    lengthen, the timeouts: 30 seconds to connect, 60
+                    seconds for the response head and between two reads."
+
             execution_timeout:
               type: integer
               description: "Time in seconds a component may run for one request

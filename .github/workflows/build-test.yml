@@ -1054,6 +1054,26 @@ jobs:
           make wasm-wasi-component
         if: steps.metadata.outputs.module == 'wasm-wasi-component'
 
+      # The unit tests of the module: the parser of the "outbound" entries,
+      # the matching, the address classes, the timeouts, the limit of
+      # requests in flight and the end of a connection with its body.
+      # Nothing else runs them.  The test harness needs panic=unwind where
+      # the module builds with panic=abort, so the first run builds the
+      # dependencies once more; the cache above keeps them for later runs.
+      # The flags are those of auto/modules/wasm-wasi-component, so the
+      # cached test build matches from one run to the next.
+      - name: Run the wasm-wasi-component unit tests
+        env:
+          CARGO_INCREMENTAL: 0
+        run: |
+          c=${CARGO_HOME:-$HOME/.cargo}
+          r="--remap-path-prefix=$PWD=. --remap-path-prefix=$c=/cargo"
+          RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$r" \
+          BINDGEN_EXTRA_CLANG_ARGS="-I../../njs/src -I../../njs/build" \
+          cargo test --release --locked --lib \
+            --manifest-path src/wasm-wasi-component/Cargo.toml
+        if: steps.metadata.outputs.module == 'wasm-wasi-component'
+
       ##
       ## Tests
       ##
