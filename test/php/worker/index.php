@@ -7,6 +7,31 @@
 
 $_ENV['WORKER_BOOT'] = 'boot';
 
+/*
+ * The descriptors of PHP's temporary files, such as the file of a request
+ * body over 16 KiB.  Other descriptors come and go with libunit.
+ */
+function tmp_fds(): ?int
+{
+    if (!is_dir('/proc/self/fd')) {
+        return null;
+    }
+
+    $prefix = rtrim(ini_get('upload_tmp_dir') ?: sys_get_temp_dir(), '/')
+              . '/php';
+    $n = 0;
+
+    foreach (scandir('/proc/self/fd') as $fd) {
+        $link = @readlink("/proc/self/fd/$fd");
+
+        if ($link !== false && str_starts_with($link, $prefix)) {
+            $n++;
+        }
+    }
+
+    return $n;
+}
+
 $count = 0;
 $prev_tmp = null;
 $held = null;
@@ -67,6 +92,7 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
             'input_len' => strlen($input),
             'streams' => count(get_resources('stream')),
             'fds' => $fds,
+            'tmp_fds' => tmp_fds(),
             'mem' => memory_get_usage(),
             'filter_get' => function_exists('filter_input')
                             ? filter_input(INPUT_GET, 'a') : 'nofilter',

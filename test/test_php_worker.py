@@ -360,10 +360,12 @@ def test_php_worker_large_body_no_fd_leak():
         )
 
         assert data['input_len'] == 3145728, 'php://input length'
+        assert data['tmp_fds'] == 1, 'the temporary file of this body'
 
         seen.append(data)
 
-    assert seen[1]['fds'] == seen[3]['fds'], 'no descriptor left behind'
+    _, data = _json('/')
+    assert data['tmp_fds'] == 0, 'no temporary file left behind'
     assert seen[3]['mem'] - seen[1]['mem'] < 65536, 'no memory left behind'
 
 
@@ -377,7 +379,7 @@ def test_php_worker_held_input_released():
     _, base = _json('/')
 
     # A body over 16 KiB is kept in a temporary file, so each body that
-    # stays has a descriptor.
+    # stays has a descriptor of a temporary file.
     body = 'x' * 102400
     seen = []
 
@@ -394,15 +396,18 @@ def test_php_worker_held_input_released():
         assert resp['body'] == '102400', 'php://input length'
 
         _, data = _json('/')
-        seen.append((data['fds'], data['streams']))
+        seen.append((data['tmp_fds'], data['streams']))
 
-    assert seen == [seen[0]] * 5, 'only the body of the open handle stays'
+    assert base['tmp_fds'] == 0, 'no temporary file before'
+    assert seen == [
+        (1, base['streams'] + 3)
+    ] * 5, 'only the body of the open handle stays'
 
     assert client.get(url='/?do=drop')['body'] == 'dropped', 'drop'
 
     _, data = _json('/')
 
-    assert data['fds'] == base['fds'], 'the body is freed with its handle'
+    assert data['tmp_fds'] == 0, 'the body is freed with its handle'
     assert data['streams'] == base['streams'], 'no stream left behind'
 
 
