@@ -219,6 +219,7 @@ static void nxt_php_worker_release_bodies(php_stream *body);
 static zend_long nxt_php_worker_body_handle(php_stream *body);
 static nxt_bool_t nxt_php_worker_release_body(zend_long handle);
 static void nxt_php_worker_report_exception(void);
+static void nxt_php_worker_forget_request(void);
 static void nxt_php_worker_modules_shutdown(void);
 static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
@@ -2896,10 +2897,18 @@ nxt_php_worker_unpark(void)
 
 
 /*
- * A QUIT that is not graceful ends every request that libunit holds, and a
- * parked request is one of them.  It leaves the FIFO here, before libunit
- * releases it.  No other request is open while libunit reads a message:
- * unit_handle_request() runs nxt_unit_run_once() only in the idle state.
+ * A QUIT that is not graceful ends every request that libunit holds.  A
+ * parked request is one of them: it leaves the FIFO here, before libunit
+ * releases it.  The open request is another, when the script ended inside
+ * it (exit() or a fatal error in the callable) and the libunit read that
+ * ran the callable goes on to a QUIT that waited, for example while the
+ * callable waited for the router to take a large response.  The script
+ * has not ended yet then: its shutdown functions and destructors run in
+ * nxt_php_worker_run(), which would write to the request and complete it
+ * again.  So the request is forgotten here, before libunit releases it:
+ * later output is dropped as in the idle state, and nothing completes it
+ * twice.  Leaving it open for nxt_php_worker_run() instead would write to
+ * a router that is going away, on a context that is offline.
  */
 static void
 nxt_php_worker_close_handler(nxt_unit_request_info_t *req)
@@ -2908,6 +2917,14 @@ nxt_php_worker_close_handler(nxt_unit_request_info_t *req)
     nxt_unit_request_info_t  **link;
 
     w = &nxt_php_worker;
+
+    if (req == w->ctx.req) {
+        nxt_php_worker_forget_request();
+
+        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+
+        return;
+    }
 
     for (link = &w->parked;
          *link != NULL;
@@ -2941,21 +2958,42 @@ nxt_php_worker_request_info(nxt_unit_request_info_t *req)
 {
     nxt_php_run_ctx_t  *ctx;
 
+    SG(request_info).auth_user = NULL;
+    SG(request_info).auth_password = NULL;
+    SG(request_info).auth_digest = NULL;
+
+    if (req == NULL) {
+        nxt_php_worker_forget_request();
+        return;
+    }
+
     ctx = &nxt_php_worker.ctx;
 
     ctx->req = req;
     ctx->cookie = NULL;
 
     SG(request_info).cookie_data = NULL;
-    SG(request_info).auth_user = NULL;
-    SG(request_info).auth_password = NULL;
-    SG(request_info).auth_digest = NULL;
 
-    if (req != NULL) {
-        nxt_php_set_request_info(ctx, req->request);
-        return;
-    }
+    nxt_php_set_request_info(ctx, req->request);
+}
 
+
+/*
+ * Clears the request and the pointers into its shared memory.  The auth
+ * strings stay: the close handler runs this while the request is open, and
+ * sapi_deactivate() frees them later.
+ */
+static void
+nxt_php_worker_forget_request(void)
+{
+    nxt_php_run_ctx_t  *ctx;
+
+    ctx = &nxt_php_worker.ctx;
+
+    ctx->req = NULL;
+    ctx->cookie = NULL;
+
+    SG(request_info).cookie_data = NULL;
     SG(request_info).request_uri = NULL;
     SG(request_info).request_method = NULL;
     SG(request_info).query_string = NULL;
@@ -3993,7 +4031,8 @@ nxt_php_worker_run(void)
     /*
      * The shutdown functions and destructors run here.  If the script ended
      * inside a request, by exit() or a fatal error in the callable, they
-     * still reach the client, and the response is built here.
+     * still reach the client, and the response is built here, unless a
+     * QUIT has closed the request meanwhile.
      */
     php_request_shutdown(NULL);
 
@@ -4005,6 +4044,7 @@ nxt_php_worker_run(void)
     w->nheld = 0;
     w->held_size = 0;
 
+    /* NULL if the close handler has completed the request. */
     if (ctx->req != NULL) {
         nxt_unit_request_done(ctx->req, NXT_UNIT_OK);
         ctx->req = NULL;
