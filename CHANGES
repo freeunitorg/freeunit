@@ -47,6 +47,10 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: with an empty environment, as "env -i" gives, every process
+       leaked a buffer the size of the command line at startup. Thanks to
+       RanierV.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
