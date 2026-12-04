@@ -38,6 +38,11 @@
  *   - a request nobody claimed is still answered at once, and its retraction
  *     really takes the message out of the queue.
  *
+ * Later legs cover the death of the last process.  The last one has the
+ * application already being freed: its count is zero and the free is posted,
+ * so no replacement may start.  The new process of a start that ends then is
+ * told to quit, and the application takes nothing from it.
+ *
  * The request is a hand-built nxt_http_request_t with no protocol.  The
  * unclaimed request has ->header_sent set: nxt_http_request_error() then
  * stops at its own guard and reduces to nxt_http_request_error_handler(),
@@ -380,6 +385,53 @@ nxt_router_app_timeout_test_late(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+/*
+ * The reply to a process start: the process of "port" announces itself for
+ * a start of "generation".  Answers the type of the message the router
+ * wrote back to it, -1 for none, or -2 when no socket pair could be made.
+ * The port writes to the socket pair, as in
+ * src/test/nxt_router_start_proto_gone_test.c.
+ */
+
+static nxt_int_t
+nxt_router_app_timeout_test_ready(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_app_t *app, nxt_port_t *port, uint32_t generation)
+{
+    ssize_t  n;
+    int      pair[2];
+    uint8_t  block[256];
+
+    if (nxt_slow_path(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0)) {
+        return -2;
+    }
+
+    port->pair[0] = -1;
+    port->pair[1] = -1;
+    port->socket.fd = pair[1];
+    port->socket.task = task;
+    port->socket.log = task->log;
+    port->socket.write_ready = 1;
+    port->socket.write = NXT_EVENT_INACTIVE;
+    port->max_size = 1024;
+
+    nxt_router_test_app_port_ready(task, app, port, generation);
+    nxt_router_app_timeout_test_run_posted(task, engine);
+
+    n = recv(pair[0], block, sizeof(block), MSG_DONTWAIT);
+
+    port->socket.fd = -1;
+
+    nxt_fd_close(pair[0]);
+    nxt_fd_close(pair[1]);
+
+    if (n < (ssize_t) sizeof(nxt_port_msg_t)) {
+        return -1;
+    }
+
+    return ((nxt_port_msg_t *) block)->type;
+}
+
+
 nxt_int_t
 nxt_router_app_timeout_test(nxt_thread_t *thr)
 {
@@ -398,11 +450,14 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     nxt_port_t                         *dead_port;
     uint32_t                           cookie;
     uint8_t                            rbuf[NXT_APP_QUEUE_MSG_SIZE];
-    nxt_port_t                         *worker_port;
-    nxt_bool_t                         worker_hashed;
+    nxt_port_t                         *worker_port, *freed_port;
+    nxt_port_t                         *ready_port;
+    nxt_bool_t                         worker_hashed, settled;
     nxt_atomic_t                       app_use;
     nxt_uint_t                         n;
+    nxt_int_t                          reply;
     nxt_log_t                          engine_log;
+    nxt_app_joint_t                    joint;
 
     nxt_thread_time_update(thr);
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "router app timeout test started");
@@ -1335,6 +1390,179 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 
     while (nxt_app_queue_recv(queue, rbuf, &cookie) >= 0) {
         /* The message of the request that was answered. */
+    }
+
+    /*
+     * The last process exits after the application lost its last reference:
+     * the free is posted and has not run yet.  The application keeps a spare
+     * process, so it would want a replacement, but the start would take a
+     * reference from zero and its release would free the application before
+     * the posted free does.  Nothing may start, and the count stays at zero.
+     */
+
+    freed_port = nxt_port_new(task, 0, nxt_pid + 2, NXT_PROCESS_APP);
+    if (nxt_slow_path(freed_port == NULL)) {
+        goto done;
+    }
+
+    freed_port->pair[0] = -1;
+    freed_port->pair[1] = -1;
+    freed_port->socket.fd = -1;
+    freed_port->app = app;
+    freed_port->main_app_port = freed_port;
+
+    if (nxt_slow_path(nxt_port_hash_add(&app->port_hash, freed_port)
+                      != NXT_OK))
+    {
+        freed_port->app = NULL;
+        nxt_port_use(task, freed_port, -1);
+        goto done;
+    }
+
+    app->port_hash_count++;
+    app->processes = 1;
+    app->pending_processes = 0;
+    app->spare_processes = 1;
+
+    app_use = app->use_count;
+    app->use_count = 0;
+
+    nxt_router_test_app_starts = 0;
+
+    nxt_router_test_app_port_close(task, freed_port);
+    nxt_router_app_timeout_test_run_posted(task, &engine);
+
+    settled = (nxt_router_test_app_starts == 0 && app->use_count == 0
+               && app->pending_processes == 0 && app->processes == 0);
+
+    if (!settled) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: the last process of an "
+                      "application being freed exited, and %ui processes "
+                      "started (use %uD, pending %uD, processes %uD)",
+                      nxt_router_test_app_starts, (uint32_t) app->use_count,
+                      (uint32_t) app->pending_processes,
+                      (uint32_t) app->processes);
+    }
+
+    app->use_count = app_use;
+    app->pending_processes = 0;
+    app->spare_processes = 0;
+
+    freed_port->app = NULL;
+    nxt_port_use(task, freed_port, -1);
+
+    if (!settled) {
+        goto done;
+    }
+
+    /*
+     * A process announces itself for a start after the application lost its
+     * last reference, with the free posted and not run yet.  The start's
+     * registration holds the joint, not the application, so the router
+     * finds the application with a count of zero.  It must take no
+     * reference from zero and nothing from the process: no replacement for
+     * a worker of an earlier generation, no adoption of a worker or of a
+     * prototype of this one.  The process is told to quit.
+     *
+     * n == 0: a worker of an earlier generation, whose replacement would
+     *         take a reference and release it;
+     * n == 1: a worker of this generation, which would be adopted and
+     *         put in app->port_hash;
+     * n == 2: a prototype of this generation, which would become
+     *         app->proto_port;
+     * n == 3: the worker of n == 0 while the application still has a
+     *         reference: the replacement starts, the process quits, and
+     *         the reference taken for the reply is released once.
+     */
+
+    nxt_memzero(&joint, sizeof(nxt_app_joint_t));
+
+    joint.use_count = 1;
+    joint.app = app;
+
+    app->joint = &joint;
+    app->generation = 1;
+    app->proto_port_requests = 0;
+
+    app_use = app->use_count;
+
+    for (n = 0; n < 4; n++) {
+        ready_port = nxt_port_new(task, 0, nxt_pid + 3 + n,
+                                  (n == 2) ? NXT_PROCESS_PROTOTYPE
+                                           : NXT_PROCESS_APP);
+        if (nxt_slow_path(ready_port == NULL)) {
+            break;
+        }
+
+        app->use_count = (n == 3) ? 2 : 0;
+        app->processes = 0;
+        app->pending_processes = 1;
+        app->spare_processes = 1;
+
+        nxt_router_test_app_starts = 0;
+
+        reply = nxt_router_app_timeout_test_ready(task, &engine, app,
+                                         ready_port,
+                                         (n == 0 || n == 3) ? 0 : 1);
+
+        settled = (reply == _NXT_PORT_MSG_QUIT
+                   && nxt_router_test_app_starts == (nxt_uint_t) (n == 3)
+                   && app->use_count == ((n == 3) ? 2 : 0)
+                   && joint.use_count == 1
+                   && ready_port->app == NULL
+                   && app->proto_port == NULL
+                   && app->port_hash_count == 0
+                   && app->processes == 0);
+
+        if (!settled) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: a process announced "
+                          "itself (case %ui) for an application with %s "
+                          "reference: reply %d, %ui processes started "
+                          "(use %uD, joint %uD, adopted %d, prototype %d, "
+                          "hashed %uD, processes %uD)",
+                          n, (n == 3) ? "a" : "no", (int) reply,
+                          nxt_router_test_app_starts,
+                          (uint32_t) app->use_count, joint.use_count,
+                          (int) (ready_port->app != NULL),
+                          (int) (app->proto_port != NULL),
+                          (uint32_t) app->port_hash_count,
+                          (uint32_t) app->processes);
+        }
+
+        /* What a router without the check made of the process. */
+
+        if (ready_port->app != NULL) {
+            if (app->proto_port == ready_port) {
+                app->proto_port = NULL;
+                nxt_port_use(task, ready_port, -1);
+
+            } else {
+                (void) nxt_port_hash_remove(&app->port_hash, ready_port);
+                app->port_hash_count = 0;
+            }
+
+            ready_port->app = NULL;
+        }
+
+        nxt_port_use(task, ready_port, -1);
+        ready_port = NULL;
+
+        if (!settled) {
+            break;
+        }
+    }
+
+    app->use_count = app_use;
+    app->pending_processes = 0;
+    app->spare_processes = 0;
+    app->processes = 0;
+    app->generation = 0;
+    app->joint = NULL;
+
+    if (n != 4) {
+        goto done;
     }
 
     nxt_router_app_timeout_test_tick(task, &engine, 2 * NXT_APP_ACK_TIMEOUT);
