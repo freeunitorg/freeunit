@@ -49,6 +49,90 @@ static const nxt_upstream_peer_state_t  nxt_upstream_proxy_state = {
 };
 
 
+/*
+ * The address of a "proxy" action, after "http://".  An IP address without
+ * a port gets port 80, as the http scheme implies, the way nginx treats
+ * proxy_pass.  Listener addresses still require a port: they go through
+ * nxt_sockaddr_parse(), which this does not change.
+ */
+
+nxt_sockaddr_t *
+nxt_http_proxy_sockaddr(nxt_mp_t *mp, nxt_str_t *addr)
+{
+    nxt_str_t       bare, *name;
+    nxt_sockaddr_t  *sa;
+
+    name = addr;
+
+    /*
+     * nxt_sockaddr_parse_optport() wants a port after a bracketed IPv6
+     * address, but takes the address without the brackets.
+     */
+    if (addr->length > 2
+        && addr->start[0] == '['
+        && addr->start[addr->length - 1] == ']')
+    {
+        bare.start = addr->start + 1;
+        bare.length = addr->length - 2;
+        addr = &bare;
+    }
+
+    sa = nxt_sockaddr_parse_optport(mp, addr);
+
+    if (sa == NULL || nxt_sockaddr_port_number(sa) != 0) {
+        return sa;
+    }
+
+    /*
+     * Without a port these stay invalid, as before: "*", "0.0.0.0" and "[::]"
+     * name no host to connect to, and in "::1:8080" the last group would be
+     * read as part of the address, not as the port.
+     */
+
+    switch (sa->u.sockaddr.sa_family) {
+
+    case AF_INET:
+        if (sa->u.sockaddr_in.sin_addr.s_addr == INADDR_ANY) {
+            nxt_thread_log_error(NXT_LOG_ERR, "proxy address \"%V\" needs "
+                                 "a port or a specific host", name);
+            return NULL;
+        }
+
+        sa->u.sockaddr_in.sin_port = htons(80);
+        sa->length = NXT_INET_ADDR_STR_LEN;
+        break;
+
+#if (NXT_INET6)
+    case AF_INET6:
+        if (addr == name) {
+            nxt_thread_log_error(NXT_LOG_ERR, "proxy address \"%V\" needs "
+                                 "a port or brackets", name);
+            return NULL;
+        }
+
+        if (IN6_IS_ADDR_UNSPECIFIED(&sa->u.sockaddr_in6.sin6_addr)) {
+            nxt_thread_log_error(NXT_LOG_ERR, "proxy address \"%V\" needs "
+                                 "a port or a specific host", name);
+            return NULL;
+        }
+
+        sa->u.sockaddr_in6.sin6_port = htons(80);
+        sa->length = NXT_INET6_ADDR_STR_LEN;
+        break;
+#endif
+
+    default:
+        /* A Unix domain socket has no port. */
+        return sa;
+    }
+
+    /* The text was made with port 0; nxt_sockaddr_text() fills it in. */
+    nxt_sockaddr_text(sa);
+
+    return sa;
+}
+
+
 nxt_int_t
 nxt_http_proxy_init(nxt_mp_t *mp, nxt_http_action_t *action,
     nxt_http_action_conf_t *acf)
@@ -65,7 +149,7 @@ nxt_http_proxy_init(nxt_mp_t *mp, nxt_http_action_t *action,
         name.length -= 7;
         name.start += 7;
 
-        sa = nxt_sockaddr_parse(mp, &name);
+        sa = nxt_http_proxy_sockaddr(mp, &name);
         if (nxt_slow_path(sa == NULL)) {
             return NXT_ERROR;
         }
