@@ -467,7 +467,6 @@ def test_proxy_invalid():
     check_proxy('/blah')
     check_proxy('unix:/blah')
     check_proxy('http://blah')
-    check_proxy('http://127.0.0.1')
     check_proxy('http://127.0.0.1:')
     check_proxy('http://127.0.0.1:blah')
     check_proxy('http://127.0.0.1:-1')
@@ -476,6 +475,82 @@ def test_proxy_invalid():
     check_proxy('http://[]:8080')
     check_proxy('http://[:]:8080')
     check_proxy('http://[::8080')
+
+    # No port and no host: nothing to connect to.
+    check_proxy('http://*')
+    check_proxy('http://0.0.0.0')
+    check_proxy('http://[::]')
+
+    # IPv6 without a port needs brackets: "::1:8080" is not "[::1]:8080".
+    check_proxy('http://::1')
+    check_proxy('http://::1:8080')
+
+
+def ipv6_loopback():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(('::1', 0))
+    except OSError:
+        return False
+
+    return True
+
+
+def test_proxy_default_port_conf():
+    # "http://" with no port means port 80, as in nginx proxy_pass.
+    for proxy in ('http://127.0.0.1', 'http://[::1]'):
+        assert 'success' in client.conf(
+            [{"action": {"proxy": proxy}}], 'routes'
+        ), f'{proxy} accepted'
+
+    # A listener still needs a port.
+    assert 'error' in client.conf(
+        {"127.0.0.1": {"pass": "routes"}}, 'listeners'
+    ), 'listener without a port'
+
+
+def test_proxy_default_port(is_su):
+    # The router really connects to port 80.  Binding it needs root.
+    if not is_su:
+        pytest.skip('requires root')
+
+    resp = client.conf(
+        {"pass": "applications/mirror"}, 'listeners/127.0.0.1:80'
+    )
+    if 'success' not in resp:
+        pytest.skip('port 80 is in use')
+
+    assert 'success' in client.conf(
+        [{"action": {"proxy": "http://127.0.0.1"}}], 'routes'
+    )
+
+    payload = 'Test body'
+    resp = client.post(body=payload)
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == payload, 'body through port 80'
+
+
+@pytest.mark.parametrize(
+    'proxy, upstream',
+    [('http://127.0.0.1', '127.0.0.1:80'), ('http://[::1]', '[::1]:80')],
+)
+def test_proxy_default_port_connect(proxy, upstream, wait_for_record):
+    # Without root nothing listens on port 80 here, but the router still
+    # connects to it, and the failed connect names the address it used.
+    if upstream.startswith('[') and not ipv6_loopback():
+        pytest.skip('no IPv6 loopback')
+
+    assert 'success' in client.conf(
+        [{"action": {"proxy": proxy}}], 'routes'
+    )
+
+    if client.get()['status'] != 502:
+        pytest.skip('port 80 answers here')
+
+    assert (
+        wait_for_record(rf'connect\(\d+, {re.escape(upstream)}\) failed')
+        is not None
+    ), f'connect to {upstream}'
 
 
 @pytest.mark.skip('not yet')
