@@ -684,6 +684,7 @@ void nxt_port_write_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_write_close(nxt_port_t *port);
 void nxt_port_read_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_read_close(nxt_port_t *port);
+void nxt_port_read_pending(nxt_task_t *task, nxt_port_t *port);
 
 /*
  * Ownership contract:
@@ -802,6 +803,7 @@ void nxt_port_change_log_file_handler(nxt_task_t *task,
 void nxt_port_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 void nxt_port_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 void nxt_port_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+void nxt_port_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid);
 
 nxt_int_t nxt_port_post(nxt_task_t *task, nxt_port_t *port,
     nxt_port_post_handler_t handler, void *data);
