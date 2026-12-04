@@ -1,0 +1,571 @@
+"""The life of a PHP worker script: errors, exits, limits and reloads.
+
+Every application here uses "processes": {"spare": 0, "max": 1}.  A worker
+process that exits while its application is removed can crash the router
+of master f87172a, and "spare": 0 avoids that.  A test that ends a worker
+waits for the exit record before it returns, so that the next test does not
+remove the application under an exiting process.
+"""
+
+import json
+import threading
+import time
+
+import pytest
+
+from unit.applications.lang.php import ApplicationPHP
+from unit.control import Control
+from unit.option import option
+
+prerequisites = {'modules': {'php': 'any'}}
+
+client = ApplicationPHP()
+
+WORKER_DIR = 'worker_lifecycle'
+
+BOUNDARY = 'startup-failure'
+
+# One text field that is bigger than "memory_limit" and smaller than both
+# "post_max_size" and the router limit "max_body_size" (8 MiB by default).
+FIELD_SIZE = 6 * 1024 * 1024
+
+
+def _load(script='index.php', worker=True, **kwargs):
+    app = {
+        "type": client.get_application_type(),
+        "processes": kwargs.pop('processes', {"spare": 0, "max": 1}),
+        "root": f'{option.test_dir}/php/{WORKER_DIR}',
+        "script": script,
+    }
+
+    if worker:
+        app["worker"] = True
+
+    for attr in ('environment', 'limits', 'options'):
+        if attr in kwargs:
+            app[attr] = kwargs.pop(attr)
+
+    assert not kwargs, kwargs
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "applications/worker"}},
+            "applications": {"worker": app},
+        }
+    ), 'load the worker application'
+
+
+def _json(url='/', **kwargs):
+    resp = client.get(url=url, **kwargs)
+    assert resp['status'] == 200, resp
+    return resp, json.loads(resp['body'])
+
+
+def _processes():
+    status = Control().conf_get('/status')
+    return status['applications']['worker']['processes']
+
+
+def _settled(timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _processes()['starting'] == 0:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _header(resp, name):
+    """A response header, with the name compared without regard to case."""
+
+    for key, value in resp['headers'].items():
+        if key.lower() == name.lower():
+            return value
+
+    return None
+
+
+def _exited(wait_for_record, pid, code):
+    return (
+        wait_for_record(fr'app process {pid} exited with code {code}\b')
+        is not None
+    )
+
+
+def test_php_worker_uncaught_exception(wait_for_record):
+    admin = {
+        'display_errors': '0',
+        'log_errors': '1',
+        'output_buffering': '4096',
+    }
+    _load(options={'admin': admin})
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=exception')
+    assert resp['status'] == 500, 'uncaught exception gives 500'
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 3, 'the loop continues'
+
+    assert (
+        wait_for_record(r'PHP Fatal error:  Uncaught RuntimeException: boom')
+        is not None
+    ), 'the exception is logged'
+
+    _load(options={'admin': {**admin, 'display_errors': '1'}})
+
+    resp = client.get(url='/?do=exception')
+    assert resp['status'] == 200, 'display_errors on keeps the status'
+    assert 'Uncaught RuntimeException: boom' in resp['body'], 'message shown'
+
+    # The reload ended the first worker.
+    assert _exited(wait_for_record, first['pid'], 0), 'first worker exited'
+
+
+def test_php_worker_fatal_error_respawns(wait_for_record):
+    _load(options={'admin': {'display_errors': '0', 'memory_limit': '16M'}})
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=oom')
+    assert resp['status'] == 500, 'fatal error gives 500'
+
+    _, info = _json()
+    assert info['pid'] != first['pid'], 'a new worker serves'
+    assert info['count'] == 1, 'the new worker starts from scratch'
+
+    assert _exited(wait_for_record, first['pid'], 255), 'exit code 255'
+    assert (
+        wait_for_record(
+            r'\[warn\] .*PHP worker script ended with status 255, '
+            r'the worker exits'
+        )
+        is not None
+    ), 'the end of the script is logged'
+
+
+def test_php_worker_exit_in_handler(wait_for_record):
+    _load()
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=exit')
+    assert resp['status'] == 200, 'exit() completes the response'
+    assert resp['body'] == 'bye', 'exit() body'
+
+    _, info = _json()
+    assert info['pid'] != first['pid'], 'a new worker serves'
+
+    assert _exited(wait_for_record, first['pid'], 3), 'exit code 3'
+
+
+def test_php_worker_limits_requests(wait_for_record):
+    _load(limits={'requests': 3})
+
+    seq = [_json()[1] for _ in range(5)]
+
+    assert [info['count'] for info in seq] == [1, 2, 3, 1, 2], 'counts'
+
+    pids = [info['pid'] for info in seq]
+    assert pids[0] == pids[1] == pids[2], 'one worker for three requests'
+    assert pids[3] != pids[0], 'the fourth request has a new worker'
+
+    assert (
+        wait_for_record(r'worker: loop ended after 3 requests') is not None
+    ), 'the loop ended'
+    assert _exited(wait_for_record, pids[0], 0), 'exit code 0'
+
+
+def test_php_worker_script_max_requests(wait_for_record):
+    _load(environment={'WORKER_MAX': '2'})
+
+    seq = [_json()[1] for _ in range(5)]
+
+    assert [info['count'] for info in seq] == [1, 2, 1, 2, 1], 'counts'
+
+    pids = [info['pid'] for info in seq]
+    assert pids[0] == pids[1] != pids[2] == pids[3] != pids[4], 'pids'
+
+    assert (
+        wait_for_record(
+            r'\[notice\] .*PHP worker script ended with status 0, '
+            r'the worker exits'
+        )
+        is not None
+    ), 'the end of the script is logged'
+    assert _exited(wait_for_record, pids[0], 0), 'first worker exited'
+    assert _exited(wait_for_record, pids[2], 0), 'second worker exited'
+
+
+def test_php_worker_reconfigure_quits(wait_for_record):
+    _load()
+
+    _, first = _json()
+
+    _load(limits={'requests': 1000})
+
+    _, info = _json()
+    assert info['pid'] != first['pid'], 'the reload replaced the worker'
+
+    assert (
+        wait_for_record(r'worker: loop ended after 1 requests') is not None
+    ), 'the loop ended'
+    assert _exited(wait_for_record, first['pid'], 0), 'exit code 0'
+
+
+def test_php_worker_reconfigure_in_flight(wait_for_record):
+    _load(options={'admin': {'max_execution_time': '30'}})
+
+    _, first = _json()
+
+    result = {}
+
+    def spin():
+        result['resp'] = client.get(url='/?do=spin&t=1.5')
+
+    thread = threading.Thread(target=spin)
+    thread.start()
+
+    time.sleep(0.4)
+
+    _load(
+        limits={'requests': 1000},
+        options={'admin': {'max_execution_time': '30'}},
+    )
+
+    thread.join()
+
+    resp = result['resp']
+    assert resp['status'] == 200, 'the request in flight completes'
+    assert resp['body'] == 'spun', 'the request in flight body'
+    assert _header(resp, 'X-Pid') == str(first['pid']), 'served by the old pid'
+
+    _, info = _json()
+    assert info['pid'] != first['pid'], 'the reload replaced the worker'
+
+    assert (
+        wait_for_record(r'worker: loop ended after 2 requests') is not None
+    ), 'the loop ended after the request in flight'
+    assert _exited(wait_for_record, first['pid'], 0), 'exit code 0'
+
+
+def test_php_worker_max_execution_time_rearmed(wait_for_record):
+    _load(
+        options={
+            'admin': {
+                'max_execution_time': '1',
+                'display_errors': '0',
+                'log_errors': '1',
+            }
+        }
+    )
+
+    pids = []
+
+    # 2.0 s of CPU in total: only a timer that is armed again for each
+    # request lets all of them pass a limit of 1 s.
+    for _ in range(5):
+        resp = client.get(url='/?do=spin&t=0.4')
+        assert resp['status'] == 200, 'each request has its own budget'
+        pids.append(_header(resp, 'X-Pid'))
+
+    assert len(set(pids)) == 1, 'one worker'
+
+    resp = client.get(url='/?do=spin&t=3')
+    assert resp['status'] == 500, 'a request over the limit gives 500'
+
+    _, info = _json()
+    assert str(info['pid']) != pids[0], 'a new worker serves'
+
+    assert (
+        wait_for_record(r'Maximum execution time of 1 second exceeded')
+        is not None
+    ), 'the timeout is logged'
+    assert _exited(wait_for_record, pids[0], 255), 'exit code 255'
+
+
+def test_php_worker_request_before_ready():
+    _load(environment={'WORKER_BOOT_SLEEP': '1000000'})
+
+    start = time.time()
+    _, info = _json()
+    elapsed = time.time() - start
+
+    assert info['count'] == 1, 'the request waited for the loop'
+    assert elapsed >= 0.8, 'the request waited for the bootstrap'
+
+
+def test_php_worker_script_without_loop(skip_alert, wait_for_record):
+    skip_alert(r'ended without a call to unit_handle_request')
+
+    _load(script='noop.php', limits={'timeout': 1})
+
+    resp = client.get(read_timeout=5)
+    assert resp['status'] == 503, 'no worker serves the request'
+
+    assert (
+        wait_for_record(
+            r'\[alert\] .*PHP worker script ".*noop\.php" ended without a '
+            r'call to unit_handle_request\(\), the worker exits'
+        )
+        is not None
+    ), 'the script without a loop is reported'
+    assert (
+        wait_for_record(r'app process \d+ exited with code 1\b') is not None
+    ), 'exit code 1'
+
+    assert _settled(), 'no process start is pending'
+
+
+def test_php_worker_noncallable(wait_for_record):
+    _load(script='noncallable.php')
+
+    resp = client.get()
+    assert resp['status'] == 200, 'the loop serves'
+    assert resp['body'] == 'ok', 'the loop body'
+
+    assert (
+        wait_for_record(r'worker: TypeError') is not None
+    ), 'a non-callable argument throws TypeError'
+
+
+def test_php_worker_other_target_500(skip_alert, findall):
+    skip_alert(r'is not served')
+
+    root = f'{option.test_dir}/php/{WORKER_DIR}'
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {
+                    "match": {"uri": "/classic*"},
+                    "action": {"pass": "applications/worker/classic"},
+                },
+                {"action": {"pass": "applications/worker/app"}},
+            ],
+            "applications": {
+                "worker": {
+                    "type": client.get_application_type(),
+                    "processes": {"spare": 0, "max": 1},
+                    "targets": {
+                        "classic": {
+                            "root": f'{root}/classic',
+                            "script": "index.php",
+                        },
+                        "app": {
+                            "root": root,
+                            "script": "index.php",
+                            "worker": True,
+                        },
+                    },
+                }
+            },
+        }
+    ), 'load the worker application'
+
+    _, first = _json()
+
+    for _ in range(2):
+        resp = client.get(url='/classic')
+        assert resp['status'] == 500, 'the classic target gives 500'
+        assert resp['body'] == '', 'the classic target body'
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 2, 'the classic requests are not handled'
+
+    alerts = findall(
+        r'\[alert\] .*PHP target \d+ is not served: '
+        r'the application runs a worker target'
+    )
+    assert len(alerts) == 1, 'one alert per process'
+
+
+def test_php_worker_ignored_false(wait_for_record):
+    _load(script='ignore_false.php')
+
+    resp = client.get()
+    assert resp['status'] == 200, 'the loop serves'
+    pid = resp['body']
+
+    assert 'success' in client.conf({"listeners": {}, "applications": {}})
+
+    assert (
+        wait_for_record(
+            r'\[warn\] .*unit_handle_request\(\) called again after it '
+            r'returned false, the script ends'
+        )
+        is not None
+    ), 'the second call is reported'
+    assert (
+        wait_for_record(r'worker: ignore_false shutdown ran') is not None
+    ), 'the script ends as exit() ends it'
+    assert _exited(wait_for_record, pid, 0), 'exit code 0'
+
+
+def test_php_worker_gap_is_safe(wait_for_record):
+    _load(environment={'WORKER_GAP': '1'})
+
+    pids = []
+
+    for _ in range(3):
+        resp, info = _json()
+        assert _header(resp, 'X-Gap') is None, 'gap header is dropped'
+        assert 'gap output' not in resp['body'], 'gap output is dropped'
+        pids.append(info['pid'])
+
+    assert len(set(pids)) == 1, 'one worker'
+
+    assert (
+        wait_for_record(r'worker: gap ran, method=GET') is not None
+    ), 'the gap ran'
+
+
+def test_php_worker_shutdown_function_at_script_end(wait_for_record, findall):
+    _load(limits={'requests': 2})
+
+    resp = client.get(url='/?do=shutdown')
+    assert resp['status'] == 200, 'shutdown function registered'
+    assert resp['body'] == 'registered', 'shutdown body'
+    pid = _header(resp, 'X-Pid')
+
+    assert findall(r'worker: shutdown function ran') == [], 'not per request'
+
+    _json()
+
+    assert (
+        wait_for_record(r'worker: shutdown function ran') is not None
+    ), 'the shutdown function ran at the script end'
+    assert _exited(wait_for_record, pid, 0), 'exit code 0'
+    assert len(findall(r'worker: shutdown function ran')) == 1, 'ran once'
+
+
+def post_oversized_form():
+    """POST a multipart body that runs PHP out of memory during startup."""
+
+    body = (
+        f'--{BOUNDARY}\r\n'
+        'Content-Disposition: form-data; name="field"\r\n'
+        '\r\n'
+        f'{"a" * FIELD_SIZE}\r\n'
+        f'--{BOUNDARY}--\r\n'
+    )
+
+    return client.post(
+        headers={
+            'Host': 'localhost',
+            'Content-Type': f'multipart/form-data; boundary={BOUNDARY}',
+            'Connection': 'close',
+        },
+        body=body,
+    )
+
+
+def test_php_worker_request_startup_failure(
+    skip_alert, wait_for_record, findall
+):
+    skip_alert(r'PHP worker request startup failed')
+
+    _load(options={'admin': {'memory_limit': '4M', 'post_max_size': '8M'}})
+
+    _, first = _json()
+
+    statuses = [post_oversized_form()['status'] for _ in range(3)]
+
+    if 503 not in statuses:
+        # This PHP handled the memory error without failing the request
+        # startup, so there is no failed startup for the worker to exit on.
+        pytest.skip('this PHP does not fail the request startup')
+
+    _, info = _json()
+    assert info['pid'] != first['pid'], 'worker was replaced'
+
+    logged = wait_for_record(
+        r'\[alert\] .*PHP worker request startup failed, the worker exits'
+    )
+
+    hard = findall(fr'app process {first["pid"]} exited with code 137\b')
+
+    if logged is None and hard:
+        # From PHP 8.2.35 on, an allocation past the hard memory limit
+        # (200 % of memory_limit by default) ends the process with
+        # _exit(137) inside the startup, before the module can log.
+        pytest.skip('this PHP reached its hard memory limit')
+
+    if logged is None and first['version'] < 80200:
+        # The source backports for 8.1 end the process inside the startup,
+        # before the module can log.
+        pytest.skip('this PHP ends the process itself on a memory error')
+
+    assert logged is not None, 'the failed startup is logged'
+    assert _exited(wait_for_record, first['pid'], 1), 'exit code 1'
+
+
+def test_php_worker_limits_timeout():
+    _load(
+        limits={'timeout': 1},
+        options={'admin': {'max_execution_time': '30'}},
+    )
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=spin&t=2')
+    assert resp['status'] == 503, 'the router times out'
+
+    time.sleep(1.5)
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 3, 'the spin request was handled'
+
+
+def test_php_worker_memory_stable():
+    _load()
+
+    mem = {}
+
+    for i in range(1, 201):
+        resp = client.post(
+            headers={
+                'Host': 'localhost',
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Cookie': f'c={i}',
+                'Connection': 'close',
+            },
+            body=f'x={"y" * 4998}',
+        )
+        assert resp['status'] == 200, resp
+        mem[i] = json.loads(resp['body'])['mem']
+
+    assert mem[200] - mem[50] < 16384, 'memory does not grow per request'
+
+
+def test_php_worker_concurrent_start():
+    _load(environment={'WORKER_BOOT_SLEEP': '1500000'})
+
+    results = []
+    lock = threading.Lock()
+
+    def request():
+        resp = client.get()
+        with lock:
+            results.append(resp)
+
+    threads = [threading.Thread(target=request) for _ in range(24)]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    assert [resp['status'] for resp in results] == [200] * 24, 'all served'
+
+    counts = {_header(resp, 'X-Count') for resp in results}
+    assert counts == {str(i) for i in range(1, 25)}, 'each handled once'
+
+    pids = {_header(resp, 'X-Pid') for resp in results}
+    assert len(pids) == 1, 'one worker'
