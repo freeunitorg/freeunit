@@ -263,15 +263,20 @@ example) and use `"limits": {"requests"}` against slow leaks in libraries.
   shutdown functions and destructors run, and the process exits with the
   `exit()` status.
 - **Fatal error in the handler** (memory limit, `max_execution_time`, a
-  compile error in an include).  The script ends; shutdown functions run,
-  so a framework's error page still reaches the client; the response has
+  function declared twice).  The script ends; shutdown functions run, so
+  a framework's error page still reaches the client; the response has
   status 500 when `display_errors` is off and no header was sent; the
   process exits with status 255.  The router starts a new process when the
-  application needs one.
+  application needs one.  A syntax error in an included file is not
+  fatal: PHP throws `ParseError`, an uncaught exception unless the handler
+  catches it.
 - **Request startup fails** (for example a request body that exceeds
   `memory_limit` while PHP parses it).  The client gets 503, Unit logs the
   alert `PHP worker request startup failed, the worker exits` and the
-  process exits with status 1, as in classic mode.
+  process exits with status 1, as in classic mode.  Each such request
+  costs a new process and a full bootstrap, so keep `post_max_size` well
+  below `memory_limit`: PHP then refuses a body that is too big before
+  it parses it.
 - **The script ends without calling `unit_handle_request()`** (a classic
   script marked as a worker, or a bootstrap that fails or returns): Unit
   logs the alert `PHP worker script "<path>" ended without a call to
@@ -313,9 +318,11 @@ application.
   session, as `session_write_close()` does; `$_SESSION` is removed before
   the next request, which starts with a fresh session state.  A session
   save handler registered with `session_set_save_handler()` is dropped at
-  the end of a request, so register it in each request, before
-  `session_start()` (Symfony does).  A handler registered once while the
-  script boots makes `session_start()` throw `Error: Invalid callback`.
+  the end of a request and again when the next request starts, so
+  register it in each request, before `session_start()` (Symfony does).
+  A handler registered once while the script boots is dropped before the
+  first request, and `session_start()` then throws `Error: Invalid
+  callback`.  FrankenPHP keeps such a handler; Unit does not.
 - **Uploads.**  `$_FILES` is rebuilt for each request; the temporary files
   are deleted at its end, as in classic mode.  Move a file with
   `move_uploaded_file()` inside the handler.
@@ -354,9 +361,15 @@ response but the router counts the process idle until the handler returns.
   for each process.  Such requests count for `"limits": {"requests"}`.
 - PHP 8.1 or later.  Worker mode is tested with PHP 8.3 and later; 8.1 and
   8.2 are checked only at compile time.
-- A client that closes the connection does not end the handler:
-  `ignore_user_abort` is on in a worker, and the handler runs to its end
-  with output disabled.
+- A client that closes the connection does not end the handler: Unit
+  turns `ignore_user_abort` on in a worker, and the handler runs to its
+  end with output disabled.  Unit sets it directly and not through the
+  ini setting, so `ini_get('ignore_user_abort')` still shows the
+  configured value, while `ignore_user_abort()` returns 1.  After
+  `ignore_user_abort(false)`, for this and every later request of the
+  process, a client that closes its connection while the handler writes
+  makes PHP bail out of the script: shutdown functions run and the
+  process exits.
 - The functions have `unit_` names only; there are no `frankenphp_*`
   aliases.
 - Framework adapters (runners for Symfony, Laravel Octane, Yii and others)
