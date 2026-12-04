@@ -567,11 +567,16 @@ void nxt_router_test_listen_socket_update(nxt_task_t *task,
 void nxt_router_test_app_port_get(nxt_task_t *task, nxt_app_t *app,
     nxt_request_rpc_data_t *req_rpc_data);
 
-/* Process deaths, failed starts and resends, for the app-timeout test. */
+/*
+ * Process deaths, failed starts, resends and the replies to process starts,
+ * for the app-timeout test.
+ */
 void nxt_router_test_app_port_close(nxt_task_t *task, nxt_port_t *port);
 void nxt_router_test_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count);
 void nxt_router_test_app_resend_post(nxt_task_t *task, nxt_app_t *app);
+void nxt_router_test_app_port_ready(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, uint32_t generation);
 void nxt_router_test_http_request_error(nxt_task_t *task, void *obj,
     void *data);
 extern nxt_bool_t  nxt_router_test_app_start_hold;

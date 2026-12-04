@@ -5064,6 +5064,36 @@ nxt_router_test_app_resend_post(nxt_task_t *task, nxt_app_t *app)
 }
 
 
+/*
+ * The reply to a process start, for the same test: "port" announced itself
+ * for a start of "generation".  The registration and its reference to the
+ * joint are made here, as nxt_router_start_app_process_handler() makes
+ * them, and the handler drops that reference.
+ */
+
+void
+nxt_router_test_app_port_ready(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, uint32_t generation)
+{
+    nxt_app_joint_rpc_t  app_joint_rpc;
+    nxt_port_recv_msg_t  msg;
+
+    nxt_memzero(&app_joint_rpc, sizeof(nxt_app_joint_rpc_t));
+
+    app_joint_rpc.app_joint = app->joint;
+    app_joint_rpc.generation = generation;
+    app_joint_rpc.proto = (port->type == NXT_PROCESS_PROTOTYPE);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.u.new_port = port;
+
+    nxt_router_app_joint_use(task, app->joint, 1);
+
+    nxt_router_app_port_ready(task, &msg, &app_joint_rpc);
+}
+
+
 /* The handler a request's err_work runs, for the same test. */
 
 void
@@ -7148,6 +7178,30 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         return;
     }
 
+    /*
+     * The start holds a reference to the joint, not to the application.
+     * Once the application is removed or changed in the configuration, its
+     * count can already be zero here, with nxt_router_free_app() posted and
+     * still queued: app_joint->app is cleared only when that free runs.
+     * Three steps below take a reference of their own: the replay of the
+     * requests that waited for a prototype, the replacement start for a
+     * restarted application, and the idle timer post in
+     * nxt_router_app_port_release().  Taken from zero, such a reference
+     * either frees the application at its drop, before the posted free
+     * runs, or is still held when the posted free frees the application.
+     * So the new process is told to quit, as for a released application,
+     * unless a reference can be taken here and held to the end.
+     */
+
+    if (nxt_slow_path(!nxt_router_app_use_unless_zero(app))) {
+        nxt_debug(task, "new port ready for app '%V' being freed, send QUIT",
+                  &app->name);
+
+        nxt_port_socket_write(task, port, NXT_PORT_MSG_QUIT, -1, 0, 0, NULL);
+
+        return;
+    }
+
     nxt_thread_mutex_lock(&app->mutex);
 
     restarted = (app->generation != app_joint_rpc->generation);
@@ -7221,7 +7275,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             n--;
         }
 
-        return;
+        goto done;
     }
 
     nxt_assert(port->type == NXT_PROCESS_APP);
@@ -7281,7 +7335,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             nxt_router_start_app_process(task, app);
         }
 
-        return;
+        goto done;
     }
 
     port->app = app;
@@ -7307,6 +7361,10 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_port_socket_write(task, port, NXT_PORT_MSG_PORT_ACK, -1, 0, 0, NULL);
 
     nxt_router_app_port_release(task, app, port, NXT_APR_NEW_PORT);
+
+done:
+
+    nxt_router_app_use(task, app, -1);
 }
 
 
@@ -7879,11 +7937,13 @@ nxt_router_app_use(nxt_task_t *task, nxt_app_t *app, int i)
  * what posts nxt_router_free_app() to app->engine, and the last drop can
  * happen on a worker engine: the old configuration's reference, or a
  * request's.  Until the posted free runs, the application can still be
- * found with no reference: through port->app of one of its ports.  A plain
- * increment from zero would bring it back, and the matching release would
- * free it a second time; the posted free then finds app_joint->app already
- * cleared.  A caller that found the application that way takes its
- * reference here; zero means the application is going away.
+ * found with no reference: through port->app of one of its ports, or
+ * through app_joint->app in the reply to a process start, which holds a
+ * reference to the joint only.  A plain increment from zero would bring it
+ * back, and the matching release would free it a second time; the posted
+ * free then finds app_joint->app already cleared.  A caller that found the
+ * application either way takes its reference here; zero means the
+ * application is going away.
  */
 
 static nxt_bool_t
