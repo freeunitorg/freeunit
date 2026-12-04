@@ -124,6 +124,93 @@ def test_php_worker_uncaught_exception(wait_for_record):
     assert _exited(wait_for_record, first['pid'], 0), 'first worker exited'
 
 
+def test_php_worker_exception_in_to_string(wait_for_record):
+    _load(
+        limits={'requests': 3},
+        options={
+            'admin': {
+                'display_errors': '0',
+                'log_errors': '1',
+                'output_buffering': '4096',
+            }
+        },
+    )
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=badtostring')
+    assert resp['status'] == 500, 'uncaught exception gives 500'
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 3, 'the loop continues'
+
+    assert (
+        wait_for_record(
+            r'Uncaught LogicException in exception handling during call '
+            r'to BadToString::__toString\(\)'
+        )
+        is not None
+    ), 'the exception of __toString() is logged'
+
+    # The report does not change the exit status of the script.
+    assert _exited(wait_for_record, first['pid'], 0), 'exit code 0'
+
+
+def test_php_worker_output_handler_throws(wait_for_record):
+    _load(
+        options={
+            'admin': {
+                'display_errors': '0',
+                'log_errors': '1',
+                'output_buffering': '0',
+            }
+        }
+    )
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=obthrow&out=body')
+    assert resp['status'] == 200, 'the output was sent before the exception'
+    assert resp['body'] == 'body', 'the buffer is passed on'
+
+    resp = client.get(url='/?do=obthrow')
+    assert resp['status'] == 500, 'no output: uncaught exception gives 500'
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 4, 'the loop continues'
+
+    assert (
+        wait_for_record(
+            r'PHP Fatal error:  Uncaught RuntimeException: from the output '
+            r'handler'
+        )
+        is not None
+    ), 'the exception is logged'
+
+
+def test_php_worker_output_handler_throws_between_requests(wait_for_record):
+    _load(options={'admin': {'display_errors': '0', 'log_errors': '1'}})
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=gapthrow')
+    assert resp['body'] == 'armed', 'the gap buffer is armed'
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 3, 'the loop continues'
+
+    assert (
+        wait_for_record(
+            r'PHP Fatal error:  Uncaught RuntimeException: from the gap '
+            r'output handler'
+        )
+        is not None
+    ), 'the exception is logged'
+
+
 def test_php_worker_fatal_error_respawns(wait_for_record):
     _load(options={'admin': {'display_errors': '0', 'memory_limit': '16M'}})
 

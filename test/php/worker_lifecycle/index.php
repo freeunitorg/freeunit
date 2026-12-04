@@ -9,13 +9,35 @@
  * WORKER_GAP:        run code between two requests.
  */
 
+/* An exception whose report throws again. */
+class BadToString extends Exception
+{
+    public function __toString(): string
+    {
+        throw new LogicException('from __toString');
+    }
+}
+
+/* An output handler that throws when its buffer ends. */
+function throwing_output_handler(string $message): callable
+{
+    return static function (string $buffer, int $phase) use ($message) {
+        if ($phase & PHP_OUTPUT_HANDLER_FINAL) {
+            throw new RuntimeException($message);
+        }
+
+        return $buffer;
+    };
+}
+
 $count = 0;
+$gap_throw = false;
 
 if (($d = (int) getenv('WORKER_BOOT_SLEEP')) > 0) {
     usleep($d);
 }
 
-$handler = static function () use (&$count): void {
+$handler = static function () use (&$count, &$gap_throw): void {
     $count++;
 
     header('X-Pid: ' . getmypid());
@@ -55,6 +77,22 @@ $handler = static function () use (&$count): void {
         echo 'spun';
         break;
 
+    case 'badtostring':
+        echo 'before;';
+        throw new BadToString('outer');
+
+    case 'obthrow':
+        ob_start(throwing_output_handler('from the output handler'));
+        echo $_GET['out'] ?? '';
+        break;
+
+    case 'gapthrow':
+        // The code after this call starts a buffer that throws when the
+        // next request ends the idle state.
+        $gap_throw = true;
+        echo 'armed';
+        break;
+
     case 'shutdown':
         register_shutdown_function(static function (): void {
             error_log('worker: shutdown function ran');
@@ -69,6 +107,13 @@ $max = (int) getenv('WORKER_MAX');
 
 for ($n = 0; $max === 0 || $n < $max; $n++) {
     $ok = unit_handle_request($handler);
+
+    if ($gap_throw) {
+        $gap_throw = false;
+
+        ob_start(throwing_output_handler('from the gap output handler'));
+        echo 'gap buffer';
+    }
 
     if (getenv('WORKER_GAP')) {
         // Code between two requests: no client may see its output or header.

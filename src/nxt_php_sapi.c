@@ -109,7 +109,12 @@ typedef struct {
     uint8_t                  quit;          /* the libunit context is off */
     uint8_t                  bailout;       /* a zend_try caught a bailout */
     uint8_t                  alerted;       /* L4 was logged */
+    uint8_t                  reports;       /* exceptions reported in a row */
 } nxt_php_worker_t;
+
+
+/* The most exceptions that nxt_php_worker_report_exception() reports. */
+#define NXT_PHP_WORKER_REPORTS  4
 
 #endif
 
@@ -213,6 +218,7 @@ static nxt_bool_t nxt_php_worker_release_globals_once(void);
 static void nxt_php_worker_release_bodies(php_stream *body);
 static zend_long nxt_php_worker_body_handle(php_stream *body);
 static nxt_bool_t nxt_php_worker_release_body(zend_long handle);
+static void nxt_php_worker_report_exception(void);
 static void nxt_php_worker_modules_shutdown(void);
 static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
@@ -3165,7 +3171,17 @@ nxt_php_worker_deactivate(void)
         nxt_php_worker.bailout = 1;
     } zend_end_try();
 
+    /*
+     * An output handler, a session save handler or a header callback can
+     * throw here.  Each exception is reported before the next step, which
+     * would not call PHP code with one pending, and before the headers are
+     * sent, so that the report can still set the status 500.
+     */
+    nxt_php_worker_report_exception();
+
     nxt_php_worker_modules_shutdown();
+
+    nxt_php_worker_report_exception();
 
     /* Sends the headers if no output sent them, and frees the handlers. */
     zend_try {
@@ -3173,6 +3189,8 @@ nxt_php_worker_deactivate(void)
     } zend_catch {
         nxt_php_worker.bailout = 1;
     } zend_end_try();
+
+    nxt_php_worker_report_exception();
 
     nxt_php_worker_url_scanner_reset(&BG(url_adapt_session_ex));
     nxt_php_worker_url_scanner_reset(&BG(url_adapt_output_ex));
@@ -3212,6 +3230,57 @@ nxt_php_worker_deactivate(void)
 
     /* As php_request_shutdown(): a handler of a memory error may raise it. */
     zend_set_memory_limit(PG(memory_limit));
+}
+
+
+/*
+ * Reports an exception that PHP code left pending when it was called from
+ * the module (the callable, the destructor of its return value, a handler
+ * at the end of a request or of the idle state), as PHP reports an
+ * uncaught exception at the top of a script: logged, and the status 500
+ * when "display_errors" is off and the headers are not sent.  The loop
+ * goes on, so the status 255 that the report gives the script is taken
+ * back.  The report can leave another exception: one that __toString() of
+ * the reported one threw, which PHP names in a warning, or one from a
+ * destructor.  It is reported too, up to NXT_PHP_WORKER_REPORTS in a row,
+ * and further ones are dropped.  Only exit() leaves an exception pending:
+ * an unwind exit, which ends the script.
+ */
+static void
+nxt_php_worker_report_exception(void)
+{
+    nxt_php_worker_t  *w;
+
+    w = &nxt_php_worker;
+
+    /* After a bailout the script ends; the exception is not reported. */
+    if (w->bailout) {
+        return;
+    }
+
+    w->reports = 0;
+
+    zend_try {
+
+        while (EG(exception) != NULL
+               && !zend_is_unwind_exit(EG(exception))
+               && !zend_is_graceful_exit(EG(exception)))
+        {
+            if (w->reports == NXT_PHP_WORKER_REPORTS) {
+                zend_clear_exception();
+                continue;
+            }
+
+            w->reports++;
+
+            w->exit_status = EG(exit_status);
+            zend_exception_error(EG(exception), E_ERROR);
+            EG(exit_status) = w->exit_status;
+        }
+
+    } zend_catch {
+        w->bailout = 1;
+    } zend_end_try();
 }
 
 
@@ -3490,32 +3559,20 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
         /* The return value is ignored; its destructor may run PHP code. */
         zval_ptr_dtor(&retval);
 
-        /*
-         * An uncaught exception is reported as PHP reports one at the top
-         * of a script: logged, and the status 500 when "display_errors" is
-         * off and the headers are not sent.  The loop goes on, so the
-         * status 255 that the report gives the script is taken back.
-         * exit() leaves an unwind exit pending, which ends the script.
-         */
-        if (EG(exception) != NULL
-            && !zend_is_unwind_exit(EG(exception))
-            && !zend_is_graceful_exit(EG(exception)))
-        {
-            w->exit_status = EG(exit_status);
-            zend_exception_error(EG(exception), E_ERROR);
-            EG(exit_status) = w->exit_status;
-        }
-
     } zend_catch {
         w->bailout = 1;
     } zend_end_try();
 
+    /* An uncaught exception; the loop goes on. */
+    nxt_php_worker_report_exception();
+
     if (w->bailout || EG(exception) != NULL) {
         /*
-         * A fatal error, or exit().  The request stays open: the script
-         * ends, its shutdown functions can still answer, and
-         * nxt_php_worker_run() completes the response after
-         * php_request_shutdown(), as nxt_php_execute() does.
+         * A fatal error, or exit(): after the report only an unwind exit
+         * is left pending.  The request stays open: the script ends, its
+         * shutdown functions can still answer, and nxt_php_worker_run()
+         * completes the response after php_request_shutdown(), as
+         * nxt_php_execute() does.
          */
         return;
     }
@@ -3678,7 +3735,11 @@ PHP_FUNCTION(unit_handle_request)
         zend_bailout();
     }
 
-    /* exit() in the callable: the script unwinds as exit() unwinds it. */
+    /*
+     * exit() in the callable or in a handler at the end of the request:
+     * the script unwinds as exit() unwinds it.  Other exceptions have been
+     * reported and cleared.
+     */
     if (nxt_slow_path(EG(exception) != NULL)) {
         RETURN_THROWS();
     }

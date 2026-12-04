@@ -252,7 +252,13 @@ example) and use `"limits": {"requests"}` against slow leaks in libraries.
   `display_errors` on, PHP prints the message with status 200, as in
   classic mode.  `unit_handle_request()` returns `true` and the script
   keeps running.  A handler set with `set_exception_handler()` is not
-  called; catch `Throwable` in the handler instead.
+  called; catch `Throwable` in the handler instead.  The same holds for
+  an exception thrown when the request ends (by an output buffer
+  callback, a session save handler or a header callback) or when the
+  next request starts (by such a callback that the code between two
+  calls left), and for an exception whose `__toString()` throws: PHP
+  names the second exception in a warning, and Unit reports it too.
+  Only `exit()` ends the script.
 - **`exit()` in the handler.**  The script ends: the response is completed,
   shutdown functions and destructors run, and the process exits with the
   `exit()` status.
