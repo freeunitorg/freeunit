@@ -15,6 +15,7 @@
 #include <nxt_http_route_addr.h>
 #include <nxt_http_compression.h>
 #include <nxt_regex.h>
+#include <nxt_span.h>
 
 #include <arpa/inet.h>
 
@@ -4715,6 +4716,7 @@ nxt_conf_vldt_outbound_entry(u_char *p, u_char *end)
     size_t           length;
     nxt_uint_t       port;
     const char       *err;
+    nxt_span_t       span;
     struct in6_addr  in6;
     u_char           buf[INET6_ADDRSTRLEN];
 
@@ -4753,15 +4755,21 @@ nxt_conf_vldt_outbound_entry(u_char *p, u_char *end)
 
         host_end = memchr(p, ']', length);
 
-        if (host_end == NULL
-            || host_end - (p + 1) == 0
-            || (size_t) (host_end - (p + 1)) >= sizeof(buf))
+        if (host_end == NULL) {
+            return "the IPv6 address is not valid";
+        }
+
+        nxt_span_init(&span, p + 1, host_end);
+        length = nxt_span_len(&span);
+
+        if (length == 0
+            || length >= sizeof(buf)
+            || nxt_span_copy(&span, buf, length) != 0)
         {
             return "the IPv6 address is not valid";
         }
 
-        nxt_memcpy(buf, p + 1, host_end - (p + 1));
-        buf[host_end - (p + 1)] = '\0';
+        buf[length] = '\0';
 
         if (inet_pton(AF_INET6, (char *) buf, &in6) != 1) {
             return "the IPv6 address is not valid";
