@@ -1911,6 +1911,33 @@ nxt_port_read_close(nxt_port_t *port)
 
 
 /*
+ * Handles now every message that is already in the queue or the socket of
+ * the port, on the engine that reads it.  The engine may not have seen the
+ * socket event yet, so the socket is read until EAGAIN.  A port that does
+ * not read yet, or no longer reads, is left alone.  Call it only from work
+ * posted to that engine, never from a handler of the same port: there it
+ * would handle the next messages before the current one is done.
+ */
+
+void
+nxt_port_read_pending(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_assert(port->engine == task->thread->engine);
+
+    if (port->socket.read_handler == NULL
+        || port->pair[0] == -1
+        || !nxt_fd_event_is_active(port->socket.read))
+    {
+        return;
+    }
+
+    port->socket.read_ready = 1;
+
+    port->socket.read_handler(task, &port->socket, NULL);
+}
+
+
+/*
  * Report a message whose control data could not be taken, on the way to
  * dropping it.
  *

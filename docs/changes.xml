@@ -69,6 +69,16 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+when an application process exited right after its last response, for
+example at "limits": {"requests"}, the router could remove the process
+before it read that response, and answered 500 instead; the log had "failed
+to get mmap buffer".  Now the router reads what the process sent before it
+removes the process.
+</para>
+</change>
+
 </changes>
 
 
