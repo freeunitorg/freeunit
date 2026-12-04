@@ -38,6 +38,19 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        decoding or normalization. REQUEST_URI keeps the original request
        target. See https://github.com/nginx/unit/issues/1615.
 
+    *) Feature: a "wasm-wasi-component" application can send HTTP and HTTPS
+       requests through wasi:http/outgoing-handler to the origins listed in
+       the new "outbound" option of "access"; without the option every
+       request is refused, as before. Unit resolves a name itself and
+       connects only to an address that the entry allows: a wildcard name or
+       "*" reaches public addresses only, an exact name also private ones,
+       and an IP address or "localhost" any address; a cloud platform
+       endpoint, such as 169.254.169.254, needs an entry with its IP
+       address. HTTPS uses the trust store of the system, or the files in
+       SSL_CERT_FILE and SSL_CERT_DIR. A worker process has at most 64
+       outbound requests in flight, and the server bounds the timeouts that
+       a component sets.
+
     *) Feature: PHP runs a fixed "script" target from OPcache without
        opening the script file on each request, when
        "opcache.validate_timestamps" is off. A warm request then makes a

@@ -5,7 +5,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::Error;
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
-use std::future::Future;
 use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::process::exit;
@@ -21,9 +20,9 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView,
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
-use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody,
-                         WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks,
-                         WasiHttpView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
+
+mod outbound;
 
 #[allow(
     non_camel_case_types,
@@ -101,14 +100,99 @@ unsafe extern "C" fn setup(
             }
         }
 
+        let outbound = outbound::AllowList::parse(&conf_strings(
+            wasm_conf.access,
+            "outbound",
+        )?)
+        .map_err(anyhow::Error::msg)?;
+
         let result = GLOBAL_CONFIG.set(GlobalConfig {
             component: component.to_string(),
             dirs,
             execution_timeout: wasm_conf.execution_timeout.into(),
+            outbound,
         });
         assert!(result.is_ok());
         Ok(())
     })
+}
+
+/// Reads the array of strings `name` of the object `access`.  A missing
+/// object or member is an empty list.
+///
+/// # Safety
+///
+/// `access` is null or points to a configuration value that outlives the
+/// call; the controller hands `setup()` such a tree.
+unsafe fn conf_strings(
+    access: *mut bindings::nxt_conf_value_t,
+    name: &'static str,
+) -> Result<Vec<String>> {
+    let mut list = Vec::new();
+
+    if access.is_null() {
+        return Ok(list);
+    }
+
+    let array = bindings::nxt_conf_get_object_member(
+        access,
+        &mut bindings::nxt_string(name),
+        ptr::null_mut(),
+    );
+
+    if array.is_null() {
+        return Ok(list);
+    }
+
+    const ARRAY: bindings::nxt_uint_t =
+        bindings::nxt_conf_type_t_NXT_CONF_ARRAY as _;
+    const STRING: bindings::nxt_uint_t =
+        bindings::nxt_conf_type_t_NXT_CONF_STRING as _;
+
+    if bindings::nxt_conf_type(array) != ARRAY {
+        bail!("\"{name}\" must be an array");
+    }
+
+    for i in 0..bindings::nxt_conf_array_elements_count(array) {
+        let value = bindings::nxt_conf_get_array_element(array, i.try_into()?);
+
+        // nxt_conf_get_string() reads the value as a string whatever its
+        // type, so check the type first.
+        if value.is_null() || bindings::nxt_conf_type(value) != STRING {
+            bail!("\"{name}\" must contain only strings");
+        }
+
+        let mut s = bindings::nxt_string("");
+        bindings::nxt_conf_get_string(value, &mut s);
+        list.push(
+            std::str::from_utf8(std::slice::from_raw_parts(s.start, s.length))?
+                .to_string(),
+        );
+    }
+
+    Ok(list)
+}
+
+/// Writes a warning to the log of the process, from any thread.  With a
+/// null context nxt_unit_log() formats into a local buffer and makes one
+/// write() to the log descriptor, so it needs no lock.
+// The unit tests of outbound.rs print instead; see warn() there.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn log_warn(msg: &str) {
+    let Ok(msg) = CString::new(msg) else {
+        return;
+    };
+
+    // SAFETY: both strings are NUL-terminated and live across the call, and
+    // the format consumes exactly one string argument.
+    unsafe {
+        bindings::nxt_unit_log(
+            ptr::null_mut(),
+            bindings::NXT_UNIT_LOG_WARN as c_int,
+            "%s\0".as_ptr().cast(),
+            msg.as_ptr(),
+        );
+    }
 }
 
 unsafe extern "C" fn start(
@@ -197,6 +281,8 @@ struct GlobalConfig {
     dirs: Vec<String>,
     /// "execution_timeout" in milliseconds, 0 for unbounded.
     execution_timeout: u64,
+    /// "access": {"outbound"}.  Empty refuses every outbound request.
+    outbound: outbound::AllowList,
 }
 
 struct GlobalState {
@@ -207,6 +293,7 @@ struct GlobalState {
     /// `None` unless "execution_timeout" is configured, in which case the
     /// engine has epoch interruption on and every store needs a deadline.
     epoch: Option<Epoch>,
+    outbound: outbound::Outbound,
 }
 
 /// What a store needs to be armed: who advances the epoch, and how far
@@ -310,6 +397,7 @@ impl GlobalState {
             sender,
             global_config,
             epoch,
+            outbound: outbound::Outbound::new(&global_config.outbound),
         })
     }
 
@@ -360,7 +448,7 @@ impl GlobalState {
             },
             table: ResourceTable::default(),
             http: WasiHttpCtx::new(),
-            hooks: DenyOutboundHttp,
+            hooks: self.outbound.hooks(),
         };
         let mut store = Store::new(&self.engine, data);
 
@@ -940,47 +1028,11 @@ struct StoreState {
     ctx: WasiCtx,
     http: WasiHttpCtx,
     table: ResourceTable,
-    hooks: DenyOutboundHttp,
-}
-
-/// Guest-initiated outbound HTTP is deliberately not supported.
-///
-/// `send_request` normally comes from the "default-send-request" feature of
-/// wasmtime-wasi-http, which pulls in the whole rustls TLS stack (rustls,
-/// tokio-rustls, webpki-roots, rustls-webpki) purely so that a guest can dial
-/// out.  That subtree is a recurring source of advisories and Unit itself
-/// never needs it, so Cargo.toml builds the crate without the feature.  With
-/// it off the trait method has no default body, which is what makes this
-/// denial mandatory rather than merely conventional: restoring the feature
-/// without noticing cannot happen silently, because dropping this impl stops
-/// compiling.
-///
-/// `wasi:http/outgoing-handler` is still linked, so components that merely
-/// import it -- as the `wasi:http/proxy` world requires -- continue to
-/// instantiate and run.  Only an actual outbound call fails, and it fails with
-/// a well-defined error rather than a trap or a hang.
-#[derive(Default)]
-struct DenyOutboundHttp;
-
-impl WasiHttpHooks for DenyOutboundHttp {
-    fn send_request(
-        &mut self,
-        _request: hyper::Request<WasiBody>,
-        _options: Option<RequestOptions>,
-        _fut: Box<dyn Future<Output = Result<(), HttpError>> + Send>,
-    ) -> Box<
-        dyn Future<
-                Output = Result<
-                    (
-                        hyper::Response<WasiBody>,
-                        Box<dyn Future<Output = Result<(), HttpError>> + Send>,
-                    ),
-                    HttpError,
-                >,
-            > + Send,
-    > {
-        Box::new(async { Err(HttpError::HttpRequestDenied) })
-    }
+    /// Outbound HTTP of the guest, checked against "access": {"outbound"}.
+    /// The trait method that sends has no default body because Cargo.toml
+    /// leaves out the "default-send-request" feature, so a store without
+    /// these hooks does not compile.
+    hooks: outbound::OutboundHttp,
 }
 
 impl WasiView for StoreState {

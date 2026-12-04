@@ -42,7 +42,13 @@ class ApplicationWasmComponent(ApplicationProto):
         return output
 
     def load(
-        self, script, execution_timeout=None, limits=None, access=None, **kwargs
+        self,
+        script,
+        execution_timeout=None,
+        limits=None,
+        access=None,
+        environment=None,
+        **kwargs,
     ):
         self.prepare_env(script)
 
@@ -62,6 +68,9 @@ class ApplicationWasmComponent(ApplicationProto):
 
         if access is not None:
             app["access"] = access
+
+        if environment is not None:
+            app["environment"] = environment
 
         self._load_conf(
             {
