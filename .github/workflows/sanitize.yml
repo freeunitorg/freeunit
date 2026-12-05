@@ -225,11 +225,25 @@ jobs:
             # test_php_script_open checks the debug record that says a fixed
             # script ran from OPcache without an open; it skips that check
             # without --debug.
+            #
+            # The PHP worker tests are here because the worker loop calls
+            # sapi_deactivate() many times in one PHP request, and before
+            # PHP 8.6 that frees some request pointers without clearing
+            # them.  This leg catches such a double free only when PHP
+            # does not use its own allocator, which the step "Make PHP use
+            # the system allocator" below sets up.  With
+            # USE_TRACKED_ALLOC=1 the second free does not reach free():
+            # PHP's tracked free finds no entry for the pointer and reads
+            # through NULL, so the report is an ASan "SEGV on unknown
+            # address" in libphp, not a "double-free" report.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
               test/test_php_targets.py
               test/test_php_script_open.py
+              test/test_php_worker.py
+              test/test_php_worker_lifecycle.py
+              test/test_php_worker_conf.py
               test/test_app_lifecycle.py
           # Go is where the app-side port-fd double-close actually manifested
           # (a flaky "close(N) failed: Bad file descriptor" in the go isolation
@@ -364,6 +378,19 @@ jobs:
         continue-on-error: ${{ matrix.experimental == true }}
         if: matrix.runtime == 'go'
         run: make go-install
+
+      # PHP's own allocator takes big blocks from the system and hands out
+      # pieces of them, so the sanitizer does not see PHP's frees.
+      # USE_ZEND_ALLOC=0 makes PHP call malloc() and free() for each
+      # allocation.  USE_TRACKED_ALLOC=1 keeps "memory_limit" in force with
+      # it, as php-src's own ASan runs do; the worker tests that end a
+      # request with a memory error need that limit.  The variables reach
+      # the steps after this one, and pytest passes them to unitd.
+      - name: Make PHP use the system allocator
+        if: matrix.runtime == 'php'
+        run: |
+          echo "USE_ZEND_ALLOC=0" >> "$GITHUB_ENV"
+          echo "USE_TRACKED_ALLOC=1" >> "$GITHUB_ENV"
 
       # ASAN_OPTIONS / UBSAN_OPTIONS are step-level env so pytest and every
       # forked unitd process inherit them.

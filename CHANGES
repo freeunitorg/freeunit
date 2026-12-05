@@ -47,6 +47,43 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Feature: PHP worker mode. A PHP target with "worker": true runs its
+       "script" once in each application process and keeps it running. The
+       script calls unit_handle_request() with a callable in a loop. Each
+       call waits for one request, runs the callable for it and returns
+       true. It returns false when the process must stop: after a
+       reconfiguration, at shutdown or when "limits": {"requests"} is
+       reached. The callable reads the request from the superglobals and
+       answers with echo and header(). So the application is loaded once for
+       each process and not for each request.
+
+       Between requests Unit resets the output buffers, the response headers
+       and status, the superglobals, the uploaded files, the request body
+       and the request state of the session and filter extensions. Nothing
+       else is reset: static and global variables, objects, ini_set()
+       changes and the working directory stay, so the application must not
+       keep request data in them. A session save handler must be registered
+       in each request. Functions registered with
+       register_shutdown_function() run when the script ends.
+
+       A fatal error, a timeout or exit() in the callable ends the script:
+       the response is completed, the process exits, and the router starts a
+       new process when the application needs one. An uncaught exception is
+       reported as PHP reports it, and the script keeps running. The new
+       functions are unit_handle_request(), unit_is_worker(),
+       unit_finish_request(), unit_request_headers() and
+       unit_response_headers(). Worker mode needs PHP 8.1 or later. An
+       application can have one worker target; requests for its other
+       targets get a 500 response. See docs/php-worker.md and
+       https://github.com/freeunitorg/freeunit/issues/596.
+
+    *) Bugfix: after fastcgi_finish_request() in PHP, the request method,
+       URI, query string, content type and cookie string that PHP holds
+       still pointed into the memory of the completed request, which Unit
+       had released. So request_parse_body() called after it read the
+       content type from released memory. Now they are cleared when the
+       request is completed.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
