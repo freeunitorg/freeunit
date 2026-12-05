@@ -221,6 +221,7 @@ static nxt_bool_t nxt_php_worker_release_body(zend_long handle);
 static void nxt_php_worker_report_exception(void);
 static void nxt_php_worker_forget_request(void);
 static void nxt_php_worker_modules_shutdown(void);
+static void nxt_php_worker_module_shutdown(zend_module_entry *module);
 static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
 static nxt_unit_request_info_t *nxt_php_worker_unpark(void);
@@ -3151,16 +3152,25 @@ nxt_php_worker_modules_shutdown(void)
 
         module = zend_hash_str_find_ptr(&module_registry, name, strlen(name));
 
-        if (module == NULL || module->request_shutdown_func == NULL) {
-            continue;
+        if (module != NULL && module->request_shutdown_func != NULL) {
+            nxt_php_worker_module_shutdown(module);
         }
-
-        zend_try {
-            module->request_shutdown_func(module->type, module->module_number);
-        } zend_catch {
-            nxt_php_worker.bailout = 1;
-        } zend_end_try();
     }
+}
+
+
+/*
+ * The zend_try is here and not in the loop above: the loop counter would
+ * change between the setjmp() and a longjmp(), and could lose its value.
+ */
+static void
+nxt_php_worker_module_shutdown(zend_module_entry *module)
+{
+    zend_try {
+        module->request_shutdown_func(module->type, module->module_number);
+    } zend_catch {
+        nxt_php_worker.bailout = 1;
+    } zend_end_try();
 }
 
 
