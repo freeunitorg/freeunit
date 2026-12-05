@@ -613,6 +613,95 @@ def test_php_worker_request_startup_failure(
     assert _exited(wait_for_record, first['pid'], 1), 'exit code 1'
 
 
+def _many_args():
+    """A query with more arguments than the default "max_input_vars"."""
+
+    return '/?' + '&'.join(f'{i}=1' for i in range(1001))
+
+
+def _post_over_limit():
+    """A form body over the "post_max_size" of 1K that the tests set."""
+
+    return client.post(
+        headers={
+            'Host': 'localhost',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Connection': 'close',
+        },
+        body=f'x={"y" * 2048}',
+    )
+
+
+def test_php_worker_error_handler_throws_at_startup(wait_for_record):
+    _load(
+        environment={'WORKER_ERROR_HANDLER': 'throw'},
+        options={
+            'admin': {
+                'display_errors': '0',
+                'log_errors': '1',
+                'post_max_size': '1K',
+            }
+        },
+    )
+
+    _, first = _json()
+
+    # The handler is not called for a diagnostic of the request startup.
+    _, info = _json(_many_args())
+    assert info['pid'] == first['pid'], 'too many input variables'
+    assert info['count'] == 2, 'too many input variables count'
+
+    assert (
+        wait_for_record(r'Input variables exceeded 1000') is not None
+    ), 'the startup warning is logged'
+
+    resp = _post_over_limit()
+    assert resp['status'] == 200, 'body over post_max_size'
+    info = json.loads(resp['body'])
+    assert info['pid'] == first['pid'], 'body over post_max_size pid'
+
+    assert (
+        wait_for_record(r'POST Content-Length of \d+ bytes exceeds')
+        is not None
+    ), 'the post_max_size warning is logged'
+
+    # The handler is back for the callable.
+    resp = client.get(url='/?do=warn')
+    assert resp['status'] == 500, 'the handler threw in the callable'
+
+    assert (
+        wait_for_record(r'Uncaught ErrorException: from the callable')
+        is not None
+    ), 'the exception of the handler is logged'
+
+    _, info = _json()
+    assert info['pid'] == first['pid'], 'the worker keeps running'
+    assert info['count'] == 5, 'count'
+
+
+def test_php_worker_error_handler_echoes_at_startup():
+    _load(
+        environment={'WORKER_ERROR_HANDLER': 'echo'},
+        options={'admin': {'post_max_size': '1K'}},
+    )
+
+    _, first = _json()
+
+    # The body is the JSON of the callable and nothing else.
+    _, info = _json(_many_args())
+    assert info['pid'] == first['pid'], 'too many input variables'
+
+    resp = _post_over_limit()
+    assert resp['status'] == 200, 'body over post_max_size'
+    assert json.loads(resp['body'])['pid'] == first['pid'], 'post pid'
+
+    resp = client.get(url='/?do=warn')
+    assert resp['status'] == 200, 'warn status'
+    assert (
+        resp['body'] == 'error handler: from the callable;warned'
+    ), 'the handler is back for the callable'
+
+
 def test_php_worker_limits_timeout():
     _load(
         limits={'timeout': 1},

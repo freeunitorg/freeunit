@@ -270,6 +270,13 @@ example) and use `"limits": {"requests"}` against slow leaks in libraries.
   application needs one.  A syntax error in an included file is not
   fatal: PHP throws `ParseError`, an uncaught exception unless the handler
   catches it.
+- **Warnings of the request startup** ("Input variables exceeded", a
+  body over `post_max_size`).  They go to the log as in classic mode and
+  never to a handler set with `set_error_handler()`: Unit removes that
+  handler while it starts a request and puts it back before the callable
+  runs.  So a handler that throws `ErrorException`, as frameworks install
+  one, cannot fail the startup, and a handler that prints cannot write
+  into the response.
 - **Request startup fails** (for example a request body that exceeds
   `memory_limit` while PHP parses it).  The client gets 503, Unit logs the
   alert `PHP worker request startup failed, the worker exits` and the

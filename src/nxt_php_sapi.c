@@ -91,6 +91,8 @@ typedef struct {
     zend_fcall_info          fci;           /* the handler of this call */
     zend_fcall_info_cache    fcc;
 
+    zval                     error_handler; /* set_error_handler() */
+
     nxt_unit_request_info_t  *parked;       /* FIFO of overflow requests */
     nxt_unit_request_info_t  **parked_tail;
 
@@ -211,6 +213,7 @@ static void nxt_php_worker_close_handler(nxt_unit_request_info_t *req);
 static void nxt_php_worker_quit_handler(nxt_unit_ctx_t *ctx);
 static void nxt_php_worker_request(nxt_unit_request_info_t *req);
 static void nxt_php_worker_activate(nxt_unit_request_info_t *req);
+static void nxt_php_worker_request_startup(nxt_unit_request_info_t *req);
 static void nxt_php_worker_deactivate(void);
 static void nxt_php_worker_request_info(nxt_unit_request_info_t *req);
 static void nxt_php_worker_import_globals(void);
@@ -3544,6 +3547,38 @@ nxt_php_worker_activate(nxt_unit_request_info_t *req)
 
 
 /*
+ * The request startup of "req", without the error handler that the script
+ * set with set_error_handler().  In classic mode no user handler exists at
+ * that point, and the diagnostics of the startup ("Input variables
+ * exceeded", "POST Content-Length ... exceeds the limit") go to the log.
+ * A handler that throws, as frameworks install one, would fail the startup
+ * and end the process; one that prints would write into the response.  No
+ * PHP code runs here, so the handler stack and the exception handler need
+ * nothing.  The handler is put back on every path, after a bailout too.
+ */
+static void
+nxt_php_worker_request_startup(nxt_unit_request_info_t *req)
+{
+    nxt_php_worker_t  *w;
+
+    w = &nxt_php_worker;
+
+    ZVAL_COPY_VALUE(&w->error_handler, &EG(user_error_handler));
+    ZVAL_UNDEF(&EG(user_error_handler));
+
+    zend_try {
+        nxt_php_worker_activate(req);
+    } zend_catch {
+        w->bailout = 1;
+    } zend_end_try();
+
+    zval_ptr_dtor(&EG(user_error_handler));
+    ZVAL_COPY_VALUE(&EG(user_error_handler), &w->error_handler);
+    ZVAL_UNDEF(&w->error_handler);
+}
+
+
+/*
  * Runs the callable of the current unit_handle_request() call for "req":
  * from the libunit request handler, or from unit_handle_request() for a
  * parked request.
@@ -3571,7 +3606,7 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
     zend_try {
         nxt_php_worker_deactivate();
         nxt_php_worker_request_info(req);
-        nxt_php_worker_activate(req);
+        nxt_php_worker_request_startup(req);
 
     } zend_catch {
         w->bailout = 1;

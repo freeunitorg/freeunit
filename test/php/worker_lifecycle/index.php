@@ -8,6 +8,8 @@
  * WORKER_MAX:               leave the loop after this many requests.
  * WORKER_GAP:               run code between two requests.
  * WORKER_EXCEPTION_HANDLER: set an exception handler that logs.
+ * WORKER_ERROR_HANDLER:     set an error handler that throws ("throw"),
+ *                           as frameworks do, or that prints ("echo").
  */
 
 /* An exception whose report throws again. */
@@ -44,6 +46,21 @@ if (getenv('WORKER_EXCEPTION_HANDLER')) {
     set_exception_handler(static function (Throwable $e): void {
         error_log('worker: exception handler ran');
     });
+}
+
+switch (getenv('WORKER_ERROR_HANDLER')) {
+case 'throw':
+    set_error_handler(static function (int $no, string $str): bool {
+        throw new ErrorException($str, 0, $no);
+    });
+    break;
+
+case 'echo':
+    set_error_handler(static function (int $no, string $str): bool {
+        echo "error handler: $str;";
+        return true;
+    });
+    break;
 }
 
 $count = 0;
@@ -120,6 +137,11 @@ $handler = static function () use (&$count, &$gap_throw): void {
         // next request ends the idle state.
         $gap_throw = true;
         echo 'armed';
+        break;
+
+    case 'warn':
+        trigger_error('from the callable', E_USER_WARNING);
+        echo 'warned';
         break;
 
     case 'shutdown':
