@@ -317,6 +317,39 @@ def test_php_worker_finish_request_detached():
     assert data['pid'] == pid, 'same process'
 
 
+def test_php_worker_finish_request_forgets_request(wait_for_record):
+    _load()
+
+    resp = client.post(
+        url='/?do=finparse',
+        headers={
+            'Host': 'localhost',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Connection': 'close',
+        },
+        body='a=1',
+    )
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == 'first;', 'body'
+    pid = _header(resp, 'X-Pid')
+
+    record = wait_for_record(r'worker: finparse .*')
+    assert record is not None, 'the handler ran to its end'
+
+    _, info = _json()
+    assert info['pid'] == int(pid), 'the worker keeps running'
+
+    if 'finparse none;' in record.group(0):
+        pytest.skip('this PHP has no request_parse_body()')
+
+    # A debug build fills the released request with 0xA5, and PHP read
+    # 'Content-Type "" is not supported' from it.
+    assert record.group(0) == (
+        'worker: finparse RequestParseBodyException: '
+        'Request does not provide a content type; 200'
+    ), 'no request data after the finish'
+
+
 def test_php_worker_post_body():
     _load()
 

@@ -192,6 +192,31 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
         sleep((int) ($_GET['sleep'] ?? 0));
         break;
 
+    case 'finparse':
+        // After the finish the request data of PHP must not point into
+        // the released request.  request_parse_body() reads its content
+        // type (PHP 8.4 and later).
+        echo 'first;';
+        unit_finish_request();
+
+        $parse = 'none';
+
+        if (function_exists('request_parse_body')) {
+            try {
+                request_parse_body();
+                $parse = 'parsed';
+
+            } catch (Throwable $e) {
+                $parse = get_class($e) . ': ' . $e->getMessage();
+            }
+        }
+
+        header('Location: /x');
+
+        error_log('worker: finparse ' . $parse . '; '
+                  . http_response_code());
+        break;
+
     case 'obstart':
         // The buffer stays open: the end of the request must flush it.
         ob_start();

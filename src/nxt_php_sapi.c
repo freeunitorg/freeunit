@@ -168,6 +168,7 @@ static void nxt_zend_stream_init_fp(zend_file_handle *handle, FILE *fp,
 #endif
 static void nxt_php_set_request_info(nxt_php_run_ctx_t *ctx,
     nxt_unit_request_t *r);
+static void nxt_php_forget_request_info(void);
 static void nxt_php_execute(nxt_php_run_ctx_t *ctx, nxt_unit_request_t *r);
 nxt_inline void nxt_php_vcwd_chdir(nxt_unit_request_info_t *req, u_char *dir);
 
@@ -479,6 +480,9 @@ PHP_FUNCTION(fastcgi_finish_request)
     }
 
     ctx->req = NULL;
+    ctx->cookie = NULL;
+
+    nxt_php_forget_request_info();
 
     PG(connection_status) = PHP_CONNECTION_ABORTED;
 #ifdef NXT_PHP7
@@ -1921,6 +1925,26 @@ nxt_php_set_request_info(nxt_php_run_ctx_t *ctx, nxt_unit_request_t *r)
 }
 
 
+/*
+ * Clears the request data of the SAPI globals that point into the shared
+ * memory of the request, for a request that is complete:
+ * nxt_unit_request_done() releases that memory (a debug build fills it
+ * with 0xA5).  The auth strings are PHP's copies, which sapi_deactivate()
+ * frees, and stay.
+ */
+static void
+nxt_php_forget_request_info(void)
+{
+    SG(request_info).cookie_data = NULL;
+    SG(request_info).request_uri = NULL;
+    SG(request_info).request_method = NULL;
+    SG(request_info).query_string = NULL;
+    SG(request_info).content_length = 0;
+    SG(request_info).content_type = NULL;
+    SG(request_info).path_translated = NULL;
+}
+
+
 static void
 nxt_php_execute(nxt_php_run_ctx_t *ctx, nxt_unit_request_t *r)
 {
@@ -3004,13 +3028,7 @@ nxt_php_worker_forget_request(void)
     ctx->req = NULL;
     ctx->cookie = NULL;
 
-    SG(request_info).cookie_data = NULL;
-    SG(request_info).request_uri = NULL;
-    SG(request_info).request_method = NULL;
-    SG(request_info).query_string = NULL;
-    SG(request_info).content_length = 0;
-    SG(request_info).content_type = NULL;
-    SG(request_info).path_translated = NULL;
+    nxt_php_forget_request_info();
 }
 
 

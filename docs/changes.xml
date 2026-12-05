@@ -102,6 +102,16 @@ https://github.com/freeunitorg/freeunit/issues/596.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+after fastcgi_finish_request() in PHP, the request method, URI, query string,
+content type and cookie string that PHP holds still pointed into the memory
+of the completed request, which Unit had released.  So request_parse_body()
+called after it read the content type from released memory.  Now they are
+cleared when the request is completed.
+</para>
+</change>
+
 </changes>
 
 
