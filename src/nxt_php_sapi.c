@@ -225,6 +225,7 @@ static void nxt_php_worker_report_exception(void);
 static void nxt_php_worker_forget_request(void);
 static void nxt_php_worker_modules_shutdown(void);
 static void nxt_php_worker_module_shutdown(zend_module_entry *module);
+static void nxt_php_worker_sid_reset(void);
 static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
 static nxt_unit_request_info_t *nxt_php_worker_unpark(void);
@@ -3159,6 +3160,8 @@ nxt_php_worker_modules_shutdown(void)
             nxt_php_worker_module_shutdown(module);
         }
     }
+
+    nxt_php_worker_sid_reset();
 }
 
 
@@ -3174,6 +3177,30 @@ nxt_php_worker_module_shutdown(zend_module_entry *module)
     } zend_catch {
         nxt_php_worker.bailout = 1;
     } zend_end_try();
+}
+
+
+/*
+ * The constant SID, which session_start() defines as "PHPSESSID=<id>" with
+ * session.use_only_cookies=0.  In classic mode it ends with the PHP
+ * request; in a worker it would give the session id of one client to the
+ * next.  The session RSHUTDOWN keeps it.  It is emptied and not deleted,
+ * as php_session_reset_id() does: the VM caches the address of a constant
+ * that a script used, for the life of the PHP request, so a deleted one
+ * would be read after it was freed.  The next session_start() sets it
+ * again.
+ */
+static void
+nxt_php_worker_sid_reset(void)
+{
+    zval  *sid;
+
+    sid = zend_get_constant_str("SID", nxt_length("SID"));
+
+    if (sid != NULL && Z_TYPE_P(sid) == IS_STRING && Z_STRLEN_P(sid) != 0) {
+        zval_ptr_dtor(sid);
+        ZVAL_EMPTY_STRING(sid);
+    }
 }
 
 

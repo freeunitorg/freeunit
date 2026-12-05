@@ -330,6 +330,12 @@ application.
   A handler registered once while the script boots is dropped before the
   first request, and `session_start()` then throws `Error: Invalid
   callback`.  FrankenPHP keeps such a handler; Unit does not.
+  With `session.use_only_cookies=0`, `session_start()` defines the
+  constant `SID` with the session id.  PHP cannot undefine a constant
+  inside the long PHP request of a worker, so at the end of each request
+  Unit sets `SID` to an empty string: a later request sees `SID` defined
+  and empty until it starts a session, where in classic mode it is not
+  defined.
 - **Uploads.**  `$_FILES` is rebuilt for each request; the temporary files
   are deleted at its end, as in classic mode.  Move a file with
   `move_uploaded_file()` inside the handler.

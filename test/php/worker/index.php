@@ -210,6 +210,14 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
         echo session_id(), ' ', $_SESSION['n'];
         break;
 
+    case 'sid':
+        if (isset($_GET['start'])) {
+            session_start();
+        }
+
+        echo defined('SID') ? 'SID=' . SID : 'undefined';
+        break;
+
     case 'upload':
         $f = $_FILES['f'] ?? null;
         $prev_tmp = $f['tmp_name'] ?? null;

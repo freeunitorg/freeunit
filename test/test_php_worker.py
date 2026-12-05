@@ -545,6 +545,42 @@ def test_php_worker_session_isolation(temp_dir):
     assert data['session_set'] is False, '$_SESSION reset'
 
 
+def test_php_worker_session_sid(temp_dir):
+    # session.use_only_cookies=0 defines SID with the session id.  PHP 8.4
+    # and later deprecate both.
+    _load(
+        options=_admin(
+            **{
+                'session.save_path': temp_dir,
+                'session.use_only_cookies': '0',
+                'display_errors': '0',
+                'error_reporting': str(32767 & ~8192),
+            }
+        )
+    )
+
+    resp = client.get(url='/?do=session')
+    if resp['body'] == 'no session':
+        pytest.skip('session extension is not loaded')
+
+    resp = client.get(url='/?do=sid&start=1')
+    assert resp['status'] == 200, 'first client'
+    assert resp['body'].startswith('SID=PHPSESSID='), 'SID of a session'
+    id1 = resp['body'][len('SID=PHPSESSID='):]
+    assert id1 != '', 'the first session id'
+
+    # Another client, which starts no session.
+    resp = client.get(url='/?do=sid')
+    assert resp['status'] == 200, 'second client'
+    assert id1 not in resp['body'], 'SID of the first client does not leak'
+    assert resp['body'] in ('SID=', 'undefined'), 'SID is empty'
+
+    resp = client.get(url='/?do=sid&start=1')
+    assert resp['body'].startswith('SID=PHPSESSID='), 'SID of a new session'
+    id3 = resp['body'][len('SID=PHPSESSID='):]
+    assert id3 not in ('', id1), 'a new session id'
+
+
 def test_php_worker_request_headers():
     _load()
 
