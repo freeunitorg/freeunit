@@ -10,6 +10,8 @@
  * WORKER_EXCEPTION_HANDLER: set an exception handler that logs.
  * WORKER_ERROR_HANDLER:     set an error handler that throws ("throw"),
  *                           as frameworks do, or that prints ("echo").
+ * WORKER_SHUTDOWN_CALL:     call unit_handle_request() from a shutdown
+ *                           function.
  */
 
 /* An exception whose report throws again. */
@@ -139,6 +141,15 @@ $handler = static function () use (&$count, &$gap_throw): void {
         echo 'armed';
         break;
 
+    case 'obfatal':
+        // A fatal error in an output handler, when the request ends.
+        ob_start(static function (string $buffer): string {
+            $s = str_repeat('x', 1 << 30);
+            return $buffer . strlen($s);
+        });
+        echo 'in buffer';
+        break;
+
     case 'warn':
         trigger_error('from the callable', E_USER_WARNING);
         echo 'warned';
@@ -153,6 +164,16 @@ $handler = static function () use (&$count, &$gap_throw): void {
         break;
     }
 };
+
+if (getenv('WORKER_SHUTDOWN_CALL')) {
+    register_shutdown_function(static function () use ($handler): void {
+        error_log('worker: shutdown call begins');
+
+        $r = unit_handle_request($handler);
+
+        error_log('worker: shutdown call returned ' . var_export($r, true));
+    });
+}
 
 $max = (int) getenv('WORKER_MAX');
 

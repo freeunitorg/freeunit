@@ -109,6 +109,7 @@ typedef struct {
     uint8_t                  in_callback;   /* inside the libunit handler */
     uint8_t                  handled;       /* this call handled a request */
     uint8_t                  quit;          /* the libunit context is off */
+    uint8_t                  ended;         /* the script has ended */
     uint8_t                  bailout;       /* a zend_try caught a bailout */
     uint8_t                  alerted;       /* L4 was logged */
     uint8_t                  reports;       /* exceptions reported in a row */
@@ -3786,7 +3787,13 @@ PHP_FUNCTION(unit_handle_request)
 
     w->called = 1;
 
-    if (w->quit) {
+    /*
+     * A shutdown function or a destructor after the script ended, by a
+     * fatal error, exit() or the end of its loop.  libunit is not entered
+     * again: after a bailout, the request handler would park every request
+     * and the call would never return.
+     */
+    if (w->quit || w->ended) {
         if (!w->left) {
             w->left = 1;
             RETURN_FALSE;
@@ -4091,6 +4098,9 @@ nxt_php_worker_run(void)
     }
 
     php_execute_script(&file_handle);
+
+    /* unit_handle_request() in a shutdown function returns false. */
+    w->ended = 1;
 
     /* 0, the argument of exit(), or 255 after a fatal error. */
     status = EG(exit_status);

@@ -137,6 +137,10 @@ Other results:
   shutdown function after `exit()` or a fatal error in a handler):
   `RuntimeException` with the message `unit_handle_request() called from a
   request handler`.
+- Called from a shutdown function or a destructor after the script ended
+  with no request open (after the loop, or after a fatal error when the
+  request ended): `false`, and a later call ends the script as above.
+  It serves no request then.
 
 What happens when the handler fails is in "Errors".
 

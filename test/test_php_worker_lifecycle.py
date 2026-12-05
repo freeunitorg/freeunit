@@ -552,6 +552,30 @@ def test_php_worker_shutdown_function_at_script_end(wait_for_record, findall):
     assert len(findall(r'worker: shutdown function ran')) == 1, 'ran once'
 
 
+def test_php_worker_shutdown_call_after_fatal(wait_for_record):
+    # Without the end of the script known, the call in the shutdown function
+    # waited for ever and kept every request; "timeout" bounds the wait.
+    _load(
+        environment={'WORKER_SHUTDOWN_CALL': '1'},
+        limits={'timeout': 3},
+        options={'admin': {'display_errors': '0', 'memory_limit': '16M'}},
+    )
+
+    _, first = _json()
+
+    resp = client.get(url='/?do=obfatal')
+    assert resp['status'] == 500, 'fatal error in the output handler'
+
+    assert (
+        wait_for_record(r'worker: shutdown call returned false') is not None
+    ), 'the call after the end of the script returns false'
+    assert _exited(wait_for_record, first['pid'], 255), 'exit code 255'
+
+    _, info = _json()
+    assert info['pid'] != first['pid'], 'a new worker serves'
+    assert info['count'] == 1, 'the new worker starts from scratch'
+
+
 def post_oversized_form():
     """POST a multipart body that runs PHP out of memory during startup."""
 
