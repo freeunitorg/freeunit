@@ -2911,10 +2911,12 @@ nxt_php_worker_unpark(void)
  * callable waited for the router to take a large response.  The script
  * has not ended yet then: its shutdown functions and destructors run in
  * nxt_php_worker_run(), which would write to the request and complete it
- * again.  So the request is forgotten here, before libunit releases it:
- * later output is dropped as in the idle state, and nothing completes it
- * twice.  Leaving it open for nxt_php_worker_run() instead would write to
- * a router that is going away, on a context that is offline.
+ * again.  So the request is forgotten here, before libunit releases it,
+ * and nothing completes it twice.  As after unit_finish_request(), the
+ * output is disabled: later output is dropped, where the idle state would
+ * log it, and connection_aborted() is true.  Leaving the request open
+ * for nxt_php_worker_run() instead would write to a router that is going
+ * away, on a context that is offline.
  */
 static void
 nxt_php_worker_close_handler(nxt_unit_request_info_t *req)
@@ -2926,6 +2928,9 @@ nxt_php_worker_close_handler(nxt_unit_request_info_t *req)
 
     if (req == w->ctx.req) {
         nxt_php_worker_forget_request();
+
+        PG(connection_status) = PHP_CONNECTION_ABORTED;
+        php_output_set_status(PHP_OUTPUT_DISABLED);
 
         nxt_unit_request_done(req, NXT_UNIT_ERROR);
 
