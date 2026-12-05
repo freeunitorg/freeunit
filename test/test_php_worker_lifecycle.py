@@ -334,7 +334,10 @@ def test_php_worker_reconfigure_in_flight(wait_for_record):
     thread = threading.Thread(target=spin)
     thread.start()
 
-    time.sleep(0.4)
+    # The reload comes while the worker runs the request.
+    assert (
+        wait_for_record(r'worker: spin started') is not None
+    ), 'the request is in flight'
 
     _load(
         limits={'requests': 1000},
@@ -726,7 +729,7 @@ def test_php_worker_error_handler_echoes_at_startup():
     ), 'the handler is back for the callable'
 
 
-def test_php_worker_limits_timeout():
+def test_php_worker_limits_timeout(wait_for_record):
     _load(
         limits={'timeout': 1},
         options={'admin': {'max_execution_time': '30'}},
@@ -737,7 +740,11 @@ def test_php_worker_limits_timeout():
     resp = client.get(url='/?do=spin&t=2')
     assert resp['status'] == 503, 'the router times out'
 
-    time.sleep(1.5)
+    # A request sent while the worker still spins would wait in the queue
+    # for longer than "timeout" too.
+    assert (
+        wait_for_record(r'worker: spin ended') is not None
+    ), 'the spin ends'
 
     _, info = _json()
     assert info['pid'] == first['pid'], 'the worker keeps running'

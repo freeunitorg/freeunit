@@ -103,11 +103,16 @@ $handler = static function () use (&$count, &$gap_throw): void {
         exit(3);
 
     case 'spin':
-        // Burn CPU: the execution timer counts CPU time, not sleep.
+        // Burn CPU: the execution timer counts CPU time, not sleep.  The
+        // records let a test wait for the start and the end.
+        error_log('worker: spin started');
+
         $end = microtime(true) + (float) ($_GET['t'] ?? 1);
 
         while (microtime(true) < $end) {
         }
+
+        error_log('worker: spin ended');
 
         echo 'spun';
         break;
