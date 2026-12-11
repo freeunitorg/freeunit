@@ -3697,3 +3697,507 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         nxt_file_close(task, &file);
     }
 }
+
+
+static void
+nxt_main_store_buf_completion(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_mp_t   *mp;
+    nxt_buf_t  *b;
+
+    b = obj;
+    mp = b->data;
+    nxt_assert(b->next == NULL);
+
+    nxt_mp_free(mp, b);
+    nxt_mp_release(mp);
+}
+
+
+static nxt_int_t
+nxt_main_store_name(nxt_buf_t *b, size_t max_len, size_t rest,
+    nxt_str_t *name, nxt_span_t *span)
+{
+    u_char        *nul;
+    const u_char  *start;
+
+    if (b == NULL) {
+        return NXT_ERROR;
+    }
+
+    nxt_span_init(span, b->mem.pos, b->mem.free);
+
+    nul = memchr(b->mem.pos, '\0', nxt_span_len(span));
+    if (nul == NULL) {
+        return NXT_ERROR;
+    }
+
+    name->length = nul - b->mem.pos;
+
+    if (nxt_span_take(span, name->length + 1, &start) != 0
+        || nxt_span_len(span) != rest
+        || name->length == 0
+        || name->length > max_len
+        || start[0] == '.'
+        || memchr(start, '/', name->length) != NULL)
+    {
+        return NXT_ERROR;
+    }
+
+    name->start = b->mem.pos;
+
+    return NXT_OK;
+}
+
+
+void
+nxt_main_store_get(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_str_t *name, nxt_mp_t *mp, nxt_port_rpc_handler_t handler, void *ctx)
+{
+    uint32_t       stream;
+    nxt_int_t      ret;
+    nxt_buf_t      *b;
+    nxt_port_t     *main_port, *recv_port;
+    nxt_runtime_t  *rt;
+
+    b = nxt_buf_mem_alloc(mp, name->length + 1, 0);
+    if (nxt_slow_path(b == NULL)) {
+        goto fail;
+    }
+
+    b->completion_handler = nxt_main_store_buf_completion;
+
+    nxt_buf_cpystr(b, name);
+    *b->mem.free++ = '\0';
+
+    rt = task->thread->runtime;
+    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
+    recv_port = rt->port_by_type[rt->type];
+
+    stream = nxt_port_rpc_register_handler(task, recv_port, handler, handler,
+                                           -1, ctx);
+    if (nxt_slow_path(stream == 0)) {
+        goto fail;
+    }
+
+    ret = nxt_port_socket_write(task, main_port, desc->msg_get, -1, stream,
+                                recv_port->id, b);
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_port_rpc_cancel(task, recv_port, stream);
+        goto fail;
+    }
+
+    /*
+     * Retain after hand-off: failure paths above must not leave an orphaned
+     * refcount that the completion handler can never release.
+     */
+    nxt_mp_retain(mp);
+
+    return;
+
+fail:
+
+    handler(task, NULL, ctx);
+}
+
+
+void
+nxt_main_store_get_handler(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_port_recv_msg_t *msg)
+{
+    u_char               *p;
+    size_t               size;
+    nxt_int_t            ret;
+    nxt_str_t            name;
+    nxt_span_t           span;
+    nxt_file_t           file;
+    nxt_port_t           *port;
+    nxt_runtime_t        *rt;
+    const nxt_str_t      *dir;
+    nxt_port_msg_type_t  type;
+
+    rt = task->thread->runtime;
+
+    port = nxt_runtime_port_find(rt, nxt_recv_msg_cmsg_pid(msg),
+                                 msg->port_msg.reply_port);
+
+    if (nxt_slow_path(port == NULL)) {
+        nxt_alert(task, "process port not found (pid %PI, reply_port %d)",
+                  nxt_recv_msg_cmsg_pid(msg), msg->port_msg.reply_port);
+        nxt_port_recv_msg_close_fds(msg);
+        return;
+    }
+
+    if (nxt_slow_path(port->type != NXT_PROCESS_ROUTER)) {
+        nxt_alert(task, "process %PI cannot read %s",
+                  nxt_recv_msg_cmsg_pid(msg), desc->plural);
+        nxt_port_recv_msg_close_fds(msg);
+        return;
+    }
+
+    nxt_memzero(&file, sizeof(nxt_file_t));
+
+    file.fd = -1;
+    type = NXT_PORT_MSG_RPC_ERROR;
+
+    dir = (const nxt_str_t *) ((const u_char *) rt + desc->dir_offset);
+
+    if (nxt_slow_path(dir->start == NULL)) {
+        nxt_alert(task, "no %s storage directory", desc->plural);
+        goto error;
+    }
+
+    if (nxt_slow_path(nxt_main_store_name(msg->buf, desc->max_name_len, 0,
+                                          &name, &span)
+                      != NXT_OK))
+    {
+        nxt_alert(task, "%s_get_handler: invalid %s name", desc->tag,
+                  desc->tag);
+        goto error;
+    }
+
+    /* "<dir><name>" and its NUL. */
+    if (nxt_slow_path(nxt_size_add(dir->length, name.length, &size) != 0
+                      || nxt_size_add(size, 1, &size) != 0))
+    {
+        goto error;
+    }
+
+    file.name = nxt_malloc(size);
+    if (nxt_slow_path(file.name == NULL)) {
+        goto error;
+    }
+
+    p = nxt_cpymem(file.name, dir->start, dir->length);
+    p = nxt_cpymem(p, name.start, name.length + 1);
+
+    ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
+                        NXT_FILE_OWNER_ACCESS);
+
+    nxt_free(file.name);
+
+    if (nxt_fast_path(ret == NXT_OK)) {
+        type = NXT_PORT_MSG_RPC_READY_LAST | NXT_PORT_MSG_CLOSE_FD;
+    }
+
+error:
+
+    if (nxt_port_socket_write(task, port, type, file.fd,
+                              msg->port_msg.stream, 0, NULL)
+        != NXT_OK
+        && file.fd != -1)
+    {
+        /*
+         * On send failure the port layer never takes ownership of the fd,
+         * so close it here to avoid leaking an open file descriptor in the
+         * privileged main process.  Use nxt_fd_close() rather than
+         * nxt_file_close(): file.name has already been freed above and
+         * the latter would dereference it through "%FN" on a close-failure
+         * log path.
+         */
+        nxt_fd_close(file.fd);
+        file.fd = -1;
+    }
+
+    nxt_port_recv_msg_close_fds(msg);
+}
+
+
+void
+nxt_main_store_put(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_str_t *name, nxt_buf_mem_t *mbuf, nxt_mp_t *mp,
+    nxt_port_rpc_handler_t handler, void *ctx)
+{
+    void           *mem;
+    size_t         size;
+    uint32_t       stream;
+    nxt_fd_t       fd;
+    nxt_int_t      ret;
+    nxt_buf_t      *b;
+    nxt_port_t     *main_port, *ctl_port;
+    nxt_runtime_t  *rt;
+
+    size = nxt_buf_mem_used_size(mbuf);
+
+    fd = nxt_shm_open(task, size);
+    if (nxt_slow_path(fd == -1)) {
+        goto fail;
+    }
+
+    mem = nxt_mem_mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (nxt_slow_path(mem == MAP_FAILED)) {
+        goto fail;
+    }
+
+    nxt_memcpy(mem, mbuf->pos, size);
+    nxt_mem_munmap(mem, size);
+
+    b = nxt_buf_mem_alloc(mp, name->length + 1 + sizeof(size_t), 0);
+    if (nxt_slow_path(b == NULL)) {
+        goto fail;
+    }
+
+    b->completion_handler = nxt_main_store_buf_completion;
+
+    nxt_buf_cpystr(b, name);
+    *b->mem.free++ = '\0';
+    b->mem.free = nxt_cpymem(b->mem.free, &size, sizeof(size_t));
+
+    rt = task->thread->runtime;
+    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
+    ctl_port = rt->port_by_type[NXT_PROCESS_CONTROLLER];
+
+    stream = nxt_port_rpc_register_handler(task, ctl_port, handler, handler,
+                                           -1, ctx);
+    if (nxt_slow_path(stream == 0)) {
+        goto fail;
+    }
+
+    ret = nxt_port_socket_write(task, main_port,
+                                desc->msg_store | NXT_PORT_MSG_CLOSE_FD,
+                                fd, stream, ctl_port->id, b);
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_port_rpc_cancel(task, ctl_port, stream);
+        goto fail;
+    }
+
+    /* See nxt_main_store_get(). */
+    nxt_mp_retain(mp);
+
+    return;
+
+fail:
+
+    /* The port layer owns the descriptor only after a successful write. */
+    if (fd != -1) {
+        nxt_fd_close(fd);
+    }
+
+    handler(task, NULL, ctx);
+}
+
+
+void
+nxt_main_store_put_handler(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_port_recv_msg_t *msg)
+{
+    size_t                size;
+    u_char                *mem;
+    nxt_str_t             name;
+    nxt_file_t            file;
+    nxt_port_t            *port;
+    nxt_span_t            span;
+    nxt_runtime_t         *rt;
+    const nxt_str_t       *dir;
+    nxt_main_store_job_t  *job;
+
+    rt = task->thread->runtime;
+
+    port = nxt_runtime_port_find(rt, nxt_recv_msg_cmsg_pid(msg),
+                                 msg->port_msg.reply_port);
+
+    if (nxt_slow_path(port == NULL || port->type != NXT_PROCESS_CONTROLLER)) {
+        nxt_alert(task, "process %PI cannot store %s",
+                  nxt_recv_msg_cmsg_pid(msg), desc->plural);
+        nxt_port_recv_msg_close_fds(msg);
+        return;
+    }
+
+    mem = NULL;
+
+    dir = (const nxt_str_t *) ((const u_char *) rt + desc->dir_offset);
+
+    if (nxt_slow_path(dir->start == NULL)) {
+        nxt_alert(task, "no %s storage directory", desc->plural);
+        goto fail;
+    }
+
+    if (nxt_slow_path(msg->fd[0] == -1)) {
+        nxt_alert(task, "%s_store_handler: invalid shm fd", desc->tag);
+        goto fail;
+    }
+
+    /* The message holds the NUL-terminated name, followed by the size. */
+
+    if (nxt_slow_path(nxt_main_store_name(msg->buf, desc->max_name_len,
+                                          sizeof(size_t), &name, &span)
+                      != NXT_OK))
+    {
+        nxt_alert(task, "%s_store_handler: invalid %s name", desc->tag,
+                  desc->tag);
+        goto fail;
+    }
+
+    size = 0;
+
+    if (nxt_slow_path(nxt_span_copy(&span, &size, sizeof(size_t)) != 0
+                      || size == 0 || size > desc->max_size))
+    {
+        nxt_alert(task, "%s_store_handler: invalid %s size %uz", desc->tag,
+                  desc->tag, size);
+        goto fail;
+    }
+
+    /*
+     * Copy with pread() instead of mapping the segment: a sender can shrink a
+     * mapped segment, and a read past its end is SIGBUS in main.
+     */
+
+    mem = nxt_malloc(size);
+    if (nxt_slow_path(mem == NULL)) {
+        goto fail;
+    }
+
+    nxt_memzero(&file, sizeof(nxt_file_t));
+    file.fd = msg->fd[0];
+
+    /* nxt_file_read() logs the name when pread() fails; it must not be NULL. */
+    file.name = name.start;
+
+    if (nxt_slow_path(nxt_file_read(&file, mem, size, 0) != (ssize_t) size)) {
+        nxt_alert(task, "%s_store_handler: short %s read", desc->tag,
+                  desc->tag);
+        goto fail;
+    }
+
+    job = nxt_main_store_job_create(NXT_MAIN_STORE_PUT, desc->what, dir, &name);
+    if (nxt_slow_path(job == NULL)) {
+        goto fail;
+    }
+
+    job->data = mem;
+    job->size = size;
+    job->reply_pid = port->pid;
+    job->reply_port = port->id;
+    job->stream = msg->port_msg.stream;
+
+    nxt_port_recv_msg_close_fds(msg);
+
+    nxt_main_store_submit(task, job);
+
+    return;
+
+fail:
+
+    (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                 msg->port_msg.stream, 0, NULL);
+
+    nxt_free(mem);
+    nxt_port_recv_msg_close_fds(msg);
+}
+
+
+void
+nxt_main_store_delete(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_str_t *name, nxt_mp_t *mp, nxt_port_rpc_handler_t handler, void *ctx)
+{
+    uint32_t       stream;
+    nxt_int_t      ret;
+    nxt_buf_t      *b;
+    nxt_port_t     *main_port, *ctl_port;
+    nxt_runtime_t  *rt;
+
+    b = nxt_buf_mem_alloc(mp, name->length + 1, 0);
+    if (nxt_slow_path(b == NULL)) {
+        goto fail;
+    }
+
+    b->completion_handler = nxt_main_store_buf_completion;
+
+    nxt_buf_cpystr(b, name);
+    *b->mem.free++ = '\0';
+
+    rt = task->thread->runtime;
+    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
+    ctl_port = rt->port_by_type[NXT_PROCESS_CONTROLLER];
+
+    stream = nxt_port_rpc_register_handler(task, ctl_port, handler, handler,
+                                           -1, ctx);
+    if (nxt_slow_path(stream == 0)) {
+        goto fail;
+    }
+
+    ret = nxt_port_socket_write(task, main_port, desc->msg_delete, -1, stream,
+                                ctl_port->id, b);
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_port_rpc_cancel(task, ctl_port, stream);
+        goto fail;
+    }
+
+    /* See nxt_main_store_get(). */
+    nxt_mp_retain(mp);
+
+    return;
+
+fail:
+
+    handler(task, NULL, ctx);
+}
+
+
+void
+nxt_main_store_delete_handler(nxt_task_t *task,
+    const nxt_main_store_desc_t *desc, nxt_port_recv_msg_t *msg)
+{
+    nxt_str_t             name;
+    nxt_port_t            *port;
+    nxt_span_t            span;
+    nxt_runtime_t         *rt;
+    const nxt_str_t       *dir;
+    nxt_main_store_job_t  *job;
+
+    rt = task->thread->runtime;
+
+    port = nxt_runtime_port_find(rt, nxt_recv_msg_cmsg_pid(msg),
+                                 msg->port_msg.reply_port);
+
+    if (nxt_slow_path(port == NULL || port->type != NXT_PROCESS_CONTROLLER)) {
+        nxt_alert(task, "process %PI cannot delete %s",
+                  nxt_recv_msg_cmsg_pid(msg), desc->plural);
+        nxt_port_recv_msg_close_fds(msg);
+        return;
+    }
+
+    dir = (const nxt_str_t *) ((const u_char *) rt + desc->dir_offset);
+
+    if (nxt_slow_path(dir->start == NULL)) {
+        nxt_alert(task, "no %s storage directory", desc->plural);
+        goto fail;
+    }
+
+    if (nxt_slow_path(nxt_main_store_name(msg->buf, desc->max_name_len, 0,
+                                          &name, &span)
+                      != NXT_OK))
+    {
+        nxt_alert(task, "%s_delete_handler: invalid %s name", desc->tag,
+                  desc->tag);
+        goto fail;
+    }
+
+    job = nxt_main_store_job_create(NXT_MAIN_STORE_DELETE, desc->what, dir,
+                                    &name);
+
+    if (nxt_slow_path(job == NULL)) {
+        goto fail;
+    }
+
+    job->reply_pid = port->pid;
+    job->reply_port = port->id;
+    job->stream = msg->port_msg.stream;
+
+    nxt_port_recv_msg_close_fds(msg);
+
+    nxt_main_store_submit(task, job);
+
+    return;
+
+fail:
+
+    (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                 msg->port_msg.stream, 0, NULL);
+
+    nxt_port_recv_msg_close_fds(msg);
+}

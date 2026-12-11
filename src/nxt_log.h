@@ -39,6 +39,8 @@ NXT_EXPORT nxt_log_t *nxt_log_set_ctx(nxt_log_t *log,
 
 NXT_EXPORT void nxt_cdecl nxt_log_handler(nxt_uint_t level, nxt_log_t *log,
     const char *fmt, ...);
+NXT_EXPORT void nxt_log_vwrite(nxt_uint_t level, nxt_log_t *log, u_char *msg,
+    u_char *p, u_char *end, const char *fmt, va_list args);
 
 
 #define nxt_log_level_enough(log, level)                                      \
