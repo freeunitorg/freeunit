@@ -76,19 +76,3 @@ nxt_java_setContextClassLoader(JNIEnv *env, jobject cl)
     (*env)->CallVoidMethod(env, thread, nxt_java_Thread_setContextClassLoader,
                            cl);
 }
-
-jobject
-nxt_java_getContextClassLoader(JNIEnv *env)
-{
-    jobject thread;
-
-    thread = (*env)->CallStaticObjectMethod(env, nxt_java_Thread_class,
-                                            nxt_java_Thread_currentThread);
-
-    if (thread == NULL) {
-        return NULL;
-    }
-
-    return (*env)->CallObjectMethod(env, thread,
-                                    nxt_java_Thread_getContextClassLoader);
-}

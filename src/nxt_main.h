@@ -25,7 +25,6 @@ typedef struct nxt_runtime_s         nxt_runtime_t;
 typedef struct nxt_thread_s          nxt_thread_t;
 typedef struct nxt_event_engine_s    nxt_event_engine_t;
 typedef struct nxt_log_s             nxt_log_t;
-typedef struct nxt_thread_pool_s     nxt_thread_pool_t;
 
 typedef void (*nxt_work_handler_t)(nxt_task_t *task, void *obj, void *data);
 
@@ -95,7 +94,6 @@ typedef struct {
 
 
 #include <nxt_signal.h>
-#include <nxt_semaphore.h>
 
 #include <nxt_djb_hash.h>
 #include <nxt_murmur_hash.h>
@@ -132,7 +130,6 @@ nxt_thread_extern_data(nxt_thread_t, nxt_thread_context);
 #include <nxt_port.h>
 #include <nxt_port_memory.h>
 #include <nxt_port_rpc.h>
-#include <nxt_thread_pool.h>
 
 
 typedef void (*nxt_event_conn_handler_t)(nxt_thread_t *thr, nxt_conn_t *c);
@@ -154,7 +151,6 @@ typedef void (*nxt_event_conn_handler_t)(nxt_thread_t *thr, nxt_conn_t *c);
  * change its process title with nxt_process_title().
  */
 NXT_EXPORT nxt_int_t nxt_lib_start(const char *app, char **argv, char ***envp);
-NXT_EXPORT void nxt_lib_stop(void);
 NXT_EXPORT nxt_uint_t nxt_cgroup_cpu_max_parse(const u_char *p, size_t len);
 NXT_EXPORT void nxt_cgroup_mountinfo_unescape(char *s);
 NXT_EXPORT const char *nxt_cgroup_relative_path(const char *cgroup,

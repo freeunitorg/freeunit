@@ -165,23 +165,3 @@ nxt_java_loadClass(JNIEnv *env, jobject cl, const char *name)
     return (*env)->CallObjectMethod(env, cl, nxt_java_URLClassLoader_loadClass,
                                     jname);
 }
-
-
-void
-nxt_java_addURL(JNIEnv *env, jobject cl, const char *url)
-{
-    jstring  surl;
-    jobject  jurl;
-
-    surl = (*env)->NewStringUTF(env, url);
-    if (surl == NULL) {
-        return;
-    }
-
-    jurl = (*env)->NewObject(env, nxt_java_URL_class, nxt_java_URL_ctor, surl);
-    if (jurl == NULL) {
-        return;
-    }
-
-    (*env)->CallVoidMethod(env, cl, nxt_java_URLClassLoader_addURL, jurl);
-}

@@ -275,8 +275,6 @@ NXT_EXPORT void nxt_conn_accept(nxt_task_t *task, nxt_listen_event_t *lev,
 void nxt_conn_accept_error(nxt_task_t *task, nxt_listen_event_t *lev,
     const char *accept_syscall, nxt_err_t err);
 
-void nxt_conn_wait(nxt_conn_t *c);
-
 void nxt_conn_io_read(nxt_task_t *task, void *obj, void *data);
 ssize_t nxt_conn_io_recvbuf(nxt_conn_t *c, nxt_buf_t *b);
 ssize_t nxt_conn_io_recv(nxt_conn_t *c, void *buf, size_t size,

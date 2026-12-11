@@ -8,33 +8,6 @@
 
 
 void
-nxt_conn_wait(nxt_conn_t *c)
-{
-    nxt_event_engine_t      *engine;
-    const nxt_conn_state_t  *state;
-
-    nxt_debug(c->socket.task, "conn wait fd:%d rdy:%d",
-              c->socket.fd, c->socket.read_ready);
-
-    engine = c->socket.task->thread->engine;
-    state = c->read_state;
-
-    if (c->socket.read_ready) {
-        nxt_work_queue_add(&engine->fast_work_queue, state->ready_handler,
-                           c->socket.task, c, c->socket.data);
-        return;
-    }
-
-    c->socket.read_handler = state->ready_handler;
-    c->socket.error_handler = state->error_handler;
-
-    nxt_conn_timer(engine, c, state, &c->read_timer);
-
-    nxt_fd_event_enable_read(engine, &c->socket);
-}
-
-
-void
 nxt_conn_io_read(nxt_task_t *task, void *obj, void *data)
 {
     ssize_t                 n;
