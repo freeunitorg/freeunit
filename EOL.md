@@ -14,9 +14,9 @@ EOL dates are tracked at [endoflife.date](https://endoflife.date).
 | Go | 1.25 (EOL) † | Aug 2026 | Aug 2027 |
 | Go | 1.26 | Feb 2027 | Feb 2028 |
 | Go | 1.27 | Aug 2027 | Aug 2028 |
-| Java (JSC) | 17 (LTS) | Oct 2027 | Oct 2028 |
-| Java (JSC) | 21 (LTS) | Dec 2029 | Dec 2030 |
-| Java (JSC) | 25 (LTS) | Sep 2031 | Sep 2032 |
+| Java (JSC) | 17 (LTS) | Jan 2029 | Jan 2030 |
+| Java (JSC) | 21 (LTS) | Sep 2031 | Sep 2032 |
+| Java (JSC) | 25 (LTS) | Sep 2033 | Sep 2034 |
 | Java (JSC) | 26 (EOL) † | Sep 2026 | Sep 2027 |
 | Java (JSC) | 27 | Mar 2027 | Mar 2028 |
 | Node.js | 22 (LTS) | Apr 2027 | Apr 2028 |
@@ -29,6 +29,7 @@ EOL dates are tracked at [endoflife.date](https://endoflife.date).
 | PHP | 8.3 | Dec 2027 | Dec 2028 |
 | PHP | 8.4 | Dec 2028 | Dec 2029 |
 | PHP | 8.5 | Dec 2029 | Dec 2030 |
+| PHP | 8.6 | Dec 2030 | Dec 2031 |
 | Python | 3.12 | Oct 2028 | Oct 2029 |
 | Python | 3.13 | Oct 2029 | Oct 2030 |
 | Python | 3.14 | Oct 2030 | Oct 2031 |
@@ -47,6 +48,7 @@ EOL dates are tracked at [endoflife.date](https://endoflife.date).
 | Fedora | 42 (EOL) † | 2026-05 | 2029-05 | 3.13 |
 | Fedora | 43 | 2026-12 | 2029-12 | 3.14 |
 | Fedora | 44 | 2027-06 | 2030-06 | 3.14 |
+| Fedora | 45 | 2027-12 | 2030-12 | 3.15 |
 | CentOS Stream | 9 | 2027-05 | 2030-05 | 3.11 |
 | CentOS Stream | 10 | 2030-05 | 2033-05 | 3.13 |
 | Amazon Linux | 2 (EOL) † | 2026-06 | 2029-06 | 3.7 ‡ |
@@ -95,8 +97,8 @@ needs an upgrade or replacement decision instead.
 | Eclipse Jetty | `jetty-util` / `jetty-server` / `jetty-http` jars bundled by the Java module | 9.4.58.v20250814 | **Aug 2025 (EOL)** † | Jetty 9.4 lost community support on 2025-08-14 and the bundled build is its last release. Needs an upgrade-or-replace decision — Jetty 10/11 are EOL too; 12.x is the supported line. |
 | Eclipse ECJ (JDT batch compiler) | JSP compilation jar bundled by the Java module | 3.26.0 | none published | Tracks Eclipse releases; endoflife.date has no product for it. Pinned build is from Jun 2021; current is 3.42.0 (Jun 2025). |
 | ClassGraph | classpath scanning jar bundled by the Java module | latest | — | No upstream EOL schedule; pinned and bumped as needed. |
-| Wasmtime (C API) | WebAssembly runtime built by `pkg/contrib` and linked by the `wasm` module | 48.0.8 | none published | Source tarball pin (`pkg/contrib/src/wasmtime/version`); the FreeUnit mirror holds `wasmtime-v48.0.8-src.tar.gz`, and its `SHA512SUMS` entry is the digest of the official release archive. The `Audit (cargo)` pins job queries OSV and gates the archived lock on the actual linked C API graph. Same 48.0.8 as the Rust pin below; 48 is a long-term support line. This bump closes RUSTSEC-2026-0420, -0423 and -0424. The 48.0.7 bump closed RUSTSEC-2026-0350 through -0359, -0361 through -0364, and -0375 through -0379. The vendored lock retains reviewed exact-version exceptions for yanked chacha20 0.10.0 and Tokio 1.51.1 (RUSTSEC-2026-0386; no downstream AsyncFd callers found). Earlier security bumps are recorded in `pkg/eol.json` and #400. |
-| Wasmtime (Rust crate) | WebAssembly runtime used by the `wasm-wasi-component` module | 48.0.8 | none published | `src/wasm-wasi-component/Cargo.lock`, audited by the `Audit (cargo)` workflow on every lock. Bumped with the advisories it closes. |
+| Wasmtime (C API) | WebAssembly runtime built by `pkg/contrib` and linked by the `wasm` module | 48.0.10 | Aug 2028 | Source tarball pin (`pkg/contrib/src/wasmtime/version`); the FreeUnit mirror holds `wasmtime-v48.0.10-src.tar.gz`, and its `SHA512SUMS` entry is the digest of the official release archive. The `Audit (cargo)` pins job queries OSV and gates the archived lock on the actual linked C API graph. Same 48.0.10 as the Rust pin below. Wasmtime 48 is an LTS line with 24 months of upstream support ([release process](https://docs.wasmtime.dev/stability-release.html)); the published EOL date is August 20, 2028. This bump closes RUSTSEC-2026-0587 (wasmtime-wasi, Windows hosts only). The 48.0.9 bump closed RUSTSEC-2026-0566 through -0573. The 48.0.8 bump closed RUSTSEC-2026-0420 through -0424. The 48.0.7 bump closed RUSTSEC-2026-0350 through -0359, -0361 through -0364, and -0375 through -0379. The vendored lock retains reviewed exact-version exceptions for yanked chacha20 0.10.0 and Tokio 1.51.1 (RUSTSEC-2026-0386; no downstream AsyncFd callers found). Earlier security bumps are recorded in `pkg/eol.json` and #400. |
+| Wasmtime (Rust crate) | WebAssembly runtime used by the `wasm-wasi-component` module | 48.0.10 | Aug 2028 | `src/wasm-wasi-component/Cargo.lock`, audited by the `Audit (cargo)` workflow on every lock. Bumped with the advisories it closes. Wasmtime 48 is an LTS line with 24 months of upstream support ([release process](https://docs.wasmtime.dev/stability-release.html)); the published EOL date is August 20, 2028. |
 
 ## Rules
 

@@ -71,6 +71,7 @@ static nxt_var_decl_t  nxt_http_vars[] = {
         .name = nxt_string("request_uri"),
         .handler = nxt_http_var_request_uri,
         .cacheable = 1,
+        .uri_encoded = 1,
     }, {
         .name = nxt_string("uri"),
         .handler = nxt_http_var_uri,
@@ -603,7 +604,7 @@ nxt_http_var_response_connection(nxt_task_t *task, nxt_str_t *str, void *ctx,
 
     conn = -1;
 
-    if (r->websocket_handshake && r->status == NXT_HTTP_SWITCHING_PROTOCOLS) {
+    if (r->websocket_upgrade && r->status == NXT_HTTP_SWITCHING_PROTOCOLS) {
         conn = 2;
 
     } else {

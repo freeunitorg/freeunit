@@ -6,15 +6,589 @@
 
 
 <changes apply="unit"
+         ver="1.38.0" rev="1"
+         date="2026-11-09" time="00:00:00 +0000"
+         packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
+
+<change type="change">
+<para>
+with a PCRE2 library built with Unicode support, route regexes match in UTF-8
+mode: "." and a character class match one whole UTF-8 character, not one byte,
+and "\xHH" is a code point, so "\xff" matches U+00FF (the bytes C3 BF).  So a
+class of bytes such as "[\x80-\xff]" is a class of the code points U+0080 to
+U+00FF and no longer matches a Cyrillic path, and "\xc3\xa9" is U+00C3 U+00A9,
+not the UTF-8 bytes of U+00E9: write the character itself.  A
+pattern that counts bytes, such as ".{2}" for one 2-byte character, counts
+characters now.  Check route rules that deny access before the upgrade; a
+notice is logged at configuration load for a pattern with an escape from
+"\x80" to "\xff", also in the "\x{...}" form; octal escapes get no notice.
+Caseless matching also folds non-ASCII letters, such as Cyrillic.  With PCRE2
+10.43 or later, in the headers at build time and in the library at run time,
+it keeps ASCII and non-ASCII apart; with an older PCRE2 "(?i)k" also matches
+U+212A and "(?i)s" matches U+017F.  A request value that is not valid UTF-8,
+such as "/admin/%FF", matches a byte-mode twin of the pattern, as before, so
+an invalid byte cannot make a pattern miss.  A pattern that has no byte-mode
+twin fails such a request with a 500 response, also when a later route would
+match it: one that is valid only in UTF mode, such as "\x{43f}", or one that
+starts with "(*UTF)".  A pattern that UTF mode does not accept matches bytes,
+and a notice is logged.  PCRE 1 and PCRE2 without Unicode support still match
+bytes.
+</para>
+</change>
+
+<change type="feature">
+<para>
+the source tarball and the Debian packages attached to a release have a build
+provenance attestation, which names the workflow, the tag and the commit that
+built each file; "gh attestation verify FILE --repo freeunitorg/freeunit"
+checks it.  The source tarball also has a .sha256 checksum file next to its
+.sha512.
+</para>
+</change>
+
+<change type="feature">
+<para>
+PHP exposes the decoded, normalized request path, without the query, in
+$_SERVER['UNIT_REWRITTEN_PATH'] when it differs from the target's path in
+REQUEST_URI, or after a route "rewrite" action.  It is absent for a request
+whose target needs no rewrite and no decoding or normalization.  REQUEST_URI
+keeps the original request target.  See
+https://github.com/nginx/unit/issues/1615.
+</para>
+</change>
+
+<change type="feature">
+<para>
+PHP runs a fixed "script" target from OPcache without opening the script file
+on each request, when "opcache.validate_timestamps" is off.  A warm request
+then makes a stat and an access call on the script file in place of the open,
+the fstat calls, the lseek and the close.  The request opens the script as
+before when "open_basedir", "opcache.revalidate_path" or
+"opcache.restrict_api" is set, when the script is not cached, and on PHP older
+than 8.1.
+</para>
+</change>
+
+</changes>
+
+
+<changes apply="unit-php unit-php8.3 unit-php8.4 unit-php8.5
+                unit-python unit-python2.7
+                unit-python3.8 unit-python3.9 unit-python3.10 unit-python3.11
+                unit-python3.12 unit-python3.13 unit-python3.14
+                unit-go
+                unit-perl
+                unit-ruby
+                unit-jsc-common unit-jsc11 unit-jsc17 unit-jsc18
+                unit-jsc19 unit-jsc20 unit-jsc21
+                unit-wasm"
+         ver="1.38.0" rev="1"
+         date="2026-11-09" time="00:00:00 +0000"
+         packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
+
+<change>
+<para>
+FreeUnit updated to 1.38.0.
+</para>
+</change>
+
+</changes>
+
+
+<changes apply="unit"
+         ver="1.37.3" rev="1"
+         date="2026-11-27" time="00:00:00 +0000"
+         packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
+
+<change type="security">
+<para>
+the router process could crash when a WebSocket connection ended while
+messages of the application were still unsent, or when the send timeout
+ended a WebSocket request, also on a TLS listener.  The router could also
+read memory that it had freed.  The memory of the unsent messages was not
+released: shared memory of the application, and memory of the router for
+small messages.  After enough such connections the application stopped
+answering.  Now the router releases these messages when the request closes,
+and reads nothing more on a WebSocket connection that is closing.
+</para>
+</change>
+
+<change type="security">
+<para>
+the router decoded the value of a variable in a "rewrite" or a "pass"
+template after it inserted the value: "$uri" and "$arg_*" were decoded a
+second time, and "$host" was decoded at all.  So the action could use another
+path, or another application, target, route or upstream, than the one that
+the route rules matched.  After a "rewrite", a "proxy" action also sent a "?"
+or "#" that the new path held as data unencoded, so the upstream got another
+path and query than the router matched.  Now the router keeps the value of a
+variable as data, and a "proxy" upstream gets these bytes as "%3F" and "%23".
+These defects are related to the CR, LF and space in the rewritten proxy
+target that 1.37.2 fixed.
+</para>
+<para>
+The result of an njs "rewrite" or "pass" template was decoded in the same
+way.  It is now kept as data too.
+</para>
+</change>
+
+<change type="security">
+<para>
+a "rewrite" result that did not start with "/" kept a leading ".." segment.
+So a "share" that joins a directory and "$uri" could serve a file outside
+that directory, and a later route rule on "uri" could fail to match.
+This needed a "rewrite" whose result can start with a value from the client,
+such as an argument or a header.  Now a "rewrite" result that is empty or
+does not start with "/" gives status 500.
+</para>
+</change>
+
+<change type="security">
+<para>
+a request target that contains an unencoded space, a control character such
+as HTAB, or DEL now gets a 400 response.  Before, the unencoded space, DEL and
+the control characters other than NUL, CR and LF were accepted as part of the
+target.  The control API uses the same parser and closes the connection on
+such a request.  Percent-encoded spaces and control characters in paths and
+arguments remain supported.
+</para>
+</change>
+
+<change type="security">
+<para>
+the request target kept a raw "#" and the text after it, while the route
+rules matched only the path before the "#".  A "proxy" upstream, an
+application and "$request_uri" got that fragment, so an upstream or an
+application could use another path than the one that the route rules
+matched.  The fragment is no longer sent to a proxy upstream or to an
+application, and "$request_uri" does not hold it.
+</para>
+</change>
+
+<change type="security">
+<para>
+at the upgrade of a WebSocket connection, the router released the buffers
+that hold the request header, but the request still read them until the
+connection closed.  So the access log record of a WebSocket request could
+hold bytes of another request, and the router could read freed memory to
+write it.  On a system with the musl C library, such as Alpine Linux, the
+router process ended.  In some cases the router also lost a buffer of 2048
+bytes for each connection and logged the alert "freed pointer is out of
+pool", or read a frame header from a wrong offset.  Now the header buffers
+stay until the WebSocket connection closes.  With the default settings, this
+is at most 2048 + 4 * 8192 = 34816 bytes for each open WebSocket connection.
+For this defect only, turning off the access log on an earlier version
+stopped the crash and the wrong record in tests.  It does not stop the loss
+of the buffers.
+</para>
+</change>
+
+<change type="security">
+<para>
+the router process could crash on a TLS listener when the buffer for the
+rest of a WebSocket frame could not be allocated.  This was possible with a
+"max_frame_size" of about 4 GiB or more.  Now the router closes the WebSocket
+with status 1011.
+</para>
+</change>
+
+<change type="security">
+<para>
+the timer code could run the handler of a timer that had expired and was
+armed again before its handler ran, while the timer was back in the timer
+tree.  Under heavy load the router could then end a request that the
+application was still answering, and the client got a wrong 503 response.
+The router could also free a request whose timer was still linked, and use
+the freed memory.  The handler now runs only for a timer that is out of the
+tree.
+</para>
+</change>
+
+<change type="security">
+<para>
+the proxy could release the buffer of an upstream response header while it
+still parsed that header after an interim (1xx) response, and then read
+freed memory.  Now the buffer stays until the header is complete.  A final
+header that does not fit in the buffer still gets 502.
+</para>
+</change>
+
+<change type="security">
+<para>
+the router formatted the "Last-Modified" header field of a static file with
+no range check of the modification time.  A time outside the years 1000 to
+9999 gave a malformed date, and a time far outside this range could crash
+the router.  Now such a file is served without "Last-Modified".  A date in
+"If-Modified-Since" or "If-Range" does not match such a file, and
+"If-Unmodified-Since" is ignored for it.  Its "ETag" is still sent.
+</para>
+</change>
+
+<change type="security">
+<para>
+the router, the discovery process, the prototype processes and the
+application processes of embedded language modules kept the listen socket of
+the control API open.  Now only the main process and the controller keep it.
+</para>
+</change>
+
+<change type="security">
+<para>
+the router accepted a "Host" header field with an empty host part.  The
+value of "$host" was empty for such a request.
+</para>
+<para>
+The router found the trailing dot of the host part by the last dot of the
+whole value.  A dot in the port hid the trailing dot of the host part.  A
+host part of one dot stayed ".".  A "host" route rule for the name without
+the dot did not match such a value.
+</para>
+<para>
+A "share" or a "chroot" template with "$host" as a whole path segment named
+the base directory.  The router served the files below that directory.  It
+also served the files of a host that a "host" route rule refused.
+</para>
+<para>
+Now the router looks at the last byte of the host part for the trailing
+dot.  It answers 400 when the host part is empty after the cut.  A request
+without a "Host" field is not changed.
+</para>
+</change>
+
+<change type="security">
+<para>
+the Java module took the path for the servlet mapping from the request URI
+as the client sent it.  The path was decoded, but the "." and ".." segments
+were not removed.  Repeated slashes were not merged.  A target that started
+with "//" lost its first segment.
+</para>
+<para>
+The servlet and filter mappings, the welcome files, the default servlet and
+the JSP servlet all used this path.  A request with such a segment in front
+of WEB-INF or META-INF got the files of these directories from the default
+servlet.  A request with such a segment in front of a mapped path got the
+static file, not the servlet.  A filter with a prefix pattern did not run
+for it.
+</para>
+<para>
+A client was able to read the files of the directory above the application
+directory.  With a context path, the module cut the context path from this
+path by its length, and the client was able to climb one more level for each
+segment of the context path.
+</para>
+<para>
+The refusal of WEB-INF and META-INF was in the default servlet only.  A JSP
+file or a servlet of the application below these directories ran on a direct
+request from a client.
+</para>
+<para>
+Now the module decodes the path once.  It removes the "." and ".." segments
+and merges repeated slashes before the mapping.  An encoded slash ("%2F")
+separates segments as a "/" does.
+</para>
+<para>
+The module answers 400 when the path climbs above the root or holds a NUL
+character.  It also answers 400 for a target that java.net.URI refuses.
+Before, such a target got 500 with a stack trace.
+</para>
+<para>
+The module answers 404 when the first segment of the path is WEB-INF or
+META-INF.  The check works in any letter case and for each servlet.  This
+404 uses the error page of the application.  A forward or an include to
+these directories works as before.
+</para>
+<para>
+A relative path given to getRequestDispatcher() of the request now resolves
+against the path that the module mapped.  Before, it resolved against the
+request URI as the client sent it.  A client was able to choose the
+directory of such a dispatch, also WEB-INF and META-INF.
+</para>
+<para>
+The methods getServletPath() and getPathInfo() now come from the resolved
+path.  getRequestURI() still returns the request URI as the client sent it.
+</para>
+</change>
+
+<change type="security">
+<para>
+the default servlet of the Java module opened the servlet path with
+java.io.File.  java.io.File drops a trailing "/".  The servlet mapping
+compares the path with the slash.
+</para>
+<para>
+A request for a file name followed by "/" matched no exact mapping.  It
+matched no suffix mapping and no filter with a suffix or an exact pattern.
+The default servlet then served the file.
+</para>
+<para>
+A client was able to get the source of a JSP file instead of its output.  A
+client was able to get the static file behind a path that has an exact
+servlet mapping.  A filter with a suffix pattern did not run for the file.
+</para>
+<para>
+Now the default servlet answers 404 when the path ends with "/" and the file
+is not a directory.  A directory with a trailing "/" is served as before.
+</para>
+</change>
+
+<change type="change">
+<para>
+the value of a variable other than "$request_uri" in a "rewrite" or a "pass"
+template is now used as data.  This can change the result of a working
+configuration.  The literal text of a template, "$request_uri", the
+resolving of "." and ".." segments, and the query string are not changed.
+</para>
+<para>
+In a "rewrite", a "%XX" in a value is not decoded, and a "?" or "#" in a
+value no longer ends the path or drops the rest of the template.  A "%" that
+two hex digits do not follow no longer gives status 500.  A NUL byte in a
+value now gives status 500.  A "rewrite" that takes an encoded URI from a
+header, a cookie or an argument, such as "$header_x_original_uri", now gets
+that text as it is, not decoded.
+</para>
+<para>
+After a "rewrite", a "proxy" upstream gets a "?" or "#" of the new path as
+"%3F" or "%23".  So a "rewrite" can no longer give the upstream a query of
+its own: the upstream gets the query of the request.
+</para>
+<para>
+In a "pass", a "%XX" in a value is not decoded.  A request whose value held
+an encoded name now gets status 404.  A value that is percent-encoded on
+purpose, such as a cookie written with encodeURIComponent(), is no longer
+decoded.  A value can no longer select a name that holds a slash; before,
+"%2F" in the value did that.  The literal text is decoded as before, so
+"routes/a%2Fb" still names the route "a/b".
+</para>
+<para>
+An njs "rewrite" or "pass" result is now used as data too.  A "%XX" in it is
+not decoded, and a "?" or "#" in it no longer ends the path.  A NUL byte in
+a "rewrite" result gives status 500.  To keep the old meaning, call decodeURIComponent() on
+text that is encoded on purpose.  An njs "pass" can no longer select a name
+that holds a slash.
+</para>
+</change>
+
+<change type="feature">
+<para>
+Docker images for PHP 8.6: "php-8.6" with the non-thread-safe build (NTS),
+like the images of PHP 8.3 to 8.5, and "php-8.6-zts" with the thread-safe
+build (ZTS).  The official "cli" image of PHP 8.6 is ZTS, and the official
+"nts" image has no embed SAPI, which the PHP module needs.  So the NTS base is
+built from the official "cli" recipe without the ZTS options and published as
+ghcr.io/freeunitorg/php-nts.  Like the official PHP 8.6 images, both images
+have no "pecl" command and no "mbstring" extension.  The image check and the
+tests fail when an image or a test leg has the other build.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when the read of a response header from a proxied upstream ended without a
+complete header, for example after the timeout, the router did not free the
+header buffer and the memory of the request.  Now the router frees them when
+it frees the upstream connection.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with "chunked_transform" enabled, the router kept a buffer for each distinct
+number of bytes that followed a chunked request body on a connection.  The
+memory was not released until the router restarted.  Now the buffer is
+released when the next request on the connection ends, or when the
+connection closes.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+on a listener with a fixed address, such as "127.0.0.1:8080", the next
+request on a keep-alive connection after a configuration update read the
+address of the listener from freed memory of the old configuration.  So
+"SERVER_ADDR", "SERVER_PORT" and the "destination" route option could get a
+wrong value.  During a configuration update under load, the router process
+could end.  Now each request takes the address from its own configuration.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a NUL byte after "?" or "#" in the "location" of a "return" action was sent
+raw in the "Location" header field, and the encoder read past the end of a
+constant string.  Now the byte is sent as "%00".
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a "Content-Length" header field of a "proxy" upstream response that did
+not parse was sent to the client as it was, without other framing of the
+body.  The field is no longer sent: the response is chunked for an
+HTTP/1.1 client and ends with the close of the connection for an HTTP/1.0
+client.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+the "headers" object of an njs template found a request header field only
+when the template wrote its name in the same letter case as the client.
+Otherwise the value was undefined.  Now the name matches in any letter case,
+as for the "$header_*" variables.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+the prototype process of an application with "rootfs" isolation could
+crash when the mount table had 256 or more entries, and the application
+did not start.
+</para>
+</change>
+
+<change type="security">
+<para>
+update rustix to 1.1.6 for RUSTSEC-2026-0486 in unitctl and in the
+WebAssembly component module.  unitctl reaches the affected functions
+through the xattr crate.
+</para>
+<para>
+The vendored Wasmtime 48.0.10 C API source lock keeps rustix 1.1.4.  This
+exact version has a documented audit exception; the C API does not reach
+the affected functions.
+</para>
+</change>
+
+<change type="security">
+<para>
+update Wasmtime, wasmtime-wasi and wasmtime-wasi-http from 48.0.8 to 48.0.10.
+48.0.9 fixes RUSTSEC-2026-0566 through RUSTSEC-2026-0573.  48.0.10 fixes
+RUSTSEC-2026-0587 (GHSA-f2pq-268w-886c), a WASI filesystem sandbox escape
+that affects Windows hosts only.  Cranelift moves to 0.135.10 with Wasmtime.
+The contrib C API pin is 48.0.10 too.
+</para>
+</change>
+
+<change type="security">
+<para>
+update url to 2.5.9 for RUSTSEC-2026-0592 in the OpenTelemetry module, in
+unitctl and in the WebAssembly component module.  In url 2.5.8 and
+earlier, Url::origin() and quirks::origin() parse the path of a "blob:"
+URL and call themselves on the result, so a nested "blob:" URL overflows
+the stack.  No FreeUnit component calls either function; the update
+clears the cargo audit.
+</para>
+<para>
+The vendored Wasmtime 48.0.10 C API source lock keeps url 2.5.7.  This
+exact version has a documented audit exception; the C API does not reach
+the affected functions.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with a thread-safe (ZTS) PHP, the working directory of a script followed a
+replaced symlink only after "realpath_cache_ttl" seconds, 120 by default: a
+deploy that renamed a new symlink over the old one kept the requests in the
+old directory.  The directory is now resolved on every request, as with a
+non-thread-safe PHP.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a PHP worker did not run the per-child start of PHP after it forked from
+the prototype process, which PHP 8.5 and later need.  So every worker of an
+application shared one Zend memory-manager heap key: a deterministic
+sequence across the workers, which weakened the heap-overflow check of PHP,
+and a PHP built with debugging stopped each worker with an assertion at the
+end of its first request.  The worker now runs this start step, as the PHP
+FPM, CGI and Apache processes do.
+</para>
+</change>
+
+<change type="change">
+<para>
+Unit is packaged for Homebrew again.  The official tap
+freeunitorg/homebrew-unit builds unitd with njs, ships the released
+unitctl binaries, and carries the language module formulas and the
+php-embed formulas.  The tap follows the FreeUnit releases.
+</para>
+</change>
+
+</changes>
+
+
+<changes apply="unit-php unit-php8.3 unit-php8.4 unit-php8.5
+                unit-python unit-python2.7
+                unit-python3.8 unit-python3.9 unit-python3.10 unit-python3.11
+                unit-python3.12 unit-python3.13 unit-python3.14
+                unit-go
+                unit-perl
+                unit-ruby
+                unit-jsc-common unit-jsc11 unit-jsc17 unit-jsc18
+                unit-jsc19 unit-jsc20 unit-jsc21
+                unit-wasm"
+         ver="1.37.3" rev="1"
+         date="2026-11-27" time="00:00:00 +0000"
+         packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
+
+<change>
+<para>
+FreeUnit updated to 1.37.3.
+</para>
+</change>
+
+</changes>
+
+
+<changes apply="unit"
          ver="1.37.2" rev="1"
-         date="2026-10-31" time="00:00:00 +0000"
+         date="2026-11-09" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
 <change type="security">
 <para>
 update Wasmtime, wasmtime-wasi and wasmtime-wasi-http to 48.0.8 for
-RUSTSEC-2026-0420, RUSTSEC-2026-0423 and RUSTSEC-2026-0424.  Cranelift moves
-to 0.135.8 with Wasmtime.  The contrib C API pin is 48.0.8 too.
+RUSTSEC-2026-0420 through RUSTSEC-2026-0424.  Cranelift moves to 0.135.8 with
+Wasmtime.  The contrib C API pin is 48.0.8 too.
+</para>
+</change>
+
+<change type="security">
+<para>
+the "unitc" and "setup-unit" tools found a running unitd by its process title
+alone and trusted the command line and files of whatever matched.  A local
+user could run a process titled "unit: main" so that an operator running the
+tool as root ran that user's program -- unitc built a command from the title,
+setup-unit passed it to "eval" -- or sourced a cache file the user had planted
+in the world-writable /tmp.  The tools now trust only a "unit: main" owned by
+the superuser or by the user running them, and unitc reads and creates its
+/tmp cache only as a regular file it owns, refusing a symlink.  unitctl
+applies the same owner rule when it discovers a running unitd.
+</para>
+</change>
+
+<change type="security">
+<para>
+when a "rewrite" action changed a proxied request's URI, the router sent the
+rewritten target to the upstream without re-encoding it.  A rewrite that
+interpolated the decoded request path (for example "$uri") could place a raw
+CR, LF or space into the target, injecting a header into -- or smuggling a
+request to -- the upstream.  The router now percent-encodes the rewritten
+target by its actual content before it builds the upstream request line.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when the router got no shared memory for a WebSocket frame from the client,
+because it could not create a new segment, or could not hand the frame to the
+application, it closed the connection without a CLOSE frame, and the client
+saw an EOF or a reset.  The router now sends a CLOSE frame with code 1011
+before it closes the connection, unless a CLOSE frame already went to the
+client.  The shared memory failure is logged at alert level once per
+connection.
 </para>
 </change>
 
@@ -98,6 +672,54 @@ subprotocols.  Now the name is compared too, in any letter case.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+an ASGI application that read scope["subprotocols"] by iterating it or by an
+index past the first entry could crash its worker: an empty segment in the
+Sec-WebSocket-Protocol header -- a leading, trailing or doubled comma, or a
+comma then only spaces -- left an unset slot in the tuple.  The tuple no
+longer keeps an empty slot.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+the router skipped any bytes between a chunk size and the CR that ends its
+line, so a chunk extension that is not valid syntax (RFC 9112, Section 7.1.1),
+for example a bare ";", a name that is not a token or a NUL byte, was accepted,
+and a bare LF in an extension made the request hang.  Such a chunked body now
+gets a 400 response, and a chunked response from an upstream server is
+refused in the same way.  Valid extensions are still ignored.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a proxy route crashed the router when the upstream answered a WebSocket
+handshake with 101 and the client then sent a frame.  The proxy cannot pass
+WebSocket, so it now answers 502 and logs a warning.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a route whose action was a configured "return": 101 crashed the router when a
+client sent a WebSocket handshake and a frame in the same write.  Such a 101 is
+sent as a plain response now; only an application response can switch the
+client connection to WebSocket.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a client frame sent in the same write as an application WebSocket handshake
+could run the route action a second time for the same request.  The router sent
+the application's second response bytes to the client and left an application
+prototype process behind.  The frame now reaches the application as the first
+WebSocket frame.
+</para>
+</change>
+
 <change type="feature">
 <para>
 the PHP module now builds with PHP 8.7, which removed five members of
@@ -125,8 +747,8 @@ costs one worker restart for each such request.
 the gzip and deflate compressors now use the 32 KiB window and memLevel 8,
 the zlib defaults, instead of a 512-byte window.  For a response of known
 length both shrink to fit it, as in nginx.  Responses are smaller and cost
-less CPU; a compressed stream of unknown length holds about 256 KiB of zlib
-state instead of about 130 KiB.
+less CPU.  A compressed stream of unknown length uses a 4 KiB window and
+memLevel 6, about 54 KiB of zlib state.
 </para>
 </change>
 
@@ -157,6 +779,29 @@ the WebAssembly component module now builds Wasmtime with
 several threads when it loads.  The first start of a large component is about
 4 times faster with several CPUs available (measured on an 8-vCPU VM); it
 uses more CPU at startup, and the module is about 150 KB larger.
+</para>
+</change>
+
+<change type="change">
+<para>
+the prototype and discovery processes now accept NEW_PORT and REMOVE_PID only
+from the main process, as the main process does for these two types on its
+main port.  An application worker inherits the port of the prototype that
+forked it, so it could write to that port and forge either type to corrupt the
+process records the prototype keeps; the discovery port is announced only to
+the main process, so gating it is defense in depth.  A message of either type
+is now dropped, and the descriptors it carries are closed, unless its sender --
+validated by SCM_CREDENTIALS where the platform provides it, otherwise the pid
+in the message header -- is the main process.
+</para>
+</change>
+
+<change type="change">
+<para>
+the Brotli compressor now reports an error when its output buffer is too small
+for a flush, instead of returning a cut stream.  No case was found where the
+buffers that Unit allocates are too small.  A coded body can be up to 2 bytes
+shorter.
 </para>
 </change>
 
@@ -198,9 +843,138 @@ modules already refused such a name.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+a route regular expression was matched against a request with a fresh PCRE2
+match context built for that request, and from PCRE2 10.41 the backtracking
+frames of the match, up to the 16 MB heap limit, were taken from the request's
+memory pool, which never frees memory, so a crafted request held them until the
+request ended.  One bounded match object now serves each router thread and
+reuses its frame memory across requests, so the frames are bounded per thread
+instead of per request and are not kept in the request pool.  A pattern that
+reaches a match limit is now logged once, so a flood of crafted requests cannot
+flood the log.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a control-API PUT whose path descended one step past a scalar configuration
+member -- for example /config/settings/http/body_read_timeout/x when
+body_read_timeout is an integer -- read the scalar's value as a pointer and
+crashed the controller.  Such a request now gets a 404 response, as the
+delete and append operations already did for the same path.
+</para>
+</change>
+
 <change type="feature">
 <para>
 Docker images for Python 3.15.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a Java application got a wrong String for a request header, URI or query
+string with bytes that are not valid UTF-8 or with a 4-byte UTF-8 character,
+and a response header value that the application set was read back only up
+to a NUL.  Now a value that is all valid UTF-8 is decoded as UTF-8, and any
+other value is decoded as ISO-8859-1, one char for each byte.  An overlong
+form, such as C0 80, and an encoded surrogate are not valid UTF-8.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when an application process exited while it waited for shared memory, the
+router could send the shared memory notice to the closed port.  It logged a
+"Bad file descriptor" error, or another process that got the same descriptor
+number quit with "too many port socket messages".
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a "host" match pattern written in Unicode, such as "münchen.example", matched
+only a Host header sent as raw UTF-8, not the punycode form a browser sends
+("xn--mnchen-3ya.example").  Each non-ASCII label is now converted to punycode
+once, when the configuration is loaded, so the pattern matches the punycode
+form and no longer the raw one.  A wildcard may be a label of its own but not
+part of a non-ASCII label, and a label over 63 bytes in punycode is refused.
+If the stored configuration has such a pattern from an earlier version, it is
+kept with a warning and compared as written, as before.  The pattern must be
+in lowercase Unicode in NFC; only ASCII case is folded, and a warning is
+logged for an uppercase non-ASCII letter or a decomposed character.  A regular
+expression pattern is used as written.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a request taken from the shared application queue could be dropped with
+nobody left to answer it.  The router can reuse a queue slot for a new
+request as soon as the worker returns the old one, and the worker could then
+fail to claim the message it had just read.  The worker now claims the
+message before its slot goes back to the free list.  The fix is in libunit;
+an application built against an older libunit needs a rebuild.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when a TLS session was in init at close, mostly after a fatal TLS error
+such as a record that does not decrypt, the router still called
+SSL_shutdown(), which OpenSSL refuses in that state, and logged
+"SSL_shutdown() failed" at alert level for every such connection.  The router
+now closes such a connection without SSL_shutdown(), and a fatal error is
+logged once, where it happened.  A session that is not in init still sends
+close_notify.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with the default "limits": {"timeout"} of 0, a request that an application
+process took from the queue and never acknowledged, for example because the
+process was killed, waited for ever, and the application kept a reference
+that blocked its prototype from being stopped after a reconfiguration.  Such
+a request is now answered 503 after about 10 seconds; a request still waiting
+in the queue waits as before.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a segmentation fault might have occurred in the router process if
+"idle_timeout" expired before the 408 response could be written, for example
+when a TLS client sent a ClientHello and then stopped.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+requests to an application could wait for ever when an application process
+asked the router for the port of a router thread that no longer existed: the
+router did not answer.  The router now answers the refusal, and libunit ends
+the requests that waited for the port.  The fix needs the new libunit; an
+application built against an older libunit keeps the old behaviour.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when the last process of an application died, requests that it had taken
+from the queue but not yet started were never answered with the default
+"limits": {"timeout"} of 0, and were answered with an error after the timeout
+when one was set.  Now they are given to the new process.  A request that the dead process had already started is answered
+503 at once and is never run twice.
+</para>
+</change>
+
+<change type="change">
+<para>
+upgrade contrib njs to 1.0.2, which fixes memory-safety bugs in the njs
+engine.
 </para>
 </change>
 
@@ -218,7 +992,7 @@ Docker images for Python 3.15.
                 unit-jsc19 unit-jsc20 unit-jsc21
                 unit-wasm"
          ver="1.37.2" rev="1"
-         date="2026-10-31" time="00:00:00 +0000"
+         date="2026-11-09" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
 <change>

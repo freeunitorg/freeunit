@@ -225,6 +225,9 @@ struct nxt_http_request_s {
     nxt_buf_t                       *out;
     const nxt_http_request_state_t  *state;
 
+    /* Bytes still to come of the application's current websocket frame. */
+    size_t                          ws_app_rest;
+
     nxt_nsec_t                      start_time;
 
     nxt_str_t                       host;
@@ -264,10 +267,6 @@ struct nxt_http_request_s {
     nxt_http_action_t               *action;
     void                            *req_rpc_data;
 
-#if (NXT_HAVE_REGEX)
-    nxt_regex_match_t               *regex_match;
-#endif
-
     nxt_http_peer_t                 *peer;
     nxt_buf_t                       *last;
 
@@ -294,7 +293,6 @@ struct nxt_http_request_s {
     nxt_http_status_t               status:16;
 
     uint8_t                         log_route;    /* 1 bit */
-    uint8_t                         quoted_target;  /* 1 bit */
     uint8_t                         uri_changed;  /* 1 bit */
 
     uint8_t                         pass_count;   /* 8 bits */
@@ -305,9 +303,13 @@ struct nxt_http_request_s {
     uint8_t                         header_sent;  /* 1 bit  */
     uint8_t                         inconsistent; /* 1 bit  */
     uint8_t                         ws_paused;    /* 1 bit  */
+    /* A CLOSE frame went to the client, the router's or the application's. */
+    uint8_t                         ws_closed;    /* 1 bit  */
     uint8_t                         truncated;    /* 1 bit  */
     uint8_t                         error;        /* 1 bit  */
     uint8_t                         websocket_handshake;  /* 1 bit */
+    /* The router decided this response is a WebSocket upgrade. */
+    uint8_t                         websocket_upgrade;    /* 1 bit */
     uint8_t                         chunked;  /* 1 bit */
     uint8_t                         no_body;  /* 1 bit */
 
@@ -450,6 +452,30 @@ struct nxt_http_forward_s {
 
 #define NXT_HTTP_DATE_LEN  nxt_length("Wed, 31 Dec 1986 16:40:00 GMT")
 
+/*
+ * An HTTP date has a year of 4 digits, and "%4d" pads a smaller year with
+ * spaces.  So nxt_http_date() gives a valid date only from January 1, 1000
+ * to December 31, 9999.  nxt_gmtime() is exact in this range.  Outside it,
+ * nxt_gmtime() can give a month that is not an index of the name table.
+ * A caller with a time that is not the current time, such as
+ * a file mtime, checks it with nxt_http_date_valid() first.  A 4-byte
+ * nxt_time_t is always in this range.
+ */
+
+#define NXT_HTTP_DATE_MIN  (-30610224000LL)  /* Wed, 01 Jan 1000 00:00:00. */
+#define NXT_HTTP_DATE_MAX  253402300799LL    /* Fri, 31 Dec 9999 23:59:59. */
+
+nxt_inline nxt_bool_t
+nxt_http_date_valid(nxt_time_t t)
+{
+#if (NXT_TIME_T_SIZE > 4)
+    return (t >= NXT_HTTP_DATE_MIN && t <= NXT_HTTP_DATE_MAX);
+#else
+    return 1;
+#endif
+}
+
+
 nxt_inline u_char *
 nxt_http_date(u_char *buf, struct tm *tm)
 {
@@ -483,6 +509,7 @@ void nxt_http_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_work_handler_t body_handler, void *data);
 void nxt_http_request_ws_frame_start(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *ws_frame);
+void nxt_http_websocket_app_frame(nxt_http_request_t *r, nxt_buf_t *b);
 void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
 nxt_bool_t nxt_http_request_is_bodyless_final(nxt_http_request_t *r,
@@ -529,6 +556,12 @@ nxt_http_route_rule_t *nxt_http_route_types_rule_create(nxt_task_t *task,
     nxt_mp_t *mp, nxt_conf_value_t *types);
 nxt_int_t nxt_http_route_test_rule(nxt_http_request_t *r,
     nxt_http_route_rule_t *rule, u_char *start, size_t length);
+
+#if (NXT_TESTS && NXT_HAVE_REGEX)
+/* The regex match of a route pattern, for the regex route test. */
+nxt_int_t nxt_http_route_test_regex(nxt_http_request_t *r, nxt_regex_t *re,
+    u_char *start, size_t length);
+#endif
 
 nxt_int_t nxt_http_action_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *cv, nxt_http_action_t *action);
@@ -597,6 +630,7 @@ void nxt_h1p_websocket_first_frame_start(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *ws_frame);
 void nxt_h1p_websocket_frame_start(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *ws_frame);
+void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
 void nxt_h1p_complete_buffers(nxt_task_t *task, nxt_h1proto_t *h1p,
     nxt_bool_t all);
 nxt_msec_t nxt_h1p_conn_request_timer_value(nxt_conn_t *c, uintptr_t data);

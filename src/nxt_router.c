@@ -6640,17 +6640,44 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
         nxt_request_rpc_data_unlink(task, req_rpc_data);
 
-    } else {
+    } else if (r->state == &nxt_http_websocket) {
         /*
-         * The deadline bounds the worker's answer, and an upgraded
-         * WebSocket has had its answer: the frames that follow are a
-         * session, however quiet (#422).
+         * An upgraded WebSocket has had its answer: the frames that follow
+         * are a session, however quiet, so the deadline below does not
+         * apply (#422).  They are followed for a CLOSE among them, and once
+         * a CLOSE went to the client, the router's or the application's,
+         * no frame may follow it (RFC 6455 Section 5.5.1): the router's own
+         * can wait behind a blocked client socket until its last buffer
+         * completes and ends the request, and a frame forwarded meanwhile
+         * would be written after it.  So the rest is dropped here, with
+         * msg->buf in place for the port to release its shared memory.
          */
-        if (app->timeout != 0 && r->state != &nxt_http_websocket) {
-            r->timer.handler = nxt_router_app_timeout;
-            r->timer_data = req_rpc_data;
-            nxt_timer_add(task->thread->engine, &r->timer, app->timeout);
+        if (b != NULL) {
+            /*
+             * A closed request has no connection to send to:
+             * nxt_http_request_send() would drop the frame, and its shared
+             * memory with it.  Leave msg->buf to the port here as well.
+             */
+            if (nxt_slow_path(r->proto.any == NULL)) {
+                nxt_debug(task, "websocket: application frame after the "
+                          "request closed dropped");
+                return;
+            }
+
+            if (nxt_slow_path(r->ws_closed)) {
+                nxt_debug(task, "websocket: application frame after a CLOSE "
+                          "dropped");
+                return;
+            }
+
+            nxt_http_websocket_app_frame(r, b);
         }
+
+    } else if (app->timeout != 0) {
+        /* The deadline bounds the worker's answer. */
+        r->timer.handler = nxt_router_app_timeout;
+        r->timer_data = req_rpc_data;
+        nxt_timer_add(task->thread->engine, &r->timer, app->timeout);
     }
 
     if (b == NULL) {
@@ -6775,10 +6802,24 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             last_b = NULL;
         }
 
-        nxt_http_request_header_send(task, r, nxt_http_request_send_body, NULL);
-
+        /*
+         * Only an application response upgrades the client connection.  A
+         * 101 that the router builds itself, for example a configured
+         * "return": 101, is sent as a plain response: the h1 sender arms the
+         * WebSocket reader from this flag only, and the reader starts below
+         * after r->state is the WebSocket state, so a frame the client
+         * pipelined with the handshake reaches the application instead of
+         * re-running the route action for the same request.
+         */
         if (r->websocket_handshake
             && r->status == NXT_HTTP_SWITCHING_PROTOCOLS)
+        {
+            r->websocket_upgrade = 1;
+        }
+
+        nxt_http_request_header_send(task, r, nxt_http_request_send_body, NULL);
+
+        if (r->websocket_upgrade)
         {
             app_port = req_rpc_data->app_port;
             if (nxt_slow_path(app_port == NULL)) {
@@ -6811,6 +6852,8 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
              * deadline goes with it (#422).
              */
             nxt_timer_disable(task->thread->engine, &r->timer);
+
+            nxt_h1p_websocket_start(task, r);
 
         } else {
             r->state = &nxt_http_request_send_state;
@@ -9432,7 +9475,9 @@ nxt_router_prepare_msg(nxt_task_t *task, nxt_http_request_t *r,
     u_char              *pos, *end, *p, c;
     size_t              fields_count, req_size, size, free_size;
     size_t              copy_size;
+    uint32_t            target_path_len;
     nxt_off_t           content_length;
+    nxt_bool_t          path_is_target;
     const char          *sep;
     nxt_buf_t               *b, *buf, *out, **tail;
     nxt_http_field_t        *field, *dup;
@@ -9462,6 +9507,25 @@ nxt_router_prepare_msg(nxt_task_t *task, nxt_http_request_t *r,
         return NULL;
     }
 
+    /*
+     * The application protocol has no separate "rewrite happened" flag: the
+     * PHP module reads the resolved req->path and req->target pointers.  Keep
+     * a separate path copy only when the path bytes differ from the target's
+     * path or a rewrite action ran.  The parser also marks a target complex
+     * when a path segment starts with '.', although the decoded bytes may be
+     * unchanged, and that must not count as a difference.
+     */
+
+    target_path_len = (r->args->start != NULL)
+                      ? (uint32_t) (r->args->start - r->target.start - 1)
+                      : (uint32_t) r->target.length;
+
+    path_is_target = (r->path->start == r->target.start
+                      || (!r->uri_changed
+                          && r->path->length == target_path_len
+                          && memcmp(r->path->start, r->target.start,
+                                    r->path->length) == 0));
+
     /* Every length is of data the request holds, so the sum cannot wrap. */
 
     req_size = sizeof(nxt_unit_request_t)
@@ -9472,7 +9536,7 @@ nxt_router_prepare_msg(nxt_task_t *task, nxt_http_request_t *r,
                + nxt_sockaddr_port_length(r->local) + 1
                + r->server_name.length + 1
                + r->target.length + 1
-               + (r->path->start != r->target.start ? r->path->length + 1 : 0);
+               + (path_is_target ? 0 : r->path->length + 1);
 
     content_length = r->content_length_n < 0 ? 0 : r->content_length_n;
     fields_count = 0;
@@ -9571,7 +9635,7 @@ nxt_router_prepare_msg(nxt_task_t *task, nxt_http_request_t *r,
     *p++ = '\0';
 
     req->path_length = (uint32_t) r->path->length;
-    if (r->path->start == r->target.start) {
+    if (path_is_target) {
         nxt_unit_sptr_set(&req->path, target_pos);
 
     } else {

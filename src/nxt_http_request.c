@@ -202,8 +202,19 @@ nxt_http_validate_host(nxt_str_t *host, nxt_mp_t *mp)
         }
     }
 
-    if (dot_pos == host_length - 1) {
+    /*
+     * Cut one trailing dot of the host part.  Test the last byte of the
+     * host part.  The last dot of the value can be in the port.
+     */
+
+    if (host_length != 0 && h[host_length - 1] == '.') {
         host_length--;
+    }
+
+    /* An http URI must not have an empty host (RFC 9110, Section 4.2.1). */
+
+    if (nxt_slow_path(host_length == 0)) {
+        return NXT_HTTP_BAD_REQUEST;
     }
 
     host->length = host_length;
@@ -1009,14 +1020,15 @@ nxt_http_request_is_bodyless(nxt_http_request_t *r)
      * not a message body -- they are the upgraded protocol (WebSocket), and
      * nxt_h1proto_websocket.c pushes them through nxt_http_request_send().
      *
-     * The status matters as much as the flag.  websocket_handshake is set when
-     * the request headers are parsed (src/nxt_h1proto.c), long before the
-     * application chooses a status, and the h1 sender only treats the response
-     * as an upgrade when it is also 101 (src/nxt_h1proto.c).  Testing the flag
-     * alone would leave an application that answers a WebSocket-upgrade
-     * request with 204 plus a body on the unframed path.
+     * Only an upgrade the router decided on has that property.
+     * websocket_handshake is set when the request headers are parsed
+     * (src/nxt_h1proto.c), long before the application chooses a status.  A
+     * 101 the router builds itself, such as a configured "return": 101, is a
+     * plain response even when the request was a WebSocket handshake.
      */
-    if (r->websocket_handshake && r->status == NXT_HTTP_SWITCHING_PROTOCOLS) {
+    if (r->websocket_upgrade
+        && r->status == NXT_HTTP_SWITCHING_PROTOCOLS)
+    {
         return 0;
     }
 

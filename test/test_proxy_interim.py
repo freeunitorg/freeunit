@@ -61,6 +61,62 @@ OVERSIZED_HINTS = 'HTTP/1.1 103 Early Hints\r\n' + (
 
 assert len(OVERSIZED_HINTS) > 64 * 1024, len(OVERSIZED_HINTS)
 
+# The header buffer is 64 KiB.  The first part is a 1xx that is not complete
+# and leaves 100 bytes of the buffer free.  The second part is exactly 100
+# bytes: the end of the 1xx and the start of the final header.  So a read
+# fills the buffer.  The proxy drops the 1xx, which frees space in the
+# buffer, and reads again at once.  That read gets nothing, because the
+# upstream pauses before the rest of the final header.  The proxy must keep
+# the buffer while it waits: the parser points into it.
+FILL_FIRST = 64 * 1024 - 100
+
+FILL_MARKER = 'intact-final-value-0123456789'
+
+FILL_HEAD = (
+    f'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Final: {FILL_MARKER}\r\n'
+    'X-Pad: '
+)
+
+
+def fill_parts(pad_length):
+    """The 1xx ends 4 bytes into the second part.  The X-Pad value of the
+    final header starts in the second part and is "pad_length" bytes."""
+
+    hints = 'HTTP/1.1 103 Early Hints\r\nX-Hint-Pad: '
+    hints += 'h' * (FILL_FIRST - len(hints)) + '\r\n\r\n'
+    response = hints + FILL_HEAD + 'a' * pad_length + '\r\n\r\nOK'
+    second = FILL_FIRST + 100
+
+    return [
+        response[:FILL_FIRST],
+        response[FILL_FIRST:second],
+        response[second:],
+    ]
+
+
+# The final header alone fits in the buffer.
+FILL_PAD = 4096
+FILL = fill_parts(FILL_PAD)
+
+# The final header alone is bigger than the buffer.
+FILL_OVERSIZED = fill_parts(64 * 1024)
+
+assert FILL[1].startswith('\r\n\r\n' + FILL_HEAD) and len(FILL[1]) == 100
+assert FILL[1].endswith('a') and FILL_OVERSIZED[1] == FILL[1]
+
+# Seconds between the parts of these targets.  The default is 0.1.
+PAUSE = {'/fill': 0.4, '/fill-oversized': 0.4}
+
+# 101 for a WebSocket handshake.
+WS_SWITCH = (
+    'HTTP/1.1 101 Switching Protocols\r\n'
+    'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+    'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n'
+)
+
+# Targets whose upstream connection stays open after the 101.
+WS_HELD = ('/ws', '/ws-frame')
+
 # Upstream response for each target.  A string is sent in one write.  Each
 # item of a list is sent separately, with a pause, so Unit reads it separately.
 UPSTREAM_RESPONSES = {
@@ -100,10 +156,20 @@ UPSTREAM_RESPONSES = {
     '/eleven': INTERIM * 11 + FINAL,
     # 101 changes the protocol, so it is the response.
     '/switch': 'HTTP/1.1 101 Switching Protocols\r\n\r\n',
+    # 101 for a WebSocket handshake, alone and with a server frame after it
+    # in the same write.  The proxy cannot pass WebSocket: 502.
+    '/ws': WS_SWITCH,
+    '/ws-frame': WS_SWITCH + 'hello',
+    # An upstream that refuses the handshake.
+    '/ws-refuse': 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n',
     # A 1xx without a final response.
     '/truncated': 'HTTP/1.1 100 Continue\r\n\r\n',
     # A 1xx bigger than the header buffer.
     '/oversized': OVERSIZED_HINTS + FINAL,
+    # The 1xx and the start of the final header fill the header buffer.
+    '/fill': FILL,
+    # The same, with a final header bigger than the header buffer.
+    '/fill-oversized': FILL_OVERSIZED,
     # The second request.
     '/ok': FINAL,
 }
@@ -167,13 +233,18 @@ def run_server(server_port):
             try:
                 for i, part in enumerate(response):
                     if i > 0:
-                        time.sleep(0.1)
+                        time.sleep(PAUSE.get(target, 0.1))
 
                     conn.sendall(part.encode())
 
             except OSError:
                 # Unit closed the connection before reading it all.
                 pass
+
+            if target in WS_HELD:
+                # Keep the connection open, as a WebSocket server does, until
+                # Unit closes it or the client frame has had time to arrive.
+                select.select([conn], [], [], 3)
 
         conn.close()
 
@@ -272,6 +343,60 @@ def get_alone(target):
     )
 
 
+def handshake(target):
+    """Send a valid WebSocket handshake.  If a 101 comes back, send one masked
+    text frame.  Return what the client read."""
+
+    request = (
+        f'GET {target} HTTP/1.1\r\n'
+        'Host: localhost\r\n'
+        'Upgrade: websocket\r\n'
+        'Connection: Upgrade\r\n'
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+        'Sec-WebSocket-Version: 13\r\n'
+        '\r\n'
+    )
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(5)
+
+    data = b''
+
+    try:
+        sock.connect(('127.0.0.1', port_map.port(8080)))
+        sock.sendall(request.encode())
+
+        while b'\r\n\r\n' not in data:
+            part = sock.recv(4096)
+            if not part:
+                break
+
+            data += part
+
+        if data.startswith(b'HTTP/1.1 101'):
+            mask = b'\x01\x02\x03\x04'
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(b'hello'))
+            sock.sendall(b'\x81\x85' + mask + payload)
+
+        # A 502 keeps the connection open, so stop after a short wait.
+        sock.settimeout(1)
+
+        while True:
+            part = sock.recv(4096)
+            if not part:
+                break
+
+            data += part
+
+    except (socket.timeout, ConnectionError):
+        pass
+
+    finally:
+        sock.close()
+
+    return data.decode('latin-1')
+
+
 @pytest.mark.parametrize(
     'target',
     [
@@ -318,6 +443,23 @@ def test_proxy_interim_expect_continue():
     check(raw[len(router_continue) :], body=f'got {len(body)}')
 
 
+def test_proxy_interim_fill_header_buffer():
+    """A dropped 1xx frees space in a full header buffer.  The upstream then
+    pauses in the final header.  The proxy kept the buffer for the parser
+    only while bytes arrived: on a read that got nothing it freed the
+    buffer, and the next read parsed freed memory.  Now the buffer is kept,
+    and the final response arrives whole."""
+
+    raw = get('/fill')
+
+    check(raw)
+
+    assert f'X-Final: {FILL_MARKER}\r\n' in raw, f'field lost: {raw[:200]!r}'
+    assert (
+        f'X-Pad: {"a" * FILL_PAD}\r\n' in raw
+    ), f'X-Pad value changed: {raw[:200]!r}'
+
+
 def test_proxy_interim_fields_not_leaked():
     """Fields of a 1xx, also those after the 16 inline fields, are dropped."""
 
@@ -344,6 +486,31 @@ def test_proxy_interim_101_is_the_response():
     ), f'101 not relayed: {raw!r}'
 
 
+@pytest.mark.parametrize('target', ['/ws', '/ws-frame'])
+def test_proxy_interim_101_websocket_is_bad_gateway(target):
+    """The proxy cannot pass WebSocket.  It used to start the WebSocket frame
+    reader of the client connection, and the first client frame crashed the
+    router.  The upstream keeps its connection open after the 101, so the
+    frame reaches a live proxy request.  The '/ws-frame' target sends server
+    bytes in the same read as the 101.  The test cannot see a stranded
+    buffer; that was measured with the debug log of the request pool."""
+
+    raw = handshake(target)
+
+    # The router still serves requests.  Check it before the status, so a
+    # crash is reported even when the status assertion fails.
+    alive = get_alone('/ok').startswith('HTTP/1.1 200')
+
+    assert raw.startswith('HTTP/1.1 502'), f'expected 502: {raw[:200]!r}'
+    assert alive, 'router lost after 101'
+
+
+def test_proxy_interim_websocket_refused_is_relayed():
+    raw = handshake('/ws-refuse')
+
+    assert raw.startswith('HTTP/1.1 400'), f'expected 400: {raw[:200]!r}'
+
+
 @pytest.mark.parametrize(
     'target',
     [
@@ -357,3 +524,16 @@ def test_proxy_interim_bad_gateway(target):
 
     assert raw.startswith('HTTP/1.1 502'), f'expected 502: {raw[:200]!r}'
     assert 'HTTP/1.1 200' not in raw, f'final relayed: {raw[:200]!r}'
+
+
+def test_proxy_interim_fill_oversized():
+    """The same start as test_proxy_interim_fill_header_buffer(), but the
+    final header does not fit in the buffer.  The proxy answers 502 and
+    sends no byte of the partial header."""
+
+    raw = get_alone('/fill-oversized')
+
+    assert raw.startswith('HTTP/1.1 502'), f'expected 502: {raw[:200]!r}'
+
+    for part in ('HTTP/1.1 200', 'X-Final', FILL_MARKER, 'X-Pad', 'a' * 16):
+        assert part not in raw, f'partial header relayed: {raw[:200]!r}'
