@@ -269,7 +269,7 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  * A reused cluster still holds the data of its last pool.  nxt_memalign()
  * does not zero memory either.  The page map of a cluster is in its block
  * descriptor, which nxt_zalloc() allocates apart.  Callers that need zeroed
- * memory use nxt_mp_zalloc(), nxt_mp_zalign() or nxt_mp_zget().
+ * memory use nxt_mp_zalloc() or nxt_mp_zget().
  *
  * Valgrind sees a cached cluster as allocated memory, so it does not report
  * a use after free of a destroyed pool.  Turn the cache off for it with
@@ -723,21 +723,6 @@ nxt_mp_align(nxt_mp_t *mp, size_t alignment, size_t size)
     }
 
     nxt_debug_alloc("mp %p align(@%uz:%uz): %p", mp, alignment, size, p);
-
-    return p;
-}
-
-
-void *
-nxt_mp_zalign(nxt_mp_t *mp, size_t alignment, size_t size)
-{
-    void  *p;
-
-    p = nxt_mp_align(mp, alignment, size);
-
-    if (nxt_fast_path(p != NULL)) {
-        memset(p, 0, size);
-    }
 
     return p;
 }

@@ -21,8 +21,10 @@ static nxt_int_t nxt_http_parse_field_end(nxt_http_request_parse_t *rp,
 
 static nxt_int_t nxt_http_field_hash_test(nxt_lvlhsh_query_t *lhq, void *data);
 
+#if (NXT_TESTS)
 static nxt_int_t nxt_http_field_hash_collision(nxt_lvlhsh_query_t *lhq,
     void *data);
+#endif
 
 
 #define NXT_HTTP_MAX_FIELD_NAME         0xFF
@@ -1181,11 +1183,15 @@ nxt_http_field_hash_test(nxt_lvlhsh_query_t *lhq, void *data)
 }
 
 
+#if (NXT_TESTS)
+
 static nxt_int_t
 nxt_http_field_hash_collision(nxt_lvlhsh_query_t *lhq, void *data)
 {
     return NXT_OK;
 }
+
+#endif
 
 
 nxt_int_t
@@ -1227,6 +1233,8 @@ nxt_http_fields_hash(nxt_lvlhsh_t *hash,
 }
 
 
+#if (NXT_TESTS)
+
 nxt_uint_t
 nxt_http_fields_hash_collisions(nxt_lvlhsh_t *hash,
     nxt_http_field_proc_t items[], nxt_uint_t count, nxt_bool_t level)
@@ -1267,6 +1275,8 @@ nxt_http_fields_hash_collisions(nxt_lvlhsh_t *hash,
 
     return colls;
 }
+
+#endif
 
 
 nxt_int_t

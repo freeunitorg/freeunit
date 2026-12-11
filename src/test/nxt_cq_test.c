@@ -7,17 +7,9 @@
 #include <math.h>
 #include <inttypes.h>
 
-#ifndef NXT_NCQ_TEST
-#define NXT_NCQ_TEST          1
-#endif
-
 #define NXT_QTEST_USE_THREAD  0
 
-#if NXT_NCQ_TEST
 #include <nxt_nncq.h>
-#else
-#include <nxt_nvbcq.h>
-#endif
 
 
 #define MAX_ITER   20
@@ -83,13 +75,8 @@ cov(const double *times, double mean, int n)
 }
 
 typedef struct {
-#if NXT_NCQ_TEST
     nxt_nncq_t   free_queue;
     nxt_nncq_t   active_queue;
-#else
-    nxt_nvbcq_t  free_queue;
-    nxt_nvbcq_t  active_queue;
-#endif
     uint32_t     counter;
 } nxt_cq_t;
 
@@ -97,19 +84,11 @@ typedef struct {
 static nxt_cq_t  *pgq;
 
 
-#if NXT_NCQ_TEST
 #define nxt_cq_enqueue  nxt_nncq_enqueue
 #define nxt_cq_dequeue  nxt_nncq_dequeue
 #define nxt_cq_empty    nxt_nncq_empty
 #define nxt_cq_init     nxt_nncq_init
 #define NXT_CQ_SIZE     NXT_NNCQ_SIZE
-#else
-#define nxt_cq_enqueue  nxt_nvbcq_enqueue
-#define nxt_cq_dequeue  nxt_nvbcq_dequeue
-#define nxt_cq_empty    nxt_nvbcq_empty
-#define nxt_cq_init     nxt_nvbcq_init
-#define NXT_CQ_SIZE     NXT_NVBCQ_SIZE
-#endif
 
 typedef struct {
     int                  id;

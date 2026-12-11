@@ -171,104 +171,6 @@ nxt_file_read(nxt_file_t *file, u_char *buf, size_t size, nxt_off_t offset)
 }
 
 
-#if (NXT_HAVE_READAHEAD)
-
-/* FreeBSD 8.0 fcntl(F_READAHEAD, size) enables read ahead up to the size. */
-
-void
-nxt_file_read_ahead(nxt_file_t *file, nxt_off_t offset, size_t size)
-{
-    int     ret;
-    u_char  buf;
-
-    ret = fcntl(file->fd, F_READAHEAD, (int) size);
-
-    nxt_thread_log_debug("fcntl(%FD, F_READAHEAD, %uz): %d",
-                         file->fd, size, ret);
-
-    if (nxt_fast_path(ret != -1)) {
-        (void) nxt_file_read(file, &buf, 1, offset);
-        return;
-    }
-
-    nxt_thread_log_alert("fcntl(%FD, \"%FN\", F_READAHEAD, %uz) failed %E",
-                         file->fd, file->name, size, nxt_errno);
-}
-
-#elif (NXT_HAVE_POSIX_FADVISE)
-
-/*
- * POSIX_FADV_SEQUENTIAL
- *   Linux doubles the default readahead window size of a backing device
- *   which is usually 128K.
- *
- *   FreeBSD does nothing.
- *
- * POSIX_FADV_WILLNEED
- *   Linux preloads synchronously up to 2M of specified file region in
- *   the kernel page cache.  Linux-specific readahead(2) syscall does
- *   the same.  Both operations are blocking despite posix_fadvise(2)
- *   claims the opposite.
- *
- *   FreeBSD does nothing.
- */
-
-void
-nxt_file_read_ahead(nxt_file_t *file, nxt_off_t offset, size_t size)
-{
-    nxt_err_t  err;
-
-    err = posix_fadvise(file->fd, offset, size, POSIX_FADV_WILLNEED);
-
-    nxt_thread_log_debug("posix_fadvise(%FD, \"%FN\", %O, %uz, %d): %d",
-                         file->fd, file->name, offset, size,
-                         POSIX_FADV_WILLNEED, err);
-
-    if (nxt_fast_path(err == 0)) {
-        return;
-    }
-
-    nxt_thread_log_alert("posix_fadvise(%FD, \"%FN\", %O, %uz, %d) failed %E",
-                         file->fd, file->name, offset, size,
-                         POSIX_FADV_WILLNEED, err);
-}
-
-#elif (NXT_HAVE_RDAHEAD)
-
-/* MacOSX fcntl(F_RDAHEAD). */
-
-void
-nxt_file_read_ahead(nxt_file_t *file, nxt_off_t offset, size_t size)
-{
-    int     ret;
-    u_char  buf;
-
-    ret = fcntl(file->fd, F_RDAHEAD, 1);
-
-    nxt_thread_log_debug("fcntl(%FD, F_RDAHEAD, 1): %d", file->fd, ret);
-
-    if (nxt_fast_path(ret != -1)) {
-        (void) nxt_file_read(file, &buf, 1, offset);
-        return;
-    }
-
-    nxt_thread_log_alert("fcntl(%FD, \"%FN\", F_RDAHEAD, 1) failed %E",
-                         file->fd, file->name, nxt_errno);
-}
-
-#else
-
-void
-nxt_file_read_ahead(nxt_file_t *file, nxt_off_t offset, size_t size)
-{
-    u_char  buf;
-
-    (void) nxt_file_read(file, &buf, 1, offset);
-}
-
-#endif
-
-
 nxt_int_t
 nxt_file_info(nxt_file_t *file, nxt_file_info_t *fi)
 {
@@ -650,23 +552,6 @@ nxt_fd_nonblocking(nxt_task_t *task, nxt_fd_t fd)
 
 }
 
-
-nxt_int_t
-nxt_fd_blocking(nxt_task_t *task, nxt_fd_t fd)
-{
-    int  nb;
-
-    nb = 0;
-
-    if (nxt_fast_path(ioctl(fd, FIONBIO, &nb) != -1)) {
-        return NXT_OK;
-    }
-
-    nxt_alert(task, "ioctl(%d, !FIONBIO) failed %E", fd, nxt_errno);
-
-    return NXT_ERROR;
-}
-
 #else /* !(NXT_HAVE_FIONBIO) */
 
 nxt_int_t
@@ -685,30 +570,6 @@ nxt_fd_nonblocking(nxt_task_t *task, nxt_fd_t fd)
 
     if (nxt_slow_path(fcntl(fd, F_SETFL, flags) == -1)) {
         nxt_alert(task, "fcntl(%d, F_SETFL, O_NONBLOCK) failed %E",
-                  fd, nxt_errno);
-        return NXT_ERROR;
-    }
-
-    return NXT_OK;
-}
-
-
-nxt_int_t
-nxt_fd_blocking(nxt_task_t *task, nxt_fd_t fd)
-{
-    int  flags;
-
-    flags = fcntl(fd, F_GETFL);
-
-    if (nxt_slow_path(flags == -1)) {
-        nxt_alert(task, "fcntl(%d, F_GETFL) failed %E", fd, nxt_errno);
-        return NXT_ERROR;
-    }
-
-    flags &= O_NONBLOCK;
-
-    if (nxt_slow_path(fcntl(fd, F_SETFL, flags) == -1)) {
-        nxt_alert(task, "fcntl(%d, F_SETFL, !O_NONBLOCK) failed %E",
                   fd, nxt_errno);
         return NXT_ERROR;
     }
@@ -1027,17 +888,4 @@ nxt_pipe_close(nxt_task_t *task, nxt_fd_t *pp)
     if (close(pp[1]) != 0) {
         nxt_alert(task, "pipe close(%FD) failed %E", pp[1], nxt_errno);
     }
-}
-
-
-size_t
-nxt_dir_current(char *buf, size_t len)
-{
-    if (nxt_fast_path(getcwd(buf, len) != NULL)) {
-        return nxt_strlen(buf);
-    }
-
-    nxt_thread_log_alert("getcwd(%uz) failed %E", len, nxt_errno);
-
-    return 0;
 }

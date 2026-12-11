@@ -79,44 +79,6 @@ nxt_services_init(nxt_mp_t *mp)
 }
 
 
-nxt_int_t
-nxt_service_add(nxt_array_t *services, const nxt_service_t *service)
-{
-    nxt_uint_t     n;
-    nxt_service_t  *s;
-
-    s = services->elts;
-    n = services->nelts;
-
-    while (n != 0) {
-        if (nxt_strcmp(s->type, service->type) != 0) {
-            goto next;
-        }
-
-        if (nxt_strcmp(s->name, service->name) != 0) {
-            goto next;
-        }
-
-        nxt_thread_log_alert("service \"%s:%s\" is duplicate",
-                             service->type, service->name);
-        return NXT_ERROR;
-
-    next:
-
-        s++;
-        n--;
-    }
-
-    s = nxt_array_add(services);
-    if (nxt_fast_path(s != NULL)) {
-        *s = *service;
-        return NXT_OK;
-    }
-
-    return NXT_ERROR;
-}
-
-
 const void *
 nxt_service_get(nxt_array_t *services, const char *type, const char *name)
 {
