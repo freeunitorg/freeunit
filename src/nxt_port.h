@@ -92,6 +92,15 @@ struct nxt_port_handlers_s {
 #define nxt_msg_last(handler)                                                 \
     (handler | NXT_PORT_MSG_LAST)
 
+/*
+ * The id of an application's shared port: the one whose queue every worker of
+ * the application reads, as opposed to a single worker's own port.  A request
+ * message still sitting in that queue can be retracted; one sent to a worker
+ * port cannot.
+ */
+#define NXT_SHARED_PORT_ID  0xFFFFu
+
+
 typedef enum {
     NXT_PORT_MSG_LAST             = 0x100,
     NXT_PORT_MSG_CLOSE_FD         = 0x200,
@@ -807,6 +816,7 @@ nxt_int_t nxt_port_post(nxt_task_t *task, nxt_port_t *port,
     nxt_port_post_handler_t handler, void *data);
 void nxt_port_use(nxt_task_t *task, nxt_port_t *port, int i);
 nxt_bool_t nxt_port_use_unless_zero(nxt_port_t *port);
+void nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port);
 
 nxt_inline void nxt_port_inc_use(nxt_port_t *port)
 {
