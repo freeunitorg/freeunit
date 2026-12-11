@@ -79,13 +79,6 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
 
 #endif
 
-#if 0
-
-    /* Ignore possible error. TODO: why? */
-    (void) nxt_socket_setsockopt(task, s, SOL_SOCKET, SO_SNDBUF, 8192);
-
-#endif
-
     if (ls->read_after_accept) {
         nxt_socket_defer_accept(task, s, sa);
     }
@@ -214,42 +207,6 @@ fail:
     if (s != -1) {
         nxt_socket_close(task, s);
     }
-
-    thr->log = old;
-
-    return NXT_ERROR;
-}
-
-
-nxt_int_t
-nxt_listen_socket_update(nxt_task_t *task, nxt_listen_socket_t *ls,
-    nxt_listen_socket_t *prev)
-{
-    nxt_log_t     log, *old;
-    nxt_thread_t  *thr;
-
-    ls->socket = prev->socket;
-
-    thr = nxt_thread();
-    old = thr->log;
-    log = *thr->log;
-    log.ctx_handler = nxt_listen_socket_log_handler;
-    log.ctx = ls->sockaddr;
-    thr->log = &log;
-
-    nxt_debug(task, "listen(%d, %d)", ls->socket, ls->backlog);
-
-    if (listen(ls->socket, ls->backlog) != 0) {
-        nxt_alert(task, "listen(%d, %d) failed %E",
-                  ls->socket, ls->backlog, nxt_socket_errno);
-        goto fail;
-    }
-
-    thr->log = old;
-
-    return NXT_OK;
-
-fail:
 
     thr->log = old;
 

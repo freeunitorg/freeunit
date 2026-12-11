@@ -128,47 +128,6 @@ nxt_buf_file_alloc(nxt_mp_t *mp, size_t size, nxt_uint_t flags)
 }
 
 
-nxt_buf_t *
-nxt_buf_mmap_alloc(nxt_mp_t *mp, size_t size)
-{
-    nxt_buf_t  *b;
-
-    b = nxt_mp_zalloc(mp, NXT_BUF_MMAP_SIZE);
-
-    if (nxt_fast_path(b != NULL)) {
-        b->data = mp;
-        b->completion_handler = nxt_buf_completion;
-
-        nxt_buf_set_file(b);
-        nxt_buf_set_mmap(b);
-        nxt_buf_mem_set_size(&b->mem, size);
-    }
-
-    return b;
-}
-
-
-nxt_buf_t *
-nxt_buf_sync_alloc(nxt_mp_t *mp, nxt_uint_t flags)
-{
-    nxt_buf_t  *b;
-
-    b = nxt_mp_zalloc(mp, NXT_BUF_MEM_SIZE);
-
-    if (nxt_fast_path(b != NULL)) {
-        b->data = mp;
-        b->completion_handler = nxt_buf_completion;
-
-        nxt_buf_set_sync(b);
-        b->is_nobuf = ((flags & NXT_BUF_SYNC_NOBUF) != 0);
-        b->is_flush = ((flags & NXT_BUF_SYNC_FLUSH) != 0);
-        b->is_last = ((flags & NXT_BUF_SYNC_LAST) != 0);
-    }
-
-    return b;
-}
-
-
 void
 nxt_buf_chain_add(nxt_buf_t **head, nxt_buf_t *in)
 {

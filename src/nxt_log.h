@@ -34,8 +34,6 @@ struct nxt_log_s {
 
 
 NXT_EXPORT void nxt_log_start(const char *name);
-NXT_EXPORT nxt_log_t *nxt_log_set_ctx(nxt_log_t *log,
-    nxt_log_ctx_handler_t handler, void *ctx);
 
 NXT_EXPORT void nxt_cdecl nxt_log_handler(nxt_uint_t level, nxt_log_t *log,
     const char *fmt, ...);

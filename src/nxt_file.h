@@ -185,8 +185,6 @@ NXT_EXPORT ssize_t nxt_file_write(nxt_file_t *file, const u_char *buf,
     size_t size, nxt_off_t offset);
 NXT_EXPORT ssize_t nxt_file_read(nxt_file_t *file, u_char *buf, size_t size,
     nxt_off_t offset);
-NXT_EXPORT void nxt_file_read_ahead(nxt_file_t *file, nxt_off_t offset,
-    size_t size);
 NXT_EXPORT nxt_int_t nxt_file_info(nxt_file_t *file, nxt_file_info_t *fi);
 
 
@@ -226,7 +224,6 @@ NXT_EXPORT nxt_int_t nxt_file_dir_sync(nxt_task_t *task,
     nxt_file_name_t *name);
 
 NXT_EXPORT nxt_int_t nxt_fd_nonblocking(nxt_task_t *task, nxt_fd_t fd);
-NXT_EXPORT nxt_int_t nxt_fd_blocking(nxt_task_t *task, nxt_fd_t fd);
 NXT_EXPORT nxt_int_t nxt_fd_cloexec(nxt_task_t *task, nxt_fd_t fd);
 NXT_EXPORT ssize_t nxt_fd_write(nxt_fd_t fd, u_char *buf, size_t size);
 NXT_EXPORT ssize_t nxt_fd_read(nxt_fd_t fd, u_char *buf, size_t size);
@@ -256,8 +253,6 @@ NXT_EXPORT nxt_int_t nxt_stderr_start(void);
 NXT_EXPORT nxt_int_t nxt_pipe_create(nxt_task_t *task, nxt_fd_t *pp,
     nxt_bool_t nbread, nxt_bool_t nbwrite);
 NXT_EXPORT void nxt_pipe_close(nxt_task_t *task, nxt_fd_t *pp);
-
-NXT_EXPORT size_t nxt_dir_current(char *buf, size_t len);
 
 
 #endif /* _NXT_UNIX_FILE_H_INCLUDED_ */

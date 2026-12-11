@@ -227,8 +227,10 @@ nxt_int_t nxt_http_parse_fields(nxt_http_request_parse_t *rp,
 
 nxt_int_t nxt_http_fields_hash(nxt_lvlhsh_t *hash,
     nxt_http_field_proc_t items[], nxt_uint_t count);
+#if (NXT_TESTS)
 nxt_uint_t nxt_http_fields_hash_collisions(nxt_lvlhsh_t *hash,
     nxt_http_field_proc_t items[], nxt_uint_t count, nxt_bool_t level);
+#endif
 nxt_int_t nxt_http_fields_process(nxt_http_field_t *inline_fields,
     uint8_t num_inline_fields, nxt_list_t *fields, nxt_lvlhsh_t *hash,
     void *ctx);

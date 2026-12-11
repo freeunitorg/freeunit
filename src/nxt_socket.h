@@ -127,8 +127,5 @@ NXT_EXPORT void nxt_socketpair_test_send_fail(nxt_err_t err, nxt_uint_t n);
 #define nxt_socket_nonblocking(task, fd)                                      \
     nxt_fd_nonblocking(task, fd)
 
-#define nxt_socket_blocking(task, fd)                                         \
-    nxt_fd_blocking(task, fd)
-
 
 #endif /* _NXT_SOCKET_H_INCLUDED_ */

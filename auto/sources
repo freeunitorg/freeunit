@@ -47,8 +47,6 @@ NXT_LIB_SRCS=" \
     src/nxt_thread_mutex.c \
     src/nxt_thread_cond.c \
     src/nxt_spinlock.c \
-    src/nxt_semaphore.c \
-    src/nxt_thread_pool.c \
     src/nxt_thread_time.c \
     src/nxt_time_parse.c \
     src/nxt_work_queue.c \
