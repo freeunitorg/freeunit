@@ -8,7 +8,6 @@
 #include <nxt_conf.h>
 #include <nxt_cert.h>
 #include <nxt_main_process.h>
-#include <nxt_span.h>
 
 #include <dirent.h>
 
@@ -20,25 +19,11 @@
 #include <openssl/rsa.h>
 #include <openssl/err.h>
 
+#include <nxt_openssl.h>
+
 
 /* The buffer X509_NAME_get_text_by_NID() used to be given, less the NUL. */
 #define NXT_CERT_NAME_TEXT_MAX  255
-
-/*
- * The X509 name accessors were constified in stages, and not together:
- * X509_NAME_get_entry() and X509_NAME_ENTRY_get_data() took const arguments
- * from 1.1.0, but X509_NAME_get_index_by_NID() only from 3.0, and it is 4.0
- * that constified the values all three return.  Qualifying from 3.0 is what
- * satisfies every version at once -- an older header takes these pointers
- * non-const, and 4.0 hands them back const -- so the boundary is 3.0 rather
- * than the 1.1.0 the other guards in this file use.
- */
-
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#define NXT_X509_CONST  const
-#else
-#define NXT_X509_CONST
-#endif
 
 
 struct nxt_cert_s {
@@ -88,11 +73,8 @@ static nxt_cert_info_t *nxt_cert_info_find(nxt_str_t *name);
 static nxt_conf_value_t *nxt_cert_details(nxt_mp_t *mp, nxt_cert_t *cert);
 static nxt_conf_value_t *nxt_cert_name_details(nxt_mp_t *mp, X509 *x509,
     nxt_bool_t issuer);
-static nxt_int_t nxt_cert_name_text(NXT_X509_CONST X509_NAME *x509_name,
-    int nid, nxt_str_t *str);
 static nxt_conf_value_t *nxt_cert_alt_names_details(nxt_mp_t *mp,
     STACK_OF(GENERAL_NAME) *alt_names);
-static void nxt_cert_buf_completion(nxt_task_t *task, void *obj, void *data);
 
 
 static nxt_lvlhsh_t  nxt_cert_info;
@@ -1030,7 +1012,7 @@ nxt_cert_name_details(nxt_mp_t *mp, X509 *x509, nxt_bool_t issuer)
 
     for (n = 0, i = 0; n != nxt_nitems(nids) && i != count; n++) {
 
-        found = nxt_cert_name_text(x509_name, nids[n].nid, &str);
+        found = nxt_openssl_name_text(x509_name, nids[n].nid, &str);
 
         if (n == 1 && names != NULL) {
             nxt_conf_set_member(object, &alt_names_str, names, i++);
@@ -1058,51 +1040,6 @@ nxt_cert_name_details(nxt_mp_t *mp, X509 *x509, nxt_bool_t issuer)
     }
 
     return object;
-}
-
-
-/*
- * Return the raw contents of the first entry of x509_name that carries nid,
- * or NXT_DECLINED if there is none.
- *
- * This replaces X509_NAME_get_text_by_NID(), deprecated in OpenSSL 4.0.  The
- * old function copied the entry verbatim into the caller's buffer; the entry
- * accessors hand out the same bytes without the copy, pointing into the
- * certificate, which outlives the returned string here.
- *
- * As before the bytes are neither NUL terminated nor guaranteed free of
- * embedded NULs, so the caller must keep treating them as a counted string.
- */
-
-static nxt_int_t
-nxt_cert_name_text(NXT_X509_CONST X509_NAME *x509_name, int nid,
-    nxt_str_t *str)
-{
-    int             i, len;
-    NXT_X509_CONST  ASN1_STRING      *data;
-    NXT_X509_CONST  X509_NAME_ENTRY  *entry;
-
-    i = X509_NAME_get_index_by_NID(x509_name, nid, -1);
-    if (i < 0) {
-        return NXT_DECLINED;
-    }
-
-    entry = X509_NAME_get_entry(x509_name, i);
-    if (nxt_slow_path(entry == NULL)) {
-        return NXT_DECLINED;
-    }
-
-    data = X509_NAME_ENTRY_get_data(entry);
-
-    len = ASN1_STRING_length(data);
-    if (nxt_slow_path(len < 0)) {
-        return NXT_DECLINED;
-    }
-
-    str->length = len;
-    str->start = (u_char *) ASN1_STRING_get0_data(data);
-
-    return NXT_OK;
 }
 
 
@@ -1425,399 +1362,47 @@ fail:
 #endif
 
 
+static const nxt_main_store_desc_t  nxt_cert_store_desc = {
+    .what         = "certificate",
+    .plural       = "certificates",
+    .tag          = "cert",
+    .dir_offset   = offsetof(nxt_runtime_t, certs),
+    .max_name_len = NXT_CERT_NAME_MAX_LENGTH,
+    .max_size     = NXT_CERT_STORE_MAX_SIZE,
+    .msg_get      = NXT_PORT_MSG_CERT_GET,
+    .msg_store    = NXT_PORT_MSG_CERT_STORE,
+    .msg_delete   = NXT_PORT_MSG_CERT_DELETE,
+};
+
+
 void
 nxt_cert_store_get(nxt_task_t *task, nxt_str_t *name, nxt_mp_t *mp,
     nxt_port_rpc_handler_t handler, void *ctx)
 {
-    uint32_t       stream;
-    nxt_int_t      ret;
-    nxt_buf_t      *b;
-    nxt_port_t     *main_port, *recv_port;
-    nxt_runtime_t  *rt;
-
-    b = nxt_buf_mem_alloc(mp, name->length + 1, 0);
-    if (nxt_slow_path(b == NULL)) {
-        goto fail;
-    }
-
-    b->completion_handler = nxt_cert_buf_completion;
-
-    nxt_buf_cpystr(b, name);
-    *b->mem.free++ = '\0';
-
-    rt = task->thread->runtime;
-    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
-    recv_port = rt->port_by_type[rt->type];
-
-    stream = nxt_port_rpc_register_handler(task, recv_port, handler, handler,
-                                           -1, ctx);
-    if (nxt_slow_path(stream == 0)) {
-        goto fail;
-    }
-
-    ret = nxt_port_socket_write(task, main_port, NXT_PORT_MSG_CERT_GET, -1,
-                                stream, recv_port->id, b);
-
-    if (nxt_slow_path(ret != NXT_OK)) {
-        nxt_port_rpc_cancel(task, recv_port, stream);
-        goto fail;
-    }
-
-    /* Retain after hand-off: failure paths above must not leave an orphaned
-     * refcount that the completion handler can never release. */
-    nxt_mp_retain(mp);
-
-    return;
-
-fail:
-
-    handler(task, NULL, ctx);
-}
-
-
-static void
-nxt_cert_buf_completion(nxt_task_t *task, void *obj, void *data)
-{
-    nxt_mp_t   *mp;
-    nxt_buf_t  *b;
-
-    b = obj;
-    mp = b->data;
-    nxt_assert(b->next == NULL);
-
-    nxt_mp_free(mp, b);
-    nxt_mp_release(mp);
+    nxt_main_store_get(task, &nxt_cert_store_desc, name, mp, handler, ctx);
 }
 
 
 void
 nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    u_char               *p;
-    nxt_int_t            ret;
-    nxt_str_t            name;
-    nxt_file_t           file;
-    nxt_port_t           *port;
-    nxt_runtime_t        *rt;
-    nxt_port_msg_type_t  type;
-
-    /*
-     * Look up the sender's port via the kernel-validated PID
-     * (SCM_CREDENTIALS).  msg->port_msg.pid is self-declared, so using
-     * it would let a compromised worker spoof the router and pull
-     * arbitrary certificate material out of main.
-     *
-     * Only the router reads bundles: it opens every bundle a listener
-     * names during a reconfiguration.  The controller parses a bundle
-     * from the request body and sends it to main with CERT_STORE; it
-     * never reads one back.
-     */
-    port = nxt_runtime_port_find(task->thread->runtime,
-                                 nxt_recv_msg_cmsg_pid(msg),
-                                 msg->port_msg.reply_port);
-
-    if (nxt_slow_path(port == NULL)) {
-        nxt_alert(task, "process port not found (pid %PI, reply_port %d)",
-                  nxt_recv_msg_cmsg_pid(msg), msg->port_msg.reply_port);
-        nxt_port_recv_msg_close_fds(msg);
-        return;
-    }
-
-    if (nxt_slow_path(port->type != NXT_PROCESS_ROUTER)) {
-        nxt_alert(task, "process %PI cannot read certificates",
-                  nxt_recv_msg_cmsg_pid(msg));
-        nxt_port_recv_msg_close_fds(msg);
-        return;
-    }
-
-    nxt_memzero(&file, sizeof(nxt_file_t));
-
-    file.fd = -1;
-    type = NXT_PORT_MSG_RPC_ERROR;
-
-    rt = task->thread->runtime;
-
-    if (nxt_slow_path(rt->certs.start == NULL)) {
-        nxt_alert(task, "no certificates storage directory");
-        goto error;
-    }
-
-    name.start = msg->buf->mem.pos;
-    name.length = nxt_strlen(name.start);
-
-    file.name = nxt_malloc(rt->certs.length + name.length + 1);
-
-    if (nxt_slow_path(file.name == NULL)) {
-        goto error;
-    }
-
-    p = nxt_cpymem(file.name, rt->certs.start, rt->certs.length);
-    p = nxt_cpymem(p, name.start, name.length + 1);
-
-    ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
-                        NXT_FILE_OWNER_ACCESS);
-
-    nxt_free(file.name);
-
-    if (nxt_fast_path(ret == NXT_OK)) {
-        type = NXT_PORT_MSG_RPC_READY_LAST | NXT_PORT_MSG_CLOSE_FD;
-    }
-
-error:
-
-    if (nxt_port_socket_write(task, port, type, file.fd,
-                              msg->port_msg.stream, 0, NULL)
-        != NXT_OK
-        && file.fd != -1)
-    {
-        /*
-         * On send failure (e.g. malloc failure inside the port machinery)
-         * the port layer never takes ownership of the fd, so close it
-         * here to avoid leaking an open file descriptor in the privileged
-         * main process.  Use nxt_fd_close() rather than nxt_file_close():
-         * file.name has already been freed above and the latter would
-         * dereference it through "%FN" on a close-failure log path.
-         */
-        nxt_fd_close(file.fd);
-        file.fd = -1;
-    }
+    nxt_main_store_get_handler(task, &nxt_cert_store_desc, msg);
 }
 
 
-/*
- * Send "mbuf" to main to store it as the bundle "name".  The bundle goes in
- * a shared memory segment, as conf.json does.  The port message holds the
- * NUL-terminated name, followed by the size.  "handler" gets RPC_READY when
- * the file is in place, and RPC_ERROR or a NULL message otherwise.
- */
 void
 nxt_cert_store_put(nxt_task_t *task, nxt_str_t *name, nxt_buf_mem_t *mbuf,
     nxt_mp_t *mp, nxt_port_rpc_handler_t handler, void *ctx)
 {
-    void           *mem;
-    size_t         size;
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_int_t      ret;
-    nxt_buf_t      *b;
-    nxt_port_t     *main_port, *ctl_port;
-    nxt_runtime_t  *rt;
-
-    size = nxt_buf_mem_used_size(mbuf);
-
-    fd = nxt_shm_open(task, size);
-    if (nxt_slow_path(fd == -1)) {
-        goto fail;
-    }
-
-    mem = nxt_mem_mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (nxt_slow_path(mem == MAP_FAILED)) {
-        goto fail;
-    }
-
-    nxt_memcpy(mem, mbuf->pos, size);
-    nxt_mem_munmap(mem, size);
-
-    b = nxt_buf_mem_alloc(mp, name->length + 1 + sizeof(size_t), 0);
-    if (nxt_slow_path(b == NULL)) {
-        goto fail;
-    }
-
-    b->completion_handler = nxt_cert_buf_completion;
-
-    nxt_buf_cpystr(b, name);
-    *b->mem.free++ = '\0';
-    b->mem.free = nxt_cpymem(b->mem.free, &size, sizeof(size_t));
-
-    rt = task->thread->runtime;
-    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
-    ctl_port = rt->port_by_type[NXT_PROCESS_CONTROLLER];
-
-    stream = nxt_port_rpc_register_handler(task, ctl_port, handler, handler,
-                                           -1, ctx);
-    if (nxt_slow_path(stream == 0)) {
-        goto fail;
-    }
-
-    ret = nxt_port_socket_write(task, main_port,
-                                NXT_PORT_MSG_CERT_STORE | NXT_PORT_MSG_CLOSE_FD,
-                                fd, stream, ctl_port->id, b);
-
-    if (nxt_slow_path(ret != NXT_OK)) {
-        nxt_port_rpc_cancel(task, ctl_port, stream);
-        goto fail;
-    }
-
-    /* See nxt_cert_store_get(). */
-    nxt_mp_retain(mp);
-
-    return;
-
-fail:
-
-    /* The port layer owns the descriptor only after a successful write. */
-    if (fd != -1) {
-        nxt_fd_close(fd);
-    }
-
-    handler(task, NULL, ctx);
+    nxt_main_store_put(task, &nxt_cert_store_desc, name, mbuf, mp, handler,
+                       ctx);
 }
 
 
-/*
- * The name of a bundle in a message of the controller: NUL-terminated, not
- * empty, at most NXT_CERT_NAME_MAX_LENGTH bytes, without "/", and not
- * starting with ".".  The controller checks the name already, but it is
- * unprivileged, and main builds a path from the name.  "span" is left at
- * the first byte after the NUL.
- */
-static nxt_int_t
-nxt_cert_store_name(nxt_buf_t *b, nxt_span_t *span, nxt_str_t *name)
-{
-    u_char        *nul;
-    const u_char  *start;
-
-    if (b == NULL) {
-        return NXT_ERROR;
-    }
-
-    nxt_span_init(span, b->mem.pos, b->mem.free);
-
-    nul = memchr(b->mem.pos, '\0', nxt_span_len(span));
-    if (nul == NULL) {
-        return NXT_ERROR;
-    }
-
-    name->length = nul - b->mem.pos;
-
-    if (nxt_span_take(span, name->length + 1, &start) != 0
-        || name->length == 0
-        || name->length > NXT_CERT_NAME_MAX_LENGTH
-        || start[0] == '.'
-        || memchr(start, '/', name->length) != NULL)
-    {
-        return NXT_ERROR;
-    }
-
-    name->start = b->mem.pos;
-
-    return NXT_OK;
-}
-
-
-/*
- * Main's side of nxt_cert_store_put().  The store child of main writes the
- * bundle to "certs/.store.tmp" and renames it over "certs/<name>", so a
- * reader sees the old bundle or the new one, never a partial file.  The
- * temporary name is fixed, so a name of NAME_MAX bytes still works, and one
- * name is enough: one store child runs at a time, and a bundle name cannot
- * start with ".".  The controller is unprivileged, so main checks the
- * sender and the name again.
- *
- * Main answers when the store child exits (nxt_main_store_submit()), so
- * the controller answers 200 only when the bundle is on disk.  The two
- * fsync(2) calls of the store do not stop main.
- */
 void
 nxt_cert_store_put_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    size_t                size;
-    u_char                *mem;
-    nxt_str_t             name;
-    nxt_file_t            file;
-    nxt_port_t            *port;
-    nxt_span_t            span;
-    nxt_runtime_t         *rt;
-    nxt_main_store_job_t  *job;
-
-    port = nxt_runtime_port_find(task->thread->runtime,
-                                 nxt_recv_msg_cmsg_pid(msg),
-                                 msg->port_msg.reply_port);
-
-    if (nxt_slow_path(port == NULL || port->type != NXT_PROCESS_CONTROLLER)) {
-        nxt_alert(task, "process %PI cannot store certificates",
-                  nxt_recv_msg_cmsg_pid(msg));
-        nxt_port_recv_msg_close_fds(msg);
-        return;
-    }
-
-    rt = task->thread->runtime;
-
-    mem = NULL;
-
-    if (nxt_slow_path(rt->certs.start == NULL)) {
-        nxt_alert(task, "no certificates storage directory");
-        goto fail;
-    }
-
-    if (nxt_slow_path(msg->fd[0] == -1)) {
-        nxt_alert(task, "cert_store_handler: invalid shm fd");
-        goto fail;
-    }
-
-    /* The message holds the NUL-terminated name, followed by the size. */
-
-    if (nxt_slow_path(nxt_cert_store_name(msg->buf, &span, &name) != NXT_OK
-                      || nxt_span_len(&span) != sizeof(size_t)))
-    {
-        nxt_alert(task, "cert_store_handler: invalid certificate name");
-        goto fail;
-    }
-
-    (void) nxt_span_copy(&span, &size, sizeof(size_t));
-
-    if (nxt_slow_path(size == 0 || size > NXT_CERT_STORE_MAX_SIZE)) {
-        nxt_alert(task, "cert_store_handler: invalid bundle size %uz", size);
-        goto fail;
-    }
-
-    /*
-     * Copy the bundle with pread() instead of mapping the segment: a
-     * sender can shrink a mapped segment, and a read past its end is
-     * SIGBUS in main.  A short pread() is only an error.
-     */
-
-    mem = nxt_malloc(size);
-    if (nxt_slow_path(mem == NULL)) {
-        goto fail;
-    }
-
-    nxt_memzero(&file, sizeof(nxt_file_t));
-    file.fd = msg->fd[0];
-
-    /* nxt_file_read() logs the name when pread() fails; it must not be NULL. */
-    file.name = name.start;
-
-    if (nxt_slow_path(nxt_file_read(&file, mem, size, 0) != (ssize_t) size)) {
-        nxt_alert(task, "cert_store_handler: short bundle read");
-        goto fail;
-    }
-
-    job = nxt_main_store_job_create(NXT_MAIN_STORE_PUT, "certificate",
-                                    &rt->certs, &name);
-    if (nxt_slow_path(job == NULL)) {
-        goto fail;
-    }
-
-    job->data = mem;
-    job->size = size;
-    job->reply_pid = port->pid;
-    job->reply_port = port->id;
-    job->stream = msg->port_msg.stream;
-
-    nxt_port_recv_msg_close_fds(msg);
-
-    nxt_main_store_submit(task, job);
-
-    return;
-
-fail:
-
-    (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
-                                 msg->port_msg.stream, 0, NULL);
-
-    nxt_free(mem);
-    nxt_port_recv_msg_close_fds(msg);
+    nxt_main_store_put_handler(task, &nxt_cert_store_desc, msg);
 }
 
 
@@ -1825,113 +1410,12 @@ void
 nxt_cert_store_delete(nxt_task_t *task, nxt_str_t *name, nxt_mp_t *mp,
     nxt_port_rpc_handler_t handler, void *ctx)
 {
-    uint32_t       stream;
-    nxt_int_t      ret;
-    nxt_buf_t      *b;
-    nxt_port_t     *main_port, *ctl_port;
-    nxt_runtime_t  *rt;
-
-    b = nxt_buf_mem_alloc(mp, name->length + 1, 0);
-    if (nxt_slow_path(b == NULL)) {
-        goto fail;
-    }
-
-    b->completion_handler = nxt_cert_buf_completion;
-
-    nxt_buf_cpystr(b, name);
-    *b->mem.free++ = '\0';
-
-    rt = task->thread->runtime;
-    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
-    ctl_port = rt->port_by_type[NXT_PROCESS_CONTROLLER];
-
-    stream = nxt_port_rpc_register_handler(task, ctl_port, handler, handler,
-                                           -1, ctx);
-    if (nxt_slow_path(stream == 0)) {
-        goto fail;
-    }
-
-    ret = nxt_port_socket_write(task, main_port, NXT_PORT_MSG_CERT_DELETE,
-                                -1, stream, ctl_port->id, b);
-
-    if (nxt_slow_path(ret != NXT_OK)) {
-        nxt_port_rpc_cancel(task, ctl_port, stream);
-        goto fail;
-    }
-
-    /* See nxt_cert_store_get(). */
-    nxt_mp_retain(mp);
-
-    return;
-
-fail:
-
-    handler(task, NULL, ctx);
+    nxt_main_store_delete(task, &nxt_cert_store_desc, name, mp, handler, ctx);
 }
 
 
-/*
- * The store child of main deletes the bundle, after any store that waits
- * before it.  A delete in main could run before the rename() of an earlier
- * store child of the same bundle, and that rename() would bring the bundle
- * back.  The controller waits for the answer: the bundle is gone from the
- * store only when this job has run.
- */
 void
 nxt_cert_store_delete_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    nxt_str_t             name;
-    nxt_port_t            *port;
-    nxt_span_t            span;
-    nxt_runtime_t         *rt;
-    nxt_main_store_job_t  *job;
-
-    port = nxt_runtime_port_find(task->thread->runtime,
-                                 nxt_recv_msg_cmsg_pid(msg),
-                                 msg->port_msg.reply_port);
-
-    if (nxt_slow_path(port == NULL || port->type != NXT_PROCESS_CONTROLLER)) {
-        nxt_alert(task, "process %PI cannot delete certificates",
-                  nxt_recv_msg_cmsg_pid(msg));
-        nxt_port_recv_msg_close_fds(msg);
-        return;
-    }
-
-    rt = task->thread->runtime;
-
-    if (nxt_slow_path(rt->certs.start == NULL)) {
-        nxt_alert(task, "no certificates storage directory");
-        goto fail;
-    }
-
-    if (nxt_slow_path(nxt_cert_store_name(msg->buf, &span, &name) != NXT_OK
-                      || nxt_span_len(&span) != 0))
-    {
-        nxt_alert(task, "cert_delete_handler: invalid certificate name");
-        goto fail;
-    }
-
-    job = nxt_main_store_job_create(NXT_MAIN_STORE_DELETE, "certificate",
-                                    &rt->certs, &name);
-
-    if (nxt_slow_path(job == NULL)) {
-        goto fail;
-    }
-
-    job->reply_pid = port->pid;
-    job->reply_port = port->id;
-    job->stream = msg->port_msg.stream;
-
-    nxt_port_recv_msg_close_fds(msg);
-
-    nxt_main_store_submit(task, job);
-
-    return;
-
-fail:
-
-    (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
-                                 msg->port_msg.stream, 0, NULL);
-
-    nxt_port_recv_msg_close_fds(msg);
+    nxt_main_store_delete_handler(task, &nxt_cert_store_desc, msg);
 }

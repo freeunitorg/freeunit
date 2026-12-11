@@ -59,6 +59,33 @@ nxt_main_store_job_t *nxt_main_store_job_create(nxt_main_store_op_t op,
 void nxt_main_store_job_free(nxt_main_store_job_t *job);
 void nxt_main_store_submit(nxt_task_t *task, nxt_main_store_job_t *job);
 
+typedef struct {
+    const char           *what;
+    const char           *plural;
+    const char           *tag;
+    size_t               dir_offset;
+    size_t               max_name_len;
+    size_t               max_size;
+    nxt_port_msg_type_t  msg_get;
+    nxt_port_msg_type_t  msg_store;
+    nxt_port_msg_type_t  msg_delete;
+} nxt_main_store_desc_t;
+
+void nxt_main_store_get(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_str_t *name, nxt_mp_t *mp, nxt_port_rpc_handler_t handler, void *ctx);
+void nxt_main_store_put(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_str_t *name, nxt_buf_mem_t *mbuf, nxt_mp_t *mp,
+    nxt_port_rpc_handler_t handler, void *ctx);
+void nxt_main_store_delete(nxt_task_t *task, const nxt_main_store_desc_t *desc,
+    nxt_str_t *name, nxt_mp_t *mp, nxt_port_rpc_handler_t handler, void *ctx);
+
+void nxt_main_store_get_handler(nxt_task_t *task,
+    const nxt_main_store_desc_t *desc, nxt_port_recv_msg_t *msg);
+void nxt_main_store_put_handler(nxt_task_t *task,
+    const nxt_main_store_desc_t *desc, nxt_port_recv_msg_t *msg);
+void nxt_main_store_delete_handler(nxt_task_t *task,
+    const nxt_main_store_desc_t *desc, nxt_port_recv_msg_t *msg);
+
 
 NXT_EXPORT extern nxt_uint_t                nxt_conf_ver;
 NXT_EXPORT extern const nxt_process_init_t  nxt_discovery_process;

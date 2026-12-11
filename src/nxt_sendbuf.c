@@ -17,68 +17,25 @@ nxt_uint_t
 nxt_sendbuf_mem_coalesce0(nxt_task_t *task, nxt_sendbuf_t *sb,
     struct iovec *iov, nxt_uint_t niov_max)
 {
-    u_char      *last;
-    size_t      size, total;
-    nxt_buf_t   *b;
-    nxt_uint_t  n;
+    nxt_uint_t              n;
+    nxt_sendbuf_coalesce_t  sc;
 
-    total = sb->size;
-    last = NULL;
-    n = (nxt_uint_t) -1;
+    sc.buf = sb->buf;
+    sc.iobuf = iov;
+    sc.niov = 0;
+    sc.nmax = niov_max;
+    sc.sync = 0;
+    sc.last = 0;
+    sc.limit_reached = 0;
+    sc.nmax_reached = 0;
+    sc.size = sb->size;
+    sc.limit = sb->limit;
 
-    for (b = sb->buf; b != NULL && total < sb->limit; b = b->next) {
+    n = nxt_sendbuf_mem_coalesce(task, &sc);
 
-        nxt_prefetch(b->next);
-
-        if (nxt_buf_is_file(b)) {
-            break;
-        }
-
-        if (nxt_buf_is_mem(b)) {
-
-            size = b->mem.free - b->mem.pos;
-
-            if (size != 0) {
-
-                if (total + size > sb->limit) {
-                    size = sb->limit - total;
-
-                    if (size == 0) {
-                        break;
-                    }
-                }
-
-                if (b->mem.pos != last) {
-
-                    if (++n >= niov_max) {
-                        goto done;
-                    }
-
-                    iov[n].iov_base = b->mem.pos;
-                    iov[n].iov_len = size;
-
-                } else {
-                    iov[n].iov_len += size;
-                }
-
-                nxt_debug(task, "sendbuf: %ui, %p, %uz",
-                          n, iov[n].iov_base, iov[n].iov_len);
-
-                total += size;
-                last = b->mem.pos + size;
-            }
-
-        } else {
-            sb->sync = 1;
-            sb->last |= nxt_buf_is_last(b);
-        }
-    }
-
-    n++;
-
-done:
-
-    sb->buf = b;
+    sb->buf = sc.buf;
+    sb->sync |= sc.sync;
+    sb->last |= sc.last;
 
     return n;
 }
