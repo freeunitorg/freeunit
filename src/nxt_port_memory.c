@@ -147,6 +147,7 @@ nxt_port_mmaps_destroy(nxt_port_mmaps_t *port_mmaps, nxt_bool_t free_elts)
     }
 
     port_mmaps->size = 0;
+    port_mmaps->rover = 0;
 
     if (free_elts != 0) {
         nxt_free(port_mmaps->elts);
@@ -568,25 +569,28 @@ static nxt_port_mmap_handler_t *
 nxt_port_mmap_get(nxt_task_t *task, nxt_port_mmaps_t *mmaps, nxt_chunk_id_t *c,
     nxt_int_t n)
 {
+    uint32_t                 k, start, idx;
     nxt_int_t                i, res, nchunks;
     nxt_free_map_t           *free_map;
     nxt_port_mmap_t          *port_mmap;
-    nxt_port_mmap_t          *end_port_mmap;
     nxt_port_mmap_header_t   *hdr;
     nxt_port_mmap_handler_t  *mmap_handler;
 
     nxt_thread_mutex_lock(&mmaps->mutex);
 
-    if (nxt_slow_path(mmaps->elts == NULL)) {
+    if (nxt_slow_path(mmaps->elts == NULL || mmaps->size == 0)) {
         goto end;
     }
 
-    end_port_mmap = mmaps->elts + mmaps->size;
+    start = (mmaps->rover < mmaps->size) ? mmaps->rover : 0;
 
-    for (port_mmap = mmaps->elts;
-         port_mmap < end_port_mmap;
-         port_mmap++)
-    {
+    for (k = 0; k < mmaps->size; k++) {
+        idx = start + k;
+        if (idx >= mmaps->size) {
+            idx -= mmaps->size;
+        }
+
+        port_mmap = mmaps->elts + idx;
         mmap_handler = port_mmap->mmap_handler;
         hdr = mmap_handler->hdr;
 
@@ -621,6 +625,7 @@ nxt_port_mmap_get(nxt_task_t *task, nxt_port_mmaps_t *mmaps, nxt_chunk_id_t *c,
             }
 
             if (nchunks == n) {
+                mmaps->rover = idx;
                 goto unlock_return;
             }
         }
@@ -638,6 +643,9 @@ end:
 
     *c = 0;
     mmap_handler = nxt_port_new_port_mmap(task, mmaps, n);
+    if (nxt_fast_path(mmap_handler != NULL)) {
+        mmaps->rover = mmaps->size - 1;
+    }
 
 unlock_return:
 
