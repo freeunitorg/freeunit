@@ -8,6 +8,9 @@
 #include <nxt_port_rpc.h>
 
 
+#define NXT_PORT_RPC_STREAM_BATCH  256
+
+
 static volatile uint32_t  *nxt_stream_ident;
 
 typedef struct nxt_port_rpc_reg_s nxt_port_rpc_reg_t;
@@ -60,10 +63,15 @@ nxt_port_rpc_test_insert_failures(nxt_uint_t failures)
 uint32_t
 nxt_port_rpc_test_set_stream_ident(uint32_t stream)
 {
-    uint32_t  old;
+    uint32_t      old;
+    nxt_thread_t  *thr;
 
     old = *nxt_stream_ident;
     *nxt_stream_ident = stream;
+
+    thr = nxt_thread();
+    thr->rpc_stream_next = 0;
+    thr->rpc_stream_rem = 0;
 
     return old;
 }
@@ -171,6 +179,31 @@ nxt_port_rpc_register_handler(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+static uint32_t
+nxt_port_rpc_next_stream(nxt_task_t *task)
+{
+    uint32_t      stream;
+    nxt_thread_t  *thr;
+
+    thr = (task->thread != NULL) ? task->thread : nxt_thread();
+
+    /* Stream 0 means "no handler" to the callers: skip it after a wrap. */
+
+    do {
+        if (nxt_slow_path(thr->rpc_stream_rem == 0)) {
+            thr->rpc_stream_next = nxt_atomic_fetch_add(nxt_stream_ident,
+                                                  NXT_PORT_RPC_STREAM_BATCH);
+            thr->rpc_stream_rem = NXT_PORT_RPC_STREAM_BATCH;
+        }
+
+        stream = thr->rpc_stream_next++;
+        thr->rpc_stream_rem--;
+    } while (nxt_slow_path(stream == 0));
+
+    return stream;
+}
+
+
 void *
 nxt_port_rpc_register_handler_ex(nxt_task_t *task, nxt_port_t *port,
     nxt_port_rpc_handler_t ready_handler, nxt_port_rpc_handler_t error_handler,
@@ -178,11 +211,7 @@ nxt_port_rpc_register_handler_ex(nxt_task_t *task, nxt_port_t *port,
 {
     uint32_t  stream;
 
-    /* Stream 0 means "no handler" to the callers: skip it after a wrap. */
-
-    do {
-        stream = nxt_atomic_fetch_add(nxt_stream_ident, 1);
-    } while (nxt_slow_path(stream == 0));
+    stream = nxt_port_rpc_next_stream(task);
 
     return nxt_port_rpc_reg_add(task, port, ready_handler, error_handler,
                                 stream, ex_size);
