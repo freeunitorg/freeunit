@@ -21,6 +21,9 @@ $ make
 
 ## Pull Request Process
 
+Use the [FreeUnit principles](PRINCIPLES.md) to weigh trade-offs, explain
+your choice and identify the evidence reviewers need.
+
 1. Fork the repository
 2. Create a branch: `git checkout -b fix/your-fix`
 3. Make your changes
