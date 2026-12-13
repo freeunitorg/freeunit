@@ -12,7 +12,7 @@ Both hosts used the same `fu-bench:latest` image:
 It contains GCC 14.2.0, glibc 2.41, PCRE2 10.46 and oha 1.16.0. The host
 kernel was 6.8.0-136-generic on both machines.
 Both have an Intel Xeon E3-1245 v5 with four physical cores and eight SMT
-threads.
+threads. The results call them host A and host B.
 
 The source was this implementation on merged PR 520. Optimized strict builds
 differed only by `--regex-jit`. Builds used `make -j4` inside a container
@@ -82,20 +82,18 @@ Positive CPU saved means the JIT build consumed less router CPU.
 
 | Host | Workload | Off, us/request | On, us/request | CPU saved, us (95% CI) | A/A delta, 95% CI half-width |
 |---|---|---:|---:|---:|---:|
-| pro4s-2 | return | 12.09 | 12.38 | -0.29 [-1.73, 1.16] | +3.74% +/- 6.48% |
-| pro4s-2 | regex1 | 11.86 | 11.57 | 0.29 [-1.61, 2.19] | +2.44% +/- 5.27% |
-| pro4s-2 | regex32 | 16.42 | 14.25 | 2.16 [0.80, 3.53] | -11.04% +/- 38.78% |
-| pro4s-4 | return | 10.24 | 10.71 | -0.47 [-0.86, -0.09] | -1.73% +/- 13.54% |
-| pro4s-4 | regex1 | 11.75 | 10.77 | 0.98 [-0.94, 2.91] | +1.14% +/- 38.17% |
-| pro4s-4 | regex32 | 17.05 | 13.62 | 3.43 [1.19, 5.67] | -8.08% +/- 46.39% |
+| A | return | 12.09 | 12.38 | -0.29 [-1.73, 1.16] | +3.74% +/- 6.48% |
+| A | regex1 | 11.86 | 11.57 | 0.29 [-1.61, 2.19] | +2.44% +/- 5.27% |
+| A | regex32 | 16.42 | 14.25 | 2.16 [0.80, 3.53] | -11.04% +/- 38.78% |
+| B | return | 10.24 | 10.71 | -0.47 [-0.86, -0.09] | -1.73% +/- 13.54% |
+| B | regex1 | 11.75 | 10.77 | 0.98 [-0.94, 2.91] | +1.14% +/- 38.17% |
+| B | regex32 | 17.05 | 13.62 | 3.43 [1.19, 5.67] | -8.08% +/- 46.39% |
 
 The 32-regex point estimates correspond to about 13% and 20% less router
 CPU. They are not validated speedup percentages. In particular, the
-no-regex control moved on pro4s-4 although it never calls the matcher.
+no-regex control moved on host B although it never calls the matcher.
 The next useful measurement is the same matrix on reserved, quiet physical
 cores, with more repetitions and a stable A/A gate.
 
-Raw TSVs, workload JSON and adapted scripts are retained on both hosts in
-`/data/projects/unit-pcre2-jit-benchmark`. Builds are in the separate
-`/data/projects/unit-pcre2-jit-bench-off` and
-`/data/projects/unit-pcre2-jit-bench-on` directories.
+The raw TSVs, the workload JSON, the adapted scripts and the builds are
+kept on the two hosts. They are not published.
