@@ -2,15 +2,14 @@
 
 ## Supported Versions
 
-FreeUnit provides security maintenance for the following versions:
+FreeUnit is a rolling release. Only the latest minor line gets security
+fixes, in its patch releases. When a new minor release ships, the
+previous line reaches its end of life. There is no long-term support line.
 
 | Version | Supported |
 |---------|-----------|
 | 1.37.x  | ✅ Active |
-| 1.36.x  | ❌ EOL — upgrade to 1.37.x |
-| 1.35.x  | ❌ EOL — upgrade to 1.37.x |
-| 1.34.x  | ✅ LTS    |
-| < 1.34  | ❌ No     |
+| < 1.37  | ❌ EOL, upgrade to 1.37.x |
 
 ## Reporting a Vulnerability
 

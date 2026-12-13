@@ -44,10 +44,9 @@ tools/unitctl/CHANGELOG.md.
 
 ## SECURITY.md
 
-For a new minor release, make its `X.Y.x` row `✅ Active` and mark the
-previous line EOL, or `✅ LTS` if it becomes a long-term line; one row
-says Active.  A patch release of a line that is already Active or LTS
-needs no change.
+For a new minor release, make its `X.Y.x` row `✅ Active` and change
+the `< X.Y` row to `❌ EOL, upgrade to X.Y.x`.  Only one line is
+supported.  A patch release needs no change.
 
 ## changes.xml
 
