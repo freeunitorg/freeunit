@@ -807,6 +807,13 @@ nxt_int_t nxt_port_post(nxt_task_t *task, nxt_port_t *port,
     nxt_port_post_handler_t handler, void *data);
 void nxt_port_use(nxt_task_t *task, nxt_port_t *port, int i);
 nxt_bool_t nxt_port_use_unless_zero(nxt_port_t *port);
+/*
+ * A port of an application process calls back into the router when it is
+ * closed (nxt_port_close()).  The declaration is here so that the port
+ * library does not include nxt_router.h.  It is an interim: the router's
+ * state on nxt_port_t and this upcall move in a later step of #1059.
+ */
+void nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port);
 
 nxt_inline void nxt_port_inc_use(nxt_port_t *port)
 {
