@@ -93,6 +93,8 @@ static nxt_int_t nxt_cert_name_text(NXT_X509_CONST X509_NAME *x509_name,
 static nxt_conf_value_t *nxt_cert_alt_names_details(nxt_mp_t *mp,
     STACK_OF(GENERAL_NAME) *alt_names);
 static void nxt_cert_buf_completion(nxt_task_t *task, void *obj, void *data);
+static nxt_int_t nxt_cert_store_name(nxt_buf_t *b, nxt_span_t *span,
+    nxt_str_t *name);
 
 
 static nxt_lvlhsh_t  nxt_cert_info;
@@ -1498,6 +1500,7 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_str_t            name;
     nxt_file_t           file;
     nxt_port_t           *port;
+    nxt_span_t           span;
     nxt_runtime_t        *rt;
     nxt_port_msg_type_t  type;
 
@@ -1542,8 +1545,19 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto error;
     }
 
-    name.start = msg->buf->mem.pos;
-    name.length = nxt_strlen(name.start);
+    /*
+     * Main builds a path from the name, so the name is checked as for
+     * CERT_STORE and CERT_DELETE: NUL-terminated inside the message, with
+     * nothing after the NUL, and a plain file name in the certificates
+     * directory.  The router is a separate process; main does not rely on
+     * it to send only names from the configuration.
+     */
+    if (nxt_slow_path(nxt_cert_store_name(msg->buf, &span, &name) != NXT_OK
+                      || nxt_span_len(&span) != 0))
+    {
+        nxt_alert(task, "cert_get_handler: invalid certificate name");
+        goto error;
+    }
 
     file.name = nxt_malloc(rt->certs.length + name.length + 1);
 
