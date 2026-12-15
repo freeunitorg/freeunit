@@ -5,7 +5,7 @@
 #include <nxt_main.h>
 
 /* DO NOT TRY THIS AT HOME! */
-#include "nxt_h1proto.c"
+#include "nxt_h1proto_upstream.c"
 
 
 /*
