@@ -70,6 +70,21 @@ than 8.1.
 </para>
 </change>
 
+<change type="feature">
+<para>
+a read-only status socket.  The new "--status" option opens a second control
+API socket that serves only "GET /status" and its subpaths; any other method
+gets 405 and any other path gets 404.  It does not check peer credentials, so
+an application user, such as a web worker, can read /status but cannot change
+the configuration.  "--status-mode", "--status-user" and "--status-group" set
+the permissions of a UNIX-domain status socket; the mode defaults to 0600.
+An abstract UNIX-domain address is refused, as it has no file permissions.
+So that its peers cannot use up the connections of the control API, the
+status socket serves at most 16 connections at a time, and a client has 5
+seconds to send its request.  The socket is not opened by default.
+</para>
+</change>
+
 </changes>
 
 
