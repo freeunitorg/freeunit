@@ -157,11 +157,18 @@ jobs:
           archive="${{ steps.pin.outputs.archive }}"
           mkdir -p ~/wasmtime-archive
           # --retry because on a scheduled gate a mirror blip and an advisory
-          # must not both show up as a red job.
+          # must not both show up as a red job.  A new pin can be missing on
+          # the mirror, so then use the Wasmtime release on GitHub.
+          release="https://github.com/bytecodealliance/wasmtime/releases/download"
+          version="${archive#wasmtime-v}"
+          version="${version%-src.tar.gz}"
           test -f ~/"wasmtime-archive/$archive" || \
             curl --fail --location --show-error --retry 3 --retry-delay 5 \
               --output ~/"wasmtime-archive/$archive" \
-              "https://packages.freeunit.org/wasmtime/$archive"
+              "https://packages.freeunit.org/wasmtime/$archive" || \
+            curl --fail --location --show-error --retry 3 --retry-delay 5 \
+              --output ~/"wasmtime-archive/$archive" \
+              "$release/v${version}/$archive"
           digest="$(awk -v archive="$archive" '$2 == archive { print $1 }' \
             pkg/contrib/src/wasmtime/SHA512SUMS)"
           test -n "$digest"
