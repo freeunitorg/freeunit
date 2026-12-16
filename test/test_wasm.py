@@ -35,6 +35,36 @@ def test_wasm_access_filesystem():
     assert resp['body'] == 'from the preopen\n'
 
 
+
+def test_wasm_access_filesystem_invalid():
+    # The module copies each entry into a C string, so a NUL would preopen
+    # a shorter directory than the one configured, and a non-string entry
+    # would be read through the wrong member of the value union.
+    def conf_filesystem(value):
+        return client.conf(
+            {
+                "app": {
+                    "type": "wasm",
+                    "processes": {"spare": 0},
+                    "module": "/x.wasm",
+                    "request_handler": "luw_request_handler",
+                    "malloc_handler": "luw_malloc_handler",
+                    "free_handler": "luw_free_handler",
+                    "access": {"filesystem": value},
+                }
+            },
+            'applications',
+        )
+
+    resp = conf_filesystem([1])
+    assert 'only string values' in resp.get('detail', ''), 'number'
+
+    resp = conf_filesystem(["/tmp\0/etc"])
+    assert 'null character' in resp.get('detail', ''), 'nul'
+
+    assert 'success' in conf_filesystem(["/tmp"]), 'string'
+
+
 def test_wasm_access_filesystem_denied():
     data = Path(option.temp_dir) / 'wasm_data'
     data.mkdir()
