@@ -7923,6 +7923,58 @@ nxt_unit_port_id_init(nxt_unit_port_id_t *port_id, pid_t pid, uint16_t id)
 }
 
 
+#if (NXT_TESTS)
+static unsigned int  nxt_unit_test_passcred_fail_at;
+static int           nxt_unit_test_passcred_fds[2] = { -1, -1 };
+
+
+/*
+ * The "n"th (1 or 2) SO_PASSCRED call of the next port fails, as the kernel
+ * can refuse it.  0 turns it off.
+ */
+
+void
+nxt_unit_test_passcred_failure(unsigned int n)
+{
+    nxt_unit_test_passcred_fail_at = n;
+}
+
+
+/* The descriptors of the last socketpair that nxt_unit_create_port() made. */
+
+void
+nxt_unit_test_passcred_sockets(int fds[2])
+{
+    fds[0] = nxt_unit_test_passcred_fds[0];
+    fds[1] = nxt_unit_test_passcred_fds[1];
+}
+#endif
+
+
+#if (NXT_HAVE_SOCKOPT_SO_PASSCRED)
+
+static int
+nxt_unit_set_passcred(int fd, unsigned int n)
+{
+    int  enable_creds;
+
+#if (NXT_TESTS)
+    if (nxt_unit_test_passcred_fail_at == n) {
+        errno = EINVAL;
+
+        return -1;
+    }
+#endif
+
+    enable_creds = 1;
+
+    return setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enable_creds,
+                      sizeof(enable_creds));
+}
+
+#endif
+
+
 static nxt_unit_port_t *
 nxt_unit_create_port(nxt_unit_ctx_t *ctx)
 {
@@ -7941,21 +7993,20 @@ nxt_unit_create_port(nxt_unit_ctx_t *ctx)
         return NULL;
     }
 
-#if (NXT_HAVE_SOCKOPT_SO_PASSCRED)
-    int  enable_creds = 1;
+#if (NXT_TESTS)
+    nxt_unit_test_passcred_fds[0] = port_sockets[0];
+    nxt_unit_test_passcred_fds[1] = port_sockets[1];
+#endif
 
-    if (nxt_slow_path(setsockopt(port_sockets[0], SOL_SOCKET, SO_PASSCRED,
-                        &enable_creds, sizeof(enable_creds)) == -1))
-    {
+#if (NXT_HAVE_SOCKOPT_SO_PASSCRED)
+    if (nxt_slow_path(nxt_unit_set_passcred(port_sockets[0], 1) == -1)) {
         nxt_unit_warn(ctx, "failed to set SO_PASSCRED %s", strerror(errno));
-        return NULL;
+        goto fail;
     }
 
-    if (nxt_slow_path(setsockopt(port_sockets[1], SOL_SOCKET, SO_PASSCRED,
-                        &enable_creds, sizeof(enable_creds)) == -1))
-    {
+    if (nxt_slow_path(nxt_unit_set_passcred(port_sockets[1], 2) == -1)) {
         nxt_unit_warn(ctx, "failed to set SO_PASSCRED %s", strerror(errno));
-        return NULL;
+        goto fail;
     }
 #endif
 
@@ -7967,11 +8018,7 @@ nxt_unit_create_port(nxt_unit_ctx_t *ctx)
     process = nxt_unit_process_get(ctx, lib->pid);
     if (nxt_slow_path(process == NULL)) {
         pthread_mutex_unlock(&lib->mutex);
-
-        nxt_unit_close(port_sockets[0]);
-        nxt_unit_close(port_sockets[1]);
-
-        return NULL;
+        goto fail;
     }
 
     nxt_unit_port_id_init(&new_port.id, lib->pid, process->next_port_id++);
@@ -7986,11 +8033,17 @@ nxt_unit_create_port(nxt_unit_ctx_t *ctx)
 
     port = nxt_unit_add_port(ctx, &new_port, NULL);
     if (nxt_slow_path(port == NULL)) {
-        nxt_unit_close(port_sockets[0]);
-        nxt_unit_close(port_sockets[1]);
+        goto fail;
     }
 
     return port;
+
+fail:
+
+    nxt_unit_close(port_sockets[0]);
+    nxt_unit_close(port_sockets[1]);
+
+    return NULL;
 }
 
 
