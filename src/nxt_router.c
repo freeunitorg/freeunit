@@ -397,6 +397,8 @@ static void nxt_router_app_unaccounted_release(nxt_task_t *task,
     nxt_app_t *app);
 
 static void nxt_router_app_use(nxt_task_t *task, nxt_app_t *app, int i);
+static void nxt_router_app_release_posted(nxt_task_t *task, nxt_app_t *app);
+static nxt_bool_t nxt_router_app_use_unless_zero(nxt_app_t *app);
 static void nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app);
 
 static void nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app,
@@ -1339,6 +1341,14 @@ nxt_router_app_joint_use(nxt_task_t *task, nxt_app_joint_t *app_joint, int i)
 
 nxt_bool_t  nxt_router_test_app_start_hold;
 nxt_uint_t  nxt_router_test_app_starts;
+
+/*
+ * For the same test: runs in nxt_router_app_port_ready() after the handler
+ * takes its reference, where a worker engine can drop one of its own.
+ */
+
+static void  (*nxt_router_test_app_port_ready_hook)(nxt_task_t *task,
+    nxt_app_t *app);
 
 #endif
 
@@ -5063,6 +5073,36 @@ nxt_router_test_app_resend_post(nxt_task_t *task, nxt_app_t *app)
 }
 
 
+/*
+ * The reply to a process start, for the same test: "port" announced itself
+ * for a start of "generation".  The registration and its reference to the
+ * joint are made here, as nxt_router_start_app_process_handler() makes
+ * them, and the handler drops that reference.
+ */
+
+void
+nxt_router_test_app_port_ready(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, uint32_t generation)
+{
+    nxt_app_joint_rpc_t  app_joint_rpc;
+    nxt_port_recv_msg_t  msg;
+
+    nxt_memzero(&app_joint_rpc, sizeof(nxt_app_joint_rpc_t));
+
+    app_joint_rpc.app_joint = app->joint;
+    app_joint_rpc.generation = generation;
+    app_joint_rpc.proto = (port->type == NXT_PROCESS_PROTOTYPE);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.u.new_port = port;
+
+    nxt_router_app_joint_use(task, app->joint, 1);
+
+    nxt_router_app_port_ready(task, &msg, &app_joint_rpc);
+}
+
+
 /* The handler a request's err_work runs, for the same test. */
 
 void
@@ -7147,6 +7187,29 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         return;
     }
 
+    /*
+     * The start holds a reference to the joint, not to the application, so
+     * the count can already be zero here.  The new process is told to quit
+     * unless this reference is taken; see nxt_router_app_use_unless_zero().
+     * It is held to the end: the prototype replay, the replacement start and
+     * the idle timer post below depend on it.
+     */
+
+    if (nxt_slow_path(!nxt_router_app_use_unless_zero(app))) {
+        nxt_debug(task, "new port ready for app '%V' being freed, send QUIT",
+                  &app->name);
+
+        nxt_port_socket_write(task, port, NXT_PORT_MSG_QUIT, -1, 0, 0, NULL);
+
+        return;
+    }
+
+#if (NXT_TESTS)
+    if (nxt_router_test_app_port_ready_hook != NULL) {
+        nxt_router_test_app_port_ready_hook(task, app);
+    }
+#endif
+
     nxt_thread_mutex_lock(&app->mutex);
 
     restarted = (app->generation != app_joint_rpc->generation);
@@ -7220,7 +7283,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             n--;
         }
 
-        return;
+        goto done;
     }
 
     nxt_assert(port->type == NXT_PROCESS_APP);
@@ -7280,7 +7343,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             nxt_router_start_app_process(task, app);
         }
 
-        return;
+        goto done;
     }
 
     port->app = app;
@@ -7306,6 +7369,10 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_port_socket_write(task, port, NXT_PORT_MSG_PORT_ACK, -1, 0, 0, NULL);
 
     nxt_router_app_port_release(task, app, port, NXT_APR_NEW_PORT);
+
+done:
+
+    nxt_router_app_release_posted(task, app);
 }
 
 
@@ -7872,6 +7939,69 @@ nxt_router_app_use(nxt_task_t *task, nxt_app_t *app, int i)
 }
 
 
+/*
+ * Release a reference, as nxt_router_app_use(task, app, -1) does, but never
+ * free the application inline: the last release always posts the free to
+ * app->engine, also on that engine.  nxt_router_app_port_close() runs
+ * inside the port loop of nxt_process_close_ports().  An inline
+ * nxt_router_free_app() there closes and releases every port that is still
+ * in app->port_hash, and the next port of the exiting process can be one
+ * of them, so the loop reads a freed port.  A worker engine that drops its
+ * reference during the handler makes the handler's release the last one.
+ * nxt_router_app_port_ready() releases its reference the same way, so that
+ * every release in the two handlers posts the free.
+ */
+
+static void
+nxt_router_app_release_posted(nxt_task_t *task, nxt_app_t *app)
+{
+    if (nxt_atomic_fetch_add(&app->use_count, -1) == 1) {
+        nxt_event_engine_post(app->engine, &app->joint->free_app_work);
+    }
+}
+
+
+/*
+ * Take a reference, but only if the application still has one, as
+ * nxt_port_use_unless_zero() does for a port.  The count reaching zero is
+ * what posts nxt_router_free_app() to app->engine, and the last drop can
+ * happen on a worker engine: the old configuration's reference, or a
+ * request's.  Until the posted free runs, the application can still be
+ * found with no reference: through port->app of one of its ports, or
+ * through app_joint->app in the reply to a process start, which holds a
+ * reference to the joint only.  A plain increment from zero would bring it
+ * back, and the matching release would free it a second time; the posted
+ * free then finds app_joint->app already cleared.  A caller that found the
+ * application either way takes its reference here; zero means the
+ * application is going away.
+ *
+ * nxt_router_app_port_close() and nxt_router_app_port_ready() take their
+ * reference here.  At zero they start, adopt and replay nothing, and a new
+ * process is told to quit.  Before, with "processes": 1 and "limits":
+ * {"requests"}, a worker that exited just after its application was
+ * removed crashed the router.  Both handlers run on app->engine, so the
+ * posted free cannot run before they return.
+ */
+
+static nxt_bool_t
+nxt_router_app_use_unless_zero(nxt_app_t *app)
+{
+    nxt_atomic_int_t  c;
+
+    for ( ;; ) {
+        c = nxt_atomic_load(&app->use_count);
+
+        if (c == 0) {
+            return 0;
+        }
+
+        if (nxt_atomic_cmp_set(&app->use_count, c, c + 1)) {
+            return 1;
+        }
+    }
+}
+
+
 static void
 nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app)
 {
@@ -8286,6 +8416,32 @@ adjust_use:
 
 #if (NXT_TESTS)
 
+/*
+ * For src/test/nxt_router_app_timeout_test.c: runs in
+ * nxt_router_app_port_close() after the handler takes its reference, where
+ * a worker engine can drop one of its own.
+ */
+
+static void  (*nxt_router_test_app_port_close_hook)(nxt_task_t *task,
+    nxt_app_t *app);
+
+
+void
+nxt_router_test_app_port_close_hook_set(void (*hook)(nxt_task_t *task,
+    nxt_app_t *app))
+{
+    nxt_router_test_app_port_close_hook = hook;
+}
+
+
+void
+nxt_router_test_app_port_ready_hook_set(void (*hook)(nxt_task_t *task,
+    nxt_app_t *app))
+{
+    nxt_router_test_app_port_ready_hook = hook;
+}
+
+
 /* For src/test/nxt_router_websocket_test.c. */
 
 void
@@ -8303,7 +8459,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
 {
     nxt_app_t           *app;
     nxt_port_t          *shared_port;
-    nxt_bool_t          unchain, start_process, detached, rearm;
+    nxt_bool_t          unchain, start_process, detached, rearm, alive;
     nxt_uint_t          requeue;
     nxt_queue_link_t    *link;
     nxt_http_request_t  *r;
@@ -8376,7 +8532,29 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
         nxt_atomic_fetch_add(&app->detached_processes, -1);
     }
 
-    start_process = !task->thread->engine->shutdown
+    /*
+     * A worker holds no reference to its application (a detached one
+     * aside), so the count can already be zero here.  Nothing starts unless
+     * this reference is taken; see nxt_router_app_use_unless_zero().
+     */
+
+    alive = nxt_router_app_use_unless_zero(app);
+
+#if (NXT_TESTS)
+    if (nxt_router_test_app_port_close_hook != NULL) {
+        nxt_router_test_app_port_close_hook(task, app);
+    }
+#endif
+
+    /*
+     * A detached process holds a reference to its application, so the count
+     * is not zero here, and the release of that reference below is never
+     * from zero.
+     */
+    nxt_assert(alive || !detached);
+
+    start_process = alive
+                    && !task->thread->engine->shutdown
                     && nxt_router_app_can_start(app)
                     && nxt_router_app_need_start(app);
 
@@ -8481,6 +8659,11 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
 
     nxt_debug(task, "app '%V' pid %PI closed", &app->name, port->pid);
 
+    if (!alive) {
+        nxt_debug(task, "app '%V' is being freed, no process starts",
+                  &app->name);
+    }
+
     if (requeue != 0) {
         nxt_debug(task, "app '%V': %ui unacknowledged requests to check "
                   "before a new process starts", &app->name, requeue);
@@ -8508,10 +8691,16 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
      * Keep the detached reference until the replacement start has taken its
      * own.  After configuration removal this can be the last reference, so
      * dropping it earlier frees app before nxt_router_start_app_process().
+     * Either release can be the last one; see
+     * nxt_router_app_release_posted().
      */
 
     if (detached) {
-        nxt_router_app_use(task, app, -1);
+        nxt_router_app_release_posted(task, app);
+    }
+
+    if (alive) {
+        nxt_router_app_release_posted(task, app);
     }
 }
 
@@ -10102,7 +10291,6 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
     nxt_bool_t         changed, start_process, adjust_idle_timer;
     const char         *alert;
     nxt_runtime_t      *rt;
-    nxt_atomic_int_t   c;
 
     rt = task->thread->runtime;
 
@@ -10136,18 +10324,10 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
      * free that is coming clears ->app and QUITs the worker.
      */
 
-    for ( ;; ) {
-        c = nxt_atomic_load(&app->use_count);
-
-        if (c == 0) {
-            nxt_debug(task, "detached_handler: app '%V' is being freed",
-                      &app->name);
-            return;
-        }
-
-        if (nxt_atomic_cmp_set(&app->use_count, c, c + 1)) {
-            break;
-        }
+    if (!nxt_router_app_use_unless_zero(app)) {
+        nxt_debug(task, "detached_handler: app '%V' is being freed",
+                  &app->name);
+        return;
     }
 
     nxt_debug(task, "app '%V' port %PI:%d detached state %d",
@@ -10266,8 +10446,9 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
     }
 
     /*
-     * Holding the reference taken above: this is the only caller that can
-     * reach nxt_router_start_app_process() with no reference of its own.
+     * Holding the reference taken above: without it this caller, like
+     * nxt_router_app_port_close(), would reach nxt_router_start_app_process()
+     * with no reference of its own.
      */
 
     if (start_process) {
