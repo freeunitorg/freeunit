@@ -16,6 +16,13 @@
       "reason": "Linked through rand 0.10.1, which wasmtime-wasi uses to seed guest randomness. A yank is not an advisory: no RustSec record applies to this version in the audited database. The Wasmtime 48.0.10 archive is vendored and its lock still names chacha20 0.10.0, so it cannot be updated independently of the source pin."
     },
     {
+      "kind": "yanked",
+      "id": null,
+      "package": "pin-project-lite",
+      "version": "0.2.14",
+      "reason": "Linked by the Wasmtime 48.0.10 C API. All published versions from 0.2.10 to 0.2.18 are yanked; only 0.2.19 is live. A yank is not an advisory: no RustSec record applies to this version in the audited database. The Wasmtime 48.0.10 archive is vendored and its lock still names pin-project-lite 0.2.14, so it cannot be updated independently of the source pin. Remove this exception at the next Wasmtime pin bump."
+    },
+    {
       "kind": "unsound",
       "id": "RUSTSEC-2026-0386",
       "package": "tokio",
