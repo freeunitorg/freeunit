@@ -47,6 +47,12 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: a process stopped reading a port for good when a message with
+       a file descriptor to it was refused, because too many such messages
+       were queued or memory ran out: a mark that the message was on the
+       socket stayed in the port queue with no message behind it. The
+       message is now refused before the mark is set.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
