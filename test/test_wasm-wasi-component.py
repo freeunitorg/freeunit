@@ -260,3 +260,79 @@ def test_wasm_component_execution_timeout_unreached():
 
     # And again on a warm worker, where the store is armed per request.
     assert client.get()['status'] == 200, 'warm'
+
+
+def test_wasm_component_keyvalue():
+    # Each request gets a new instance, so only the host can keep data
+    # between requests.  "keyvalue" gives the worker one in-memory
+    # wasi:keyvalue store, and both counters must go up.
+    client.load('kv_counter', keyvalue={"max_size": 1024})
+
+    for i in range(1, 4):
+        resp = client.get()
+        assert resp['status'] == 200, i
+        assert resp['body'].startswith(f'count={i} '), i
+        assert 'NoSuchStore' in resp['body'], 'only the default bucket'
+
+
+def test_wasm_component_keyvalue_default_size():
+    # "keyvalue": {} turns the store on with the default "max_size".
+    client.load('kv_counter', keyvalue={})
+
+    assert client.get()['body'].startswith('count=1 ')
+    assert client.get()['body'].startswith('count=2 ')
+
+
+def test_wasm_component_keyvalue_full():
+    # "max_size" counts key and value bytes.  "count" + "1" is 6 bytes and
+    # does not fit in 5.  The write fails with an error the guest sees, not
+    # a trap.
+    client.load('kv_counter', keyvalue={"max_size": 5})
+
+    resp = client.get()
+    assert resp['status'] == 500, 'full'
+    assert 'full' in resp['body'], resp['body']
+
+    assert Log.findall(r'signal 6') == [], 'no abort'
+
+
+def test_wasm_component_keyvalue_off(skip_alert):
+    # Without "keyvalue" the interface is not linked, so a component that
+    # imports it fails at start, not on a request.
+    skip_alert(
+        r'failed to create initial state',
+        r'failed to pre-instantiate',
+        r'wasi:keyvalue',
+        r'process \d+ exited with code',
+    )
+
+    client.load('kv_counter')
+
+    assert client.get()['status'] != 200, 'not started'
+    assert Log.findall(r'wasi:keyvalue') != [], 'missing import reported'
+
+
+def test_wasm_component_keyvalue_invalid():
+    def conf_kv(value):
+        return client.conf(
+            {
+                "app": {
+                    "type": "wasm-wasi-component",
+                    "processes": {"spare": 0},
+                    "component": "/app.wasm",
+                    "keyvalue": value,
+                }
+            },
+            'applications',
+        )
+
+    assert 'must not be 0' in conf_kv({"max_size": 0}).get('detail', '')
+    assert 'must not be negative' in conf_kv({"max_size": -1}).get(
+        'detail', ''
+    )
+
+    assert 'error' in conf_kv({"max_sizes": 1}), 'unknown member'
+    assert 'error' in conf_kv(1), 'not an object'
+
+    assert 'success' in conf_kv({"max_size": 1024}), 'valid'
+    assert 'success' in conf_kv({}), 'empty'

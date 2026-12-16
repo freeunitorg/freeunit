@@ -1,0 +1,12 @@
+// Only here so that bindgen! in src/keyvalue.rs finds the
+// wasi:keyvalue package in wit/deps.  The files in wit/deps/keyvalue are
+// copied without change from wasmtime-wasi-keyvalue 48.0.10, which takes
+// them from WebAssembly/wasi-keyvalue (0.2.0-draft).
+package unit:wasm-wasi-component;
+
+// Only store and batch.  atomics is not linked: each worker process has
+// its own store, so an atomic counter would not count all requests.
+world keyvalue {
+  import wasi:keyvalue/store@0.2.0-draft;
+  import wasi:keyvalue/batch@0.2.0-draft;
+}

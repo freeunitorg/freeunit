@@ -103,6 +103,13 @@ NXT_WCM_DEPS=" \
     src/wasm-wasi-component/build.rs \
     src/wasm-wasi-component/wrapper.h \
     src/wasm-wasi-component/src/lib.rs \
+    src/wasm-wasi-component/src/keyvalue.rs \
+    src/wasm-wasi-component/wit/world.wit \
+    src/wasm-wasi-component/wit/deps/keyvalue/atomic.wit \
+    src/wasm-wasi-component/wit/deps/keyvalue/batch.wit \
+    src/wasm-wasi-component/wit/deps/keyvalue/store.wit \
+    src/wasm-wasi-component/wit/deps/keyvalue/watch.wit \
+    src/wasm-wasi-component/wit/deps/keyvalue/world.wit \
 "
 
 cat << END >> $NXT_MAKEFILE
