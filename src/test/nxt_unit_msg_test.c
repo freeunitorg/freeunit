@@ -833,6 +833,50 @@ nxt_unit_msg_test_mmaps_grow_case(void *data)
 }
 
 
+
+/*
+ * nxt_unit_create_port() left both ends of its socketpair open when either
+ * setsockopt(SO_PASSCRED) call failed, so each failed context left two
+ * descriptors.  The injected failure makes the first call fail, then the
+ * second, and both descriptors must be closed after the context fails.
+ */
+static int
+nxt_unit_msg_test_passcred_case(void *data)
+{
+#if (NXT_HAVE_SOCKOPT_SO_PASSCRED)
+    int             n, fds[2];
+    nxt_unit_ctx_t  *ctx2;
+
+    for (n = 1; n <= 2; n++) {
+        nxt_unit_test_passcred_failure(n);
+
+        ctx2 = nxt_unit_ctx_alloc(nxt_unit_msg_test_ctx, NULL);
+
+        nxt_unit_test_passcred_failure(0);
+
+        if (ctx2 != NULL) {
+            printf("unit msg test: a context was made after the SO_PASSCRED "
+                   "call %d failed\n", n);
+            return 1;
+        }
+
+        nxt_unit_test_passcred_sockets(fds);
+
+        if (fds[0] == -1 || fds[1] == -1
+            || fcntl(fds[0], F_GETFD) != -1
+            || fcntl(fds[1], F_GETFD) != -1)
+        {
+            printf("unit msg test: after the SO_PASSCRED call %d failed, "
+                   "the socketpair %d, %d is not closed\n", n, fds[0],
+                   fds[1]);
+            return 1;
+        }
+    }
+#endif
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
 /*
  * A context is freed with a read buffer parked on segment 9, and with a
  * message in pending_rbuf that brought a descriptor.  The parked buffer
@@ -4499,6 +4543,10 @@ main(void)
 
     nxt_unit_msg_test_in_child("segment lists stay linked when the array "
                                "grows", nxt_unit_msg_test_mmaps_grow_case,
+                               NULL, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a failed SO_PASSCRED setup closes the "
+                               "socketpair", nxt_unit_msg_test_passcred_case,
                                NULL, NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a freed context leaves no read buffer "
