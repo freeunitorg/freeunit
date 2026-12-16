@@ -107,6 +107,14 @@ typedef struct {
     uint8_t                 requeued;
 
     /*
+     * Set at the acknowledgement when the application has
+     * "limits": {"response_timeout"}: the engine time by which the whole
+     * answer must arrive.  See nxt_router_app_answer_timer().
+     */
+    uint8_t                 response_deadline_set;
+    nxt_msec_t              response_deadline;
+
+    /*
      * How many times nxt_router_app_resend() found the shared queue full
      * while it sent a retracted request again.
      */

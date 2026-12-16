@@ -7422,7 +7422,24 @@ components:
 
             timeout:
               type: integer
-              description: "Request timeout in seconds."
+              description: "Idle timeout in seconds on the application's
+                answer: how long the application may go without sending a
+                part of it.  It starts again with each part, so a streaming
+                response that keeps sending is not cut by it.  An expiry
+                before the response starts answers 503; after it, the
+                connection is closed.  It also bounds the wait for an
+                application process to take the request.  0, the default,
+                means no limit."
+
+            response_timeout:
+              type: integer
+              description: "Timeout in seconds on the whole answer of the
+                application, from the moment an application process takes
+                the request to the last part of the response, however often
+                it sends.  An expiry before the response starts answers 503;
+                after it, the connection is closed.  It does not apply to a
+                WebSocket after the upgrade.  0, the default, means no
+                limit."
 
             start_timeout:
               type: integer

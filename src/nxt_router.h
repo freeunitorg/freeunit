@@ -229,6 +229,8 @@ struct nxt_app_s {
     uint32_t               proto_port_requests;
 
     nxt_msec_t             timeout;
+    /* A deadline on the whole answer; see nxt_router_app_answer_timer(). */
+    nxt_msec_t             response_timeout;
     nxt_msec_t             idle_timeout;
 
     /*
