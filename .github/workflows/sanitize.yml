@@ -189,6 +189,12 @@ jobs:
             # ran a queued read after the TLS shutdown had cleared the read
             # state.  A release build crashes there too.  No other test of
             # this list closes a TLS connection with unsent data.
+            #
+            # test_app_remove_respawn is here because the old code took a
+            # reference from zero to an application that was being freed.
+            # When the timing hits, the second free is a use after free.
+            # ASan reports it each time; a release build does not always
+            # crash.
             tests: >-
               test/test_graceful_reload.py
               test/test_state_store.py
@@ -209,6 +215,7 @@ jobs:
               test/test_static_mtime_range.py
               test/test_asgi_websockets_unsent.py
               test/test_asgi_websockets_unsent_tls.py
+              test/test_app_remove_respawn.py
           - runtime: php
             apt: ""
             configure: php
