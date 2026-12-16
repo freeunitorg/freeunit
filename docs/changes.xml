@@ -69,6 +69,16 @@ than 8.1.
 </para>
 </change>
 
+<change type="feature">
+<para>
+a "proxy" action with an IP address and no port, such as "http://127.0.0.1"
+or "http://[::1]", connects to port 80, as the http scheme implies.  Before,
+such an address was rejected.  A wildcard address ("*", "0.0.0.0", "[::]")
+and an IPv6 address without brackets still need a port.  Listener addresses
+still need a port.  Thanks to Pavlusha311245.
+</para>
+</change>
+
 </changes>
 
 

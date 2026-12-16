@@ -2749,7 +2749,7 @@ nxt_conf_vldt_proxy(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
         name.length -= 7;
         name.start += 7;
 
-        sa = nxt_sockaddr_parse(vldt->pool, &name);
+        sa = nxt_http_proxy_sockaddr(vldt->pool, &name);
         if (sa != NULL) {
             return NXT_OK;
         }

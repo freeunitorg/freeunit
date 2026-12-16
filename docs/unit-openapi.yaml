@@ -7969,7 +7969,10 @@ components:
         proxy:
           type: string
           description: "Socket address of an HTTP server to where the request
-            is proxied."
+            is proxied: \"http://IPV4:PORT\", \"http://[IPV6]:PORT\" or
+            \"http://unix:PATH\".  An IP address without a port, such as
+            \"http://127.0.0.1\" or \"http://[::1]\", uses port 80; a
+            wildcard address (\"*\", \"0.0.0.0\", \"[::]\") needs a port."
 
         rewrite:
           $ref: "#/components/schemas/configRouteStepActionRewrite"
