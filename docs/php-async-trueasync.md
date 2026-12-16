@@ -228,6 +228,36 @@ the current serial behaviour.
   prerequisite rather than a later nicety.
 - Phase 1: the reactor bridge (acceptor coroutine over `nxt_unit_process_port_msg`),
   still one request at a time.  Proves the loop integration.
+
+  Phase 1 findings (first pass, serial worker, no bridge yet):
+
+  - The reactor already works inside a FreeUnit PHP worker.  `php_execute_script()`
+    drives the scheduler after the request script
+    (`ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN` in php-src `main/main.c`), so a plain
+    request and an async timer request both complete unchanged: measured `usleep`
+    through the reactor returns correctly, and a non-async request is unaffected.
+    No coroutine-per-request code was needed for this; the engine's own
+    after-main scheduler pass covers a single request.
+  - Only process events hang.  A request that runs `exec()` (or any
+    process-spawning call: `system`, `proc_open`, backticks) never returns.  A
+    backtrace of the worker shows it parked in `libuv_reactor_execute()` ->
+    `uv_run()` -> `epoll_pwait(timeout=-1)` forever (ext/async
+    `libuv_reactor.c`), waiting for a child-exit notification that never arrives.
+  - Root cause: SIGCHLD ownership.  The FreeUnit application process reaps its
+    own children (`nxt_proto_sigchld_handler()` does `waitpid(-1, ..., WNOHANG)`
+    in `src/nxt_application.c`) and the event engine blocks signals for its own
+    delivery, so libuv's process watcher never sees the child exit.  The request
+    coroutine that awaits the process event is never resumed.  The same single
+    stuck handle is also why the worker does not exit on shutdown, so this is one
+    bug, not two, and it explains every Phase 0 failure (all on the `time_exec`
+    app, which calls `exec('pwd')`).
+  - Direction: in an async-mode worker the reactor must own SIGCHLD, through the
+    ABI's `zend_async_sigaction` hook (its contract is that returning true hands
+    delivery to the reactor), so libuv's children are not reaped by FreeUnit;
+    alternatively gate async process functions off in this mode, or test whether
+    libuv 1.49 or newer avoids it.  This is a signal-ownership change in the
+    worker and needs its own review; it is the first real task of Phase 1 before
+    the acceptor-coroutine bridge for concurrency.
 - Phase 2: coroutine per request plus the request-switch handler.  Real
   concurrency, plus isolation tests.
 - Phase 3: graceful shutdown and quiesce, the configuration option, and
