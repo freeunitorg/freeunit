@@ -69,6 +69,19 @@ than 8.1.
 </para>
 </change>
 
+<change type="change">
+<para>
+the router sends a new application process the shared memory segments that
+already exist for its application, before the process starts to take
+requests.  The process no longer pauses its first request to ask the router
+for a segment, and the "the first read buffer waits for mmap segment" line,
+which every new process wrote to the log, is gone.  A segment created later,
+or one past the first 32 segments, is still asked for, as before; that is
+logged at debug level only.  Both sides work with an older router or an older
+libunit.
+</para>
+</change>
+
 </changes>
 
 
