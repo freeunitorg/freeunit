@@ -5,7 +5,6 @@ on:
   pull_request:
     paths:
       - tools/unitctl/**
-      - docs/unit-openapi.yaml
       # A change to this file must run this file.  Without it a pull request
       # that only edits the workflow is never checked by it.
       - .github/workflows/unitctl.yml
@@ -19,12 +18,11 @@ on:
       - '1.37'
     paths:
       - tools/unitctl/**
-      - docs/unit-openapi.yaml
       - .github/workflows/unitctl.yml
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
   # Master pushes rarely touch unitctl now, so build it weekly: a new Rust
-  # stable or OpenAPI generator release that breaks the build shows up here
+  # stable release that breaks the build shows up here
   # instead of on the release tag.  It runs test, musl and build; the release
   # job below skips it.
   schedule:
@@ -81,15 +79,8 @@ jobs:
         with:
           tool: cross
 
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
-
       - run: ${{ env.MAKE }} list-targets
 
-      - name: Generate openapi
-        run: ${{ env.MAKE }} openapi-generate
       - name: Test ${{ matrix.os }}
         run: ${{ env.MAKE }} test
 
@@ -119,13 +110,6 @@ jobs:
 
       - run: rustup update stable
       - run: rustup target add x86_64-unknown-linux-musl
-
-      # The build needs the generated OpenAPI client, which is produced by a
-      # Java tool.
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
 
       # The GNUmakefile drops the default features for a musl target, so this
       # is the feature-off build.
@@ -257,11 +241,6 @@ jobs:
         run: |
           brew install make gnu-sed grep gawk
           echo "MAKE=gmake" >> $GITHUB_ENV
-
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 21
 
       - run: ${{ env.MAKE }} list-targets
 
