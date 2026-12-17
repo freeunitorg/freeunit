@@ -10,8 +10,9 @@
 #   docker run --rm --platform linux/arm/v7 -v "$PWD:/src" -w /src \
 #       alpine:3.24 sh .github/scripts/alpine-timing.sh
 #
-# MODE=c builds and runs the C tests only (for emulated architectures, where
-# the pytest process checks cannot see the process titles).
+# MODE=c runs the C tests and builds the Python module, with no pytest (for
+# emulated architectures, where the pytest process checks cannot see the
+# process titles).
 
 set -eu
 
@@ -29,6 +30,10 @@ make -j"$(nproc)"
 if [ "$MODE" = c ]; then
     make -j"$(nproc)" tests
     ./build/tests
+
+    # No pytest here, but a build break of the Python module still fails.
+    ./configure python --config=python3-config
+    make -j"$(nproc)"
     exit 0
 fi
 
