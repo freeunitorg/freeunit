@@ -52,6 +52,13 @@ on:
       - '.github/workflows/sanitize.yml'
       - '.github/scripts/check-sanitizer-reports.sh'
       - '.github/sanitizer-allowlist.txt'
+  # The python leg is the slowest (about 6 minutes) and its pytest subset
+  # largely repeats the python legs of build-test.yml, so a pull request
+  # skips it.  It runs on every master and pre-* push, every night and on a
+  # manual run, with the other legs.
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
 
 concurrency:
   # Cancel superseded runs for the same pull request.  Non-PR events fall back
@@ -88,8 +95,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A pull request skips the python leg.  The exclude alone does not
+        # do it: GitHub applies the include list after the exclude, and an
+        # include entry that matches no combination becomes a new one.  So on
+        # a pull request the python entry names php instead.  It then adds
+        # its keys to the php combination, and the php entry below sets each
+        # of those keys again.  Keep the python entry first, and give it no
+        # key that the php entry does not set.
+        runtime: [python, php, go]
+        exclude:
+          - runtime: ${{ github.event_name == 'pull_request' && 'python' || 'none' }}
         include:
-          - runtime: python
+          - runtime: ${{ github.event_name == 'pull_request' && 'php' || 'python' }}
             apt: python3-dev libpython3-dev
             configure: python --config=python3-config
             make: python3
