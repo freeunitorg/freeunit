@@ -18,6 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   member the model did not name was dropped.
 - An application name in `apps restart` is percent-encoded. A name with a space
   or a slash no longer makes the request fail before it is sent.
+- unitctl is synchronous. A small HTTP/1.1 client over std sockets
+  (`unit-client-rs/src/http1.rs`, with httparse) replaces tokio, futures, hyper,
+  hyper-util, hyperlocal, hyper-rustls and http-body-util. The Docker calls use
+  the same client on the Docker socket and replace bollard. regex and pbr are
+  gone. `https://` control addresses still use rustls, with the system roots or
+  the webpki roots.
+- `instances new` reports the image pull as one stderr line for each layer
+  whose status changes, instead of a progress bar.
+- A transport error names its cause, for example "Connection refused (os
+  error 111)" or "invalid peer certificate: UnknownIssuer". It said
+  "client error (Connect)" before.
+- An `execute` path that is not a valid URI path, such as one with a space, is
+  an "HTTP error" instead of a panic.
 
 ### Fixed
 - A control socket in the abstract namespace (`unix:@name`) is reached.

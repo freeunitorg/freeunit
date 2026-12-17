@@ -1,8 +1,8 @@
 use crate::control_socket_address::ControlSocket::{TcpSocket, UnixLocalAbstractSocket, UnixLocalSocket};
 use crate::control_socket_address::ControlSocketScheme::{HTTP, HTTPS};
 use crate::unit_client::UnitClientError;
-use hyper::http::uri::{Authority, PathAndQuery};
-use hyper::http::Uri;
+use http::uri::{Authority, PathAndQuery};
+use http::Uri;
 use std::fmt::{Display, Formatter};
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
@@ -124,6 +124,20 @@ impl TryFrom<Uri> for ControlSocket {
     }
 }
 
+/// The URI of a Unix domain socket: "unix://", the path hex encoded as the
+/// host, port 0, then the request path.  It is the form the hyperlocal crate
+/// used, and `TryFrom<Uri>` reads it back.
+///
+/// # Panics
+///
+/// Panics if `str_path` is not a valid URI path.
+fn unix_uri(socket_path: &std::path::Path, str_path: &str) -> Uri {
+    let host = hex::encode(socket_path.to_string_lossy().as_bytes());
+    format!("unix://{}:0{}", host, str_path)
+        .parse()
+        .expect("URI should be valid")
+}
+
 impl ControlSocket {
     /// Builds a TCP control socket from an already parsed URI.
     #[cfg(feature = "tls")]
@@ -159,15 +173,10 @@ impl ControlSocket {
 
     pub fn create_uri_with_path(&self, str_path: &str) -> Uri {
         match self {
-            UnixLocalAbstractSocket(name) => {
-                // An abstract name starts with a NUL byte.  hyperlocal passes
-                // the path to tokio, and tokio connects to the abstract name
-                // on Linux.  "@name" would be a file name in the current
-                // directory.
-                let socket_path = PathBuf::from(format!("\0{}", name));
-                hyperlocal::Uri::new(socket_path, str_path).into()
-            }
-            UnixLocalSocket(socket_path) => hyperlocal::Uri::new(socket_path, str_path).into(),
+            // An abstract name starts with a NUL byte, so the URI does not
+            // name a file "@name".  TryFrom<Uri> maps it back.
+            UnixLocalAbstractSocket(name) => unix_uri(&PathBuf::from(format!("\0{}", name)), str_path),
+            UnixLocalSocket(socket_path) => unix_uri(socket_path, str_path),
             TcpSocket(uri) => {
                 if str_path.is_empty() {
                     uri.clone()
@@ -436,7 +445,7 @@ mod tests {
     #[test]
     fn can_parse_socket_from_uri() {
         let temp_socket = create_file_socket().expect("Unable to create socket");
-        let uri: Uri = hyperlocal::Uri::new(temp_socket.socket_path.clone(), "").into();
+        let uri: Uri = unix_uri(&temp_socket.socket_path, "");
         let control_socket = ControlSocket::try_from(uri).expect("Error parsing good socket path");
         assert!(control_socket.is_local_socket(), "Not parsed as a local socket");
         if let Err(e) = control_socket.validate() {
@@ -447,7 +456,7 @@ mod tests {
     #[test]
     fn can_parse_socket_from_uri_text() {
         let temp_socket = create_file_socket().expect("Unable to create socket");
-        let uri: Uri = hyperlocal::Uri::new(temp_socket.socket_path.clone(), "").into();
+        let uri: Uri = unix_uri(&temp_socket.socket_path, "");
         let control_socket = ControlSocket::parse_address(uri.to_string()).expect("Error parsing good socket path");
         assert!(control_socket.is_local_socket(), "Not parsed as a local socket");
         if let Err(e) = control_socket.validate() {
@@ -459,7 +468,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn can_parse_abstract_socket_from_uri() {
         let temp_socket = create_abstract_socket().expect("Unable to create socket");
-        let uri: Uri = hyperlocal::Uri::new(temp_socket.socket_path.clone(), "").into();
+        let uri: Uri = unix_uri(&temp_socket.socket_path, "");
         let control_socket = ControlSocket::try_from(uri).expect("Error parsing good socket path");
         assert!(control_socket.is_local_socket(), "Not parsed as a local socket");
         if let Err(e) = control_socket.validate() {
@@ -471,7 +480,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn can_parse_abstract_socket_from_uri_text() {
         let temp_socket = create_abstract_socket().expect("Unable to create socket");
-        let uri: Uri = hyperlocal::Uri::new(temp_socket.socket_path.clone(), "").into();
+        let uri: Uri = unix_uri(&temp_socket.socket_path, "");
         let control_socket = ControlSocket::parse_address(uri.to_string()).expect("Error parsing good socket path");
         assert!(control_socket.is_local_socket(), "Not parsed as a local socket");
         if let Err(e) = control_socket.validate() {

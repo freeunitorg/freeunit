@@ -3,9 +3,6 @@ use super::UnitClient;
 use super::UnitSerializableMap;
 use super::UnitctlError;
 use crate::known_size::KnownSize;
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::Request;
 use rustls_pki_types::pem;
 use rustls_pki_types::pem::SectionKind;
 use std::collections::HashMap;
@@ -22,7 +19,7 @@ use unit_client_rs::unit_client::UnitClientError;
 /// dropped an operator's duplicate member before the server could refuse it
 /// (src/nxt_conf.c:1616) and re-spelled every number.  The server validates:
 /// UTF-8 (src/nxt_conf_validation.c:1840), duplicates, and the schema.
-pub async fn send_config_deserialize_response(
+pub fn send_config_deserialize_response(
     client: &UnitClient,
     method: &str,
     path: &str,
@@ -31,21 +28,20 @@ pub async fn send_config_deserialize_response(
     let (mime_type, body) = input_file.to_config_body()?;
 
     streaming_upload_deserialize_response(client, method, path, Some(mime_type), body)
-        .await
         .map_err(|e| UnitctlError::UnitClientError { source: e })
 }
 
 /// Send an empty body to the unit server
-pub async fn send_empty_body_deserialize_response(
+pub fn send_empty_body_deserialize_response(
     client: &UnitClient,
     method: &str,
     path: &str,
 ) -> Result<UnitSerializableMap, UnitctlError> {
-    send_body_deserialize_response(client, method, path, None).await
+    send_body_deserialize_response(client, method, path, None)
 }
 
 /// Send the contents of a PEM file to the unit server
-pub async fn send_and_validate_pem_data_deserialize_response(
+pub fn send_and_validate_pem_data_deserialize_response(
     client: &UnitClient,
     method: &str,
     path: &str,
@@ -59,7 +55,6 @@ pub async fn send_and_validate_pem_data_deserialize_response(
     let known_size = KnownSize::Vec((*bytes).to_owned());
 
     streaming_upload_deserialize_response(client, method, path, Some(input_file.mime_type()), known_size)
-        .await
         .map_err(|e| UnitctlError::UnitClientError { source: e })
 }
 
@@ -166,7 +161,7 @@ fn validate_pem_items(pem_items: Vec<Result<SectionKind, UnitctlError>>) -> Resu
     Ok(())
 }
 
-pub async fn send_body_deserialize_response<RESPONSE: for<'de> serde::Deserialize<'de>>(
+pub fn send_body_deserialize_response<RESPONSE: for<'de> serde::Deserialize<'de>>(
     client: &UnitClient,
     method: &str,
     path: &str,
@@ -178,7 +173,6 @@ pub async fn send_body_deserialize_response<RESPONSE: for<'de> serde::Deserializ
         }
         None => streaming_upload_deserialize_response(client, method, path, None, KnownSize::Empty),
     }
-    .await
     .map_err(|e| UnitctlError::UnitClientError { source: e })
 }
 
@@ -188,56 +182,27 @@ pub async fn send_body_deserialize_response<RESPONSE: for<'de> serde::Deserializ
 /// sent: a configuration can hold bytes that no Rust `String` carries, so
 /// anything routed through `serde_json` on the way out would return something
 /// other than what it was shown.
-pub async fn send_empty_body_read_bytes(client: &UnitClient, method: &str, path: &str) -> Result<Bytes, UnitctlError> {
-    let request = build_request(client, method, path, None, KnownSize::Empty)
-        .map_err(|e| UnitctlError::UnitClientError { source: e })?;
+pub fn send_empty_body_read_bytes(client: &UnitClient, method: &str, path: &str) -> Result<Vec<u8>, UnitctlError> {
     client
-        .send_request_and_collect_body(request)
-        .await
+        .send_request_and_collect_body(method, path, None, b"")
         .map_err(|e| UnitctlError::UnitClientError { source: e })
 }
 
-async fn streaming_upload_deserialize_response<RESPONSE: for<'de> serde::Deserialize<'de>>(
+fn streaming_upload_deserialize_response<RESPONSE: for<'de> serde::Deserialize<'de>>(
     client: &UnitClient,
     method: &str,
     path: &str,
     mime_type: Option<String>,
     read: KnownSize,
 ) -> Result<RESPONSE, UnitClientError> {
-    let request = build_request(client, method, path, mime_type, read)?;
-    client.send_request_and_deserialize_response(request).await
-}
-
-fn build_request(
-    client: &UnitClient,
-    method: &str,
-    path: &str,
-    mime_type: Option<String>,
-    read: KnownSize,
-) -> Result<Request<Full<Bytes>>, UnitClientError> {
-    let uri = client.control_socket.create_uri_with_path(path);
-
     // Materialize the body first so that Content-Length reflects actual bytes produced,
     // not a potentially stale declared estimate; I/O errors are also surfaced here.
-    let (body, content_length) = read.into_full_body().map_err(|e| UnitClientError::IoError {
+    let body = read.into_body().map_err(|e| UnitClientError::IoError {
         source: e,
         socket: client.control_socket.to_string(),
     })?;
 
-    let mut request = Request::builder()
-        .method(method)
-        .header("Content-Length", content_length)
-        .uri(uri)
-        .body(body)
-        .expect("Unable to build request");
-
-    if let Some(content_type) = mime_type {
-        request
-            .headers_mut()
-            .insert("Content-Type", content_type.parse().unwrap());
-    }
-
-    Ok(request)
+    client.send_request_and_deserialize_response(method, path, mime_type.as_deref(), &body)
 }
 
 #[cfg(test)]

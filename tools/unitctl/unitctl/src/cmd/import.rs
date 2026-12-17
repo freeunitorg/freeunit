@@ -49,15 +49,14 @@ impl UploadFormat {
     }
 }
 
-pub async fn cmd(cli: &UnitCtl, directory: &PathBuf) -> Result<(), UnitctlError> {
+pub fn cmd(cli: &UnitCtl, directory: &PathBuf) -> Result<(), UnitctlError> {
     if !directory.exists() {
         return Err(UnitctlError::PathNotFound {
             path: directory.to_string_lossy().into(),
         });
     }
 
-    let clients: Vec<_> = wait::wait_for_sockets(cli)
-        .await?
+    let clients: Vec<_> = wait::wait_for_sockets(cli)?
         .into_iter()
         .map(|sock| UnitClient::new(sock))
         .collect();
@@ -71,7 +70,7 @@ pub async fn cmd(cli: &UnitCtl, directory: &PathBuf) -> Result<(), UnitctlError>
         .filter(|e| !e.path().is_dir())
     {
         for client in &clients {
-            results.push(process_entry(i.clone(), client).await);
+            results.push(process_entry(i.clone(), client));
         }
     }
 
@@ -83,7 +82,7 @@ pub async fn cmd(cli: &UnitCtl, directory: &PathBuf) -> Result<(), UnitctlError>
     }
 }
 
-async fn process_entry(entry: DirEntry, client: &UnitClient) -> Result<(), UnitctlError> {
+fn process_entry(entry: DirEntry, client: &UnitClient) -> Result<(), UnitctlError> {
     let input_file = InputFile::from(entry.path());
     if input_file.format() == InputFormat::Unknown {
         println!(
@@ -99,28 +98,22 @@ async fn process_entry(entry: DirEntry, client: &UnitClient) -> Result<(), Unitc
 
     // We can't overwrite JS or PEM files, so we delete them first
     if !upload_format.can_be_overwritten() {
-        let _ = requests::send_empty_body_deserialize_response(client, "DELETE", upload_path.as_str())
-            .await
-            .ok();
+        let _ = requests::send_empty_body_deserialize_response(client, "DELETE", upload_path.as_str()).ok();
     }
 
     let result = match upload_format {
         UploadFormat::Config => {
-            requests::send_config_deserialize_response(client, "PUT", upload_path.as_str(), &input_file).await
+            requests::send_config_deserialize_response(client, "PUT", upload_path.as_str(), &input_file)
         }
         UploadFormat::PemBundle => {
             requests::send_and_validate_pem_data_deserialize_response(client, "PUT", upload_path.as_str(), &input_file)
-                .await
         }
-        UploadFormat::Javascript => {
-            requests::send_body_deserialize_response::<UnitSerializableMap>(
-                client,
-                "PUT",
-                upload_path.as_str(),
-                Some(&input_file),
-            )
-            .await
-        }
+        UploadFormat::Javascript => requests::send_body_deserialize_response::<UnitSerializableMap>(
+            client,
+            "PUT",
+            upload_path.as_str(),
+            Some(&input_file),
+        ),
     };
 
     match result {

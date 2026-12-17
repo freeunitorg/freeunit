@@ -7,7 +7,7 @@ use unit_client_rs::control_socket_address::ControlSocket;
 use unit_client_rs::unitd_docker::deploy_new_container;
 use unit_client_rs::unitd_instance::UnitdInstance;
 
-pub(crate) async fn cmd(args: InstanceArgs) -> Result<(), UnitctlError> {
+pub(crate) fn cmd(args: InstanceArgs) -> Result<(), UnitctlError> {
     if let Some(cmd) = args.command {
         match cmd {
             InstanceCommands::New {
@@ -119,22 +119,20 @@ pub(crate) async fn cmd(args: InstanceArgs) -> Result<(), UnitctlError> {
                     }
 
                     // do the actual deployment
-                    deploy_new_container(addr.unwrap(), application, *application_read_only, image)
-                        .await
-                        .map_or_else(
-                            |e| Err(UnitctlError::UnitClientError { source: e }),
-                            |warn| {
-                                for i in warn {
-                                    eprintln!("warning! from docker: {}", i);
-                                }
-                                Ok(())
-                            },
-                        )
+                    deploy_new_container(addr.unwrap(), application, *application_read_only, image).map_or_else(
+                        |e| Err(UnitctlError::UnitClientError { source: e }),
+                        |warn| {
+                            for i in warn {
+                                eprintln!("warning! from docker: {}", i);
+                            }
+                            Ok(())
+                        },
+                    )
                 }
             }
         }
     } else {
-        let instances = UnitdInstance::running_unitd_instances().await;
+        let instances = UnitdInstance::running_unitd_instances();
         if instances.is_empty() {
             Err(UnitctlError::NoUnitInstancesError)
         } else if args.output_format.eq(&OutputFormat::Text) {

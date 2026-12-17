@@ -1,22 +1,16 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt::Debug;
-use std::{fmt, io};
+use std::io;
 
-use bytes::Bytes;
 use custom_error::custom_error;
-use http_body_util::{BodyExt, Full};
-use hyper::{http, Request};
-#[cfg(feature = "tls")]
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::{Client, ResponseFuture};
-use hyper_util::rt::TokioExecutor;
-use hyperlocal::UnixConnector;
+use http::uri::PathAndQuery;
 use serde::{Deserialize, Serialize};
 
 use crate::control_socket_address::ControlSocket;
+use crate::http1;
 use crate::json_body::{self, Fidelity};
+use crate::transport;
 
 const USER_AGENT: &str = concat!("Unit CLI/", env!("CARGO_PKG_VERSION"), "/rust");
 
@@ -26,12 +20,12 @@ custom_error! {pub UnitClientError
     UnparseableBodyError { source: serde_json::Error,
                            path: String,
                            body: String} = "JSON error [path={path}]: {source}\n{body}",
-    HyperError { source: hyper_util::client::legacy::Error,
-                 control_socket_address: String,
-                 path: String} = "Communications error [control_socket_address={control_socket_address}, path={path}]: {source}",
-    HyperBodyError { source: hyper::Error,
-                     control_socket_address: String,
-                     path: String} = "Body read error [control_socket_address={control_socket_address}, path={path}]: {source}",
+    CommunicationError { source: io::Error,
+                         control_socket_address: String,
+                         path: String} = "Communications error [control_socket_address={control_socket_address}, path={path}]: {source}",
+    BodyReadError { source: io::Error,
+                    control_socket_address: String,
+                    path: String} = "Body read error [control_socket_address={control_socket_address}, path={path}]: {source}",
     HttpRequestError { source: http::Error,
                        path: String} = "HTTP error [path={path}]",
     HttpResponseError { status: http::StatusCode,
@@ -78,18 +72,14 @@ custom_error! {pub UnitClientError
 }
 
 impl UnitClientError {
-    fn new(error: hyper_util::client::legacy::Error, control_socket_address: String, path: String) -> Self {
-        if error.is_connect() {
-            if let Some(source) = error.source() {
-                if let Some(io_error) = source.downcast_ref::<io::Error>() {
-                    if io_error.kind().eq(&io::ErrorKind::PermissionDenied) {
-                        return UnitClientError::SocketPermissionsError { control_socket_address };
-                    }
-                }
-            }
+    /// The error for a failed connect.  A socket the user may not open gets
+    /// an error of its own, which unitctl explains.
+    fn connect(error: io::Error, control_socket_address: String, path: String) -> Self {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            return UnitClientError::SocketPermissionsError { control_socket_address };
         }
 
-        UnitClientError::HyperError {
+        UnitClientError::CommunicationError {
             source: error,
             control_socket_address,
             path,
@@ -97,51 +87,9 @@ impl UnitClientError {
     }
 }
 
-/// Connector for a TCP control socket.  Without the "tls" feature there is no
-/// HTTPS connector, and an "https://" address is refused while it is parsed.
-#[cfg(feature = "tls")]
-type TcpConnector = HttpsConnector<HttpConnector>;
-#[cfg(not(feature = "tls"))]
-type TcpConnector = HttpConnector;
-
-#[cfg(feature = "tls")]
-const TCP_CLIENT_NAME: &str = "Client<HttpsConnector<HttpConnector>, Full<Bytes>>";
-#[cfg(not(feature = "tls"))]
-const TCP_CLIENT_NAME: &str = "Client<HttpConnector, Full<Bytes>>";
-
-#[derive(Clone)]
-pub enum RemoteClient {
-    Unix { client: Client<UnixConnector, Full<Bytes>> },
-    Tcp { client: Client<TcpConnector, Full<Bytes>> },
-}
-
-impl RemoteClient {
-    fn client_name(&self) -> &str {
-        match self {
-            RemoteClient::Unix { .. } => "Client<UnixConnector, Full<Bytes>>",
-            RemoteClient::Tcp { .. } => TCP_CLIENT_NAME,
-        }
-    }
-
-    pub fn request(&self, req: Request<Full<Bytes>>) -> ResponseFuture {
-        match self {
-            RemoteClient::Unix { client } => client.request(req),
-            RemoteClient::Tcp { client } => client.request(req),
-        }
-    }
-}
-
-impl Debug for RemoteClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.client_name())
-    }
-}
-
 #[derive(Debug)]
 pub struct UnitClient {
     pub control_socket: ControlSocket,
-    /// Client for communicating with the control API over the UNIX domain socket
-    client: Box<RemoteClient>,
 }
 
 /// Percent-encodes one path segment.  Every byte but the RFC 3986
@@ -220,45 +168,18 @@ fn describe_error_body(body: &serde_json::Value) -> (String, String, String, Str
 
 impl UnitClient {
     pub fn new(control_socket: ControlSocket) -> Self {
-        if control_socket.is_local_socket() {
-            Self::new_unix(control_socket)
-        } else {
-            Self::new_http(control_socket)
-        }
+        Self { control_socket }
     }
 
-    #[cfg(feature = "tls")]
-    fn tcp_connector() -> TcpConnector {
-        HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .unwrap_or_else(|_| HttpsConnectorBuilder::new().with_webpki_roots())
-            .https_or_http()
-            // The control API speaks HTTP/1.1 only.  This also keeps "h2" out
-            // of the ALPN list we offer.
-            .enable_http1()
-            .build()
-    }
-
-    #[cfg(not(feature = "tls"))]
-    fn tcp_connector() -> TcpConnector {
-        HttpConnector::new()
-    }
-
-    pub fn new_http(control_socket: ControlSocket) -> Self {
-        let remote_client: Client<TcpConnector, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build(Self::tcp_connector());
-        Self {
-            control_socket,
-            client: Box::from(RemoteClient::Tcp { client: remote_client }),
-        }
-    }
-
-    pub fn new_unix(control_socket: ControlSocket) -> UnitClient {
-        let remote_client: Client<UnixConnector, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build(UnixConnector);
-        Self {
-            control_socket,
-            client: Box::from(RemoteClient::Unix { client: remote_client }),
+    /// The value of the Host header.  A Unix domain socket has no host name,
+    /// so it gets "localhost".
+    fn host(&self) -> String {
+        match &self.control_socket {
+            ControlSocket::TcpSocket(uri) => uri
+                .authority()
+                .map(|authority| authority.as_str().to_string())
+                .unwrap_or_default(),
+            _ => "localhost".to_string(),
         }
     }
 
@@ -269,32 +190,58 @@ impl UnitClient {
     /// bytes no Rust `String` can carry.  Turning a non-success status into an
     /// error happens here so that those callers share it with the
     /// deserializing variant below.
-    pub async fn send_request_and_collect_body(
+    pub fn send_request_and_collect_body(
         &self,
-        mut request: Request<Full<Bytes>>,
-    ) -> Result<Bytes, UnitClientError> {
-        let uri = request.uri().clone();
-        let path: &str = uri.path();
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<Vec<u8>, UnitClientError> {
+        // A path that is not a valid request target would split the request
+        // line, so it is refused before anything is sent.
+        let target = PathAndQuery::try_from(path).map_err(|error| UnitClientError::HttpRequestError {
+            source: error.into(),
+            path: path.to_string(),
+        })?;
 
-        request.headers_mut().insert("User-Agent", USER_AGENT.parse().unwrap());
+        let communication_error = |source: io::Error| UnitClientError::CommunicationError {
+            source,
+            control_socket_address: self.control_socket.to_string(),
+            path: path.to_string(),
+        };
 
-        let response = self
-            .client
-            .request(request)
-            .await
-            .map_err(|error| UnitClientError::new(error, self.control_socket.to_string(), path.to_string()))?;
+        let mut connection = transport::connect(&self.control_socket)
+            .map_err(|error| UnitClientError::connect(error, self.control_socket.to_string(), path.to_string()))?;
 
-        let status = response.status();
+        let mut headers = vec![("User-Agent", USER_AGENT)];
+        if let Some(content_type) = content_type {
+            headers.push(("Content-Type", content_type));
+        }
+
+        let host = self.host();
+        http1::write_request(
+            &mut connection,
+            &http1::Request {
+                method,
+                target: target.as_str(),
+                host: &host,
+                headers: &headers,
+                body,
+            },
+        )
+        .map_err(communication_error)?;
+
+        let response = http1::read_response(connection, method).map_err(communication_error)?;
+        let status = http::StatusCode::from_u16(response.status)
+            .map_err(|error| communication_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let length_hint = response.content_length().unwrap_or_default();
         let body_bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|error| UnitClientError::HyperBodyError {
+            .into_body_bytes(usize::try_from(length_hint).unwrap_or(usize::MAX))
+            .map_err(|error| UnitClientError::BodyReadError {
                 source: error,
                 control_socket_address: self.control_socket.to_string(),
                 path: path.to_string(),
-            })?
-            .to_bytes();
+            })?;
 
         if !status.is_success() {
             // The control API answers an error with "error" and, where they
@@ -336,12 +283,15 @@ impl UnitClient {
     }
 
     /// Sends a request to Unit and deserializes the JSON response body into the value of type `RESPONSE`.
-    pub async fn send_request_and_deserialize_response<RESPONSE: for<'de> serde::Deserialize<'de>>(
+    pub fn send_request_and_deserialize_response<RESPONSE: for<'de> serde::Deserialize<'de>>(
         &self,
-        request: Request<Full<Bytes>>,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
     ) -> Result<RESPONSE, UnitClientError> {
-        let path = request.uri().path().to_string();
-        let body_bytes = self.send_request_and_collect_body(request).await?;
+        let body_bytes = self.send_request_and_collect_body(method, path, content_type, body)?;
+        let path = path.to_string();
 
         // A success status is no guarantee that Unit answered: a proxy or a
         // captive portal can return 200 with a page of its own.  Show it, for
@@ -364,37 +314,25 @@ impl UnitClient {
     /// The object is returned as the server wrote it: its members, their
     /// order and their values.  A 200 that carries anything but an object is
     /// an error that shows the body.
-    async fn get_object(&self, path: &str) -> Result<UnitSerializableMap, Box<UnitClientError>> {
-        let request = Request::builder()
-            .method("GET")
-            .header("Content-Length", 0)
-            .uri(self.control_socket.create_uri_with_path(path))
-            .body(Full::new(Bytes::new()))
-            .map_err(|source| UnitClientError::HttpRequestError {
-                source,
-                path: path.to_string(),
-            })?;
-
-        self.send_request_and_deserialize_response(request)
-            .await
+    fn get_object(&self, path: &str) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        self.send_request_and_deserialize_response("GET", path, None, b"")
             .map_err(Box::new)
     }
 
-    pub async fn listeners(&self) -> Result<UnitSerializableMap, Box<UnitClientError>> {
-        self.get_object("/config/listeners").await
+    pub fn listeners(&self) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        self.get_object("/config/listeners")
     }
 
-    pub async fn status(&self) -> Result<UnitSerializableMap, Box<UnitClientError>> {
-        self.get_object("/status").await
+    pub fn status(&self) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        self.get_object("/status")
     }
 
-    pub async fn restart_application(&self, name: &str) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+    pub fn restart_application(&self, name: &str) -> Result<UnitSerializableMap, Box<UnitClientError>> {
         self.get_object(&format!("/control/applications/{}/restart", encode_path_segment(name)))
-            .await
     }
 
-    pub async fn is_running(&self) -> bool {
-        self.status().await.is_ok()
+    pub fn is_running(&self) -> bool {
+        self.status().is_ok()
     }
 }
 
@@ -602,8 +540,8 @@ mod tests {
     /// unitd binds an abstract name when started with --control unix:@name.
     /// The client must connect to that name and not to a file called "@name".
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn can_send_a_request_to_an_abstract_socket() {
+    #[test]
+    fn can_send_a_request_to_an_abstract_socket() {
         use rand::distr::{Alphanumeric, SampleString};
         use std::io::{Read, Write};
         use std::os::linux::net::SocketAddrExt;
@@ -632,15 +570,9 @@ mod tests {
 
         let control_socket = ControlSocket::try_from(format!("unix:@{}", name)).expect("parse unix:@name");
         let unit_client = UnitClient::new(control_socket);
-        let request = Request::builder()
-            .method("GET")
-            .uri(unit_client.control_socket.create_uri_with_path("/status"))
-            .body(Full::new(Bytes::new()))
-            .expect("build request");
-
-        let body = unit_client.send_request_and_collect_body(request).await;
+        let body = unit_client.send_request_and_collect_body("GET", "/status", None, &[]);
         let body = body.unwrap_or_else(|error| panic!("request to unix:@{} failed: {:?}", name, error));
-        assert_eq!(body.as_ref(), b"{}");
+        assert_eq!(body, b"{}");
 
         let request = server.join().expect("server thread");
         assert!(request.starts_with("GET /status "), "unexpected request: {:?}", request);
@@ -661,11 +593,225 @@ mod tests {
         }
     }
 
+    /// A fake control API on a Unix domain socket.  It reads one request,
+    /// writes `answer` and closes the connection.  The thread returns the
+    /// request as it arrived.
+    struct FakeControlApi {
+        dir: std::path::PathBuf,
+        socket: std::path::PathBuf,
+        server: Option<std::thread::JoinHandle<Vec<u8>>>,
+    }
+
+    impl FakeControlApi {
+        fn start(name: &str, answer: Vec<u8>) -> Self {
+            use std::io::{Read, Write};
+
+            let dir = std::env::temp_dir().join(format!("unitctl-fake-{}-{}", name, std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("control.sock");
+            let _ = std::fs::remove_file(&socket);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("binding the fake control API");
+
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accepting");
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap() == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or_default();
+                let mut body = vec![0u8; length];
+                stream.read_exact(&mut body).unwrap();
+                request.extend_from_slice(&body);
+                stream.write_all(&answer).unwrap();
+                request
+            });
+
+            FakeControlApi {
+                dir,
+                socket,
+                server: Some(server),
+            }
+        }
+
+        fn client(&self) -> UnitClient {
+            UnitClient::new(ControlSocket::try_from(format!("unix:{}", self.socket.display())).unwrap())
+        }
+
+        fn request(mut self) -> Vec<u8> {
+            self.server.take().unwrap().join().expect("the fake control API")
+        }
+    }
+
+    impl Drop for FakeControlApi {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.socket);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    /// The bytes of a GET come back as the server sent them, also bytes that
+    /// are not UTF-8, and they end where Content-Length says: what follows on
+    /// the connection is not part of the body.
+    #[test]
+    fn a_get_returns_the_body_bytes_verbatim() {
+        let body = b"{\"a\":\"\xff\xfe\"}";
+        let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        answer.extend_from_slice(body);
+        answer.extend_from_slice(b"not part of the body");
+
+        let api = FakeControlApi::start("get", answer);
+        let received = api
+            .client()
+            .send_request_and_collect_body("GET", "/config", None, b"")
+            .expect("a 200 is a success");
+        let request = String::from_utf8(api.request()).unwrap();
+
+        assert_eq!(received, body);
+        assert!(
+            request.starts_with("GET /config HTTP/1.1\r\nHost: localhost\r\n"),
+            "{}",
+            request
+        );
+        assert!(
+            request.contains(&format!("\r\nUser-Agent: {}\r\n", USER_AGENT)),
+            "{}",
+            request
+        );
+        assert!(
+            request.ends_with("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "{}",
+            request
+        );
+    }
+
+    /// A PUT carries the exact length and media type of its body.
+    #[test]
+    fn a_put_carries_the_exact_length_and_type() {
+        let body = "{\"listeners\":{\"*:80\":{\"pass\":\"routes\"}},\"x\":\"\u{e9}\"}";
+        let reply = "{\"success\": \"Reconfiguration done.\"}\r\n";
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply).into_bytes();
+
+        let api = FakeControlApi::start("put", answer);
+        let result: UnitSerializableMap = api
+            .client()
+            .send_request_and_deserialize_response("PUT", "/config", Some("application/json"), body.as_bytes())
+            .expect("a 200 is a success");
+        let request = api.request();
+
+        assert_eq!(
+            result.get("success").and_then(|v| v.as_str()),
+            Some("Reconfiguration done.")
+        );
+        let text = String::from_utf8(request).unwrap();
+        assert!(text.starts_with("PUT /config HTTP/1.1\r\n"), "{}", text);
+        assert!(text.contains("\r\nContent-Type: application/json\r\n"), "{}", text);
+        assert!(
+            text.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+            "{}",
+            text
+        );
+        assert!(text.ends_with(&format!("\r\n\r\n{}", body)), "{}", text);
+    }
+
+    /// A 400 with a location and a suggestion renders as it did with hyper.
+    #[test]
+    fn a_400_renders_its_location_and_suggestion() {
+        let body = "{\"error\": \"Invalid configuration.\", \"detail\": \"Unknown parameter \\\"pas\\\".\", \
+                    \"location\": {\"path\": \"/routes/0/action\"}, \"suggestion\": \"pass\"}";
+        let answer = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+
+        let api = FakeControlApi::start("bad", answer.into_bytes());
+        let error = api
+            .client()
+            .send_request_and_collect_body("PUT", "/config/routes", Some("application/json"), b"[]")
+            .expect_err("a 400 is an error");
+        api.request();
+
+        assert_eq!(
+            error.to_string(),
+            "HTTP response error [path=/config/routes, status=400 Bad Request]:\n  \
+             Error: Invalid configuration.\n  Detail: Unknown parameter \"pas\".\n  \
+             Location: /routes/0/action\n  Did you mean: pass"
+        );
+    }
+
+    /// A chunked body is decoded.  The control API does not send one today,
+    /// but a proxy in front of it may.
+    #[test]
+    fn a_chunked_reply_is_decoded() {
+        let answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                       9\r\n{\"connect\r\n10\r\nions\": {\"idle\": \r\n2\r\n3}\r\n1\r\n}\r\n0\r\n\r\n"
+            .to_vec();
+
+        let api = FakeControlApi::start("chunked", answer);
+        let status = api.client().status().expect("a chunked 200 is a success");
+        api.request();
+
+        assert_eq!(
+            serde_json::Value::Object(status),
+            serde_json::json!({"connections": {"idle": 3}})
+        );
+    }
+
+    /// A socket the user may not open gives SocketPermissionsError, which
+    /// unitctl explains, and not a generic communications error.
+    #[test]
+    fn an_unreadable_socket_is_a_permissions_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unitctl-eacces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("control.sock");
+        let _ = std::fs::remove_file(&socket);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // The superuser is not refused, so there is nothing to test.
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            eprintln!("connecting to a mode 000 socket succeeded (superuser?) - skipping test");
+        } else {
+            let client = UnitClient::new(ControlSocket::try_from(format!("unix:{}", socket.display())).unwrap());
+            let error = client.status().expect_err("the socket cannot be opened");
+            assert!(
+                matches!(*error, UnitClientError::SocketPermissionsError { .. }),
+                "{:?}",
+                error
+            );
+        }
+
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A path that would split the request line is refused before anything
+    /// is sent.  hyper panicked on it.
+    #[test]
+    fn a_path_with_a_space_is_refused_before_it_is_sent() {
+        let client = UnitClient::new(ControlSocket::try_from("unix:/nonexistent/control.sock").unwrap());
+        let error = client
+            .send_request_and_collect_body("GET", "/config/a b", None, b"")
+            .expect_err("a space cannot be sent");
+        assert!(matches!(error, UnitClientError::HttpRequestError { .. }), "{:?}", error);
+    }
+
     // Integration tests
 
-    #[tokio::test]
-    async fn can_connect_to_unit_api() {
-        match UnitdInstance::running_unitd_instances().await.first() {
+    #[test]
+    fn can_connect_to_unit_api() {
+        match UnitdInstance::running_unitd_instances().first() {
             Some(unit_instance) => {
                 let control_api_socket_address = unit_instance
                     .control_api_socket_address()
@@ -673,7 +819,7 @@ mod tests {
                 let control_socket = ControlSocket::try_from(control_api_socket_address)
                     .expect("Unable to parse control socket address");
                 let unit_client = UnitClient::new(control_socket);
-                assert!(unit_client.is_running().await);
+                assert!(unit_client.is_running());
             }
             None => {
                 eprintln!("No running unitd instances found - skipping test");
@@ -681,9 +827,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn can_get_unit_status() {
-        match UnitdInstance::running_unitd_instances().await.first() {
+    #[test]
+    fn can_get_unit_status() {
+        match UnitdInstance::running_unitd_instances().first() {
             Some(unit_instance) => {
                 let control_api_socket_address = unit_instance
                     .control_api_socket_address()
@@ -691,7 +837,7 @@ mod tests {
                 let control_socket = ControlSocket::try_from(control_api_socket_address)
                     .expect("Unable to parse control socket address");
                 let unit_client = UnitClient::new(control_socket);
-                let status = unit_client.status().await.expect("Unable to get unit status");
+                let status = unit_client.status().expect("Unable to get unit status");
                 println!("Unit status: {:?}", status);
             }
             None => {
@@ -700,9 +846,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn can_get_unit_listeners() {
-        match UnitdInstance::running_unitd_instances().await.first() {
+    #[test]
+    fn can_get_unit_listeners() {
+        match UnitdInstance::running_unitd_instances().first() {
             Some(unit_instance) => {
                 let control_api_socket_address = unit_instance
                     .control_api_socket_address()
@@ -710,7 +856,7 @@ mod tests {
                 let control_socket = ControlSocket::try_from(control_api_socket_address)
                     .expect("Unable to parse control socket address");
                 let unit_client = UnitClient::new(control_socket);
-                unit_client.listeners().await.expect("Unable to get Unit listeners");
+                unit_client.listeners().expect("Unable to get Unit listeners");
             }
             None => {
                 eprintln!("No running unitd instances found - skipping test");

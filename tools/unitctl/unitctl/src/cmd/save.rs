@@ -66,7 +66,7 @@ fn prettify_or_keep(raw: &[u8], path: &str) -> Result<Vec<u8>, UnitctlError> {
     }
 }
 
-pub async fn cmd(cli: &UnitCtl, filename: &String) -> Result<(), UnitctlError> {
+pub fn cmd(cli: &UnitCtl, filename: &String) -> Result<(), UnitctlError> {
     if cli
         .control_socket_addresses
         .as_ref()
@@ -78,17 +78,17 @@ pub async fn cmd(cli: &UnitCtl, filename: &String) -> Result<(), UnitctlError> {
         });
     }
 
-    let mut control_sockets = wait::wait_for_sockets(cli).await?;
+    let mut control_sockets = wait::wait_for_sockets(cli)?;
     let client = UnitClient::new(control_sockets.pop().unwrap());
 
     if !filename.ends_with(".tar") {
         eprintln!("Warning: writing uncompressed tarball to {}", filename);
     }
 
-    let current_config = prettify_or_keep(&send_empty_body_read_bytes(&client, "GET", "/config").await?, "/config")?;
+    let current_config = prettify_or_keep(&send_empty_body_read_bytes(&client, "GET", "/config")?, "/config")?;
 
     //let current_js_modules = send_empty_body_deserialize_response(&client, "GET", "/js_modules")
-    //    .await?;
+    //    ?;
 
     let mut conf_header = Header::new_gnu();
     conf_header.set_size(current_config.len() as u64);

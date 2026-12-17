@@ -8,11 +8,11 @@ use unit_client_rs::unitd_instance::UnitdInstance;
 /// Waits for a socket to become available. Availability is tested by attempting to access the
 /// status endpoint via the control socket. When socket is available, ControlSocket instance
 /// is returned.
-pub async fn wait_for_sockets(cli: &UnitCtl) -> Result<Vec<ControlSocket>, UnitctlError> {
+pub fn wait_for_sockets(cli: &UnitCtl) -> Result<Vec<ControlSocket>, UnitctlError> {
     let socks: Vec<ControlSocket>;
     match &cli.control_socket_addresses {
         None => {
-            socks = vec![find_socket_address_from_instance().await?];
+            socks = vec![find_socket_address_from_instance()?];
         }
         Some(s) => socks = s.clone(),
     }
@@ -71,7 +71,7 @@ pub async fn wait_for_sockets(cli: &UnitCtl) -> Result<Vec<ControlSocket>, Unitc
                 }
             } else {
                 let sock = res.unwrap();
-                if let Err(e) = UnitClient::new(sock.clone()).status().await {
+                if let Err(e) = UnitClient::new(sock.clone()).status() {
                     eprintln!("Unable to access status endpoint: {}", *e);
                     continue;
                 }
@@ -88,8 +88,8 @@ pub async fn wait_for_sockets(cli: &UnitCtl) -> Result<Vec<ControlSocket>, Unitc
     return Ok(mapped);
 }
 
-async fn find_socket_address_from_instance() -> Result<ControlSocket, UnitctlError> {
-    let instances = UnitdInstance::running_unitd_instances().await;
+fn find_socket_address_from_instance() -> Result<ControlSocket, UnitctlError> {
+    let instances = UnitdInstance::running_unitd_instances();
     if instances.is_empty() {
         return Err(UnitctlError::NoUnitInstancesError);
     } else if instances.len() > 1 {
@@ -107,8 +107,8 @@ async fn find_socket_address_from_instance() -> Result<ControlSocket, UnitctlErr
     }
 }
 
-#[tokio::test]
-async fn wait_for_unavailable_unix_socket() {
+#[test]
+fn wait_for_unavailable_unix_socket() {
     let control_socket = ControlSocket::try_from("unix:/tmp/this_socket_does_not_exist.sock");
     let cli = UnitCtl {
         control_socket_addresses: Some(vec![control_socket.unwrap()]),
@@ -118,17 +118,15 @@ async fn wait_for_unavailable_unix_socket() {
             output_format: crate::output_format::OutputFormat::JsonPretty,
         },
     };
-    let error = wait_for_sockets(&cli)
-        .await
-        .expect_err("Expected error, but no error received");
+    let error = wait_for_sockets(&cli).expect_err("Expected error, but no error received");
     match error {
         UnitctlError::WaitTimeoutError => {}
         _ => panic!("Expected WaitTimeoutError: {}", error),
     }
 }
 
-#[tokio::test]
-async fn wait_for_unavailable_tcp_socket() {
+#[test]
+fn wait_for_unavailable_tcp_socket() {
     let control_socket = ControlSocket::try_from("http://127.0.0.1:9783456");
     let cli = UnitCtl {
         control_socket_addresses: Some(vec![control_socket.unwrap()]),
@@ -139,9 +137,7 @@ async fn wait_for_unavailable_tcp_socket() {
         },
     };
 
-    let error = wait_for_sockets(&cli)
-        .await
-        .expect_err("Expected error, but no error received");
+    let error = wait_for_sockets(&cli).expect_err("Expected error, but no error received");
     match error {
         UnitctlError::WaitTimeoutError => {}
         _ => panic!("Expected WaitTimeoutError"),
