@@ -65,7 +65,7 @@ jobs:
             why="qemu-arm is registered in binfmt_misc"
           else
             rc=0
-            out=$(docker run --rm --platform linux/arm/v7 alpine:3.24 true 2>&1) || rc=$?
+            out=$(docker run --rm --platform linux/arm/v7 alpine:3.25 true 2>&1) || rc=$?
             printf '%s\n' "$out"
             if [ "$rc" -eq 0 ]; then
               mode=pytest
@@ -95,7 +95,7 @@ jobs:
           MODE: ${{ steps.arm32.outputs.mode || 'pytest' }}
         run: |
           docker run --rm --platform ${{ matrix.platform }} -e MODE \
-            -v "$GITHUB_WORKSPACE:/src" -w /src alpine:3.24 \
+            -v "$GITHUB_WORKSPACE:/src" -w /src alpine:3.25 \
             sh .github/scripts/alpine-timing.sh
 
   emulated:
@@ -117,5 +117,5 @@ jobs:
       - name: Build and run the C tests in Alpine
         run: |
           docker run --rm --platform ${{ matrix.platform }} -e MODE=c \
-            -v "$GITHUB_WORKSPACE:/src" -w /src alpine:3.24 \
+            -v "$GITHUB_WORKSPACE:/src" -w /src alpine:3.25 \
             sh .github/scripts/alpine-timing.sh
