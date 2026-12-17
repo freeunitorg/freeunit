@@ -126,7 +126,15 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
-    if (family == AF_UNIX) {
+    /*
+     * An abstract socket has no file: there is nothing to chmod, to chown
+     * or to unlink.  The peer credential check in the controller is all
+     * that guards it, see nxt_controller_socket().  Only the control
+     * socket can be abstract: nxt_runtime_conf_init() refuses an abstract
+     * address for the status socket, which has no peer check.
+     */
+
+    if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
         mode_t         mode;
         nxt_uid_t      uid;
         nxt_gid_t      gid;
@@ -215,7 +223,7 @@ listen_fail:
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
-    if (family == AF_UNIX) {
+    if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
         name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
 
         (void) nxt_file_delete(name);
