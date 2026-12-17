@@ -119,6 +119,12 @@ nxt_h1p_from_conn(nxt_conn_t *c)
     return &slot->h1p;
 }
 void nxt_h1p_shutdown(nxt_task_t *task, nxt_conn_t *c);
+nxt_int_t nxt_h1p_peer_init(nxt_task_t *task);
+void nxt_h1p_peer_connect(nxt_task_t *task, nxt_http_peer_t *peer);
+void nxt_h1p_peer_header_send(nxt_task_t *task, nxt_http_peer_t *peer);
+void nxt_h1p_peer_header_read(nxt_task_t *task, nxt_http_peer_t *peer);
+void nxt_h1p_peer_read(nxt_task_t *task, nxt_http_peer_t *peer);
+void nxt_h1p_peer_close(nxt_task_t *task, nxt_http_peer_t *peer);
 
 #if (NXT_TESTS)
 nxt_int_t nxt_h1p_test_connection(nxt_http_request_t *r,
