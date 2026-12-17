@@ -541,6 +541,7 @@ nxt_script_buf_completion(nxt_task_t *task, void *obj, void *data)
  * Check the name at the start of "b": it ends with a NUL inside the
  * message, and "rest" bytes follow the NUL.  A name is not empty, is at most
  * NXT_SCRIPT_NAME_MAX_LENGTH bytes, has no "/" and does not start with ".".
+ * The message is one buffer.
  * The sender is a process of Unit, but main puts the name into a path.
  */
 static nxt_int_t
@@ -550,7 +551,7 @@ nxt_script_store_name(nxt_buf_t *b, size_t rest, nxt_str_t *name)
     nxt_span_t    span;
     const u_char  *start;
 
-    if (b == NULL) {
+    if (b == NULL || b->next != NULL) {
         return NXT_ERROR;
     }
 

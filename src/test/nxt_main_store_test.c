@@ -53,6 +53,10 @@
 #if (NXT_TLS)
 #include <nxt_cert.h>
 #endif
+#if (NXT_HAVE_NJS)
+#include <nxt_conf.h>
+#include <nxt_script.h>
+#endif
 #include "nxt_tests.h"
 
 #include <poll.h>
@@ -68,6 +72,10 @@
         nxt_log_alert((thr)->log, "main store test: " __VA_ARGS__);           \
         goto done;                                                            \
     } while (0)
+
+
+/* NXT_CERT_NAME_MAX_LENGTH and NXT_SCRIPT_NAME_MAX_LENGTH. */
+#define NXT_MAIN_STORE_TEST_NAME_MAX  255
 
 
 typedef struct {
@@ -1067,7 +1075,7 @@ done:
 }
 
 
-#if (NXT_TLS)
+#if (NXT_TLS || NXT_HAVE_NJS)
 
 /* A message of the controller, as the port layer gives it to main. */
 static void
@@ -1093,6 +1101,8 @@ nxt_main_store_test_msg(nxt_port_recv_msg_t *msg, nxt_buf_t *b, u_char *buf,
 #endif
 }
 
+
+#if (NXT_TLS)
 
 /* PUT /certificates/<name>, as nxt_cert_store_put() sends it. */
 static nxt_int_t
@@ -1152,6 +1162,9 @@ nxt_main_store_test_delete(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+#endif
+
+
 /* The number of answers on the port, and the last one. */
 static nxt_uint_t
 nxt_main_store_test_replies(nxt_port_t *port, nxt_port_send_msg_t **last)
@@ -1173,6 +1186,8 @@ nxt_main_store_test_replies(nxt_port_t *port, nxt_port_send_msg_t **last)
     return n;
 }
 
+
+#if (NXT_TLS)
 
 static nxt_int_t
 nxt_main_store_test_reply(nxt_thread_t *thr, nxt_port_t *port, nxt_uint_t n,
@@ -1480,16 +1495,24 @@ done:
 }
 
 
+#endif
+
+
+/*
+ * CERT_GET and SCRIPT_GET from the router: main must refuse each invalid
+ * name with RPC_ERROR and no descriptor, and open a valid one.
+ */
 static nxt_int_t
-nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
-    nxt_runtime_t *rt, nxt_main_store_test_paths_t *paths)
+nxt_main_store_test_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_runtime_t *rt, nxt_main_store_test_paths_t *paths, const char *what,
+    nxt_str_t *store, nxt_port_handler_t handler)
 {
     char                    sub[NXT_MAX_PATH_LEN];
     char                    hidden[NXT_MAX_PATH_LEN];
     char                    sub_leaf[NXT_MAX_PATH_LEN];
     char                    valid_path[NXT_MAX_PATH_LEN];
     u_char                  *p;
-    u_char                  long_name[NXT_CERT_NAME_MAX_LENGTH + 2];
+    u_char                  long_name[NXT_MAIN_STORE_TEST_NAME_MAX + 2];
     size_t                  len;
     uint32_t                stream;
     nxt_mp_t                *mp;
@@ -1532,8 +1555,8 @@ nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
         return NXT_ERROR;
     }
 
-    rt->certs.start = (u_char *) paths->certs;
-    rt->certs.length = nxt_strlen(paths->certs);
+    store->start = (u_char *) paths->certs;
+    store->length = nxt_strlen(paths->certs);
 
     mp = nxt_mp_create(1024, 128, 256, 32);
     if (nxt_slow_path(mp == NULL)) {
@@ -1601,8 +1624,8 @@ nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
 
         if (cases[i].kind == 3) {
             /* One byte over the limit, then the NUL. */
-            nxt_memset(long_name, 'a', NXT_CERT_NAME_MAX_LENGTH + 1);
-            long_name[NXT_CERT_NAME_MAX_LENGTH + 1] = '\0';
+            nxt_memset(long_name, 'a', NXT_MAIN_STORE_TEST_NAME_MAX + 1);
+            long_name[NXT_MAIN_STORE_TEST_NAME_MAX + 1] = '\0';
             p = long_name;
             len = sizeof(long_name);
         }
@@ -1620,7 +1643,7 @@ nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
             b.next = &next;
         }
 
-        nxt_cert_store_get_handler(task, &msg);
+        handler(task, &msg);
 
         expected++;
         count = nxt_main_store_test_replies(port, &sent);
@@ -1628,9 +1651,9 @@ nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
         if (count != expected || sent->port_msg.type != _NXT_PORT_MSG_RPC_ERROR
             || sent->fd[0] != -1)
         {
-            nxt_log_alert(thr->log, "main store test: CERT_GET invalid case "
+            nxt_log_alert(thr->log, "main store test: %s invalid case "
                           "\"%s\" replied count=%ui (expected %ui), type=%d, "
-                          "fd=%d", cases[i].label, count, expected,
+                          "fd=%d", what, cases[i].label, count, expected,
                           (sent != NULL) ? (int) sent->port_msg.type : -1,
                           (sent != NULL) ? (int) sent->fd[0] : -1);
 
@@ -1643,10 +1666,10 @@ nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
         }
     }
 
-    /* Positive control: a valid certificate name succeeds and returns an fd. */
+    /* Positive control: a valid name succeeds and returns an fd. */
     nxt_main_store_test_msg(&msg, &b, (u_char *) "valid", 6, port,
                             0x555500ffu, -1);
-    nxt_cert_store_get_handler(task, &msg);
+    handler(task, &msg);
 
     expected++;
     count = nxt_main_store_test_replies(port, &sent);
@@ -1654,9 +1677,9 @@ nxt_main_store_test_cert_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
     if (count != expected || sent->port_msg.type != _NXT_PORT_MSG_RPC_READY
         || sent->port_msg.last != 1 || sent->fd[0] == -1)
     {
-        nxt_log_alert(thr->log, "main store test: CERT_GET valid case replied "
+        nxt_log_alert(thr->log, "main store test: %s valid case replied "
                       "count=%ui (expected %ui), type=%d, last=%d, fd=%d",
-                      count, expected,
+                      what, count, expected,
                       (sent != NULL) ? (int) sent->port_msg.type : -1,
                       (sent != NULL) ? (int) sent->port_msg.last : -1,
                       (sent != NULL) ? (int) sent->fd[0] : -1);
@@ -1679,7 +1702,7 @@ done:
 
     thr->engine = saved_engine;
     rt->main_engine = NULL;
-    nxt_str_null(&rt->certs);
+    nxt_str_null(store);
 
     nxt_work_queue_cache_destroy(&engine.work_queue_cache);
     nxt_mp_destroy(mp);
@@ -1703,7 +1726,7 @@ done:
     return ret;
 }
 
-#endif /* NXT_TLS */
+#endif /* NXT_TLS || NXT_HAVE_NJS */
 
 
 static void
@@ -1796,7 +1819,17 @@ nxt_main_store_test(nxt_thread_t *thr)
     }
 
     if (ret == NXT_OK) {
-        ret = nxt_main_store_test_cert_get_invalid(thr, task, &rt, &paths);
+        ret = nxt_main_store_test_get_invalid(thr, task, &rt, &paths,
+                                              "CERT_GET", &rt.certs,
+                                              nxt_cert_store_get_handler);
+    }
+#endif
+
+#if (NXT_HAVE_NJS)
+    if (ret == NXT_OK) {
+        ret = nxt_main_store_test_get_invalid(thr, task, &rt, &paths,
+                                              "SCRIPT_GET", &rt.scripts,
+                                              nxt_script_store_get_handler);
     }
 #endif
 
