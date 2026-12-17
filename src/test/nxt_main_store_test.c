@@ -1515,6 +1515,7 @@ nxt_main_store_test_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
     u_char                  long_name[NXT_MAIN_STORE_TEST_NAME_MAX + 2];
     size_t                  len;
     uint32_t                stream;
+    nxt_fd_t                fd;
     nxt_mp_t                *mp;
     nxt_buf_t               b, next;
     nxt_int_t               ret;
@@ -1630,7 +1631,9 @@ nxt_main_store_test_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
             len = sizeof(long_name);
         }
 
-        nxt_main_store_test_msg(&msg, &b, p, len, port, stream, -1);
+        /* A GET request has no descriptor.  Main must close this one. */
+        fd = dup(STDERR_FILENO);
+        nxt_main_store_test_msg(&msg, &b, p, len, port, stream, fd);
 
         if (cases[i].kind == 1) {
             msg.buf = NULL;
@@ -1649,13 +1652,14 @@ nxt_main_store_test_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
         count = nxt_main_store_test_replies(port, &sent);
 
         if (count != expected || sent->port_msg.type != _NXT_PORT_MSG_RPC_ERROR
-            || sent->fd[0] != -1)
+            || sent->fd[0] != -1 || fd == -1 || msg.fd[0] != -1)
         {
             nxt_log_alert(thr->log, "main store test: %s invalid case "
                           "\"%s\" replied count=%ui (expected %ui), type=%d, "
-                          "fd=%d", what, cases[i].label, count, expected,
+                          "fd=%d, request fd=%d (expected -1)", what,
+                          cases[i].label, count, expected,
                           (sent != NULL) ? (int) sent->port_msg.type : -1,
-                          (sent != NULL) ? (int) sent->fd[0] : -1);
+                          (sent != NULL) ? (int) sent->fd[0] : -1, msg.fd[0]);
 
             if (sent != NULL && sent->fd[0] != -1) {
                 (void) close(sent->fd[0]);
@@ -1667,22 +1671,24 @@ nxt_main_store_test_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
     }
 
     /* Positive control: a valid name succeeds and returns an fd. */
+    fd = dup(STDERR_FILENO);
     nxt_main_store_test_msg(&msg, &b, (u_char *) "valid", 6, port,
-                            0x555500ffu, -1);
+                            0x555500ffu, fd);
     handler(task, &msg);
 
     expected++;
     count = nxt_main_store_test_replies(port, &sent);
 
     if (count != expected || sent->port_msg.type != _NXT_PORT_MSG_RPC_READY
-        || sent->port_msg.last != 1 || sent->fd[0] == -1)
+        || sent->port_msg.last != 1 || sent->fd[0] == -1 || fd == -1
+        || msg.fd[0] != -1)
     {
         nxt_log_alert(thr->log, "main store test: %s valid case replied "
-                      "count=%ui (expected %ui), type=%d, last=%d, fd=%d",
-                      what, count, expected,
+                      "count=%ui (expected %ui), type=%d, last=%d, fd=%d, "
+                      "request fd=%d (expected -1)", what, count, expected,
                       (sent != NULL) ? (int) sent->port_msg.type : -1,
                       (sent != NULL) ? (int) sent->port_msg.last : -1,
-                      (sent != NULL) ? (int) sent->fd[0] : -1);
+                      (sent != NULL) ? (int) sent->fd[0] : -1, msg.fd[0]);
         goto done;
     }
 
