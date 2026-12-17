@@ -9,6 +9,16 @@ name: "Alpine timing and word size"
 # ppc64le and riscv64.  The emulated legs run no pytest: under qemu-user the
 # process titles ("unit: router") are not visible to ps, and the harness
 # finds the router and controller by title.
+#
+# 32-bit ARM runs natively on the arm64 runner only while the host CPU can
+# execute AArch32 in user space.  GitHub is removing it on hosted runners:
+# https://blog.github.com/changelog/2026-11-12-actions-for-arm32-linux-windows-retirement/
+# Hosts with Neoverse V3 cores fail the exec with "exec format error":
+# https://github.com/actions/runner-images/issues/15508
+# The arm/v7 leg probes the host.  On a host without AArch32 it installs
+# qemu-arm, builds unitd and the Python module, and runs the C tests, like
+# the emulated legs, but no pytest.  The step summary and the name of the
+# build step show which mode ran.
 
 on:
   pull_request:
@@ -30,7 +40,8 @@ jobs:
   timing:
     name: timing (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    # An emulated arm/v7 build takes longer than a native one.
+    timeout-minutes: ${{ matrix.platform == 'linux/arm/v7' && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,9 +50,51 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build and test in Alpine
+      # Only "exec format error" selects the emulated mode.  Any other
+      # failure of the probe (image pull, docker) fails the job.  A
+      # registered qemu-arm also selects it: the kernel then runs arm/v7
+      # binaries under qemu even when the CPU has AArch32, and the probe
+      # alone cannot see that.
+      - name: Probe native 32-bit ARM
+        id: arm32
+        if: matrix.platform == 'linux/arm/v7'
         run: |
-          docker run --rm --platform ${{ matrix.platform }} \
+          grep -m1 'CPU part' /proc/cpuinfo || true
+          if [ -e /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+            mode=c
+            why="qemu-arm is registered in binfmt_misc"
+          else
+            rc=0
+            out=$(docker run --rm --platform linux/arm/v7 alpine:3.24 true 2>&1) || rc=$?
+            printf '%s\n' "$out"
+            if [ "$rc" -eq 0 ]; then
+              mode=pytest
+              why="native AArch32"
+            elif printf '%s\n' "$out" | grep -q 'exec format error'; then
+              mode=c
+              why="this host has no native AArch32"
+            else
+              echo "::error::The arm/v7 probe failed with exit code $rc and it is not an exec format error."
+              exit 1
+            fi
+          fi
+          if [ "$mode" = c ]; then
+            echo "::warning title=arm/v7 ran emulated::$why. The leg runs the C tests under qemu-arm, without pytest."
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "arm/v7: MODE=$mode ($why)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/setup-qemu-action@v4
+        if: steps.arm32.outputs.mode == 'c'
+        with:
+          platforms: arm
+
+      # MODE is "pytest" on every leg that does not run the probe.
+      - name: Build and test in Alpine (MODE=${{ steps.arm32.outputs.mode || 'pytest' }})
+        env:
+          MODE: ${{ steps.arm32.outputs.mode || 'pytest' }}
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} -e MODE \
             -v "$GITHUB_WORKSPACE:/src" -w /src alpine:3.24 \
             sh .github/scripts/alpine-timing.sh
 
