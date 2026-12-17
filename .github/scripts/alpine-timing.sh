@@ -8,7 +8,7 @@
 # tests in that shape.  Run inside an Alpine container, from the source tree:
 #
 #   docker run --rm --platform linux/arm/v7 -v "$PWD:/src" -w /src \
-#       alpine:3.24 sh .github/scripts/alpine-timing.sh
+#       alpine:3.25 sh .github/scripts/alpine-timing.sh
 #
 # MODE=c runs the C tests and builds the Python module, with no pytest (for
 # emulated architectures, where the pytest process checks cannot see the
