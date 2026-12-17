@@ -62,6 +62,18 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        access control, and "--control-user" and "--control-group" only add
        to the peers that it accepts.
 
+    *) Bugfix: a process stopped reading a port for good when a message with
+       a file descriptor to it was refused, because too many such messages
+       were queued or memory ran out: a mark that the message was on the
+       socket stayed in the port queue with no message behind it. The
+       message is now refused before the mark is set.
+
+    *) Bugfix: when an application process exited right after its last
+       response, for example at "limits": {"requests"}, the router could
+       remove the process before it read that response, and answered 500
+       instead; the log had "failed to get mmap buffer". Now the router
+       reads what the process sent before it removes the process.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

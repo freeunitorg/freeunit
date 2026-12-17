@@ -90,6 +90,26 @@ the peers that it accepts.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+a process stopped reading a port for good when a message with a file
+descriptor to it was refused, because too many such messages were queued or
+memory ran out: a mark that the message was on the socket stayed in the port
+queue with no message behind it.  The message is now refused before the mark
+is set.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when an application process exited right after its last response, for
+example at "limits": {"requests"}, the router could remove the process
+before it read that response, and answered 500 instead; the log had "failed
+to get mmap buffer".  Now the router reads what the process sent before it
+removes the process.
+</para>
+</change>
+
 </changes>
 
 
