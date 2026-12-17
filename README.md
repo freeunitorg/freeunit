@@ -200,6 +200,7 @@ source of knowledge about the control API.
 - **Chat:** [t.me/freeunit_support](https://t.me/freeunit_support)
 - **Contact:** [team@freeunit.org](mailto:team@freeunit.org)
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Principles:** see [PRINCIPLES.md](PRINCIPLES.md)
 - **Security:** see [SECURITY.md](SECURITY.md)
 
 ## License
