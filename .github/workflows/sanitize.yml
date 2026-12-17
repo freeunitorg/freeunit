@@ -226,25 +226,27 @@ jobs:
             # script ran from OPcache without an open; it skips that check
             # without --debug.
             #
-            # The PHP worker tests are here because the worker loop calls
-            # sapi_deactivate() many times in one PHP request, and before
-            # PHP 8.6 that frees some request pointers without clearing
-            # them.  This leg catches such a double free only when PHP
-            # does not use its own allocator, which the step "Make PHP use
-            # the system allocator" below sets up.  With
-            # USE_TRACKED_ALLOC=1 the second free does not reach free():
-            # PHP's tracked free finds no entry for the pointer and reads
-            # through NULL, so the report is an ASan "SEGV on unknown
-            # address" in libphp, not a "double-free" report.
+            # sysalloc_tests run in a second step, with PHP on the system
+            # allocator: see "Run the PHP worker tests with the system
+            # allocator" below.  The worker loop calls sapi_deactivate()
+            # many times in one PHP request, and before PHP 8.6 that frees
+            # some request pointers without clearing them.  This leg
+            # catches such a double free only when PHP does not use its
+            # own allocator.  With USE_TRACKED_ALLOC=1 the second free does
+            # not reach free(): PHP's tracked free finds no entry for the
+            # pointer and reads through NULL, so the report is an ASan
+            # "SEGV on unknown address" in libphp, not a "double-free"
+            # report.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
               test/test_php_targets.py
               test/test_php_script_open.py
+              test/test_app_lifecycle.py
+            sysalloc_tests: >-
               test/test_php_worker.py
               test/test_php_worker_lifecycle.py
               test/test_php_worker_conf.py
-              test/test_app_lifecycle.py
           # Go is where the app-side port-fd double-close actually manifested
           # (a flaky "close(N) failed: Bad file descriptor" in the go isolation
           # leg) and it is the only module that registers libunit add_port /
@@ -379,19 +381,6 @@ jobs:
         if: matrix.runtime == 'go'
         run: make go-install
 
-      # PHP's own allocator takes big blocks from the system and hands out
-      # pieces of them, so the sanitizer does not see PHP's frees.
-      # USE_ZEND_ALLOC=0 makes PHP call malloc() and free() for each
-      # allocation.  USE_TRACKED_ALLOC=1 keeps "memory_limit" in force with
-      # it, as php-src's own ASan runs do; the worker tests that end a
-      # request with a memory error need that limit.  The variables reach
-      # the steps after this one, and pytest passes them to unitd.
-      - name: Make PHP use the system allocator
-        if: matrix.runtime == 'php'
-        run: |
-          echo "USE_ZEND_ALLOC=0" >> "$GITHUB_ENV"
-          echo "USE_TRACKED_ALLOC=1" >> "$GITHUB_ENV"
-
       # ASAN_OPTIONS / UBSAN_OPTIONS are step-level env so pytest and every
       # forked unitd process inherit them.
       #   detect_leaks=0
@@ -444,6 +433,35 @@ jobs:
           fi
           python3 -m pytest -v --save-log ${{ matrix.pytest_opts }} \
             ${{ matrix.tests }} | tee "${RUNNER_TEMP}/pytest.out"
+
+      # PHP's own allocator takes big blocks from the system and hands out
+      # pieces of them, so the sanitizer does not see PHP's frees.
+      # USE_ZEND_ALLOC=0 makes PHP call malloc() and free() for each
+      # allocation.  USE_TRACKED_ALLOC=1 keeps "memory_limit" in force with
+      # it, as php-src's own ASan runs do; the worker tests that end a
+      # request with a memory error need that limit.  pytest passes the
+      # variables to unitd.
+      #
+      # Only the tests in sysalloc_tests run so.  With the system allocator
+      # PHP grows a string with realloc(), and under ASan each realloc()
+      # copies the block, so reading a large body costs time in the square
+      # of its size.  The 40 MB POST of test_app_lifecycle_app_fds_stable
+      # then ran into max_execution_time and got 503.  Zend's allocator
+      # grows a huge block in place.
+      - name: Run the PHP worker tests with the system allocator
+        if: ${{ !cancelled() && matrix.sysalloc_tests }}
+        timeout-minutes: 10
+        env:
+          ASAN_OPTIONS: "detect_leaks=0"
+          UBSAN_OPTIONS: "print_stacktrace=1"
+          TZ: Asia/Kolkata
+          USE_ZEND_ALLOC: "0"
+          USE_TRACKED_ALLOC: "1"
+        run: |
+          set -o pipefail
+          python3 -m pytest -v --save-log ${{ matrix.pytest_opts }} \
+            ${{ matrix.sysalloc_tests }} \
+            | tee -a "${RUNNER_TEMP}/pytest.out"
 
       # A leg in which every test skipped exits 0, writes clean logs, and is
       # therefore green -- indistinguishable from one that ran and passed.
