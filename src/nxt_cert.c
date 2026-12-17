@@ -1535,6 +1535,9 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
+    /* A CERT_GET request has no descriptor.  Close any that came with it. */
+    nxt_port_recv_msg_close_fds(msg);
+
     nxt_memzero(&file, sizeof(nxt_file_t));
 
     file.fd = -1;
