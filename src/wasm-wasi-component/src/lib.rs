@@ -48,6 +48,8 @@ mod bindings {
     }
 }
 
+mod keyvalue;
+
 #[no_mangle]
 pub static mut nxt_app_module: bindings::nxt_app_module_t = {
     const COMPAT: [u32; 2] = [bindings::NXT_VERNUM, bindings::NXT_DEBUG];
@@ -101,10 +103,28 @@ unsafe extern "C" fn setup(
             }
         }
 
+        // "keyvalue" is off unless the object is there.  "max_size" is
+        // validated by the common size check (a non-zero size_t value).
+        let keyvalue = if wasm_conf.keyvalue.is_null() {
+            None
+        } else {
+            let size_ptr = bindings::nxt_conf_get_object_member(
+                wasm_conf.keyvalue,
+                &mut bindings::nxt_string("max_size"),
+                ptr::null_mut(),
+            );
+            Some(if size_ptr.is_null() {
+                keyvalue::DEFAULT_MAX_SIZE
+            } else {
+                bindings::nxt_conf_get_number(size_ptr) as usize
+            })
+        };
+
         let result = GLOBAL_CONFIG.set(GlobalConfig {
             component: component.to_string(),
             dirs,
             execution_timeout: wasm_conf.execution_timeout.into(),
+            keyvalue,
         });
         assert!(result.is_ok());
         Ok(())
@@ -197,6 +217,9 @@ struct GlobalConfig {
     dirs: Vec<String>,
     /// "execution_timeout" in milliseconds, 0 for unbounded.
     execution_timeout: u64,
+    /// "keyvalue": {"max_size"} in bytes, `None` when "keyvalue" is not
+    /// configured.
+    keyvalue: Option<usize>,
 }
 
 struct GlobalState {
@@ -207,6 +230,9 @@ struct GlobalState {
     /// `None` unless "execution_timeout" is configured, in which case the
     /// engine has epoch interruption on and every store needs a deadline.
     epoch: Option<Epoch>,
+    /// The `wasi:keyvalue` store of this worker process, shared by all of
+    /// its requests.  `None` unless "keyvalue" is configured.
+    kv: Option<Arc<keyvalue::KvStore>>,
 }
 
 /// What a store needs to be armed: who advances the epoch, and how far
@@ -292,6 +318,25 @@ impl GlobalState {
             .map_err(|e| e.context("failed to add wasi to linker"))?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_sync(&mut linker)
             .map_err(|e| e.context("failed to add wasi:http to linker"))?;
+
+        // Linked only when "keyvalue" is configured.  Without it, a
+        // component that imports wasi:keyvalue fails in instantiate_pre()
+        // below, at start, rather than on its first request.
+        let kv = match global_config.keyvalue {
+            Some(max_size) => {
+                keyvalue::add_to_linker(&mut linker, |s: &mut StoreState| {
+                    keyvalue::KvView {
+                        store: s.kv.as_deref(),
+                        table: &mut s.table,
+                    }
+                })
+                .map_err(|e| {
+                    e.context("failed to add wasi:keyvalue to linker")
+                })?;
+                Some(Arc::new(keyvalue::KvStore::new(max_size)))
+            }
+            None => None,
+        };
         let component = linker.instantiate_pre(&component).map_err(|e| {
             e.context("failed to pre-instantiate the provided component")
         })?;
@@ -310,6 +355,7 @@ impl GlobalState {
             sender,
             global_config,
             epoch,
+            kv,
         })
     }
 
@@ -361,6 +407,7 @@ impl GlobalState {
             table: ResourceTable::default(),
             http: WasiHttpCtx::new(),
             hooks: DenyOutboundHttp,
+            kv: self.kv.clone(),
         };
         let mut store = Store::new(&self.engine, data);
 
@@ -946,6 +993,7 @@ struct StoreState {
     http: WasiHttpCtx,
     table: ResourceTable,
     hooks: DenyOutboundHttp,
+    kv: Option<Arc<keyvalue::KvStore>>,
 }
 
 /// Guest-initiated outbound HTTP is deliberately not supported.
