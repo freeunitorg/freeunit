@@ -1696,7 +1696,7 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      *
      * Already registered: a worker that sent PROCESS_READY a second time.
      * Its start stream was retired by the first announcement
-     * (nxt_port_process_ready_handler(), src/nxt_port.c), so the repeat
+     * (nxt_port_process_ready_handler(), src/nxt_process.c), so the repeat
      * carries none.  The port is live and its queue, if it brought one, was
      * mapped above -- leave it alone.  Falling through would re-add it to
      * the application hash: nxt_port_hash_add() declines the duplicate key,
