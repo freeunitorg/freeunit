@@ -7631,6 +7631,33 @@ components:
                 host calls included. To bound what the client waits for, use
                 limits/timeout, which answers 503."
 
+            wasm:
+              type: object
+              description: "Limits of the WebAssembly runtime for each
+                instance of the component. Each request gets its own
+                instance. Without a member, Unit sets no limit of its own."
+
+              properties:
+                max_memory:
+                  type: integer
+                  format: int64
+                  description: "The largest total size in bytes of all linear
+                    memories of one instance, from 65536 to 1099511627776.
+                    A memory.grow past it returns -1 to the guest, and the
+                    worker logs one line. A guest that handles the failed
+                    allocation goes on. Most guests abort on it: the request
+                    then gets 500, and the worker goes on serving. An
+                    instance whose initial memories exceed it cannot start,
+                    and the request gets 500."
+
+                max_stack:
+                  type: integer
+                  format: int64
+                  description: "The largest WebAssembly stack in bytes, from
+                    16384 to 67108864. A deeper call traps, and the request
+                    gets 500 if the response has not begun. Without it, the
+                    Wasmtime default of 524288 applies."
+
     configApplicationPHP:
       description: "PHP application on Unit."
       allOf:

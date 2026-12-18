@@ -2,6 +2,7 @@ import subprocess
 import time
 
 import pytest
+from conftest import pid_by_name
 from unit.applications.lang.wasm_component import ApplicationWasmComponent
 from unit.log import Log
 
@@ -260,3 +261,282 @@ def test_wasm_component_execution_timeout_unreached():
 
     # And again on a warm worker, where the store is armed per request.
     assert client.get()['status'] == 200, 'warm'
+
+
+def _workers(app):
+    """The process ids of the workers of an application.
+
+    Only the workers of the unitd of this test: the children of its
+    prototype, which is a child of its main process.  Another unitd on the
+    same host can run an application of the same name.
+    """
+
+    prototype = pid_by_name(f'"{app}" prototype')
+    if prototype is None:
+        return []
+
+    out = subprocess.check_output(
+        ['ps', 'ax', '-o', 'pid=,ppid=,args=']
+    ).decode()
+
+    workers = []
+    for line in out.splitlines():
+        fields = line.split(None, 2)
+        if (
+            len(fields) == 3
+            and fields[1] == prototype
+            and f'unit: "{app}" application' in fields[2]
+        ):
+            workers.append(fields[0])
+
+    return sorted(workers)
+
+
+def _limits_get(header, value):
+    return client.get(
+        headers={
+            'Host': 'localhost',
+            header: str(value),
+            'Connection': 'close',
+        }
+    )
+
+
+def test_wasm_component_max_memory():
+    # The "limits" guest asks for X-Alloc bytes with try_reserve_exact() and
+    # writes all of them.  Its allocator gets them with memory.grow, so a
+    # refused grow is an allocation error in the guest, not a trap.
+    client.load('limits', wasm={'max_memory': 16 * 1024 * 1024})
+
+    resp = _limits_get('X-Alloc', 4 * 1024 * 1024)
+    assert resp['status'] == 200, 'below the limit'
+    assert resp['body'] == f'alloc ok {4 * 1024 * 1024}', 'below the limit'
+
+    workers = _workers('limits')
+    assert len(workers) == 1, workers
+
+    resp = _limits_get('X-Alloc', 32 * 1024 * 1024)
+    assert resp['status'] == 200, 'above the limit'
+    assert resp['body'] == 'alloc failed', 'above the limit'
+
+    # One line for the refusal, from the worker that refused it.
+    refused = Log.findall(
+        r'the guest was refused memory: .*"max_memory".* of 16777216 bytes'
+    )
+    assert len(refused) == 1, 'logged once'
+
+    # The same worker answers the next request.
+    resp = _limits_get('X-Alloc', 1024 * 1024)
+    assert resp['status'] == 200, 'next request'
+    assert resp['body'] == f'alloc ok {1024 * 1024}', 'next request'
+
+    assert _workers('limits') == workers, 'same worker'
+
+    assert Log.findall(r'signal \d+') == [], 'no crash'
+    assert Log.findall(r'panicked at') == [], 'no panic'
+
+
+def test_wasm_component_max_memory_plain():
+    # Most guests do not check their allocations.  X-Alloc-Plain allocates
+    # with a plain Vec, and the Rust runtime aborts the guest when
+    # memory.grow returns -1.  That is a trap in the guest: the request gets
+    # 500, and the worker goes on serving.
+    client.load('limits', wasm={'max_memory': 16 * 1024 * 1024})
+
+    resp = _limits_get('X-Alloc-Plain', 4 * 1024 * 1024)
+    assert resp['status'] == 200, 'below the limit'
+
+    workers = _workers('limits')
+    assert len(workers) == 1, workers
+
+    assert _limits_get('X-Alloc-Plain', 32 * 1024 * 1024)['status'] == 500
+
+    assert (
+        len(Log.findall(r'the guest was refused memory: .*"max_memory"')) == 1
+    ), 'refusal logged'
+    # The Rust runtime aborts with the unreachable instruction.
+    trap = Log.findall(r'wasm trap: wasm `unreachable` instruction executed')
+    assert trap != [], 'trap'
+
+    resp = _limits_get('X-Alloc-Plain', 1024 * 1024)
+    assert resp['status'] == 200, 'next request'
+    assert resp['body'] == f'alloc ok {1024 * 1024}', 'next request'
+
+    assert _workers('limits') == workers, 'same worker'
+
+    assert Log.findall(r'signal \d+') == [], 'no crash'
+
+
+def test_wasm_component_max_memory_absent():
+    # The control: without "max_memory" the same allocation works.
+    client.load('limits')
+
+    resp = _limits_get('X-Alloc', 32 * 1024 * 1024)
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == f'alloc ok {32 * 1024 * 1024}', 'no limit'
+
+    assert Log.findall(r'"max_memory"') == [], 'nothing logged'
+
+
+def test_wasm_component_max_memory_initial():
+    # The guest starts with more than one page of linear memory (17 pages
+    # with the toolchain of 2026), so one page is too little to create the
+    # instance at all.  Each request gets 500 and one log line that names
+    # the option.
+    client.load('limits', wasm={'max_memory': 65536})
+
+    assert _limits_get('X-Alloc', 1)['status'] == 500, 'cannot start'
+    assert _limits_get('X-Alloc', 1)['status'] == 500, 'worker alive'
+
+    lines = Log.findall(r'\[error\].*"max_memory"')
+    assert len(lines) == 2, 'one line per request'
+    assert 'needs more memory to start' in lines[0], 'names the cause'
+    assert Log.findall(r'the guest was refused memory') == [], 'no second line'
+
+    assert Log.findall(r'signal \d+') == [], 'no crash'
+
+
+def test_wasm_component_max_memory_initial_exact():
+    # A limit equal to the initial memory lets the instance start, and a
+    # request that needs no more memory works.  The initial size depends on
+    # the toolchain, so read it from the error of a start that fails.
+    client.load('limits', wasm={'max_memory': 65536})
+
+    assert client.get()['status'] == 500, 'cannot start'
+
+    pages = Log.findall(r'memory minimum size of (\d+) pages')
+    assert pages, 'initial size'
+
+    client.load('limits', wasm={'max_memory': int(pages[0]) * 65536})
+
+    resp = client.get()
+    assert resp['status'] == 200, 'starts'
+    assert resp['body'] == 'ready', 'starts'
+
+
+def test_wasm_component_max_stack():
+    # X-Depth makes the guest recurse that many calls deep.  Each call takes
+    # about a hundred bytes of the WebAssembly stack: 2000 calls fit in the
+    # default 512 KiB with a margin, and not in 16 KiB.
+    client.load('limits')
+
+    resp = _limits_get('X-Depth', 2000)
+    assert resp['status'] == 200, 'default stack'
+    assert resp['body'].startswith('depth '), 'default stack'
+
+    client.load('limits', wasm={'max_stack': 16384})
+
+    # The smallest accepted stack still runs a plain request.
+    assert client.get()['body'] == 'ready', 'smallest stack'
+
+    workers = _workers('limits')
+
+    # The guest traps.  The client gets 500, as for any trap before the
+    # response begins, and the worker logs the trap.
+    assert _limits_get('X-Depth', 2000)['status'] == 500, 'small stack'
+    assert Log.findall(r'wasm trap: call stack exhausted') != [], 'trap'
+
+    assert _limits_get('X-Depth', 10)['status'] == 200, 'worker alive'
+    assert _workers('limits') == workers, 'same worker'
+
+    assert Log.findall(r'signal \d+') == [], 'no crash'
+
+
+def test_wasm_component_max_stack_large():
+    # A stack above the 2 MiB fiber of Wasmtime: the module raises the
+    # fiber with it, or Engine::new() refuses the configuration and no
+    # worker starts.  100000 calls do not fit in the default stack.
+    client.load('limits')
+
+    assert _limits_get('X-Depth', 100000)['status'] == 500, 'default stack'
+
+    client.load('limits', wasm={'max_stack': 64 * 1024 * 1024})
+
+    resp = _limits_get('X-Depth', 100000)
+    assert resp['status'] == 200, 'large stack'
+    assert resp['body'].startswith('depth '), 'large stack'
+
+
+def test_wasm_component_max_stack_nested():
+    # Wasmtime gives each entry into the guest its own "max_stack".  The
+    # host enters the guest again, on the same fiber stack, when it calls
+    # the guest's realloc to pass it a list.  X-Realloc-Depth makes that
+    # realloc recurse at the bottom of X-Depth calls.  The fiber must hold
+    # both: past its end the worker aborts.
+    client.load('limits', wasm={'max_stack': 4 * 1024 * 1024})
+
+    def nested(depth, realloc_depth):
+        return client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Depth': str(depth),
+                'X-Realloc-Depth': str(realloc_depth),
+                'Connection': 'close',
+            }
+        )['status']
+
+    # The deepest X-Depth that fits, with a host call at the bottom and no
+    # recursion in realloc.  A deeper one traps with 500.
+    low, high = 1, 1000000
+    while high - low > 1:
+        mid = (low + high) // 2
+        if nested(mid, 0) == 200:
+            low = mid
+        else:
+            high = mid
+
+    workers = _workers('limits')
+    assert len(workers) == 1, workers
+
+    depth = low * 95 // 100
+
+    # Within the budget of the nested entry, but more than the fiber has
+    # left if it is sized for one entry.
+    assert nested(depth, low * 2) == 200, 'nested entry fits'
+
+    # Past the budget of the nested entry: a trap, not an abort.
+    assert nested(depth, low * 8) == 500, 'nested entry traps'
+
+    assert _limits_get('X-Depth', 10)['status'] == 200, 'worker alive'
+    assert _workers('limits') == workers, 'same worker'
+
+    assert Log.findall(r'signal \d+') == [], 'no crash'
+
+
+def test_wasm_component_wasm_invalid():
+    def conf_wasm(value):
+        return client.conf(
+            {
+                "app": {
+                    "type": "wasm-wasi-component",
+                    "processes": {"spare": 0},
+                    "component": "/app.wasm",
+                    "wasm": value,
+                }
+            },
+            'applications',
+        )
+
+    def detail(value):
+        return conf_wasm(value).get('detail', '')
+
+    assert 'must be an object' in detail(1), 'not an object'
+    assert 'Unknown parameter "cache"' in detail({'cache': {}}), 'unknown'
+
+    for name, low, high in (
+        ('max_memory', 65536, 1099511627776),
+        ('max_stack', 16384, 67108864),
+    ):
+        for value in ('65536', 65536.5, True, None, [1]):
+            assert 'must be an integer' in detail({name: value}), (name, value)
+
+        for value in (-1, 0, low - 1, high + 1):
+            assert (
+                f'The "{name}" number must be between {low} and {high}.'
+                in detail({name: value})
+            ), (name, value)
+
+        assert 'success' in conf_wasm({name: low}), (name, 'smallest')
+        assert 'success' in conf_wasm({name: high}), (name, 'largest')
+
+    assert 'success' in conf_wasm({}), 'empty'

@@ -126,6 +126,14 @@ typedef struct {
      * "limits": {"timeout"}, which the router arms for every app type.
      */
     nxt_msec_t        execution_timeout;
+
+    /*
+     * The "wasm" object: "max_memory" and "max_stack" in bytes.  It is
+     * passed as it is, as "access" is.  The module reads the numbers with
+     * nxt_conf_get_number(), and validation keeps them below 2^53, so no
+     * C integer type stands between the JSON number and the module.
+     */
+    nxt_conf_value_t  *wasm;
 } nxt_wasm_wc_app_conf_t;
 
 
