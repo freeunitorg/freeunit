@@ -54,6 +54,8 @@ jobs:
           - dir: test/fake_upstream
           - dir: test/wasm_component/hello_world
             target: wasm32-wasip1
+          - dir: test/wasm_component/outbound_http
+            target: wasm32-wasip1
           - dir: test/wasm_component/spin_loop
             target: wasm32-wasip1
     name: ${{ matrix.dir }}

@@ -15,6 +15,9 @@
 #include <nxt_http_route_addr.h>
 #include <nxt_http_compression.h>
 #include <nxt_regex.h>
+#include <nxt_span.h>
+
+#include <arpa/inet.h>
 
 
 typedef enum {
@@ -227,6 +230,11 @@ static nxt_int_t nxt_conf_vldt_c_string(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_wasm_wc_outbound(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value);
+static const char *nxt_conf_vldt_outbound_entry(u_char *p, u_char *end);
+static const char *nxt_conf_vldt_outbound_host(u_char *p, u_char *end);
+static nxt_bool_t nxt_conf_vldt_outbound_ipv4(u_char *p, u_char *end);
 static nxt_int_t nxt_conf_vldt_targets_exclusive(
     nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets(nxt_conf_validation_t *vldt,
@@ -323,6 +331,7 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_php_common_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_php_options_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_php_target_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_access_members[];
+static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_access_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_common_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_app_limits_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_app_processes_members[];
@@ -1342,7 +1351,7 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_members[] = {
         .name       = nxt_string("access"),
         .type       = NXT_CONF_VLDT_OBJECT,
         .validator  = nxt_conf_vldt_object,
-        .u.members  = nxt_conf_vldt_wasm_access_members,
+        .u.members  = nxt_conf_vldt_wasm_wc_access_members,
     }, {
         .name       = nxt_string("execution_timeout"),
         .type       = NXT_CONF_VLDT_INTEGER,
@@ -1360,6 +1369,18 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_access_members[] = {
     },
 
     NXT_CONF_VLDT_END
+};
+
+
+static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_access_members[] = {
+    {
+        .name       = nxt_string("outbound"),
+        .type       = NXT_CONF_VLDT_ARRAY,
+        .validator  = nxt_conf_vldt_array_iterator,
+        .u.array    = nxt_conf_vldt_wasm_wc_outbound,
+    },
+
+    NXT_CONF_VLDT_NEXT(nxt_conf_vldt_wasm_access_members)
 };
 
 
@@ -4624,6 +4645,339 @@ nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     }
 
     return NXT_OK;
+}
+
+
+/*
+ * An "outbound" entry is "*", or "http://" or "https://" followed by a host
+ * and an optional ":port".  The host is a DNS name, a DNS name below one
+ * leading "*." label, an IPv4 address, or an IPv6 address in brackets.  No
+ * path, query, fragment or user information.  The module parses the entries
+ * again and refuses to start on one that it does not accept.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_wasm_wc_outbound(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value)
+{
+    size_t      length;
+    nxt_str_t   str;
+    const char  *err;
+
+    if (nxt_conf_type(value) != NXT_CONF_STRING) {
+        return nxt_conf_vldt_error(vldt, "The \"outbound\" array "
+                                   "must contain only string values.");
+    }
+
+    nxt_conf_get_string(value, &str);
+
+    if (memchr(str.start, '\0', str.length) != NULL) {
+        return nxt_conf_vldt_error(vldt, "The \"outbound\" array must not "
+                                   "contain strings with null character.");
+    }
+
+    if (str.length == 1 && str.start[0] == '*') {
+        return NXT_OK;
+    }
+
+    err = nxt_conf_vldt_outbound_entry(str.start, str.start + str.length);
+
+    if (err == NULL) {
+        return NXT_OK;
+    }
+
+    /*
+     * The reason goes first and the entry is cut to 128 bytes, so that a
+     * long entry cannot push the reason out of the error buffer.  The cut
+     * moves back to the start of a UTF-8 sequence.
+     */
+
+    length = nxt_min(str.length, 128);
+
+    while (length > 0
+           && length < str.length
+           && (str.start[length] & 0xC0) == 0x80)
+    {
+        length--;
+    }
+
+    return nxt_conf_vldt_error(vldt, "The \"outbound\" entry is invalid: "
+                               "%s: \"%*s%s\".", err, length, str.start,
+                               (length < str.length) ? "..." : "");
+
+    return NXT_OK;
+}
+
+
+static const char *
+nxt_conf_vldt_outbound_entry(u_char *p, u_char *end)
+{
+    u_char           *host_end;
+    size_t           length;
+    nxt_uint_t       port;
+    const char       *err;
+    nxt_span_t       span;
+    struct in6_addr  in6;
+    u_char           buf[INET6_ADDRSTRLEN];
+
+    length = end - p;
+
+    if (length >= 7 && memcmp(p, "http://", 7) == 0) {
+        p += 7;
+
+    } else if (length >= 8 && memcmp(p, "https://", 8) == 0) {
+        p += 8;
+
+    } else {
+        return "it must start with \"http://\" or \"https://\"";
+    }
+
+    length = end - p;
+
+    if (memchr(p, '/', length) != NULL
+        || memchr(p, '?', length) != NULL
+        || memchr(p, '#', length) != NULL
+        || memchr(p, '@', length) != NULL)
+    {
+        return "a path, a query, a fragment or user information "
+               "is not allowed";
+    }
+
+    if (p == end) {
+        return "the host must not be empty";
+    }
+
+    if (*p == '[') {
+        /*
+         * inet_pton() on a bounded copy: it is what the Rust parser of the
+         * module accepts, and it needs no IPv6 support in the build.
+         */
+
+        host_end = memchr(p, ']', length);
+
+        if (host_end == NULL) {
+            return "the IPv6 address is not valid";
+        }
+
+        nxt_span_init(&span, p + 1, host_end);
+        length = nxt_span_len(&span);
+
+        if (length == 0
+            || length >= sizeof(buf)
+            || nxt_span_copy(&span, buf, length) != 0)
+        {
+            return "the IPv6 address is not valid";
+        }
+
+        buf[length] = '\0';
+
+        if (inet_pton(AF_INET6, (char *) buf, &in6) != 1) {
+            return "the IPv6 address is not valid";
+        }
+
+        p = host_end + 1;
+
+    } else {
+        host_end = memchr(p, ':', length);
+
+        if (host_end == NULL) {
+            host_end = end;
+        }
+
+        if (host_end == p) {
+            return "the host must not be empty";
+        }
+
+        err = nxt_conf_vldt_outbound_host(p, host_end);
+
+        if (err != NULL) {
+            return err;
+        }
+
+        p = host_end;
+    }
+
+    if (p == end) {
+        return NULL;
+    }
+
+    if (*p != ':') {
+        return "only a port may follow the host";
+    }
+
+    p++;
+    length = end - p;
+
+    if (length == 0 || length > 5) {
+        return "the port must be a number from 1 to 65535";
+    }
+
+    port = 0;
+
+    while (p < end) {
+        if (!nxt_isdigit(*p)) {
+            return "the port must be a number from 1 to 65535";
+        }
+
+        port = port * 10 + (*p++ - '0');
+    }
+
+    if (port == 0 || port > 65535) {
+        return "the port must be a number from 1 to 65535";
+    }
+
+    return NULL;
+}
+
+
+/*
+ * A host of digits and dots is an IPv4 address or invalid: a resolver reads
+ * "127.1" as 127.0.0.1, so such a name must not pass as a name.  For the same
+ * reason the last label of a name must not be a number as inet_aton() reads
+ * it: all digits, or "0x" and hexadecimal digits ("0x7f000001").
+ */
+
+static const char *
+nxt_conf_vldt_outbound_host(u_char *p, u_char *end)
+{
+    u_char      c, *q, *start;
+    size_t      label;
+    nxt_bool_t  digits;
+
+    for (q = p; q < end && (nxt_isdigit(*q) || *q == '.'); q++) {
+        /* void */
+    }
+
+    if (q == end) {
+        if (!nxt_conf_vldt_outbound_ipv4(p, end)) {
+            return "the IPv4 address is not valid";
+        }
+
+        return NULL;
+    }
+
+    if (end - p >= 2 && p[0] == '*' && p[1] == '.') {
+        p += 2;
+    }
+
+    if (p == end || end - p > 253) {
+        return "the host name must be 1 to 253 bytes long";
+    }
+
+    start = p;
+    label = 0;
+    digits = 1;
+    c = '.';
+
+    for ( /* void */ ; p < end; p++) {
+        c = *p;
+
+        if (c == '.') {
+            if (label == 0 || p[-1] == '-') {
+                return "a label of the host name is empty "
+                       "or ends with a hyphen";
+            }
+
+            label = 0;
+            digits = 1;
+            continue;
+        }
+
+        if (!nxt_isdigit(c)
+            && !(c >= 'a' && c <= 'z')
+            && !(c >= 'A' && c <= 'Z')
+            && c != '-')
+        {
+            return "the host name may contain only letters, digits, "
+                   "hyphens, dots and one leading \"*.\" label";
+        }
+
+        if (c == '-' && label == 0) {
+            return "a label of the host name starts with a hyphen";
+        }
+
+        if (++label > 63) {
+            return "a label of the host name is longer than 63 bytes";
+        }
+
+        if (!nxt_isdigit(c)) {
+            digits = 0;
+        }
+    }
+
+    if (label == 0 || c == '-') {
+        return "a label of the host name is empty or ends with a hyphen";
+    }
+
+    if (digits) {
+        return "the last label of the host name must not be all digits";
+    }
+
+    for (q = end; q > start && q[-1] != '.'; q--) {
+        /* void */
+    }
+
+    if (end - q >= 2 && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+        for (q += 2; q < end; q++) {
+            c = *q;
+
+            if (!nxt_isdigit(c)
+                && !(c >= 'a' && c <= 'f')
+                && !(c >= 'A' && c <= 'F'))
+            {
+                return NULL;
+            }
+        }
+
+        return "the last label of the host name must not be "
+               "a hexadecimal number";
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Four decimal octets from 0 to 255 without leading zeros, as inet_pton()
+ * and the Rust parser in the module accept them.  The caller has checked
+ * that the string holds only digits and dots.
+ */
+
+static nxt_bool_t
+nxt_conf_vldt_outbound_ipv4(u_char *p, u_char *end)
+{
+    nxt_uint_t  octet, digits, dots;
+
+    octet = 0;
+    digits = 0;
+    dots = 0;
+
+    for ( /* void */ ; p < end; p++) {
+        if (*p == '.') {
+            if (digits == 0 || dots == 3) {
+                return 0;
+            }
+
+            dots++;
+            octet = 0;
+            digits = 0;
+            continue;
+        }
+
+        if (digits == 1 && octet == 0) {
+            return 0;
+        }
+
+        octet = octet * 10 + (*p - '0');
+
+        if (octet > 255) {
+            return 0;
+        }
+
+        digits++;
+    }
+
+    return (dots == 3 && digits != 0);
 }
 
 
