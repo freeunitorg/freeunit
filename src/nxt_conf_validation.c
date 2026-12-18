@@ -237,6 +237,10 @@ static nxt_int_t nxt_conf_vldt_argument(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_php(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_php_worker(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, nxt_app_lang_module_t *lang);
+static nxt_int_t nxt_conf_vldt_php_worker_target(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *target, nxt_uint_t *workers);
 static nxt_int_t nxt_conf_vldt_php_option(nxt_conf_validation_t *vldt,
     nxt_str_t *name, nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_java_classpath(nxt_conf_validation_t *vldt,
@@ -1115,6 +1119,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_php_members[] = {
         .validator  = nxt_conf_vldt_targets_exclusive,
         .u.string   = "index",
     }, {
+        .name       = nxt_string("worker"),
+        .type       = NXT_CONF_VLDT_ANY_TYPE,
+        .validator  = nxt_conf_vldt_targets_exclusive,
+        .u.string   = "worker",
+    }, {
         .name       = nxt_string("targets"),
         .type       = NXT_CONF_VLDT_OBJECT,
         .validator  = nxt_conf_vldt_targets,
@@ -1171,6 +1180,9 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_php_target_members[] = {
         .name       = nxt_string("index"),
         .type       = NXT_CONF_VLDT_STRING,
         .validator  = nxt_conf_vldt_index,
+    }, {
+        .name       = nxt_string("worker"),
+        .type       = NXT_CONF_VLDT_BOOLEAN,
     },
 
     NXT_CONF_VLDT_END
@@ -1189,6 +1201,9 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_php_notargets_members[] = {
         .name       = nxt_string("index"),
         .type       = NXT_CONF_VLDT_STRING,
         .validator  = nxt_conf_vldt_index,
+    }, {
+        .name       = nxt_string("worker"),
+        .type       = NXT_CONF_VLDT_BOOLEAN,
     },
 
     NXT_CONF_VLDT_NEXT(nxt_conf_vldt_php_common_members)
@@ -4104,6 +4119,18 @@ nxt_conf_vldt_app(nxt_conf_validation_t *vldt, nxt_str_t *name,
         return ret;
     }
 
+    /*
+     * The PHP "worker" checks span the targets and need the module version,
+     * which only this function has, so they run after the member checks.
+     */
+
+    if (lang->type == NXT_APP_PHP) {
+        ret = nxt_conf_vldt_php_worker(vldt, value, lang);
+        if (ret != NXT_OK) {
+            return ret;
+        }
+    }
+
 #if (NXT_HAVE_ISOLATION_ROOTFS) && (NXT_HAVE_CLONE_NEWUSER) \
     && (NXT_HAVE_CLONE_NEWNS)
     return nxt_conf_vldt_isolation_mounts(vldt, value, lang);
@@ -5110,6 +5137,136 @@ nxt_conf_vldt_php(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 
     return nxt_conf_vldt_object(vldt, value,
                                 nxt_conf_vldt_php_notargets_members);
+}
+
+
+/*
+ * The checks of the PHP "worker" option that need more than one member:
+ * a worker target runs one fixed script, an application has at most one
+ * worker target, and the PHP module must be 8.1 or later.  The member lists
+ * have checked every type when this runs.  Errors name the "worker" member
+ * that failed; the version error names the application, because it is not
+ * about one target.  The module checks the version again when it starts,
+ * as a stored configuration can meet another module after a downgrade.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_php_worker(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
+    nxt_app_lang_module_t *lang)
+{
+    u_char                *p;
+    uint32_t              next;
+    nxt_int_t             ret;
+    nxt_str_t             name;
+    nxt_uint_t            workers, major, minor;
+    nxt_conf_value_t      *targets, *target;
+    nxt_conf_vldt_path_t  seg, tseg;
+
+    static const nxt_str_t  targets_str = nxt_string("targets");
+    static const nxt_str_t  worker_str = nxt_string("worker");
+
+    workers = 0;
+
+    targets = nxt_conf_get_object_member(value, &targets_str, NULL);
+
+    if (targets == NULL) {
+        ret = nxt_conf_vldt_php_worker_target(vldt, value, &workers);
+        if (ret != NXT_OK) {
+            return ret;
+        }
+
+    } else {
+        seg.prev = vldt->path;
+        seg.seg = targets_str;
+        vldt->path = &seg;
+
+        next = 0;
+
+        for ( ;; ) {
+            target = nxt_conf_next_object_member(targets, &name, &next);
+            if (target == NULL) {
+                break;
+            }
+
+            tseg.prev = vldt->path;
+            tseg.seg = name;
+            vldt->path = &tseg;
+
+            ret = nxt_conf_vldt_php_worker_target(vldt, target, &workers);
+
+            if (ret == NXT_OK && workers > 1) {
+                ret = nxt_conf_vldt_member_error(vldt, &worker_str,
+                          "The \"targets\" object must not have more than "
+                          "one target with the \"worker\" option.");
+            }
+
+            vldt->path = tseg.prev;
+
+            if (ret != NXT_OK) {
+                vldt->path = seg.prev;
+                return ret;
+            }
+        }
+
+        vldt->path = seg.prev;
+    }
+
+    if (workers == 0) {
+        return NXT_OK;
+    }
+
+    major = 0;
+    minor = 0;
+
+    for (p = lang->version; *p >= '0' && *p <= '9'; p++) {
+        major = major * 10 + (*p - '0');
+    }
+
+    if (*p == '.') {
+        for (p++; *p >= '0' && *p <= '9'; p++) {
+            minor = minor * 10 + (*p - '0');
+        }
+    }
+
+    if (major < 8 || (major == 8 && minor < 1)) {
+        return nxt_conf_vldt_error(vldt, "The \"worker\" option requires "
+                                   "PHP 8.1 or later, the module is PHP %s.",
+                                   lang->version);
+    }
+
+    return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_conf_vldt_php_worker_target(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *target, nxt_uint_t *workers)
+{
+    nxt_conf_value_t  *worker;
+
+    static const nxt_str_t  script_str = nxt_string("script");
+    static const nxt_str_t  worker_str = nxt_string("worker");
+
+    worker = nxt_conf_get_object_member(target, &worker_str, NULL);
+
+    /* The member lists have checked the type already; "false" is no worker. */
+
+    if (worker == NULL
+        || nxt_conf_type(worker) != NXT_CONF_BOOLEAN
+        || !nxt_conf_get_boolean(worker))
+    {
+        return NXT_OK;
+    }
+
+    (*workers)++;
+
+    if (nxt_conf_get_object_member(target, &script_str, NULL) == NULL) {
+        return nxt_conf_vldt_member_error(vldt, &worker_str,
+                                          "The \"worker\" option requires "
+                                          "the \"script\" option.");
+    }
+
+    return NXT_OK;
 }
 
 
