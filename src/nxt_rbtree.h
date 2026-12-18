@@ -109,11 +109,6 @@ NXT_EXPORT void nxt_rbtree_init(nxt_rbtree_t *tree,
 NXT_EXPORT void nxt_rbtree_insert(nxt_rbtree_t *tree, nxt_rbtree_part_t *node);
 NXT_EXPORT nxt_rbtree_node_t *nxt_rbtree_find(nxt_rbtree_t *tree,
     nxt_rbtree_part_t *node);
-NXT_EXPORT nxt_rbtree_node_t *nxt_rbtree_find_less_or_equal(nxt_rbtree_t *tree,
-    nxt_rbtree_part_t *node);
-NXT_EXPORT nxt_rbtree_node_t
-    *nxt_rbtree_find_greater_or_equal(nxt_rbtree_t *tree,
-    nxt_rbtree_part_t *node);
 NXT_EXPORT void nxt_rbtree_delete(nxt_rbtree_t *tree, nxt_rbtree_part_t *node);
 
 /*

@@ -20,9 +20,6 @@ void nxt_cdecl
 nxt_log_time_handler(nxt_uint_t level, nxt_log_t *log, const char *fmt, ...)
 {
     u_char             *p, *end;
-#if 0
-    u_char             *syslogmsg;
-#endif
     va_list            args;
     nxt_thread_t       *thr;
     nxt_time_string_t  *time_cache;
@@ -36,10 +33,6 @@ nxt_log_time_handler(nxt_uint_t level, nxt_log_t *log, const char *fmt, ...)
                                                  &nxt_log_debug_time_cache;
 
     p = nxt_thread_time_string(thr, time_cache, msg);
-
-#if 0
-    syslogmsg = p;
-#endif
 
     p = nxt_sprintf(p, end, "[%V] %PI#%PT ", &nxt_log_levels[level], nxt_pid,
                     nxt_thread_tid(thr));
@@ -63,18 +56,6 @@ nxt_log_time_handler(nxt_uint_t level, nxt_log_t *log, const char *fmt, ...)
     *p++ = '\n';
 
     (void) nxt_write_console(nxt_stderr, msg, p - msg);
-
-#if 0
-    if (level == NXT_LOG_ALERT) {
-        *(p - nxt_length("\n")) = '\0';
-
-        /*
-         * The syslog LOG_ALERT level is enough, because
-         * LOG_EMERG level broadcasts a message to all users.
-         */
-        nxt_write_syslog(LOG_ALERT, syslogmsg);
-    }
-#endif
 }
 
 

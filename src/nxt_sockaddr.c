@@ -163,24 +163,6 @@ nxt_sockaddr_create(nxt_mp_t *mp, struct sockaddr *sockaddr, socklen_t length,
 
 
 nxt_sockaddr_t *
-nxt_sockaddr_copy(nxt_mp_t *mp, nxt_sockaddr_t *src)
-{
-    size_t          length;
-    nxt_sockaddr_t  *dst;
-
-    length = offsetof(nxt_sockaddr_t, u) + src->socklen;
-
-    dst = nxt_mp_alloc(mp, length);
-
-    if (nxt_fast_path(dst != NULL)) {
-        nxt_memcpy(dst, src, length);
-    }
-
-    return dst;
-}
-
-
-nxt_sockaddr_t *
 nxt_getsockname(nxt_task_t *task, nxt_mp_t *mp, nxt_socket_t s)
 {
     int                 ret;

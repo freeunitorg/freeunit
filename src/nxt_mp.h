@@ -142,10 +142,6 @@ NXT_EXPORT void *nxt_mp_zalloc(nxt_mp_t *mp, size_t size)
 NXT_EXPORT void *nxt_mp_align(nxt_mp_t *mp, size_t alignment, size_t size)
     NXT_MALLOC_LIKE;
 
-/* nxt_mp_zalign() returns zeroed aligned freeable memory. */
-NXT_EXPORT void *nxt_mp_zalign(nxt_mp_t *mp, size_t alignment, size_t size)
-    NXT_MALLOC_LIKE;
-
 /* nxt_mp_free() frees freeable memory. */
 NXT_EXPORT void nxt_mp_free(nxt_mp_t *mp, void *p);
 

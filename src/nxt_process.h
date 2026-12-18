@@ -222,8 +222,6 @@ extern uint8_t  nxt_proc_keep_matrix[NXT_PROCESS_MAX][NXT_PROCESS_MAX];
 extern uint8_t  nxt_proc_send_matrix[NXT_PROCESS_MAX][NXT_PROCESS_MAX];
 extern uint8_t  nxt_proc_remove_notify_matrix[NXT_PROCESS_MAX][NXT_PROCESS_MAX];
 
-NXT_EXPORT nxt_pid_t nxt_process_execute(nxt_task_t *task, char *name,
-    char **argv, char **envp);
 NXT_EXPORT nxt_int_t nxt_process_daemon(nxt_task_t *task);
 NXT_EXPORT void nxt_nanosleep(nxt_nsec_t ns);
 

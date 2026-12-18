@@ -108,7 +108,6 @@ typedef pthread_mutex_t      nxt_thread_mutex_t;
 NXT_EXPORT nxt_int_t nxt_thread_mutex_create(nxt_thread_mutex_t *mtx);
 NXT_EXPORT void nxt_thread_mutex_destroy(nxt_thread_mutex_t *mtx);
 NXT_EXPORT nxt_int_t nxt_thread_mutex_lock(nxt_thread_mutex_t *mtx);
-NXT_EXPORT nxt_bool_t nxt_thread_mutex_trylock(nxt_thread_mutex_t *mtx);
 NXT_EXPORT nxt_int_t nxt_thread_mutex_unlock(nxt_thread_mutex_t *mtx);
 
 
@@ -145,7 +144,6 @@ struct nxt_thread_s {
     nxt_tid_t                tid;
     nxt_thread_handle_t      handle;
     nxt_thread_link_t        *link;
-    nxt_thread_pool_t        *thread_pool;
 
     nxt_thread_time_t        time;
 
