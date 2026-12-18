@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A control socket in the abstract namespace (`unix:@name`) is reached.
   unitctl used to look for a file named `@name` and reported that the socket
   was not found.
+- `--wait` no longer waits forever for a controller that accepts the
+  connection and does not answer. Each attempt ends after the
+  `--wait-timeout-seconds` value, at least 1 second.
 
 ## [1.37.3] - 2026-11-27
 
