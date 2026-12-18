@@ -34,7 +34,7 @@ walkdir = "2.4"
 hyper = { version = "1.9.0", features = ["server", "client"] }
 http-body-util = "0.1"
 bytes = "1"
-tokio = { version = "1.35", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.35", features = ["macros", "rt-multi-thread", "time"] }
 futures = "0.3"
 tar = "0.4.41"
 
