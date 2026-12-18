@@ -1313,11 +1313,19 @@ nxt_controller_conn_write(nxt_task_t *task, void *obj, void *data)
 
     nxt_debug(task, "controller conn write");
 
-    b = c->write;
+    /*
+     * The response is a chain: the header buffer, then the body buffer.
+     * nxt_conn_io_write() can send the whole header and only a part of
+     * the body before EAGAIN, so look at every buffer, not only the first.
+     */
 
-    if (b->mem.pos != b->mem.free) {
-        nxt_conn_write(task->thread->engine, c);
-        return;
+    for (b = c->write; b != NULL; b = b->next) {
+
+        if (b->mem.pos != b->mem.free) {
+            c->write = b;
+            nxt_conn_write(task->thread->engine, c);
+            return;
+        }
     }
 
     nxt_debug(task, "controller conn write complete");
