@@ -62,6 +62,12 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        access control, and "--control-user" and "--control-group" only add
        to the peers that it accepts.
 
+    *) Bugfix: an application context stopped reading requests for good, and
+       never quit gracefully, when the router refused its request for a
+       shared memory segment: libunit ignored the answer. Now the message
+       that waits for the segment is dropped, and its request gets a 503
+       response.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
