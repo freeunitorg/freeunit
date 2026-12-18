@@ -10,6 +10,10 @@
 #   docker run --rm --platform linux/arm/v7 -v "$PWD:/src" -w /src \
 #       alpine:3.25 sh .github/scripts/alpine-timing.sh
 #
+# test_discovery.py runs here for the word size and musl: discovery forks a
+# child per language module, and these legs are the 32-bit ones (386, armv7)
+# that run pytest.
+#
 # MODE=c runs the C tests and builds the Python module, with no pytest (for
 # emulated architectures, where the pytest process checks cannot see the
 # process titles).
@@ -17,7 +21,8 @@
 set -eu
 
 MODE=${MODE:-pytest}
-FILES=${FILES:-test/test_asgi_websockets.py test/test_python_shm_limit.py}
+FILES=${FILES:-test/test_asgi_websockets.py test/test_python_shm_limit.py \
+    test/test_discovery.py}
 
 apk add --no-cache build-base linux-headers openssl-dev pcre2-dev \
     python3-dev py3-pytest py3-openssl procps-ng util-linux-misc > /dev/null
