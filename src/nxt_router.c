@@ -3496,6 +3496,8 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
                 goto fail;
             }
 
+            app_joint = NULL;
+
             app = nxt_mp_get(app_mp, app_size);
             if (app == NULL) {
                 goto app_fail;
@@ -3665,12 +3667,20 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             app->adjust_idle_work.task = &engine->task;
             app->adjust_idle_work.obj = app;
 
-            nxt_queue_insert_tail(&tmcf->apps, &app->link);
-
             ret = nxt_router_apps_hash_add(rtcf, app);
             if (nxt_slow_path(ret != NXT_OK)) {
+                nxt_thread_mutex_destroy(&app->mutex);
                 goto app_fail;
             }
+
+            nxt_thread_mutex_create(&app->outgoing.mutex);
+
+            /*
+             * From here on the application is complete enough for
+             * nxt_router_free_app(): nxt_router_conf_error() releases
+             * everything on tmcf->apps with nxt_router_app_unlink(), which
+             * closes the shared port and frees the joint and the pool.
+             */
 
             nxt_router_app_use(task, app, 1);
 
@@ -3689,16 +3699,18 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             app_joint->free_app_work.task = &engine->task;
             app_joint->free_app_work.obj = app_joint;
 
+            nxt_queue_insert_tail(&tmcf->apps, &app->link);
+
             port = nxt_port_new(task, NXT_SHARED_PORT_ID, nxt_pid,
                                 NXT_PROCESS_APP);
             if (nxt_slow_path(port == NULL)) {
-                return NXT_ERROR;
+                goto fail;
             }
 
             ret = nxt_port_socket_init(task, port, 0);
             if (nxt_slow_path(ret != NXT_OK)) {
                 nxt_port_use(task, port, -1);
-                return NXT_ERROR;
+                goto fail;
             }
 
             ret = nxt_router_app_queue_init(task, port);
@@ -3706,15 +3718,13 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
                 nxt_port_write_close(port);
                 nxt_port_read_close(port);
                 nxt_port_use(task, port, -1);
-                return NXT_ERROR;
+                goto fail;
             }
 
             nxt_port_write_enable(task, port);
             port->app = app;
 
             app->shared_port = port;
-
-            nxt_thread_mutex_create(&app->outgoing.mutex);
         }
     }
 
@@ -4030,17 +4040,20 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
 app_fail:
 
+    /* The application is not on tmcf->apps yet. */
+
+    if (app_joint != NULL) {
+        nxt_free(app_joint);
+    }
+
     nxt_mp_destroy(app_mp);
 
 fail:
 
-    nxt_queue_each(app, &tmcf->apps, nxt_app_t, link) {
-
-        nxt_queue_remove(&app->link);
-        nxt_thread_mutex_destroy(&app->mutex);
-        nxt_mp_destroy(app->mem_pool);
-
-    } nxt_queue_loop;
+    /*
+     * The applications on tmcf->apps are released by nxt_router_conf_error(),
+     * which the caller runs next.
+     */
 
     return NXT_ERROR;
 }
