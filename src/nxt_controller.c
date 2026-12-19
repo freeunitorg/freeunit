@@ -1181,6 +1181,15 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
                     r->length, preread);
 
     if (preread >= r->length) {
+        /*
+         * nxt_controller_conn_read_state is not autoreset, so the read
+         * timer armed by a read that found nothing is still running.  Its
+         * timeout frees the connection and the request with it, while the
+         * request may wait in nxt_controller_waiting_requests or for the
+         * router's answer.
+         */
+        nxt_timer_disable(task->thread->engine, &c->read_timer);
+
         nxt_controller_process_request(task, r);
         return;
     }
