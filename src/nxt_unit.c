@@ -5677,22 +5677,36 @@ nxt_unit_new_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, int n)
     pthread_mutex_unlock(&lib->outgoing.mutex);
 
     rc = nxt_unit_send_mmap(ctx, port, fd);
-    if (nxt_slow_path(rc != NXT_UNIT_OK)) {
-        munmap(mem, PORT_MMAP_SIZE);
-        hdr = NULL;
-
-    } else {
-        nxt_unit_debug(ctx, "new mmap #%"PRIu32" created for %d -> %d",
-                       hdr->id, (int) lib->pid, (int) port->id.pid);
-    }
 
     nxt_unit_close(fd);
 
     pthread_mutex_lock(&lib->outgoing.mutex);
 
-    if (nxt_fast_path(hdr != NULL)) {
+    if (nxt_fast_path(rc == NXT_UNIT_OK)) {
+        nxt_unit_debug(ctx, "new mmap #%"PRIu32" created for %d -> %d",
+                       hdr->id, (int) lib->pid, (int) port->id.pid);
+
         return hdr;
     }
+
+    /*
+     * The mutex was released for the send, so another thread may have
+     * scanned this entry or appended one after it.  The segment is unmapped
+     * only while the mutex is held and only if the entry is still the last
+     * one.  Otherwise it stays as a segment with no free chunk, which nothing
+     * allocates from, until nxt_unit_mmaps_destroy(): removing it with
+     * "size--" dropped the other thread's entry instead.
+     */
+    if (hdr->id == lib->outgoing.size - 1) {
+        munmap(mem, PORT_MMAP_SIZE);
+
+        lib->outgoing.size--;
+
+    } else {
+        memset(hdr->free_map, 0, sizeof(hdr->free_map));
+    }
+
+    goto fail;
 
 remove_fail:
 
