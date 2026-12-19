@@ -2223,7 +2223,7 @@ nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
 
             tail = nxt_http_buf_mem(task, r, sizeof(tail_chunk));
             if (nxt_slow_path(tail == NULL)) {
-                return NULL;
+                goto fail;
             }
 
             *prev = tail;
@@ -2253,7 +2253,7 @@ nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
 
     header = nxt_http_buf_mem(task, r, chunk_size);
     if (nxt_slow_path(header == NULL)) {
-        return NULL;
+        goto fail;
     }
 
     header->next = out;
@@ -2268,6 +2268,19 @@ nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
     h1p->chunk_sent = 1;
 
     return header;
+
+fail:
+
+    /*
+     * Nothing will send "out" now: complete its buffers as the discard of a
+     * failed request does.  They hold r->mem_pool references and may be
+     * application mmap chunks, and the last one closes the request.  "out"
+     * is this function's own head, so it includes the tail chunk when that
+     * was put first.
+     */
+    nxt_sendbuf_drain(task, &task->thread->engine->fast_work_queue, out);
+
+    return NULL;
 }
 
 
