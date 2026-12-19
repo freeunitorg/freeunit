@@ -599,6 +599,8 @@ struct nxt_port_s {
 
     void                *socket_msg;
     int                 from_socket;
+    /* Socket messages dropped before their READ_SOCKET marker was read. */
+    int                 socket_dropped;
 };
 
 
