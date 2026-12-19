@@ -3244,6 +3244,14 @@ nxt_h1p_peer_connect(nxt_task_t *task, nxt_http_peer_t *peer)
 
 fail:
 
+    /*
+     * No connection was made, so peer->proto.h1 is still NULL and the pool
+     * is not owned by anything; nxt_h1p_peer_close() checks for the former.
+     */
+    if (mp != NULL) {
+        nxt_mp_destroy(mp);
+    }
+
     peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
 
     r->state->error_handler(task, r, peer);
@@ -4314,6 +4322,11 @@ nxt_h1p_peer_close(nxt_task_t *task, nxt_http_peer_t *peer)
     nxt_debug(task, "h1p peer close");
 
     peer->closed = 1;
+
+    /* nxt_h1p_peer_connect() failed before it made the connection. */
+    if (nxt_slow_path(peer->proto.h1 == NULL)) {
+        return;
+    }
 
     c = peer->proto.h1->conn;
 
