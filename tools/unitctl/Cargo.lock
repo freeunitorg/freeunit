@@ -97,12 +97,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "base64"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,7 +108,7 @@ version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbe8358268799ebb3e4df23cb9d47f4c72bbc4f5247e2fa6a1bf7b6c0baea220"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "bollard-stubs",
  "bytes",
  "futures-core",
@@ -1468,24 +1462,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tokio",
- "unit-openapi",
  "which",
-]
-
-[[package]]
-name = "unit-openapi"
-version = "1.37.3"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
- "serde",
- "serde_derive",
- "serde_json",
- "url",
 ]
 
 [[package]]

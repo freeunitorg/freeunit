@@ -13,16 +13,11 @@ for use in many systems, but you can also find it at its
 need to install GNU core utilities using brew (see the following command)
 
 ```
-$ brew install make gnu-sed grep gawk maven
+$ brew install make gnu-sed grep gawk
 ```
 
 After installing a modern distribution of Make, Macintosh users can invoke
 the makefile commands using `gmake`. For example: `gmake clean` or `gmake all`.
-
-Finally, in order to run the OpenAPI code generation tooling, Users will
-need a working
-[Java runtime](https://www.java.com/en/)
-as well as Maven. Macintosh users can install Maven from Brew.
 
 With a working installation of Cargo it is advised to build unitctl with the
 provided makefile. The `list-targets` target will inform the user of what
