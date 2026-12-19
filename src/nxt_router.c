@@ -2902,6 +2902,8 @@ nxt_router_conf_ready(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
 
         nxt_router_access_log_release(task, lock, rtcf->access_log);
 
+        nxt_tstr_state_release(rtcf->tstr_state);
+
         nxt_mp_destroy(rtcf->mem_pool);
     }
 
@@ -2983,6 +2985,9 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
     nxt_router_conf_error_tls(task, &creating_sockets);
     nxt_router_conf_error_tls(task, &updating_sockets);
 #endif
+
+    /* The njs VM is not in the pool. */
+    nxt_tstr_state_release(rtcf->tstr_state);
 
     nxt_mp_destroy(rtcf->mem_pool);
 
