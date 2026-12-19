@@ -1764,11 +1764,14 @@ def test_settings_listen_threads_failed_apply(skip_alert):
         r'pthread_create.*failed',
     )
 
+    # One thread to start with: the default is one per CPU, and on a host
+    # with as many CPUs as asked for below the apply would add no engine.
     assert 'success' in client.conf(
         {
             "listeners": {"*:8080": {"pass": "routes"}},
             "routes": [{"action": {"return": 200}}],
             "applications": {},
+            "settings": {"listen_threads": 1},
         }
     )
 
