@@ -357,6 +357,12 @@ static void nxt_router_listen_socket_delete(nxt_task_t *task, void *obj,
 static void nxt_router_worker_thread_quit(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_worker_thread_exit(nxt_task_t *task);
+static void nxt_router_engines_abort(nxt_task_t *task,
+    nxt_router_temp_conf_t *tmcf);
+static void nxt_router_engine_thread_abort(nxt_task_t *task,
+    nxt_event_engine_t *engine);
+static void nxt_router_engine_thread_abort_handler(nxt_task_t *task,
+    void *obj, void *data);
 static void nxt_router_listen_socket_close(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_thread_exit_handler(nxt_task_t *task, void *obj,
@@ -2946,7 +2952,7 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
 
     nxt_queue_add(&router->apps, &tmcf->previous);
 
-    // TODO: new engines and threads
+    nxt_router_engines_abort(task, tmcf);
 
     nxt_router_access_log_release(task, &router->lock, rtcf->access_log);
 
@@ -5460,11 +5466,97 @@ nxt_router_threads_create(nxt_task_t *task, nxt_runtime_t *rt,
     for (i = tmcf->new_threads; i < threads; i++) {
         ret = nxt_router_thread_create(task, rt, recf[i].engine);
         if (nxt_slow_path(ret != NXT_OK)) {
-            return ret;
+            goto fail;
         }
     }
 
     return NXT_OK;
+
+fail:
+
+    /*
+     * The threads started so far run engines that nothing will use: their
+     * joint jobs are posted only on success.  Stop them; each one frees its
+     * engine on the way out (nxt_router_thread_exit_handler()).  The engines
+     * from i on have no thread and are freed by nxt_router_engines_abort().
+     */
+
+    while (i > tmcf->new_threads) {
+        i--;
+
+        nxt_router_engine_thread_abort(task, recf[i].engine);
+        recf[i].engine = NULL;
+    }
+
+    return ret;
+}
+
+
+/*
+ * Frees the engines nxt_router_engines_create() made for a configuration
+ * that failed.  Before this every failed apply that asked for more
+ * "listen_threads" kept the new engines with their epoll and eventfd
+ * descriptors, so a few such requests used up the router's descriptors.
+ */
+
+static void
+nxt_router_engines_abort(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
+{
+    nxt_uint_t                i;
+    nxt_router_engine_conf_t  *recf;
+
+    if (tmcf->engines == NULL) {
+        return;
+    }
+
+    recf = tmcf->engines->elts;
+
+    for (i = 0; i < tmcf->engines->nelts; i++) {
+
+        if (recf[i].action == NXT_ROUTER_ENGINE_ADD
+            && recf[i].engine != NULL)
+        {
+            nxt_event_engine_free(recf[i].engine);
+            recf[i].engine = NULL;
+        }
+    }
+}
+
+
+static void
+nxt_router_engine_thread_abort(nxt_task_t *task, nxt_event_engine_t *engine)
+{
+    nxt_work_t  *work;
+
+    work = nxt_zalloc(sizeof(nxt_work_t));
+    if (nxt_slow_path(work == NULL)) {
+        nxt_alert(task, "cannot stop the thread of an unused engine");
+        return;
+    }
+
+    work->handler = nxt_router_engine_thread_abort_handler;
+    work->task = &engine->task;
+    work->obj = work;
+
+    nxt_event_engine_post(engine, work);
+}
+
+
+static void
+nxt_router_engine_thread_abort_handler(nxt_task_t *task, void *obj,
+    void *data)
+{
+    nxt_event_engine_t  *engine;
+
+    nxt_debug(task, "router unused engine thread exit");
+
+    nxt_free(obj);
+
+    engine = task->thread->engine;
+
+    engine->shutdown = 1;
+
+    nxt_router_worker_thread_exit(&engine->task);
 }
 
 
