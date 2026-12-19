@@ -50,6 +50,10 @@ static nxt_int_t nxt_isolation_set_lang_mounts(nxt_task_t *task,
 static int nxt_cdecl nxt_isolation_mount_compare(const void *v1,
     const void *v2);
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
+static void nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
+    const u_char *dst, const u_char *rel);
+static nxt_int_t nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
+    const u_char *dst, const u_char *rel, nxt_bool_t create, int *fdp);
 
 #if (NXT_HAVE_LINUX_PIVOT_ROOT) && (NXT_HAVE_CLONE_NEWNS)
 static nxt_int_t nxt_isolation_pivot_root(nxt_task_t *task, const char *rootfs);
@@ -799,8 +803,10 @@ nxt_isolation_mount_compare(const void *v1, const void *v2)
 void
 nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
 {
-    size_t                   n;
+    int                      rootfs_fd;
+    size_t                   n, rootfs_len;
     nxt_array_t              *mounts;
+    const u_char             *rootfs_path;
     nxt_runtime_t            *rt;
     nxt_fs_mount_t           *mnt;
     nxt_process_automount_t  *automount;
@@ -829,6 +835,29 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
     }
 #endif
 
+    /*
+     * This runs as root in the main process, after the prototype exited,
+     * and the prototype may have failed before it mounted a destination
+     * because the path goes through a symlink.  The rootfs can be writable
+     * by the application user, so unmounting by path could detach a host
+     * mount the symlink points at.  Walk each destination as
+     * nxt_isolation_prepare_rootfs() did and unmount the directory found.
+     */
+    rootfs_path = process->isolation.rootfs;
+    rootfs_len = nxt_strlen(rootfs_path);
+
+#if defined(O_PATH)
+    rootfs_fd = open((const char *) rootfs_path,
+                     O_PATH | O_DIRECTORY | O_CLOEXEC);
+#else
+    rootfs_fd = open((const char *) rootfs_path,
+                     O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+    if (nxt_slow_path(rootfs_fd == -1)) {
+        nxt_alert(task, "open rootfs(%s) %E", rootfs_path, nxt_errno);
+        return;
+    }
+
     automount = &process->isolation.automount;
     mounts = process->isolation.mounts;
     n = mounts->nelts;
@@ -841,8 +870,44 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
             continue;
         }
 
-        nxt_fs_unmount(mnt[n].dst);
+        /* nxt_isolation_prepare_rootfs() refuses any other destination. */
+        if (nxt_slow_path(nxt_strlen(mnt[n].dst) <= rootfs_len
+                          || memcmp(mnt[n].dst, rootfs_path, rootfs_len) != 0
+                          || mnt[n].dst[rootfs_len] != '/'))
+        {
+            continue;
+        }
+
+        nxt_isolation_unmount_dst(task, rootfs_fd, mnt[n].dst,
+                                  mnt[n].dst + rootfs_len + 1);
     }
+
+    close(rootfs_fd);
+}
+
+
+/*
+ * Unmount the mount at the destination dst, relative path rel.  The walk
+ * follows no symlink and does not return the rootfs, so a symlink that the
+ * application user put in the rootfs cannot send the unmount to another
+ * mount or to the rootfs.
+ */
+
+static void
+nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd, const u_char *dst,
+    const u_char *rel)
+{
+    int        fd;
+    nxt_int_t  ret;
+
+    ret = nxt_isolation_mount_dst_open(task, rootfs_fd, dst, rel, 0, &fd);
+    if (ret != NXT_OK) {
+        return;
+    }
+
+    nxt_fs_unmount_fd(dst, fd);
+
+    close(fd);
 }
 
 
@@ -864,19 +929,30 @@ static nxt_bool_t  nxt_isolation_no_openat2;
  * The returned O_PATH fd pins the directory inode, not its name: the
  * directory can still be renamed after resolution.  This is a known limit
  * of fd walks.
+ *
+ * Without "create" nothing is created, and a missing component returns
+ * NXT_DECLINED with no alert: nxt_isolation_unmount_dst() opens what may
+ * have been mounted.  Also, no symlink is followed, in the rootfs or out of
+ * it: the unmount runs as root, after the application user had time to
+ * change the rootfs.
+ *
+ * The result is never the rootfs.  A link such as "tmp -> ." gives a new
+ * fd for the rootfs, so the check compares st_dev and st_ino.
  */
 
 static nxt_int_t
 nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const u_char *dst, const u_char *rel, int *fdp)
+    const u_char *dst, const u_char *rel, nxt_bool_t create, int *fdp)
 {
     int        fd, parent, flags;
+    nxt_int_t  ret;
 #if (NXT_HAVE_OPENAT2)
     int        tries;
 #endif
-    char       *path, *p, *comp, save;
-    size_t     len;
-    nxt_err_t  err;
+    char         *path, *p, *comp, save;
+    size_t       len;
+    nxt_err_t    err;
+    struct stat  st, rootfs_st;
 #if (NXT_HAVE_OPENAT2)
     struct open_how  how;
 #endif
@@ -906,6 +982,7 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 
     parent = rootfs_fd;
     p = path;
+    ret = NXT_ERROR;
 
     for ( ;; ) {
         while (*p == '/') {
@@ -937,7 +1014,10 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             goto fail;
         }
 
-        if (mkdirat(parent, comp, 0777) != 0 && nxt_errno != EEXIST) {
+        if (create
+            && mkdirat(parent, comp, 0777) != 0
+            && nxt_errno != EEXIST)
+        {
             nxt_alert(task, "mount destination %s: mkdirat(\"%s\") %E",
                       dst, comp, nxt_errno);
             goto fail;
@@ -950,6 +1030,10 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             nxt_memzero(&how, sizeof(how));
             how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
             how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+
+            if (!create) {
+                how.resolve |= RESOLVE_NO_SYMLINKS;
+            }
 
             /*
              * Resolve the full prefix from rootfs_fd, not comp from parent.
@@ -972,8 +1056,20 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
                 err = nxt_errno;
 
                 if (err == ENOENT) {
+                    if (!create) {
+                        ret = NXT_DECLINED;
+                        goto fail;
+                    }
+
                     nxt_alert(task, "mount destination %s: component \"%s\" "
                               "cannot be resolved beneath rootfs", dst, comp);
+                    goto fail;
+                }
+
+                /* RESOLVE_NO_SYMLINKS gives ELOOP for a symlink. */
+                if (!create && (err == ELOOP || err == ENOTDIR)) {
+                    nxt_alert(task, "mount destination %s: component \"%s\" "
+                              "is a symlink or not a directory", dst, comp);
                     goto fail;
                 }
 
@@ -1007,6 +1103,11 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             if (fd == -1) {
                 err = nxt_errno;
 
+                if (err == ENOENT && !create) {
+                    ret = NXT_DECLINED;
+                    goto fail;
+                }
+
                 /*
                  * Linux returns ENOTDIR for a symlink opened with
                  * O_NOFOLLOW | O_DIRECTORY.  POSIX allows ELOOP, and
@@ -1036,9 +1137,18 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 
     nxt_free(path);
 
-    if (nxt_slow_path(parent == rootfs_fd)) {
+    if (nxt_slow_path(fstat(rootfs_fd, &rootfs_st) != 0
+                      || fstat(parent, &st) != 0))
+    {
+        nxt_alert(task, "mount destination %s: fstat() %E", dst, nxt_errno);
+        goto fail_rootfs;
+    }
+
+    if (nxt_slow_path(st.st_dev == rootfs_st.st_dev
+                      && st.st_ino == rootfs_st.st_ino))
+    {
         nxt_alert(task, "mount destination %s is the rootfs", dst);
-        return NXT_ERROR;
+        goto fail_rootfs;
     }
 
     *fdp = parent;
@@ -1053,6 +1163,14 @@ fail:
 
     nxt_free(path);
 
+    return ret;
+
+fail_rootfs:
+
+    if (parent != rootfs_fd) {
+        close(parent);
+    }
+
     return NXT_ERROR;
 }
 
@@ -1061,14 +1179,16 @@ fail:
 
 /*
  * Lets src/test/nxt_isolation_mount_dst_test.c run the walk above.  When
- * fallback is set, the walk does not call openat2().  It takes the
- * O_NOFOLLOW branch, as after ENOSYS, EPERM or EINVAL.  *openat2_used is
- * set when the walk did not switch to that branch.
+ * create is not set, the walk is the one of the unmount.  When fallback is
+ * set, the walk does not call openat2().  It takes the O_NOFOLLOW branch,
+ * as after ENOSYS, EPERM or EINVAL.  *openat2_used is set when the walk did
+ * not switch to that branch.
  */
 
 nxt_int_t
 nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const char *rel, nxt_bool_t fallback, nxt_bool_t *openat2_used, int *fdp)
+    const char *rel, nxt_bool_t create, nxt_bool_t fallback,
+    nxt_bool_t *openat2_used, int *fdp)
 {
     nxt_int_t  ret;
 
@@ -1077,7 +1197,7 @@ nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 #endif
 
     ret = nxt_isolation_mount_dst_open(task, rootfs_fd, (const u_char *) rel,
-                                       (const u_char *) rel, fdp);
+                                       (const u_char *) rel, create, fdp);
 
 #if (NXT_HAVE_OPENAT2)
     *openat2_used = !nxt_isolation_no_openat2;
@@ -1197,7 +1317,8 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
         }
 
         ret = nxt_isolation_mount_dst_open(task, rootfs_fd, dst,
-                                           dst + rootfs_len + 1, &mnt_dst_fd);
+                                           dst + rootfs_len + 1, 1,
+                                           &mnt_dst_fd);
         if (nxt_slow_path(ret != NXT_OK)) {
             goto undo;
         }
@@ -1223,13 +1344,14 @@ undo:
     /*
      * Unmount only the destinations that this call mounted.  A skipped or
      * failed destination is not mounted, and its path can go through a
-     * symlink.
+     * symlink.  The walk is the one of nxt_isolation_unmount_all().
      */
     n = i;
 
     for (i = 0; i < n; i++) {
         if (mounted[i]) {
-            nxt_fs_unmount(mnt[i].dst);
+            nxt_isolation_unmount_dst(task, rootfs_fd, mnt[i].dst,
+                                      mnt[i].dst + rootfs_len + 1);
         }
     }
 

@@ -258,9 +258,63 @@ def test_python_isolation_rootfs_symlinked_mount_dst_no_unmount(
 
     assert wait_for_record(fr'process {pid} exited'), 'prototype exited'
 
+    # The main process logs the exit and then, in the same handler, runs
+    # nxt_isolation_unmount_all() as root.  It too must not unmount through
+    # the symlink.
+    time.sleep(0.5)
+
     assert not findall(
-        fr'\] {pid}#\d+ umount2\({dst},'
+        fr'\] \d+#\d+ umount2\({dst},'
     ), 'refused destination is not unmounted'
+
+
+def test_python_isolation_rootfs_symlinked_mount_dst_in_rootfs(
+    require, skip_alert, temp_dir, wait_for_record
+):
+    require({'privileged_user': True})
+
+    # A destination that is a symlink to another mount in the rootfs is
+    # not unmounted.  The procfs destination is mounted first.  It leaves
+    # the rootfs, so the prototype stops before it mounts the tmpfs
+    # destination, and the other mount stays.
+    rootfs = Path(temp_dir) / 'r'
+    other = rootfs / 'other'
+    decoy = Path(temp_dir) / 'decoy'
+
+    rootfs.mkdir()
+    other.mkdir()
+    decoy.mkdir()
+
+    (rootfs / 'proc').symlink_to('../decoy')
+    (rootfs / 'tmp').symlink_to('other')
+
+    def other_mounted():
+        return any(
+            line.split(' ')[0] == str(other) for line in findmnt().splitlines()
+        )
+
+    subprocess.check_call(['mount', '--bind', str(other), str(other)])
+
+    try:
+        assert other_mounted(), 'other mount'
+
+        skip_alert(
+            r'mount destination .*', r'failed to apply', r'process .* exited'
+        )
+
+        client.load('empty', isolation={'rootfs': str(rootfs)})
+        client.get()
+
+        assert wait_for_record(
+            fr'mount destination {re.escape(str(rootfs))}/tmp: '
+            r'component "tmp" is a symlink or not a directory',
+            wait=50,
+        ), 'symlinked destination refused by the unmount'
+
+        assert other_mounted(), 'other mount stays'
+
+    finally:
+        subprocess.call(['umount', str(other)], stderr=subprocess.DEVNULL)
 
 
 def test_python_isolation_rootfs_missing(require, skip_alert, temp_dir):
