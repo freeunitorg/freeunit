@@ -2116,6 +2116,23 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
             }
 
             if (n == 1 && qmsg[0] == _NXT_PORT_MSG_READ_SOCKET) {
+                if (nxt_slow_path(port->socket_dropped > 0)) {
+                    /*
+                     * The socket message of this marker was read ahead of
+                     * it and dropped.  Counting the marker would make the
+                     * handler wait on the socket, and stop reading the
+                     * queue, until an unrelated datagram arrived.
+                     */
+                    port->socket_dropped--;
+
+                    nxt_debug(task, "port{%d,%d} %d: dequeue 1 read_socket, "
+                              "message dropped",
+                              (int) port->pid, (int) port->id,
+                              port->socket.fd);
+
+                    continue;
+                }
+
                 port->from_socket++;
 
                 nxt_debug(task, "port{%d,%d} %d: dequeue 1 read_socket %d",
@@ -2241,6 +2258,10 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                      */
                     if (port->from_socket > 0) {
                         port->from_socket--;
+
+                    } else {
+                        /* Read ahead of its marker: see the dequeue above. */
+                        port->socket_dropped++;
                     }
 
                     nxt_port_buf_free(port, b);
@@ -2292,9 +2313,18 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                       (int) port->pid, (int) port->id,
                                       port->socket.fd);
 
+                            /*
+                             * Drop the message and keep draining, as the
+                             * OOB error above does.  A bare return kept the
+                             * nitems credit, so no later queue message was
+                             * announced on the socket and the port stalled;
+                             * it also leaked the buffer.
+                             */
                             nxt_port_close_fds(msg.fd);
+                            nxt_port_buf_free(port, b);
+                            port->socket_dropped++;
 
-                            return;
+                            continue;
                         }
 
                         port->socket_msg = smsg;
@@ -2306,9 +2336,12 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                       (int) port->pid, (int) port->id,
                                       port->socket.fd);
 
+                            /* See the allocation failure above. */
                             nxt_port_close_fds(msg.fd);
+                            nxt_port_buf_free(port, b);
+                            port->socket_dropped++;
 
-                            return;
+                            continue;
                         }
                     }
 
