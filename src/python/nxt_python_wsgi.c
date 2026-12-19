@@ -1067,11 +1067,13 @@ nxt_py_start_resp(PyObject *self, PyObject *args)
     }
 
     status = nxt_int_parse((u_char *) status_str, status_len);
+
+    /* status_str points into status_bytes, so release it only here. */
+    Py_XDECREF(status_bytes);
+
     if (nxt_slow_path(status < 0)) {
         return PyErr_Format(PyExc_TypeError, "failed to parse status code");
     }
-
-    Py_XDECREF(status_bytes);
 
     /*
      * PEP 3333:
