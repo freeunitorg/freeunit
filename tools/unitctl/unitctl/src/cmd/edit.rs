@@ -20,7 +20,7 @@ const EDITOR_KNOWN_LIST: [&str; 8] = [
     "emacs",
 ];
 
-pub(crate) async fn cmd(cli: &UnitCtl, output_format: OutputFormat) -> Result<(), UnitctlError> {
+pub(crate) fn cmd(cli: &UnitCtl, output_format: OutputFormat) -> Result<(), UnitctlError> {
     if cli
         .control_socket_addresses
         .as_ref()
@@ -32,7 +32,7 @@ pub(crate) async fn cmd(cli: &UnitCtl, output_format: OutputFormat) -> Result<()
         });
     }
 
-    let mut control_sockets = wait::wait_for_sockets(cli).await?;
+    let mut control_sockets = wait::wait_for_sockets(cli)?;
     let client = UnitClient::new(control_sockets.pop().unwrap());
     // Get latest configuration.  Editing means handing it back, and the way
     // back runs the file through serde_json, whose strings are Rust strings:
@@ -43,7 +43,7 @@ pub(crate) async fn cmd(cli: &UnitCtl, output_format: OutputFormat) -> Result<()
     // object, and the type is what keeps a 200 carrying "null", an array or a
     // bare string -- an intermediary talking -- from being opened in the editor
     // and handed back as the whole configuration.
-    let raw_config = send_empty_body_read_bytes(&client, "GET", "/config").await?;
+    let raw_config = send_empty_body_read_bytes(&client, "GET", "/config")?;
     let current_config: UnitSerializableMap = match json_body::decode(&raw_config) {
         Ok((config, fidelity)) if fidelity.is_exact() => config,
         Ok((_, fidelity)) => {
@@ -99,7 +99,6 @@ pub(crate) async fn cmd(cli: &UnitCtl, output_format: OutputFormat) -> Result<()
 
     // Send edited file to Unit to overwrite current configuration
     send_config_deserialize_response(&client, "PUT", "/config", &inputfile)
-        .await
         .and_then(|status| output_format.write_to_stdout(&status))
 }
 

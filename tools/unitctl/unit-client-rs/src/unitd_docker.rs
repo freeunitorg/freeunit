@@ -1,24 +1,266 @@
 use std::collections::HashMap;
 use std::fs::read_to_string;
-use std::io::stderr;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{PathBuf, MAIN_SEPARATOR};
 
 use crate::control_socket_address::ControlSocket;
-use crate::futures::StreamExt;
+use crate::http1;
+use crate::transport::{self, Connection};
 use crate::unit_client::UnitClientError;
 use crate::unitd_process::UnitdProcess;
 
-use bollard::models::ContainerInspectResponse;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, HostConfig, Mount, MountType};
-use bollard::query_parameters::{CreateImageOptionsBuilder, ListContainersOptionsBuilder, StartContainerOptions};
-use bollard::Docker;
-
-use regex::Regex;
-
+use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
-use pbr::ProgressBar;
+/// The Docker Engine API version unitctl asks for.  It is the version the
+/// bollard crate asked for before.
+const DOCKER_API_VERSION: &str = "/v1.53";
+
+/// The Docker socket when DOCKER_HOST does not name one.
+const DOCKER_DEFAULT_SOCKET: &str = "/var/run/docker.sock";
+
+/// The members of a container list entry that unitctl reads.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ContainerSummary {
+    #[serde(rename = "Id")]
+    id: Option<String>,
+    #[serde(rename = "Names")]
+    names: Option<Vec<String>>,
+    #[serde(rename = "Image")]
+    image: Option<String>,
+    #[serde(rename = "Command")]
+    command: Option<String>,
+    #[serde(rename = "Mounts")]
+    mounts: Option<Vec<MountPoint>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct MountPoint {
+    #[serde(rename = "Source")]
+    source: Option<String>,
+    #[serde(rename = "Destination")]
+    destination: Option<String>,
+}
+
+/// The members of a container inspection that unitctl reads.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ContainerInspectResponse {
+    #[serde(rename = "Config")]
+    config: Option<ContainerConfig>,
+    #[serde(rename = "State")]
+    state: Option<ContainerState>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ContainerConfig {
+    #[serde(rename = "Labels")]
+    labels: Option<HashMap<String, String>>,
+    #[serde(rename = "WorkingDir")]
+    working_dir: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ContainerState {
+    #[serde(rename = "Running")]
+    running: Option<bool>,
+    #[serde(rename = "Pid")]
+    pid: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContainerCreateResponse {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "Warnings", default)]
+    warnings: Vec<String>,
+}
+
+/// One line of the progress stream of an image pull.
+#[derive(Debug, Default, Deserialize)]
+struct PullProgress {
+    id: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+}
+
+/// A client of the Docker Engine API on a Unix domain socket.
+///
+/// The socket is DOCKER_HOST if that is a "unix://" address, and
+/// /var/run/docker.sock otherwise, as with bollard's
+/// connect_with_local_defaults().  A "tcp://" DOCKER_HOST was not used
+/// before either.
+struct Docker {
+    socket: PathBuf,
+}
+
+impl Docker {
+    /// Finds the Docker socket.  A socket file that does not exist is an
+    /// error here, as in bollard, so that a host without Docker is not told
+    /// so on every discovery.
+    fn connect_with_local_defaults() -> Result<Docker, String> {
+        let socket = std::env::var("DOCKER_HOST")
+            .ok()
+            .and_then(|host| host.strip_prefix("unix://").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(DOCKER_DEFAULT_SOCKET));
+
+        if !socket.exists() {
+            return Err(format!("Socket not found: {}", socket.display()));
+        }
+
+        Ok(Docker { socket })
+    }
+
+    /// Sends a request and returns the response once its status says it
+    /// succeeded.  Any other status is an error carrying Docker's message.
+    fn request(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<http1::Response<Connection>, String> {
+        let error = |error: io::Error| format!("{}: {}", self.socket.display(), error);
+
+        let mut connection = transport::connect_unix(&self.socket).map_err(error)?;
+        let body = body.map(|body| body.to_string().into_bytes()).unwrap_or_default();
+        let target = format!("{}{}", DOCKER_API_VERSION, target);
+        let headers: &[(&str, &str)] = if body.is_empty() {
+            &[]
+        } else {
+            &[("Content-Type", "application/json")]
+        };
+
+        http1::write_request(
+            &mut connection,
+            &http1::Request {
+                method,
+                target: &target,
+                host: "localhost",
+                headers,
+                body: &body,
+            },
+        )
+        .map_err(error)?;
+
+        let response = http1::read_response(connection, method).map_err(error)?;
+        if (200..300).contains(&response.status) {
+            return Ok(response);
+        }
+
+        // Docker answers an error with {"message": "..."}.
+        let status = response.status;
+        let body = response.into_body_bytes(0).map_err(error)?;
+        let message = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|body| body.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).trim().to_string());
+
+        Err(format!("Docker responded with status code {}: {}", status, message))
+    }
+
+    fn get_json<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, String> {
+        let response = self.request(method, target, body)?;
+        let body = response
+            .into_body_bytes(0)
+            .map_err(|error| format!("{}: {}", self.socket.display(), error))?;
+
+        serde_json::from_slice(&body).map_err(|error| format!("{}: {}", target, error))
+    }
+
+    fn list_containers(&self, query: &str) -> Result<Vec<ContainerSummary>, String> {
+        self.get_json("GET", &format!("/containers/json{}", query), None)
+    }
+
+    fn inspect_container(&self, name: &str) -> Result<ContainerInspectResponse, String> {
+        self.get_json("GET", &format!("/containers/{}/json", encode_query(name)), None)
+    }
+
+    /// Pulls an image and reports progress on stderr, one line for each
+    /// layer whose status changes.
+    fn create_image(&self, image: &str) -> Result<(), String> {
+        let response = self.request(
+            "POST",
+            &format!("/images/create?fromImage={}", encode_query(image)),
+            None,
+        )?;
+        report_pull_progress(response.body, &mut io::stderr())
+            .map_err(|error| format!("{}: {}", self.socket.display(), error))
+    }
+}
+
+/// Copies the progress of an image pull to `out`: a line when a layer
+/// changes status, not one for every progress update.  An error line from
+/// Docker is copied too.  A line that is not JSON is skipped.
+fn report_pull_progress<R: Read, W: io::Write>(body: R, out: &mut W) -> io::Result<()> {
+    let mut last_status: HashMap<String, String> = HashMap::new();
+
+    for line in BufReader::new(body).lines() {
+        let line = line?;
+        let progress: PullProgress = match serde_json::from_str(&line) {
+            Ok(progress) => progress,
+            Err(_) => continue,
+        };
+
+        if let Some(error) = progress.error {
+            writeln!(out, "> error: {}", error)?;
+            continue;
+        }
+
+        let Some(status) = progress.status else { continue };
+        let id = progress.id.unwrap_or_default();
+
+        if last_status.get(&id) == Some(&status) {
+            continue;
+        }
+
+        if id.is_empty() {
+            writeln!(out, "> {}", status)?;
+        } else {
+            writeln!(out, "> {}: {}", id, status)?;
+        }
+        last_status.insert(id, status);
+    }
+
+    Ok(())
+}
+
+/// Percent-encodes a query value or a path segment: every byte but the
+/// RFC 3986 unreserved characters.
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+
+    encoded
+}
+
+/// True if a container command runs unitd: one of its words, split on
+/// single spaces, is "unitd".  A command with a line feed never matches.
+/// This is what the regex "^(.* )?unitd( .*)?$" matched.
+fn is_unitd_command(command: &str) -> bool {
+    !command.contains('\n') && command.split(' ').any(|word| word == "unitd")
+}
+
+/// True if a cgroup file names a Docker container: "docker-" and then 64
+/// ASCII letters or digits.  This is what the regex
+/// "docker-([a-zA-Z0-9]{64})" matched.
+fn names_docker_container(cgroup: &str) -> bool {
+    cgroup.match_indices("docker-").any(|(start, prefix)| {
+        let id = &cgroup.as_bytes()[start + prefix.len()..];
+        id.len() >= 64 && id[..64].iter().all(u8::is_ascii_alphanumeric)
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct UnitdContainer {
@@ -139,37 +381,33 @@ impl Serialize for UnitdContainer {
 }
 
 impl UnitdContainer {
-    pub async fn find_unitd_containers() -> Vec<UnitdContainer> {
-        if let Ok(docker) = Docker::connect_with_local_defaults() {
-            match docker.list_containers(None).await {
-                Err(e) => {
-                    eprintln!("Could not read docker instances: {}", e);
-                    vec![]
-                }
-                Ok(summary) => {
-                    let unitd_command_re = Regex::new(r"^(.* )?unitd( .*)?$").unwrap();
+    pub fn find_unitd_containers() -> Vec<UnitdContainer> {
+        match Docker::connect_with_local_defaults() {
+            Ok(docker) => Self::find_unitd_containers_with(&docker),
+            Err(_) => vec![],
+        }
+    }
 
-                    // cant do this functionally because of the async call
-                    let mut mapped = vec![];
-                    for ctr in summary {
-                        if unitd_command_re.is_match(&ctr.clone().command.or(Some(String::new())).unwrap()) {
-                            let mut c = UnitdContainer::from(&ctr);
-                            if let Some(names) = ctr.names {
-                                if names.len() > 0 {
-                                    let name = names[0].strip_prefix("/").or(Some(names[0].as_str())).unwrap();
-                                    if let Ok(cir) = docker.inspect_container(name, None).await {
-                                        c.details = Some(cir);
-                                    }
-                                }
-                            }
-                            mapped.push(c);
+    fn find_unitd_containers_with(docker: &Docker) -> Vec<UnitdContainer> {
+        match docker.list_containers("") {
+            Err(e) => {
+                eprintln!("Could not read docker instances: {}", e);
+                vec![]
+            }
+            Ok(summary) => summary
+                .into_iter()
+                .filter(|ctr| is_unitd_command(ctr.command.as_deref().unwrap_or_default()))
+                .map(|ctr| {
+                    let mut c = UnitdContainer::from(&ctr);
+                    if let Some(name) = ctr.names.as_ref().and_then(|names| names.first()) {
+                        let name = name.strip_prefix('/').unwrap_or(name);
+                        if let Ok(cir) = docker.inspect_container(name) {
+                            c.details = Some(cir);
                         }
                     }
-                    mapped
-                }
-            }
-        } else {
-            vec![]
+                    c
+                })
+                .collect(),
         }
     }
 
@@ -245,135 +483,89 @@ impl UnitdContainer {
  * ON SUCCESS returns vector of warnings from Docker API
  * ON FAILURE returns wrapped error from Docker API
  */
-pub async fn deploy_new_container(
+pub fn deploy_new_container(
     socket: ControlSocket,
     application: &String,
     application_read_only: bool,
     image: &String,
 ) -> Result<Vec<String>, UnitClientError> {
-    match Docker::connect_with_local_defaults() {
-        Ok(docker) => {
-            let mut mounts = vec![];
-            // if a unix socket is specified, mounts its directory
-            if socket.is_local_socket() {
-                let mount_path = PathBuf::from(socket.clone()).as_path().to_string_lossy().to_string();
-                mounts.push(Mount {
-                    typ: Some(MountType::BIND),
-                    source: Some(mount_path),
-                    target: Some("/var/run".to_string()),
-                    ..Default::default()
-                });
-            }
-            // mount application dir
-            mounts.push(Mount {
-                typ: Some(MountType::BIND),
-                source: Some(application.clone()),
-                target: Some("/www".to_string()),
-                read_only: Some(application_read_only),
-                ..Default::default()
-            });
+    let docker_error = |message: String| UnitClientError::UnitdDockerError { message };
+    let docker = Docker::connect_with_local_defaults().map_err(docker_error)?;
 
-            let mut pb = ProgressBar::on(stderr(), 10);
-            let mut totals = HashMap::new();
-            let mut stream = docker.create_image(
-                Some(CreateImageOptionsBuilder::new().from_image(image.as_str()).build()),
-                None,
-                None,
-            );
-            while let Some(res) = stream.next().await {
-                if let Ok(info) = res {
-                    if let Some(id) = info.id {
-                        if let Some(_) = totals.get_mut(&id) {
-                            if let Some(delta) = info.progress_detail.and_then(|detail| detail.current) {
-                                pb.add(delta as u64);
-                            }
-                        } else {
-                            if let Some(total) = info.progress_detail.and_then(|detail| detail.total) {
-                                totals.insert(id, total);
-                                pb.total += total as u64;
-                            }
-                        }
-                    }
-                }
-            }
-            pb.finish();
-
-            // create the new unit container
-            let resp: ContainerCreateResponse;
-            let host_conf = HostConfig {
-                mounts: Some(mounts),
-                network_mode: Some("host".to_string()),
-                ..Default::default()
-            };
-            let mut container_conf = ContainerCreateBody {
-                image: Some(image.clone()),
-                ..Default::default()
-            };
-            if let ControlSocket::TcpSocket(ref uri) = socket {
-                let port = uri.port_u16().or(Some(80)).unwrap();
-                // override port
-                container_conf.cmd = Some(vec![
-                    "unitd".to_string(),
-                    "--no-daemon".to_string(),
-                    "--control".to_string(),
-                    format!("{}:{}", uri.host().unwrap(), port),
-                ]);
-            }
-            container_conf.host_config = Some(host_conf);
-            match docker.create_container(None, container_conf).await {
-                Err(err) => {
-                    return Err(UnitClientError::UnitdDockerError {
-                        message: err.to_string(),
-                    })
-                }
-                Ok(response) => resp = response,
-            }
-
-            // create container gives us an ID
-            // but start container requires a name
-            let mut list_container_filters = HashMap::new();
-            list_container_filters.insert("id".to_string(), vec![resp.id]);
-            match docker
-                .list_containers(Some(
-                    ListContainersOptionsBuilder::new()
-                        .all(true)
-                        .filters(&list_container_filters)
-                        .build(),
-                ))
-                .await
-            {
-                // somehow our container doesnt exist
-                Err(e) => Err(UnitClientError::UnitdDockerError { message: e.to_string() }),
-                // here it is!
-                Ok(info) => {
-                    if info.len() < 1 {
-                        return Err(UnitClientError::UnitdDockerError {
-                            message: "couldnt find new container".to_string(),
-                        });
-                    } else if info[0].names.is_none() || info[0].names.clone().unwrap().len() < 1 {
-                        return Err(UnitClientError::UnitdDockerError {
-                            message: "new container has no name".to_string(),
-                        });
-                    }
-
-                    // start our container
-                    match docker
-                        .start_container(
-                            info[0].names.clone().unwrap()[0].strip_prefix(MAIN_SEPARATOR).unwrap(),
-                            None::<StartContainerOptions>,
-                        )
-                        .await
-                    {
-                        Err(err) => Err(UnitClientError::UnitdDockerError {
-                            message: err.to_string(),
-                        }),
-                        Ok(_) => Ok(resp.warnings),
-                    }
-                }
-            }
-        }
-        Err(e) => Err(UnitClientError::UnitdDockerError { message: e.to_string() }),
+    let mut mounts = vec![];
+    // if a unix socket is specified, mounts its directory
+    if socket.is_local_socket() {
+        let mount_path = PathBuf::from(socket.clone()).as_path().to_string_lossy().to_string();
+        mounts.push(serde_json::json!({
+            "Type": "bind",
+            "Source": mount_path,
+            "Target": "/var/run",
+        }));
     }
+    // mount application dir
+    mounts.push(serde_json::json!({
+        "Type": "bind",
+        "Source": application,
+        "Target": "/www",
+        "ReadOnly": application_read_only,
+    }));
+
+    // A failed pull is reported and is not fatal, as with bollard: an image
+    // that exists only locally cannot be pulled, and the create below fails
+    // if the image is still missing.
+    if let Err(error) = docker.create_image(image) {
+        eprintln!("> error: {}", error);
+    }
+
+    // create the new unit container
+    let mut container_conf = serde_json::json!({
+        "Image": image,
+        "HostConfig": {
+            "Mounts": mounts,
+            "NetworkMode": "host",
+        },
+    });
+    if let ControlSocket::TcpSocket(ref uri) = socket {
+        let port = uri.port_u16().unwrap_or(80);
+        // override port
+        container_conf["Cmd"] = serde_json::json!([
+            "unitd",
+            "--no-daemon",
+            "--control",
+            format!("{}:{}", uri.host().unwrap_or_default(), port),
+        ]);
+    }
+
+    let resp: ContainerCreateResponse = docker
+        .get_json("POST", "/containers/create", Some(&container_conf))
+        .map_err(docker_error)?;
+
+    // create container gives us an ID
+    // but start container requires a name
+    let filters = serde_json::json!({ "id": [resp.id] }).to_string();
+    let info = docker
+        .list_containers(&format!("?all=true&filters={}", encode_query(&filters)))
+        .map_err(docker_error)?;
+
+    let name = match info.first() {
+        None => return Err(docker_error("couldnt find new container".to_string())),
+        Some(ctr) => match ctr.names.as_ref().and_then(|names| names.first()) {
+            None => return Err(docker_error("new container has no name".to_string())),
+            Some(name) => name.strip_prefix(MAIN_SEPARATOR).unwrap_or(name).to_string(),
+        },
+    };
+
+    // start our container
+    docker
+        .request("POST", &format!("/containers/{}/start", encode_query(&name)), None)
+        .and_then(|response| {
+            response
+                .into_body_bytes(0)
+                .map_err(|error| format!("{}: {}", docker.socket.display(), error))
+        })
+        .map_err(docker_error)?;
+
+    Ok(resp.warnings)
 }
 
 /* Returns either 64 char docker container ID or None */
@@ -384,16 +576,142 @@ pub fn pid_is_dockerized(pid: u64) -> bool {
             eprintln!("{}", e);
             false
         }
-        Ok(contents) => {
-            let docker_re = Regex::new(r"docker-([a-zA-Z0-9]{64})").unwrap();
-            docker_re.is_match(contents.as_str())
-        }
+        Ok(contents) => names_docker_container(&contents),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_a_unitd_command_as_the_regex_did() {
+        for command in ["unitd", "unitd --no-daemon", "/sbin/tini -- unitd", "a unitd b"] {
+            assert!(is_unitd_command(command), "{:?}", command);
+        }
+        for command in [
+            "",
+            "/usr/sbin/unitd",
+            "unitd-debug",
+            "xunitd",
+            "a\nunitd",
+            "unitd\t--no-daemon",
+        ] {
+            assert!(!is_unitd_command(command), "{:?}", command);
+        }
+    }
+
+    #[test]
+    fn finds_a_docker_container_id_as_the_regex_did() {
+        let id = "0123456789abcdef".repeat(4);
+        assert!(names_docker_container(&format!(
+            "0::/system.slice/docker-{}.scope\n",
+            id
+        )));
+        assert!(names_docker_container(&format!("docker-x docker-{}", id)));
+        assert!(!names_docker_container(&format!("docker-{}", &id[..63])));
+        assert!(!names_docker_container(&format!("docker-{}-{}", &id[..32], &id[..31])));
+        assert!(!names_docker_container("0::/user.slice/user-1000.slice\n"));
+    }
+
+    #[test]
+    fn reports_each_change_of_pull_status_once() {
+        let stream = concat!(
+            "{\"status\":\"Pulling from library/unit\",\"id\":\"latest\"}\n",
+            "{\"status\":\"Pulling fs layer\",\"id\":\"abc\"}\n",
+            "{\"status\":\"Downloading\",\"progressDetail\":{\"current\":1,\"total\":9},\"id\":\"abc\"}\n",
+            "{\"status\":\"Downloading\",\"progressDetail\":{\"current\":5,\"total\":9},\"id\":\"abc\"}\n",
+            "not json\n",
+            "{\"status\":\"Pull complete\",\"id\":\"abc\"}\n",
+            "{\"errorDetail\":{\"message\":\"boom\"},\"error\":\"boom\"}\n",
+            "{\"status\":\"Status: Downloaded newer image for unit:latest\"}\n",
+        );
+        let mut out = Vec::new();
+        report_pull_progress(stream.as_bytes(), &mut out).expect("writing to a vector");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "> latest: Pulling from library/unit\n> abc: Pulling fs layer\n> abc: Downloading\n\
+             > abc: Pull complete\n> error: boom\n> Status: Downloaded newer image for unit:latest\n"
+        );
+    }
+
+    /// The Docker calls go over a Unix domain socket.  A fake daemon answers
+    /// the list with a chunked body and the inspection with Content-Length,
+    /// and records what each request asked for.
+    #[test]
+    fn talks_to_the_docker_api_over_its_socket() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempdir_for_test();
+        let socket = dir.join("docker.sock");
+        let listener = UnixListener::bind(&socket).expect("binding the fake daemon");
+
+        let server = std::thread::spawn(move || {
+            let mut requests = vec![];
+            let list = r#"[{"Id":"c1","Names":["/unit1"],"Command":"unitd --no-daemon"},{}]"#;
+            let (first, second) = list.split_at(20);
+            let inspect = r#"{"State":{"Running":true,"Pid":42}}"#;
+            let answers = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    first.len(),
+                    first,
+                    second.len(),
+                    second
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    inspect.len(),
+                    inspect
+                ),
+            ];
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("accepting");
+                let mut head = Vec::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    head.extend_from_slice(line.as_bytes());
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                requests.push(String::from_utf8(head).unwrap());
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            requests
+        });
+
+        let docker = Docker { socket: socket.clone() };
+        let containers = UnitdContainer::find_unitd_containers_with(&docker);
+        let requests = server.join().expect("the fake daemon");
+
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0].container_id.as_deref(), Some("c1"));
+        assert_eq!(containers[0].container_is_running(), Some(true));
+        assert_eq!(UnitdProcess::from(&containers[0]).process_id, 42);
+        assert!(
+            requests[0].starts_with("GET /v1.53/containers/json HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /v1.53/containers/unit1/json HTTP/1.1\r\n"),
+            "{}",
+            requests[1]
+        );
+
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    fn tempdir_for_test() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("unitctl-docker-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn test_path_translation() {

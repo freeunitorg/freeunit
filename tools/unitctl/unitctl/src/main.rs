@@ -21,31 +21,30 @@ mod unitctl;
 mod unitctl_error;
 mod wait;
 
-#[tokio::main]
-async fn main() -> Result<(), UnitctlError> {
+fn main() -> Result<(), UnitctlError> {
     let cli = UnitCtl::parse();
 
     match cli.command {
-        Commands::Instances(args) => instances::cmd(args).await,
+        Commands::Instances(args) => instances::cmd(args),
 
-        Commands::Apps(ref args) => applications::cmd(&cli, args).await,
+        Commands::Apps(ref args) => applications::cmd(&cli, args),
 
-        Commands::Edit { output_format } => edit::cmd(&cli, output_format).await,
+        Commands::Edit { output_format } => edit::cmd(&cli, output_format),
 
-        Commands::Import { ref directory } => import::cmd(&cli, directory).await,
+        Commands::Import { ref directory } => import::cmd(&cli, directory),
 
         Commands::Execute {
             ref output_format,
             ref input_file,
             ref method,
             ref path,
-        } => execute_cmd::cmd(&cli, output_format, input_file, method, path).await,
+        } => execute_cmd::cmd(&cli, output_format, input_file, method, path),
 
-        Commands::Status { output_format } => status::cmd(&cli, output_format).await,
+        Commands::Status { output_format } => status::cmd(&cli, output_format),
 
-        Commands::Listeners { output_format } => listeners::cmd(&cli, output_format).await,
+        Commands::Listeners { output_format } => listeners::cmd(&cli, output_format),
 
-        Commands::Export { ref filename } => save::cmd(&cli, filename).await,
+        Commands::Export { ref filename } => save::cmd(&cli, filename),
     }
     .map_err(|error| {
         eprint_error(&error);

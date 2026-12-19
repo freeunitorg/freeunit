@@ -30,12 +30,6 @@ colored_json = "5.0.0"
 tempfile = "3.8"
 which = "8.0.2"
 walkdir = "2.4"
-
-hyper = "1.9.0"
-http-body-util = "0.1"
-bytes = "1"
-tokio = { version = "1.35", features = ["macros", "rt-multi-thread"] }
-futures = "0.3"
 tar = "0.4.41"
 
 [package.metadata.deb]

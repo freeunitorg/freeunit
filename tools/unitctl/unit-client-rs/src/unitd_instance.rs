@@ -54,13 +54,12 @@ impl Serialize for UnitdInstance {
 }
 
 impl UnitdInstance {
-    pub async fn running_unitd_instances() -> Vec<UnitdInstance> {
+    pub fn running_unitd_instances() -> Vec<UnitdInstance> {
         Self::collect_unitd_processes(
             UnitdProcess::find_unitd_processes()
                 .into_iter()
                 .chain(
                     UnitdContainer::find_unitd_containers()
-                        .await
                         .into_iter()
                         .map(|x| UnitdProcess::from(&x))
                         .collect::<Vec<_>>(),
@@ -344,9 +343,9 @@ mod tests {
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
         30, 31,
     ];
-    #[tokio::test]
-    async fn can_find_unitd_instances() {
-        UnitdInstance::running_unitd_instances().await.iter().for_each(|p| {
+    #[test]
+    fn can_find_unitd_instances() {
+        UnitdInstance::running_unitd_instances().iter().for_each(|p| {
             println!("{:?}", p);
             println!("Runtime Flags: {:?}", p.process.cmd().map(|c| c.flags));
             println!("Temp directory: {:?}", p.tmp_directory());
