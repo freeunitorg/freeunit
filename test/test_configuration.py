@@ -396,6 +396,40 @@ def test_listeners_addr_error_2(skip_alert):
     assert 'error' in try_addr("[f607:7403:1e4b:6c66:33b2:843f:2517:da27]:8080")
 
 
+def test_listeners_addr_error_pending(skip_alert):
+    """The first listener cannot be bound, so the apply fails while the
+    second one still waits for its socket.  Its nxt_listen_socket_t leaked
+    on every such failure; the sanitizer build reports it as a leak, and
+    without a sanitizer the test only checks that the port is free again.
+
+    The router asks for the listen sockets one at a time, in the order of
+    the configuration, so the first listener fails while the second one is
+    pending."""
+    try:
+        with open('/proc/sys/net/ipv4/ip_nonlocal_bind') as f:
+            if f.read().strip() != '0':
+                pytest.skip('ip_nonlocal_bind lets 192.0.2.1 be bound')
+    except OSError:
+        pass
+
+    skip_alert(r'bind.*failed', r'failed to apply new conf')
+
+    for _ in range(3):
+        assert 'error' in client.conf(
+            {
+                "listeners": {
+                    # TEST-NET-1, RFC 5737: not on any local interface.
+                    "192.0.2.1:8080": {"pass": "routes"},
+                    "127.0.0.1:8081": {"pass": "routes"},
+                },
+                "routes": [{"action": {"return": 200}}],
+                "applications": {},
+            }
+        )
+
+    assert 'success' in try_addr("127.0.0.1:8081")
+
+
 def test_listeners_port_release():
     for _ in range(10):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

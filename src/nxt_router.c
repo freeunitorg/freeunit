@@ -2937,6 +2937,23 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
         nxt_free(skcf->listen);
     }
 
+    /*
+     * The listeners that conf_apply did not reach yet: no socket was
+     * created for them, but nxt_router_socket_conf() allocated the
+     * nxt_listen_socket_t.  It is NULL if that allocation failed.
+     */
+
+    for (qlk = nxt_queue_first(&pending_sockets);
+         qlk != nxt_queue_tail(&pending_sockets);
+         qlk = nxt_queue_next(qlk))
+    {
+        skcf = nxt_queue_link_data(qlk, nxt_socket_conf_t, link);
+
+        if (skcf->listen != NULL) {
+            nxt_free(skcf->listen);
+        }
+    }
+
     rtcf = tmcf->router_conf;
 
     nxt_queue_each(app, &tmcf->apps, nxt_app_t, link) {
