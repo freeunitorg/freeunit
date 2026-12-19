@@ -598,3 +598,34 @@ def test_asgi_application_header_name_long(wait_for_record):
             wait_for_record(rf'\[error\].+name is too long \({length} bytes')
             is not None
         ), f'error log {length}'
+
+
+def test_asgi_application_receive_concurrent(wait_for_record):
+    client.load('receive_waiters')
+
+    resp = client.post(url='/waiters', body='body')
+
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == '3', 'all waiters pending'
+    assert (
+        wait_for_record(
+            r'waiters: http.disconnect,http.disconnect,http.disconnect'
+        )
+        is not None
+    ), 'every waiter disconnected'
+
+
+def test_asgi_application_receive_send_after_done(wait_for_record):
+    client.load('receive_waiters')
+
+    assert client.get(url='/after_done')['body'] == 'first', 'first'
+    assert client.get(url='/next')['body'] == 'second', 'next request'
+
+    assert (
+        wait_for_record(r'send after done: .+after the request is done')
+        is not None
+    ), 'send after done'
+    assert (
+        wait_for_record(r'receive after done: .+after the request is done')
+        is not None
+    ), 'receive after done'
