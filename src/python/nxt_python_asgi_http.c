@@ -624,30 +624,38 @@ nxt_py_asgi_http_data_handler(nxt_unit_request_info_t *req)
 
     nxt_unit_req_debug(req, "asgi_http_data_handler");
 
-    if (!nxt_py_asgi_http_waiter_pending(http)) {
-        return;
-    }
+    /*
+     * One delivery can hold more than one message's worth of body, and
+     * this handler runs once for it, so serve the waiters until the body
+     * that has arrived is read.  A later receive() reads only when no
+     * waiter is left.
+     */
+    while (nxt_py_asgi_http_waiter_pending(http)) {
+        msg = nxt_py_asgi_http_read_msg(http);
+        if (nxt_slow_path(msg == NULL)) {
+            return;
+        }
 
-    msg = nxt_py_asgi_http_read_msg(http);
-    if (nxt_slow_path(msg == NULL)) {
-        return;
-    }
+        if (msg == Py_None) {
+            Py_DECREF(msg);
+            return;
+        }
 
-    if (msg == Py_None) {
+        future = PyList_GET_ITEM(http->receive_waiters, 0);
+        Py_INCREF(future);
+
+        if (nxt_slow_path(PySequence_DelItem(http->receive_waiters, 0) != 0))
+        {
+            nxt_python_print_exception();
+            Py_DECREF(future);
+            Py_DECREF(msg);
+            return;
+        }
+
+        nxt_py_asgi_http_set_result(http, future, msg);
+
         Py_DECREF(msg);
-        return;
     }
-
-    future = PyList_GET_ITEM(http->receive_waiters, 0);
-    Py_INCREF(future);
-
-    if (nxt_slow_path(PySequence_DelItem(http->receive_waiters, 0) != 0)) {
-        nxt_python_print_exception();
-    }
-
-    nxt_py_asgi_http_set_result(http, future, msg);
-
-    Py_DECREF(msg);
 }
 
 
