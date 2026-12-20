@@ -2101,7 +2101,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         msg.cmsg_pid = -1;
 #endif
 
-        if (port->from_socket == 0) {
+        if (port->from_socket <= 0) {
             n = nxt_port_queue_recv(queue, qmsg);
 
             if (n < 0 && !port->socket.read_ready) {
@@ -2116,23 +2116,12 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
             }
 
             if (n == 1 && qmsg[0] == _NXT_PORT_MSG_READ_SOCKET) {
-                if (nxt_slow_path(port->socket_dropped > 0)) {
-                    /*
-                     * The socket message of this marker was read ahead of
-                     * it and dropped.  Counting the marker would make the
-                     * handler wait on the socket, and stop reading the
-                     * queue, until an unrelated datagram arrived.
-                     */
-                    port->socket_dropped--;
-
-                    nxt_debug(task, "port{%d,%d} %d: dequeue 1 read_socket, "
-                              "message dropped",
-                              (int) port->pid, (int) port->id,
-                              port->socket.fd);
-
-                    continue;
-                }
-
+                /*
+                 * A negative from_socket counts socket messages that were
+                 * read ahead of their marker and dropped: their markers
+                 * only bring it back to 0, so the handler does not wait on
+                 * the socket for a message that is gone.
+                 */
                 port->from_socket++;
 
                 nxt_debug(task, "port{%d,%d} %d: dequeue 1 read_socket %d",
@@ -2256,13 +2245,8 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                      * termination.  Decrementing here as well as there would
                      * give back one credit twice.
                      */
-                    if (port->from_socket > 0) {
-                        port->from_socket--;
-
-                    } else {
-                        /* Read ahead of its marker: see the dequeue above. */
-                        port->socket_dropped++;
-                    }
+                    /* Ahead of its marker too: see the dequeue above. */
+                    port->from_socket--;
 
                     nxt_port_buf_free(port, b);
 
@@ -2296,7 +2280,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                       (int) n);
 
             if (n > 0) {
-                if (port->from_socket == 0) {
+                if (port->from_socket <= 0) {
                     nxt_debug(task, "port{%d,%d} %d: suspend message %d",
                               (int) port->pid, (int) port->id, port->socket.fd,
                               (int) n);
@@ -2322,7 +2306,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                              */
                             nxt_port_close_fds(msg.fd);
                             nxt_port_buf_free(port, b);
-                            port->socket_dropped++;
+                            port->from_socket--;
 
                             continue;
                         }
@@ -2339,7 +2323,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                             /* See the allocation failure above. */
                             nxt_port_close_fds(msg.fd);
                             nxt_port_buf_free(port, b);
-                            port->socket_dropped++;
+                            port->from_socket--;
 
                             continue;
                         }
