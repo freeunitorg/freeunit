@@ -50,7 +50,7 @@ class ApplicationWasm(ApplicationProto):
             clang,
             f'-I{include}',
             f'--sysroot={sysroot}',
-            '--target=wasm32-wasi',
+            '--target=wasm32-wasip1',
             '-O2',
             '-g',
             '-std=gnu11',
