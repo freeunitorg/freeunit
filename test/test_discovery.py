@@ -265,6 +265,10 @@ def test_discovery_same_library_name(discovery):
     assert not re.search(r'\[alert\]', log), f'no alert:\n{log}'
     assert discovery.versions() == ['90.1', '90.2'], 'main has both'
 
+    # discovery reaps its children itself: their SIGCHLD is not news.
+    log = discovery.text()
+    assert not re.search(r'SIGCHLD\) received, ignored', log), log
+
 
 def test_discovery_same_version(discovery):
     discovery.module('a', '90.1')
