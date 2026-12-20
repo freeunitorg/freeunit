@@ -156,6 +156,25 @@ def test_asgi_websockets_close_then_exception():
             sock.close()
 
 
+def test_asgi_websockets_disconnect_pending_receive(wait_for_record):
+    client.load('websockets/disconnect_twice')
+
+    # The client drops the connection while receive() waits.  That receive()
+    # gets websocket.disconnect, and so does the next one at once, and
+    # send() refuses.
+    _, sock, _ = ws.upgrade()
+    time.sleep(0.2)
+    sock.close()
+
+    assert (
+        wait_for_record(
+            r'disconnect: websocket.disconnect websocket.disconnect '
+            r'WebSocket disconnected'
+        )
+        is not None
+    ), 'state after disconnect'
+
+
 def test_asgi_websockets_subprotocol():
     client.load('websockets/subprotocol')
 
