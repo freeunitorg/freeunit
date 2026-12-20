@@ -479,7 +479,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     nxt_port_t                         *worker_port, *freed_port;
     nxt_port_t                         *ready_port;
     nxt_bool_t                         worker_hashed, settled;
-    nxt_atomic_t                       app_use;
+    nxt_atomic_t                       app_use, resend_use;
     nxt_uint_t                         n, live;
     nxt_int_t                          reply;
     nxt_log_t                          engine_log;
@@ -1374,12 +1374,44 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
         goto done;
     }
 
+    resend_use = app->use_count;
+
     nxt_router_test_app_resend_post(task, app);
+
+    /*
+     * Posted and not yet sent: the request is in neither list, so the idle
+     * timer counts it in resend_pending, which holds the application.
+     */
+
+    if (app->resend_pending != 1 || lost.r->resend_app != app
+        || app->use_count != resend_use + 1)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: a posted resend is not "
+                      "counted (resend_pending %uD, counted %d, use %uD; "
+                      "expected 1, 1, %uD)",
+                      (uint32_t) app->resend_pending,
+                      lost.r->resend_app == app,
+                      (uint32_t) app->use_count, (uint32_t) resend_use + 1);
+        goto done;
+    }
 
     app->pending_processes = 0;
     nxt_router_test_app_starts = 0;
 
     nxt_router_app_timeout_test_run_posted(task, &engine);
+
+    if (app->resend_pending != 0 || lost.r->resend_app != NULL
+        || app->use_count != resend_use)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: a resend that parked the "
+                      "request is still counted (resend_pending %uD, use "
+                      "%uD; expected 0, %uD)",
+                      (uint32_t) app->resend_pending,
+                      (uint32_t) app->use_count, (uint32_t) resend_use);
+        goto done;
+    }
 
     if (lost.r->status != 0 || lost.r->req_rpc_data == NULL
         || !nxt_router_app_timeout_test_linked(&app->ack_waiting_req, lost.r)

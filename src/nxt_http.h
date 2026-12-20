@@ -276,6 +276,8 @@ struct nxt_http_request_s {
     nxt_work_t                      err_work;
     nxt_work_t                      requeue_work;
     nxt_timer_t                     requeue_timer;
+    /* Set while the request counts in app->resend_pending. */
+    struct nxt_app_s                *resend_app;
 
     nxt_http_response_t             resp;
 

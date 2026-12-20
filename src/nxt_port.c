@@ -315,6 +315,12 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
         }
     }
 
+    /* See nxt_router_new_port_handler(). */
+
+    if (port->main_app_port != NULL && port->main_app_port != port) {
+        nxt_port_use(task, port->main_app_port, -1);
+    }
+
     nxt_mp_release(port->mem_pool);
 }
 
