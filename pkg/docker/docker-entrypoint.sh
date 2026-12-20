@@ -5,11 +5,23 @@ set -e
 WAITLOOPS=5
 SLEEPSEC=1
 
+# The loops below split the file lists on newlines only, with globbing off,
+# so a name with a space or a glob character works.  A newline in a name
+# does not.
+NL='
+'
+
+# Prints the files in /docker-entrypoint.d/ that match $1, in name order.
+list_files()
+{
+    /usr/bin/find /docker-entrypoint.d/ -type f -name "$1" | /usr/bin/sort
+}
+
 curl_put()
 {
-    RET=$(/usr/bin/curl -s -w '%{http_code}' -X PUT --data-binary @$1 --unix-socket /var/run/control.unit.sock http://localhost/$2)
-    RET_BODY=$(echo $RET | /bin/sed '$ s/...$//')
-    RET_STATUS=$(echo $RET | /usr/bin/tail -c 4)
+    RET=$(/usr/bin/curl -s -w '%{http_code}' -X PUT --data-binary @"$1" --unix-socket /var/run/control.unit.sock http://localhost/$2)
+    RET_BODY=$(echo "$RET" | /bin/sed '$ s/...$//')
+    RET_STATUS=$(echo "$RET" | /usr/bin/tail -c 4)
     if [ "$RET_STATUS" -ne "200" ]; then
         echo "$0: Error: HTTP response status code is '$RET_STATUS'"
         echo "$RET_BODY"
@@ -43,26 +55,43 @@ if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
         if /usr/bin/find "/docker-entrypoint.d/" -mindepth 1 -print -quit 2>/dev/null | /bin/grep -q .; then
             echo "$0: /docker-entrypoint.d/ is not empty, applying initial configuration..."
 
+            OLDIFS=$IFS
+            IFS=$NL
+            set -f
+
             echo "$0: Looking for certificate bundles in /docker-entrypoint.d/..."
-            for f in $(/usr/bin/find /docker-entrypoint.d/ -type f -name "*.pem"); do
+            for f in $(list_files "*.pem"); do
                 echo "$0: Uploading certificates bundle: $f"
-                curl_put $f "certificates/$(basename $f .pem)"
+                curl_put "$f" "certificates/$(basename "$f" .pem)"
             done
 
             echo "$0: Looking for JavaScript modules in /docker-entrypoint.d/..."
-            for f in $(/usr/bin/find /docker-entrypoint.d/ -type f -name "*.js"); do
+            for f in $(list_files "*.js"); do
                 echo "$0: Uploading JavaScript module: $f"
-                curl_put $f "js_modules/$(basename $f .js)"
+                curl_put "$f" "js_modules/$(basename "$f" .js)"
             done
 
             echo "$0: Looking for configuration snippets in /docker-entrypoint.d/..."
-            for f in $(/usr/bin/find /docker-entrypoint.d/ -type f -name "*.json"); do
+            # Each .json file replaces the whole /config, so with several of
+            # them only the last one stays.  Apply them in name order, so the
+            # file that stays does not depend on the order of the directory,
+            # and say which one it is.
+            NCONFIGS=0
+            for f in $(list_files "*.json"); do
+                NCONFIGS=$((NCONFIGS + 1))
+                LASTCONFIG=$f
+            done
+            if [ "$NCONFIGS" -gt 1 ]; then
+                echo "$0: Warning: $NCONFIGS .json files found; each one replaces the whole configuration, so only the last one, $LASTCONFIG, stays"
+                echo "$0: Warning: put the configuration into one .json file, or change parts of it from a .sh script"
+            fi
+            for f in $(list_files "*.json"); do
                 echo "$0: Applying configuration $f";
-                curl_put $f "config"
+                curl_put "$f" "config"
             done
 
             echo "$0: Looking for shell scripts in /docker-entrypoint.d/..."
-            for f in $(/usr/bin/find /docker-entrypoint.d/ -type f -name "*.sh"); do
+            for f in $(list_files "*.sh"); do
                 echo "$0: Launching $f";
                 "$f"
             done
@@ -71,6 +100,9 @@ if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
             for f in $(/usr/bin/find /docker-entrypoint.d/ -type f -not -name "*.sh" -not -name "*.json" -not -name "*.pem" -not -name "*.js"); do
                 echo "$0: Ignoring $f";
             done
+
+            IFS=$OLDIFS
+            set +f
         else
             echo "$0: /docker-entrypoint.d/ is empty, creating 'welcome' configuration..."
             curl_put /usr/share/unit/welcome/welcome.json "config"
