@@ -397,6 +397,17 @@ nxt_http_conn_test(nxt_task_t *task, void *obj, void *data)
 
     tls = joint->socket_conf->tls;
 
+    if (nxt_slow_path(tls == NULL)) {
+        /*
+         * A reconfiguration removed "tls" from the listener while the
+         * connection was idle.  nxt_http_conn_init() chose this handler
+         * from the configuration of that time, and the listener has no
+         * TLS configuration to start a handshake with now.
+         */
+        nxt_h1p_closing(task, c);
+        return;
+    }
+
     /*
      * The connection holds the listener configuration until it is freed.
      * The TLS connection reads its nxt_tls_conf_t, which lives in the memory
