@@ -992,7 +992,20 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo apt install -y clang lld
-          sudo apt install -y "libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev-wasm32"
+          rt="libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev-wasm32"
+          sudo apt install -y "$rt"
+          # The package ships the builtins only as
+          # lib/wasi/libclang_rt.builtins-wasm32.a, and clang looks for
+          # the wasm32-wasip1 ones under another directory and name
+          # (clang 21: .../libclang_rt.builtins.a).  The archive is the
+          # same for both targets: take it from the package's file list.
+          wasip1=$(clang --target=wasm32-wasip1 -rtlib=compiler-rt -print-libgcc-file-name)
+          wasi=$(dpkg -L "$rt" | grep '/libclang_rt\.builtins[^/]*\.a$' | head -n 1)
+          if [ ! -e "$wasip1" ]; then
+            ls -l "$wasi"
+            sudo mkdir -p "$(dirname "$wasip1")"
+            sudo ln -s "$wasi" "$wasip1"
+          fi
         if: steps.metadata.outputs.module == 'wasm'
 
       ##
