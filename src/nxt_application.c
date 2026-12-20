@@ -261,7 +261,7 @@ const nxt_process_init_t  nxt_discovery_process = {
     .setup          = nxt_process_core_setup,
     .start          = nxt_discovery_start,
     .port_handlers  = &nxt_discovery_process_port_handlers,
-    .signals        = nxt_process_signals,
+    .signals        = nxt_discovery_signals,
 };
 
 

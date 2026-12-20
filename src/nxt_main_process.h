@@ -70,6 +70,7 @@ NXT_EXPORT extern const nxt_process_init_t  nxt_app_process;
 
 extern const nxt_sig_event_t  nxt_main_process_signals[];
 extern const nxt_sig_event_t  nxt_process_signals[];
+extern const nxt_sig_event_t  nxt_discovery_signals[];
 
 #if (NXT_TESTS)
 void nxt_main_test_process_new_failures(nxt_uint_t failures);
