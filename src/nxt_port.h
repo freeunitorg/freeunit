@@ -411,7 +411,7 @@ struct nxt_port_s {
 
     nxt_queue_link_t    app_link;   /* for nxt_app_t.ports */
     nxt_app_t           *app;
-    nxt_port_t          *main_app_port;
+    nxt_port_t          *main_app_port;  /* Referenced, unless this port. */
 
     nxt_queue_link_t    idle_link;  /* for nxt_app_t.idle_ports */
     nxt_msec_t          idle_start;
@@ -538,8 +538,15 @@ struct nxt_port_s {
 
     /*
      * A QUIT was sent to this port, so its peer can be gone by now.
-     * Any thread can set the flag in nxt_port_socket_write2().  The flag
-     * is never cleared.  The sender reads it when a send fails.
+     * Any thread can set the flag in nxt_port_socket_write2(), and only
+     * from 0 to 1.  The sender reads it when a send fails.
+     * The router's idle timer also sets it, before it sends the QUIT,
+     * and clears it when that send fails: the only place that does.
+     * While it is set, nxt_router_app_port_idle() does not put the port
+     * in an idle queue.
+     * The idle timer sets it to NXT_PORT_QUIT_SLOT_FREE when it gave the
+     * slot of the process back before the process exited; see
+     * nxt_router_app_quit_expire().
      * A READ_QUEUE wake-up can be pending already when the QUIT goes into
      * the shared queue (notify == 0).  That wake-up wakes the peer for
      * the QUIT too, so its failure is logged at info like the QUIT's own.

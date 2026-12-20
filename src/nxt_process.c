@@ -1688,17 +1688,37 @@ nxt_process_type(nxt_process_t *process)
 void
 nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process)
 {
-    nxt_port_t  *port;
+    nxt_port_t  *port, *main_port;
 
     nxt_process_use(task, process, 1);
 
+    main_port = NULL;
+
     nxt_process_port_each(process, port) {
+
+        /*
+         * Close the main port of an application process last.  The router
+         * counts each open port of the process as a reader of the shared
+         * queue, and it decides whether to start a replacement when the
+         * main port closes.  The runtime holds the main port until
+         * nxt_runtime_port_remove() below.
+         */
+
+        if (port->main_app_port == port) {
+            main_port = port;
+            continue;
+        }
 
         nxt_port_close(task, port);
 
         nxt_runtime_port_remove(task, port);
 
     } nxt_process_port_loop;
+
+    if (main_port != NULL) {
+        nxt_port_close(task, main_port);
+        nxt_runtime_port_remove(task, main_port);
+    }
 
     nxt_process_use(task, process, -1);
 }
