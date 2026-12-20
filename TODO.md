@@ -122,7 +122,7 @@ Reference files: `go/unit.go`, `go/port.go`, `go/request.go`, `go/response.go`,
 |---|---|---|
 | Rust WASM apps | manual setup | `docker pull freeunit:latest-rust1.x` |
 | Rust native apps | not supported | `libunit-rust` on crates.io |
-| Developer story | "compile to wasm32-wasi manually" | one-liner |
+| Developer story | "compile to wasm32-wasip1 manually" | one-liner |
 
 Rust is the #1 most admired language (Stack Overflow 2024). No app server currently
 serves Rust developers. FreeUnit can own this space.
@@ -493,7 +493,7 @@ patterns to `src/otel/`.
 **Current state:** no native Rust runtime exists.
 - Go has `go/` library (`libunit-go`, 676 lines) — apps import it, it links `libnxt_unit.a`
   and speaks the Unit app-worker protocol via Unix sockets.
-- Rust apps today: only path is compile to `wasm32-wasi` → run via FreeUnit wasm runtime.
+- Rust apps today: only path is compile to `wasm32-wasip1` → run via FreeUnit wasm runtime.
 
 **Path A — bindgen + FFI (recommended, ~2–4 weeks)**
 - Run `bindgen` on `nxt_unit.h` → generate Rust FFI types
