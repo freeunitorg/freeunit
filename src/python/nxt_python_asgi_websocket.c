@@ -1067,9 +1067,13 @@ nxt_py_asgi_websocket_close_handler(nxt_unit_request_info_t *req)
 
     nxt_py_asgi_websocket_receive_drop(ws);
 
-    if (ws->receive_future == NULL) {
-        ws->state = NXT_WS_DISCONNECTED;
+    /*
+     * Also when a receive() waits: it gets the disconnect below, and a
+     * later receive() or send() must see the state, as no event follows.
+     */
+    ws->state = NXT_WS_DISCONNECTED;
 
+    if (ws->receive_future == NULL) {
         return;
     }
 
