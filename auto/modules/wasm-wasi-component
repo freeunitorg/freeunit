@@ -104,6 +104,7 @@ NXT_WCM_DEPS=" \
     src/wasm-wasi-component/wrapper.h \
     src/wasm-wasi-component/src/lib.rs \
     src/wasm-wasi-component/src/keyvalue.rs \
+    src/wasm-wasi-component/src/keyvalue/shm.rs \
     src/wasm-wasi-component/wit/world.wit \
     src/wasm-wasi-component/wit/deps/keyvalue/atomic.wit \
     src/wasm-wasi-component/wit/deps/keyvalue/batch.wit \

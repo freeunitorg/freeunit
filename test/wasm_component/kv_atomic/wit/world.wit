@@ -1,0 +1,9 @@
+package component:kv-atomic;
+
+// store and atomics.  The host links atomics only with
+// "keyvalue": {"scope": "host"}, so with "process" this component must
+// fail at start.
+world kv {
+    import wasi:keyvalue/store@0.2.0-draft;
+    import wasi:keyvalue/atomics@0.2.0-draft;
+}

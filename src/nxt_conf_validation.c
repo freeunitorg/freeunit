@@ -229,6 +229,8 @@ static nxt_int_t nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_wasm_wc_kv_size(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_wasm_wc_kv_scope(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets_exclusive(
     nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets(nxt_conf_validation_t *vldt,
@@ -1366,6 +1368,10 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_keyvalue_members[] = {
         .name       = nxt_string("max_size"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .validator  = nxt_conf_vldt_wasm_wc_kv_size,
+    }, {
+        .name       = nxt_string("scope"),
+        .type       = NXT_CONF_VLDT_STRING,
+        .validator  = nxt_conf_vldt_wasm_wc_kv_scope,
     },
 
     NXT_CONF_VLDT_END
@@ -4647,8 +4653,9 @@ nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
 
 
 /*
- * "keyvalue": {"max_size"} is the byte limit of the in-memory store that
- * one worker process keeps.  It uses the common size check.  0 is refused:
+ * "keyvalue": {"max_size"} is the byte limit of the in-memory store (per
+ * worker process, or per application with "scope": "host").  It uses the
+ * common size check.  0 is refused:
  * a store that can hold nothing is a configuration mistake, not a way to
  * turn it off.  To turn the store off, remove "keyvalue".
  */
@@ -4670,6 +4677,33 @@ nxt_conf_vldt_wasm_wc_kv_size(nxt_conf_validation_t *vldt,
     }
 
     return NXT_OK;
+}
+
+
+/*
+ * "keyvalue": {"scope"} says who shares the store: "process" (the default)
+ * gives each worker process its own store; "host" gives all worker
+ * processes of the application one store in shared memory, which the
+ * prototype maps before it forks them.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_wasm_wc_kv_scope(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    nxt_str_t  scope;
+
+    static const nxt_str_t  process = nxt_string("process");
+    static const nxt_str_t  host = nxt_string("host");
+
+    nxt_conf_get_string(value, &scope);
+
+    if (nxt_strstr_eq(&scope, &process) || nxt_strstr_eq(&scope, &host)) {
+        return NXT_OK;
+    }
+
+    return nxt_conf_vldt_error(vldt, "The \"scope\" must be \"process\" "
+                               "or \"host\".");
 }
 
 

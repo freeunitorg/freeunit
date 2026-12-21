@@ -1,27 +1,35 @@
-//! Host side of `wasi:keyvalue` (0.2.0-draft): one in-memory store per
-//! worker process.
+//! Host side of `wasi:keyvalue` (0.2.0-draft).
 //!
 //! The module makes a new `Store` and a new instance for each request, so
-//! the guest loses all of its memory when a request ends.  This store lives
-//! in the worker process instead, so a component can keep a cache between
-//! requests for as long as the worker runs.
+//! the guest loses all of its memory when a request ends.  The data lives
+//! on the host side instead, in a `KvBackend`, so a component can keep a
+//! cache between requests.  The guest sees the same `store` and `batch`
+//! interfaces whichever backend is behind them; "keyvalue": {"scope"}
+//! picks one:
+//!
+//! * "process" (the default): `ProcessStore`, a `BTreeMap` in each worker
+//!   process.  With more than one process, each one has its own data, and
+//!   a worker restart empties it.  `atomics` is not linked: a counter
+//!   would count the requests of one worker only.
+//! * "host": `shm::HostStore`, one store in shared memory for all worker
+//!   processes of the application.  The prototype maps it in `setup()`,
+//!   before it forks the workers, so they all inherit the same mapping and
+//!   the data outlives any one worker.  It goes away with the prototype (a
+//!   new application configuration, an application restart, a `unitd`
+//!   restart).  `atomics` is linked: one lock covers every worker.
 //!
 //! Why not `wasmtime-wasi-keyvalue`: its in-memory backend copies the preset
 //! data into each bucket on `open()`, and writes go to that copy only.  The
 //! copy is dropped with the request's `Store`, so nothing survives between
 //! requests -- which is the one thing this is for.
 //!
-//! Limits:
-//! * The data is per worker process.  With more than one process, each one
-//!   has its own store, and a restart or a reconfiguration empties it.
-//! * `max_size` bounds the sum of bucket name, key and value bytes over all
-//!   entries.  A write that does not fit fails with `error::other`; nothing
-//!   is evicted.
+//! Common limits:
+//! * `max_size` bounds the bytes the store may use; a write that does not
+//!   fit fails with `error::other`.  Nothing is evicted.
 //! * There is one bucket.  `open()` accepts only "" and "default" (the
 //!   same bucket); any other identifier gives `no-such-store`.
-//! * Only `store` and `batch` are linked.  `atomics` is not: with more than
-//!   one process, each one has its own store, so an atomic counter would
-//!   not count all requests.
+
+pub mod shm;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
@@ -49,31 +57,87 @@ use generated::wasi::keyvalue;
 /// The default for "keyvalue": {"max_size"}, in bytes.
 pub const DEFAULT_MAX_SIZE: usize = 16 * 1024 * 1024;
 
-/// The most keys that one `list-keys` call returns.
+/// About the most keys that one `list-keys` call returns.
 const LIST_KEYS_PAGE: usize = 1000;
 
-/// The store of one worker process, shared by all of its requests.
-pub struct KvStore {
+/// "keyvalue": {"scope"}.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Process,
+    Host,
+}
+
+/// Where the data of one application lives.  One bucket, so no bucket
+/// argument.  Every method is one step under the backend's lock; nothing
+/// spans two calls.
+pub trait KvBackend: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError>;
+
+    fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError>;
+
+    fn delete(&self, key: &str) -> Result<(), KvError>;
+
+    fn exists(&self, key: &str) -> Result<bool, KvError> {
+        Ok(self.get(key)?.is_some())
+    }
+
+    /// One page of keys, starting at `cursor` (0 for the first page), and
+    /// the cursor of the next page, `None` after the last one.  The cursor
+    /// comes from the guest: a value past the end gives an empty last page.
+    fn list_keys(
+        &self,
+        cursor: u64,
+    ) -> Result<(Vec<String>, Option<u64>), KvError>;
+
+    /// `atomics::increment`: the value is a decimal number in ASCII, as in
+    /// `wasmtime-wasi-keyvalue`; a missing key counts as 0.
+    fn increment(&self, key: &str, delta: u64) -> Result<u64, KvError>;
+}
+
+/// The new value of `atomics::increment`, as a number and as bytes.
+fn incremented(
+    old: Option<&[u8]>,
+    delta: u64,
+) -> Result<(u64, Vec<u8>), KvError> {
+    let old = match old {
+        None => 0,
+        Some(v) => std::str::from_utf8(v)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| {
+                KvError::Other("the value is not a decimal u64".into())
+            })?,
+    };
+    let new = old
+        .checked_add(delta)
+        .ok_or_else(|| KvError::Other("overflow incrementing value".into()))?;
+    Ok((new, new.to_string().into_bytes()))
+}
+
+fn full(used: usize, max_size: usize) -> KvError {
+    KvError::Other(format!(
+        "the keyvalue store is full ({used} of {max_size} bytes used)"
+    ))
+}
+
+/// "scope": "process": the store of one worker process, shared by all of
+/// its requests.
+pub struct ProcessStore {
     inner: Mutex<Inner>,
 }
 
 struct Inner {
-    /// Keyed by (bucket identifier, key).  A `BTreeMap` keeps the keys of
-    /// one bucket next to each other and in a stable order, which is what
-    /// lets `list-keys` page through them with a cursor.
-    data: BTreeMap<(String, String), Vec<u8>>,
-    /// Sum of `cost()` over `data`.
+    /// A `BTreeMap` keeps the keys in a stable order, which is what lets
+    /// `list-keys` page through them with a cursor.
+    data: BTreeMap<String, Vec<u8>>,
+    /// Sum of key + value bytes over `data`.
     used: usize,
     max_size: usize,
 }
 
-fn cost(bucket: &str, key: &str, value: &[u8]) -> usize {
-    bucket.len() + key.len() + value.len()
-}
-
-impl KvStore {
-    pub fn new(max_size: usize) -> KvStore {
-        KvStore {
+impl ProcessStore {
+    pub fn new(max_size: usize) -> ProcessStore {
+        ProcessStore {
             inner: Mutex::new(Inner {
                 data: BTreeMap::new(),
                 used: 0,
@@ -93,46 +157,80 @@ impl KvStore {
 }
 
 impl Inner {
-    fn get(&self, bucket: &str, key: String) -> Option<&Vec<u8>> {
-        self.data.get(&(bucket.to_string(), key))
-    }
-
-    fn set(
-        &mut self,
-        bucket: &str,
-        key: String,
-        value: Vec<u8>,
-    ) -> Result<(), KvError> {
-        let new = cost(bucket, &key, &value);
-        let k = (bucket.to_string(), key);
-        let old = self.data.get(&k).map(|v| cost(&k.0, &k.1, v)).unwrap_or(0);
+    fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
+        let new = key.len() + value.len();
+        let old = self.data.get(key).map(|v| key.len() + v.len()).unwrap_or(0);
 
         let used = self.used - old + new;
         if used > self.max_size {
-            return Err(KvError::Other(format!(
-                "the keyvalue store is full ({} of {} bytes used)",
-                self.used, self.max_size
-            )));
+            return Err(full(self.used, self.max_size));
         }
 
-        self.data.insert(k, value);
+        self.data.insert(key.to_string(), value);
         self.used = used;
         Ok(())
     }
+}
 
-    fn delete(&mut self, bucket: &str, key: String) {
-        let k = (bucket.to_string(), key);
-        if let Some(v) = self.data.remove(&k) {
-            self.used -= cost(&k.0, &k.1, &v);
+impl KvBackend for ProcessStore {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+        Ok(self.lock().data.get(key).cloned())
+    }
+
+    fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError> {
+        self.lock().set(key, value.to_vec())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), KvError> {
+        let mut inner = self.lock();
+        if let Some(v) = inner.data.remove(key) {
+            inner.used -= key.len() + v.len();
         }
+        Ok(())
+    }
+
+    fn exists(&self, key: &str) -> Result<bool, KvError> {
+        Ok(self.lock().data.contains_key(key))
+    }
+
+    /// The cursor is the number of keys already returned, so a write
+    /// between two calls can move keys between pages.
+    fn list_keys(
+        &self,
+        cursor: u64,
+    ) -> Result<(Vec<String>, Option<u64>), KvError> {
+        let inner = self.lock();
+        let skip = usize::try_from(cursor).unwrap_or(usize::MAX);
+
+        let mut keys: Vec<String> = inner
+            .data
+            .keys()
+            .skip(skip)
+            .take(LIST_KEYS_PAGE + 1)
+            .cloned()
+            .collect();
+
+        let next = if keys.len() > LIST_KEYS_PAGE {
+            keys.truncate(LIST_KEYS_PAGE);
+            Some(skip.saturating_add(LIST_KEYS_PAGE) as u64)
+        } else {
+            None
+        };
+        Ok((keys, next))
+    }
+
+    fn increment(&self, key: &str, delta: u64) -> Result<u64, KvError> {
+        let mut inner = self.lock();
+        let (n, bytes) =
+            incremented(inner.data.get(key).map(Vec::as_slice), delta)?;
+        inner.set(key, bytes)?;
+        Ok(n)
     }
 }
 
-/// The resource behind a guest's `bucket` handle.  It holds only the name;
-/// the data stays in `KvStore`.
-pub struct KvBucket {
-    name: String,
-}
+/// The resource behind a guest's `bucket` handle.  There is one bucket, so
+/// it holds nothing; the data stays in the backend.
+pub struct KvBucket;
 
 #[doc(hidden)]
 pub enum KvError {
@@ -147,19 +245,24 @@ impl From<ResourceTableError> for KvError {
     }
 }
 
-/// What one request sees: the shared store and its own resource table.
+/// What one request sees: the shared backend and its own resource table.
 pub struct KvView<'a> {
-    pub store: Option<&'a KvStore>,
+    pub store: Option<&'a dyn KvBackend>,
     pub table: &'a mut ResourceTable,
 }
 
 impl KvView<'_> {
-    fn store(&self) -> Result<&KvStore, KvError> {
+    fn store(&self) -> Result<&dyn KvBackend, KvError> {
         self.store.ok_or(KvError::AccessDenied)
     }
 
-    fn bucket(&self, bucket: &Resource<KvBucket>) -> Result<String, KvError> {
-        Ok(self.table.get(bucket)?.name.clone())
+    /// Check that the handle is one of ours, then return the backend.
+    fn bucket(
+        &self,
+        bucket: &Resource<KvBucket>,
+    ) -> Result<&dyn KvBackend, KvError> {
+        self.table.get(bucket)?;
+        self.store()
     }
 }
 
@@ -172,7 +275,7 @@ impl keyvalue::store::Host for KvView<'_> {
         if !identifier.is_empty() && identifier != "default" {
             return Err(KvError::NoSuchStore);
         }
-        Ok(self.table.push(KvBucket { name: String::new() })?)
+        Ok(self.table.push(KvBucket)?)
     }
 
     fn convert_error(
@@ -193,8 +296,7 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         key: String,
     ) -> Result<Option<Vec<u8>>, KvError> {
-        let name = self.bucket(&bucket)?;
-        Ok(self.store()?.lock().get(&name, key).cloned())
+        self.bucket(&bucket)?.get(&key)
     }
 
     fn set(
@@ -203,8 +305,7 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         key: String,
         value: Vec<u8>,
     ) -> Result<(), KvError> {
-        let name = self.bucket(&bucket)?;
-        self.store()?.lock().set(&name, key, value)
+        self.bucket(&bucket)?.set(&key, &value)
     }
 
     fn delete(
@@ -212,9 +313,7 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         key: String,
     ) -> Result<(), KvError> {
-        let name = self.bucket(&bucket)?;
-        self.store()?.lock().delete(&name, key);
-        Ok(())
+        self.bucket(&bucket)?.delete(&key)
     }
 
     fn exists(
@@ -222,8 +321,7 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         key: String,
     ) -> Result<bool, KvError> {
-        let name = self.bucket(&bucket)?;
-        Ok(self.store()?.lock().get(&name, key).is_some())
+        self.bucket(&bucket)?.exists(&key)
     }
 
     fn list_keys(
@@ -231,29 +329,8 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         cursor: Option<u64>,
     ) -> Result<keyvalue::store::KeyResponse, KvError> {
-        let name = self.bucket(&bucket)?;
-        let inner = self.store()?.lock();
-
-        // The cursor is the number of keys already returned.  It comes from
-        // the guest, so a value past the end just gives an empty page.
-        let skip = usize::try_from(cursor.unwrap_or(0)).unwrap_or(usize::MAX);
-
-        let mut keys: Vec<String> = inner
-            .data
-            .range((name.clone(), String::new())..)
-            .take_while(|((b, _), _)| *b == name)
-            .skip(skip)
-            .take(LIST_KEYS_PAGE + 1)
-            .map(|((_, k), _)| k.clone())
-            .collect();
-
-        let cursor = if keys.len() > LIST_KEYS_PAGE {
-            keys.truncate(LIST_KEYS_PAGE);
-            Some(skip.saturating_add(LIST_KEYS_PAGE) as u64)
-        } else {
-            None
-        };
-
+        let (keys, cursor) =
+            self.bucket(&bucket)?.list_keys(cursor.unwrap_or(0))?;
         Ok(keyvalue::store::KeyResponse { keys, cursor })
     }
 
@@ -269,12 +346,12 @@ impl keyvalue::batch::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
         keys: Vec<String>,
     ) -> Result<Vec<Option<(String, Vec<u8>)>>, KvError> {
-        let name = self.bucket(&bucket)?;
-        let inner = self.store()?.lock();
-        Ok(keys
-            .into_iter()
-            .map(|k| inner.get(&name, k.clone()).map(|v| (k, v.clone())))
-            .collect())
+        let store = self.bucket(&bucket)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            out.push(store.get(&k)?.map(|v| (k, v)));
+        }
+        Ok(out)
     }
 
     /// Not all-or-nothing: the batch interface is eventually consistent,
@@ -284,10 +361,9 @@ impl keyvalue::batch::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
         key_values: Vec<(String, Vec<u8>)>,
     ) -> Result<(), KvError> {
-        let name = self.bucket(&bucket)?;
-        let mut inner = self.store()?.lock();
+        let store = self.bucket(&bucket)?;
         for (k, v) in key_values {
-            inner.set(&name, k, v)?;
+            store.set(&k, &v)?;
         }
         Ok(())
     }
@@ -297,12 +373,22 @@ impl keyvalue::batch::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
         keys: Vec<String>,
     ) -> Result<(), KvError> {
-        let name = self.bucket(&bucket)?;
-        let mut inner = self.store()?.lock();
+        let store = self.bucket(&bucket)?;
         for k in keys {
-            inner.delete(&name, k);
+            store.delete(&k)?;
         }
         Ok(())
+    }
+}
+
+impl keyvalue::atomics::Host for KvView<'_> {
+    fn increment(
+        &mut self,
+        bucket: Resource<KvBucket>,
+        key: String,
+        delta: u64,
+    ) -> Result<u64, KvError> {
+        self.bucket(&bucket)?.increment(&key, delta)
     }
 }
 
@@ -312,13 +398,18 @@ impl HasData for HasKv {
     type Data<'a> = KvView<'a>;
 }
 
-/// Link `wasi:keyvalue/{store,batch}`.
+/// Link `wasi:keyvalue/{store,batch}`, and `atomics` when the backend is
+/// shared by every worker of the application.
 pub fn add_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     f: fn(&mut T) -> KvView<'_>,
+    atomics: bool,
 ) -> Result<()> {
     keyvalue::store::add_to_linker::<_, HasKv>(linker, f)?;
     keyvalue::batch::add_to_linker::<_, HasKv>(linker, f)?;
+    if atomics {
+        keyvalue::atomics::add_to_linker::<_, HasKv>(linker, f)?;
+    }
     Ok(())
 }
 
@@ -328,7 +419,7 @@ mod tests {
     use keyvalue::store::{Host as _, HostBucket as _};
 
     fn open<'a>(
-        store: &'a KvStore,
+        store: &'a dyn KvBackend,
         table: &'a mut ResourceTable,
     ) -> (KvView<'a>, Resource<KvBucket>) {
         let mut kv = KvView {
@@ -347,16 +438,16 @@ mod tests {
 
     #[test]
     fn data_survives_a_new_table() {
-        let store = KvStore::new(1024);
+        let store = ProcessStore::new(1024);
 
         // First "request".
         let mut t1 = ResourceTable::new();
-        let (mut kv, b) = open(&store, &mut t1);
+        let (mut kv, b) = open(&store as &dyn KvBackend, &mut t1);
         assert!(kv.set(rep(&b), "k".into(), b"v".to_vec()).is_ok());
 
         // Second "request": a new resource table, the same store.
         let mut t2 = ResourceTable::new();
-        let (mut kv, b) = open(&store, &mut t2);
+        let (mut kv, b) = open(&store as &dyn KvBackend, &mut t2);
         match kv.get(rep(&b), "k".into()) {
             Ok(Some(v)) => assert_eq!(v, b"v"),
             _ => panic!("value lost"),
@@ -365,9 +456,9 @@ mod tests {
 
     #[test]
     fn max_size_is_enforced_and_freed() {
-        let store = KvStore::new(10);
+        let store = ProcessStore::new(10);
         let mut t = ResourceTable::new();
-        let (mut kv, b) = open(&store, &mut t);
+        let (mut kv, b) = open(&store as &dyn KvBackend, &mut t);
 
         // "k" + 9 bytes = 10: fits exactly.
         assert!(kv.set(rep(&b), "k".into(), vec![0; 9]).is_ok());
@@ -382,9 +473,9 @@ mod tests {
 
     #[test]
     fn list_keys_pages_and_one_bucket() {
-        let store = KvStore::new(usize::MAX);
+        let store = ProcessStore::new(usize::MAX);
         let mut t = ResourceTable::new();
-        let (mut kv, b) = open(&store, &mut t);
+        let (mut kv, b) = open(&store as &dyn KvBackend, &mut t);
         assert!(matches!(kv.open("other".into()), Err(KvError::NoSuchStore)));
         let Ok(other) = kv.open("default".into()) else {
             panic!("open")

@@ -16,6 +16,7 @@ futures-util = { version = "0.3.29", default-features = false }
 http = "1.0.0"
 http-body = { version = "1.0.0", default-features = false }
 http-body-util = "0.1.0"
+libc = "0.2"
 hyper = "1.4.1"
 tokio = { version = "1.33.0", default-features = false }
 wasmtime = { version = "48.0.5", default-features = false, features = ['anyhow', 'component-model', 'cranelift', 'parallel-compilation'] }

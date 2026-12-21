@@ -1,4 +1,8 @@
+import os
+import re
+import signal
 import subprocess
+import threading
 import time
 
 import pytest
@@ -336,3 +340,100 @@ def test_wasm_component_keyvalue_invalid():
 
     assert 'success' in conf_kv({"max_size": 1024}), 'valid'
     assert 'success' in conf_kv({}), 'empty'
+
+    resp = conf_kv({"scope": "cluster"})
+    assert 'must be "process" or "host"' in resp.get('detail', '')
+    assert 'error' in conf_kv({"scope": 1}), 'scope not a string'
+    assert 'success' in conf_kv({"scope": "process"}), 'process'
+    assert 'success' in conf_kv({"scope": "host"}), 'host'
+
+
+def workers(name):
+    """PIDs of the worker processes of application `name`."""
+    ps = subprocess.check_output(
+        ['ps', 'ax', '-o', 'pid=', '-o', 'args=']
+    ).decode()
+    pattern = fr'^\s*(\d+)\s+unit: "{name}" application'
+    return [int(pid) for pid in re.findall(pattern, ps, re.M)]
+
+
+def get_after_restart():
+    # The router starts a new worker for the next request; until the old
+    # one is reaped a request can still fail.
+    for _ in range(50):
+        resp = client.get()
+        if resp['status'] == 200:
+            return resp
+        time.sleep(0.1)
+    return resp
+
+
+def kill_workers_and_count(skip_alert, keyvalue):
+    skip_alert(r'exited on signal')
+    client.load('kv_counter', keyvalue=keyvalue)
+
+    assert client.get()['body'].startswith('count=1 ')
+    assert client.get()['body'].startswith('count=2 ')
+
+    pids = workers('kv_counter')
+    assert pids, 'no worker found'
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+
+    return get_after_restart()['body']
+
+
+def test_wasm_component_keyvalue_process_lost_with_worker(skip_alert):
+    # "scope": "process" (the default): the store lives in the worker, so
+    # a killed worker takes the data with it.
+    body = kill_workers_and_count(skip_alert, {})
+    assert body.startswith('count=1 '), 'process store emptied'
+
+
+def test_wasm_component_keyvalue_host_survives_worker(skip_alert):
+    # "scope": "host": the prototype maps the store before it forks the
+    # workers, so a new worker sees what the killed one wrote.
+    body = kill_workers_and_count(skip_alert, {"scope": "host"})
+    assert body.startswith('count=3 '), 'host store kept'
+
+
+def test_wasm_component_keyvalue_host_atomics():
+    # Four workers share one store, and atomics.increment() counts under
+    # one lock: no request is lost, whichever worker serves it.
+    client.load('kv_atomic', keyvalue={"scope": "host"}, processes=4)
+
+    assert client.get()['body'] == 'hits=1'
+    assert len(workers('kv_atomic')) == 4, 'four workers'
+
+    threads, per_thread, errors = 8, 25, []
+
+    def hammer():
+        for _ in range(per_thread):
+            resp = client.get()
+            if resp['status'] != 200:
+                errors.append(resp['status'])
+
+    pool = [threading.Thread(target=hammer) for _ in range(threads)]
+    for t in pool:
+        t.start()
+    for t in pool:
+        t.join()
+
+    assert errors == [], 'all requests served'
+    assert client.get()['body'] == f'hits={threads * per_thread + 2}'
+
+
+def test_wasm_component_keyvalue_process_no_atomics(skip_alert):
+    # With "scope": "process" atomics is not linked: a counter would count
+    # one worker only.  A component that imports it fails at start.
+    skip_alert(
+        r'failed to create initial state',
+        r'failed to pre-instantiate',
+        r'wasi:keyvalue/atomics',
+        r'process \d+ exited with code',
+    )
+
+    client.load('kv_atomic', keyvalue={})
+
+    assert client.get()['status'] != 200, 'not started'
+    assert Log.findall(r'wasi:keyvalue/atomics') != [], 'missing import'

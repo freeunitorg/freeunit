@@ -104,7 +104,8 @@ unsafe extern "C" fn setup(
         }
 
         // "keyvalue" is off unless the object is there.  "max_size" is
-        // validated by the common size check (a non-zero size_t value).
+        // validated by the common size check (a non-zero size_t value),
+        // "scope" by the validator ("process" or "host").
         let keyvalue = if wasm_conf.keyvalue.is_null() {
             None
         } else {
@@ -113,10 +114,44 @@ unsafe extern "C" fn setup(
                 &mut bindings::nxt_string("max_size"),
                 ptr::null_mut(),
             );
-            Some(if size_ptr.is_null() {
+            let max_size = if size_ptr.is_null() {
                 keyvalue::DEFAULT_MAX_SIZE
             } else {
                 bindings::nxt_conf_get_number(size_ptr) as usize
+            };
+
+            let scope_ptr = bindings::nxt_conf_get_object_member(
+                wasm_conf.keyvalue,
+                &mut bindings::nxt_string("scope"),
+                ptr::null_mut(),
+            );
+            let scope = if scope_ptr.is_null() {
+                keyvalue::Scope::Process
+            } else {
+                let mut s = bindings::nxt_string("");
+                bindings::nxt_conf_get_string(scope_ptr, &mut s);
+                match std::slice::from_raw_parts(s.start, s.length) {
+                    b"host" => keyvalue::Scope::Host,
+                    _ => keyvalue::Scope::Process,
+                }
+            };
+
+            // setup() runs in the prototype, before any worker is forked:
+            // the one place where a mapping made now is inherited by every
+            // worker of this application.
+            let host = match scope {
+                keyvalue::Scope::Host => Some(Arc::new(
+                    keyvalue::shm::HostStore::create(max_size).map_err(
+                        |e| e.context("failed to create the keyvalue store"),
+                    )?,
+                )),
+                keyvalue::Scope::Process => None,
+            };
+
+            Some(KvConfig {
+                max_size,
+                scope,
+                host,
             })
         };
 
@@ -217,9 +252,18 @@ struct GlobalConfig {
     dirs: Vec<String>,
     /// "execution_timeout" in milliseconds, 0 for unbounded.
     execution_timeout: u64,
-    /// "keyvalue": {"max_size"} in bytes, `None` when "keyvalue" is not
-    /// configured.
-    keyvalue: Option<usize>,
+    /// `None` when "keyvalue" is not configured.
+    keyvalue: Option<KvConfig>,
+}
+
+/// "keyvalue", as read in `setup()`.
+struct KvConfig {
+    /// "max_size" in bytes.
+    max_size: usize,
+    scope: keyvalue::Scope,
+    /// With "scope": "host", the store the prototype mapped before it
+    /// forked this worker.
+    host: Option<Arc<keyvalue::shm::HostStore>>,
 }
 
 struct GlobalState {
@@ -230,9 +274,10 @@ struct GlobalState {
     /// `None` unless "execution_timeout" is configured, in which case the
     /// engine has epoch interruption on and every store needs a deadline.
     epoch: Option<Epoch>,
-    /// The `wasi:keyvalue` store of this worker process, shared by all of
-    /// its requests.  `None` unless "keyvalue" is configured.
-    kv: Option<Arc<keyvalue::KvStore>>,
+    /// The `wasi:keyvalue` backend, shared by all requests of this worker
+    /// (and with "scope": "host", by all workers of the application).
+    /// `None` unless "keyvalue" is configured.
+    kv: Option<Arc<dyn keyvalue::KvBackend>>,
 }
 
 /// What a store needs to be armed: who advances the epoch, and how far
@@ -322,18 +367,27 @@ impl GlobalState {
         // Linked only when "keyvalue" is configured.  Without it, a
         // component that imports wasi:keyvalue fails in instantiate_pre()
         // below, at start, rather than on its first request.
-        let kv = match global_config.keyvalue {
-            Some(max_size) => {
-                keyvalue::add_to_linker(&mut linker, |s: &mut StoreState| {
-                    keyvalue::KvView {
+        let kv = match &global_config.keyvalue {
+            Some(conf) => {
+                let atomics = conf.scope == keyvalue::Scope::Host;
+                keyvalue::add_to_linker(
+                    &mut linker,
+                    |s: &mut StoreState| keyvalue::KvView {
                         store: s.kv.as_deref(),
                         table: &mut s.table,
-                    }
-                })
+                    },
+                    atomics,
+                )
                 .map_err(|e| {
                     e.context("failed to add wasi:keyvalue to linker")
                 })?;
-                Some(Arc::new(keyvalue::KvStore::new(max_size)))
+                let kv: Arc<dyn keyvalue::KvBackend> = match &conf.host {
+                    Some(host) => host.clone(),
+                    None => {
+                        Arc::new(keyvalue::ProcessStore::new(conf.max_size))
+                    }
+                };
+                Some(kv)
             }
             None => None,
         };
@@ -988,7 +1042,7 @@ struct StoreState {
     http: WasiHttpCtx,
     table: ResourceTable,
     hooks: DenyOutboundHttp,
-    kv: Option<Arc<keyvalue::KvStore>>,
+    kv: Option<Arc<dyn keyvalue::KvBackend>>,
 }
 
 /// Guest-initiated outbound HTTP is deliberately not supported.
