@@ -908,12 +908,6 @@ nxt_process_setup(nxt_task_t *task, nxt_process_t *process)
         return NXT_ERROR;
     }
 
-    ret = nxt_runtime_thread_pool_create(thread, rt, rt->auxiliary_threads,
-                                         60000 * 1000000LL);
-    if (nxt_slow_path(ret != NXT_OK)) {
-        return NXT_ERROR;
-    }
-
     nxt_port_read_close(process->parent_port);
     nxt_port_write_enable(task, process->parent_port);
 
@@ -1497,41 +1491,6 @@ nxt_process_send_ready(nxt_task_t *task, nxt_process_t *process)
     nxt_debug(task, "%s sent ready", process->name);
 
     return NXT_OK;
-}
-
-
-/*
- * Linux glibc 2.2 posix_spawn() is implemented via fork()/execve().
- * Linux glibc 2.4 posix_spawn() without file actions and spawn
- * attributes uses vfork()/execve().
- *
- * On FreeBSD 8.0 posix_spawn() is implemented via vfork()/execve().
- *
- * Solaris 10:
- *   In the Solaris 10 OS, posix_spawn() is currently implemented using
- *   private-to-libc vfork(), execve(), and exit() functions.  They are
- *   identical to regular vfork(), execve(), and exit() in functionality,
- *   but they are not exported from libc and therefore don't cause the
- *   deadlock-in-the-dynamic-linker problem that any multithreaded code
- *   outside of libc that calls vfork() can cause.
- *
- * On MacOSX 10.5 (Leoprad) and NetBSD 6.0 posix_spawn() is implemented
- * as syscall.
- */
-
-nxt_pid_t
-nxt_process_execute(nxt_task_t *task, char *name, char **argv, char **envp)
-{
-    nxt_pid_t  pid;
-
-    nxt_debug(task, "posix_spawn(\"%s\")", name);
-
-    if (posix_spawn(&pid, name, NULL, NULL, argv, envp) != 0) {
-        nxt_alert(task, "posix_spawn(\"%s\") failed %E", name, nxt_errno);
-        return -1;
-    }
-
-    return pid;
 }
 
 

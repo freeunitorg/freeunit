@@ -32,9 +32,6 @@ struct nxt_runtime_s {
     const nxt_tls_lib_t    *tls;
 #endif
 
-    nxt_array_t            *thread_pools;       /* of nxt_thread_pool_t */
-    nxt_runtime_cont_t     continuation;
-
     nxt_process_t          *mprocess;
     size_t                 nprocesses;
     nxt_thread_mutex_t     processes_mutex;
@@ -60,7 +57,6 @@ struct nxt_runtime_s {
 
     const char             *engine;
     uint32_t               engine_connections;
-    uint32_t               auxiliary_threads;
     nxt_credential_t       user_cred;
     nxt_capabilities_t     capabilities;
     const char             *group;
@@ -105,9 +101,6 @@ typedef nxt_int_t (*nxt_module_init_t)(nxt_thread_t *thr, nxt_runtime_t *rt);
 nxt_int_t nxt_runtime_create(nxt_task_t *task);
 void nxt_runtime_quit(nxt_task_t *task, nxt_uint_t status);
 
-nxt_int_t nxt_runtime_thread_pool_create(nxt_thread_t *thr, nxt_runtime_t *rt,
-    nxt_uint_t max_threads, nxt_nsec_t timeout);
-
 
 void nxt_runtime_process_add(nxt_task_t *task, nxt_process_t *process);
 void nxt_runtime_process_remove(nxt_runtime_t *rt, nxt_process_t *process);
@@ -145,16 +138,10 @@ nxt_bool_t nxt_controller_peer_allowed(nxt_uid_t uid, nxt_gid_t gid,
     nxt_uid_t ctl_uid, nxt_gid_t ctl_gid);
 nxt_listen_socket_t *nxt_runtime_listen_socket_add(nxt_runtime_t *rt,
     nxt_sockaddr_t *sa);
-nxt_int_t nxt_runtime_listen_sockets_create(nxt_task_t *task,
-    nxt_runtime_t *rt);
-nxt_int_t nxt_runtime_listen_sockets_enable(nxt_task_t *task,
-    nxt_runtime_t *rt);
 
 /* STUB */
 void nxt_cdecl nxt_log_time_handler(nxt_uint_t level, nxt_log_t *log,
     const char *fmt, ...);
-
-void nxt_stream_connection_init(nxt_task_t *task, void *obj, void *data);
 
 nxt_int_t nxt_http_register_variables(void);
 #if (NXT_HAVE_NJS)

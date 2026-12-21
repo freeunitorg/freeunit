@@ -40,7 +40,6 @@ typedef struct {
 } nxt_regex_err_t;
 
 
-NXT_EXPORT void nxt_regex_init(void);
 NXT_EXPORT nxt_regex_t *nxt_regex_compile(nxt_mp_t *mp, nxt_str_t *source,
     nxt_regex_err_t *err);
 NXT_EXPORT nxt_regex_match_t *nxt_regex_match_create(nxt_mp_t *mp, size_t size);

@@ -20,8 +20,6 @@ typedef struct {
 
 
 NXT_EXPORT nxt_array_t *nxt_services_init(nxt_mp_t *mp);
-NXT_EXPORT nxt_int_t nxt_service_add(nxt_array_t *services,
-    const nxt_service_t *service);
 NXT_EXPORT const void *nxt_service_get(nxt_array_t *services, const char *type,
     const char *name);
 
