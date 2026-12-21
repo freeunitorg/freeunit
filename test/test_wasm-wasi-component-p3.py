@@ -67,6 +67,22 @@ def test_wasm_component_p3_post(p3_echo):
     assert resp['body'] == body, 'request body echoed'
 
 
+@pytest.mark.parametrize('size', [16 * 1024 + 1, 64 * 1024, 1024 * 1024])
+def test_wasm_component_p3_post_streamed(p3_echo, size):
+    # Above 16 KiB the WASI 0.3 path streams the request body to the guest
+    # instead of reading it into memory first.  The reader is at most four
+    # 16 KiB chunks ahead of the guest, so every size here takes more than
+    # one chunk, and the larger two fill that queue.
+    client.load('p3_echo', component=p3_echo)
+
+    body = ''.join(chr(ord('a') + i % 26) for i in range(size))
+
+    resp = client.post(url='/post', body=body, read_buffer_size=size + 4096)
+    assert resp['status'] == 200, 'status'
+    assert len(resp['body']) == size, 'length'
+    assert resp['body'] == body, 'request body echoed'
+
+
 def test_wasm_component_p3_execution_timeout(p3_spin_loop):
     # The WASI 0.3 handler runs inside Store::run_concurrent().  A guest that
     # never yields and never answers must be stopped by the same wasmtime
