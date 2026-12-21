@@ -1,16 +1,21 @@
 use anyhow::{bail, Context, Result};
 use bytes::{Bytes, BytesMut};
+use futures::Stream;
+use http_body::Frame;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::Error;
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::future::Future;
 use std::mem::MaybeUninit;
 use std::os::raw::c_int;
+use std::pin::Pin;
 use std::process::exit;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -20,6 +25,7 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView,
                     WasiView};
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
+use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode as P3ErrorCode;
 use wasmtime_wasi_http::p3::bindings::ServicePre;
 use wasmtime_wasi_http::p3::Request as P3Request;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody,
@@ -425,18 +431,54 @@ impl GlobalState {
         // reachable from an unauthenticated request.
         let builder = self.to_request_builder(info).context(BadRequest)?;
 
-        // Not BadRequest: a negative read comes from read() on the spooled
-        // body failing (src/nxt_unit.c), which is our I/O, not the client's
-        // doing, so it answers 500.
-        let body = self.to_request_body(info)?;
-        let request = builder
-            .body(body)
-            .map_err(anyhow::Error::from)
-            .context(BadRequest)?;
-
         match &self.component {
-            Handler::P2(pre) => self.handle_p2(info, store, request, pre).await,
-            Handler::P3(pre) => self.handle_p3(info, store, request, pre).await,
+            Handler::P2(pre) => {
+                // Not BadRequest: a negative read comes from read() on the
+                // spooled body failing (src/nxt_unit.c), which is our I/O,
+                // not the client's doing, so it answers 500.
+                let body = match self.to_request_body(info, false)? {
+                    RequestBody::Buffered(body) => body,
+                    RequestBody::Streamed(..) => {
+                        unreachable!("the WASI 0.2 path never streams")
+                    }
+                };
+                let request = builder
+                    .body(Full::new(body).map_err(|e| match e {}).boxed())
+                    .map_err(anyhow::Error::from)
+                    .context(BadRequest)?;
+
+                self.handle_p2(info, store, request, pre).await
+            }
+            Handler::P3(pre) => {
+                let (body, reader) = match self.to_request_body(info, true)? {
+                    RequestBody::Buffered(body) => {
+                        (Full::new(body).map_err(|e| match e {}).boxed(), None)
+                    }
+                    RequestBody::Streamed(stream, reader) => {
+                        (stream.into_http_body(), Some(reader))
+                    }
+                };
+
+                let failed = reader.as_ref().map(|r| r.failed.clone());
+                let result = match builder
+                    .body(body)
+                    .map_err(anyhow::Error::from)
+                    .context(BadRequest)
+                {
+                    Ok(request) => {
+                        self.handle_p3(info, store, request, pre, failed).await
+                    }
+                    Err(e) => Err(e),
+                };
+
+                // The reader holds the request's pointer: it must be gone
+                // before handle() ends the request, on every path.
+                if let Some(reader) = reader {
+                    reader.finish().await;
+                }
+
+                result
+            }
         }
     }
 
@@ -518,12 +560,22 @@ impl GlobalState {
     /// the guest task does not return when the response head is ready: it
     /// hands the response out, and then keeps the store running until the
     /// body is written (`body_done`) and the request body is consumed.
+    ///
+    /// `body_failed` is set when the body is streamed: the reader raises it
+    /// before it hands the guest the read error.  A guest that read the body
+    /// before it answered has therefore always seen the flag go up by the
+    /// time its response arrives, and the request is answered 500 instead
+    /// of with a response built from a truncated body.  A guest that answers
+    /// first and reads later gets its status out before the error; the
+    /// request is then ended with an error, as any failure after the
+    /// response head is.
     async fn handle_p3(
         &'static self,
         info: &mut NxtRequestInfo,
         mut store: Store<StoreState>,
-        request: http::Request<BoxBody<Bytes, Error>>,
+        request: http::Request<BoxBody<Bytes, HttpError>>,
         pre: &'static ServicePre<StoreState>,
+        body_failed: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let (body_done, body_written) = tokio::sync::oneshot::channel::<()>();
@@ -571,6 +623,10 @@ impl GlobalState {
             }
         };
 
+        if body_failed.is_some_and(|f| f.load(Ordering::Acquire)) {
+            bail!("failed to read the request body");
+        }
+
         let body = self.send_response(info, response)?;
 
         let written = self
@@ -615,22 +671,35 @@ impl GlobalState {
         Ok(request)
     }
 
+    /// The request body, read into memory or, on the WASI 0.3 path above
+    /// `STREAM_BODY_THRESHOLD`, streamed.
+    ///
+    /// A streamed body is read by a blocking-pool thread, not here: the
+    /// `nxt_unit_request_read()` that reads it is a `memcpy()` or a
+    /// `read()` of the router's spool file (src/nxt_unit.c), either of
+    /// which would hold a runtime worker for as long as it takes.  The
+    /// guest gets the chunks through a `LibunitBodyStream` as the reader
+    /// produces them.
     fn to_request_body(
         &self,
         info: &mut NxtRequestInfo,
-    ) -> Result<BoxBody<Bytes, Error>> {
-        // TODO: should convert the body into a form of `Stream` to become an
-        // async stream of frames. The return value can represent that here
-        // but for now this slurps up the entire body into memory and puts it
-        // all in a single `BytesMut` which is then converted to `Bytes`.
-        let mut body =
-            BytesMut::with_capacity(info.content_length().try_into()?);
+        allow_stream: bool,
+    ) -> Result<RequestBody> {
+        let length = info.content_length();
 
-        // TODO: can this perform a partial read?
-        // TODO: how to make this async at the nxt level?
+        if allow_stream && length > STREAM_BODY_THRESHOLD {
+            let source = NxtRequestInfo {
+                info: info.info,
+                response_started: false,
+            };
+            let (stream, reader) = LibunitBodyStream::spawn(source);
+            return Ok(RequestBody::Streamed(stream, reader));
+        }
+
+        let mut body = BytesMut::with_capacity(length.try_into()?);
         info.request_read(&mut body)?;
 
-        Ok(Full::new(body.freeze()).map_err(|e| match e {}).boxed())
+        Ok(RequestBody::Buffered(body.freeze()))
     }
 
     fn send_response<T>(
@@ -682,6 +751,154 @@ impl GlobalState {
                     // TODO: what to do with trailers?
                 }
             }
+        }
+    }
+}
+
+/// A WASI 0.3 request body larger than this is streamed to the guest; a
+/// smaller one is read into memory first, as the WASI 0.2 path always does.
+const STREAM_BODY_THRESHOLD: u64 = 16 * 1024;
+
+/// How much of a streamed body the reader reads at a time.
+const BODY_CHUNK: usize = 16 * 1024;
+
+/// How many chunks the reader may be ahead of the guest.  This, not the
+/// body size, bounds the memory a streamed body takes.
+const BODY_QUEUE: usize = 4;
+
+enum RequestBody {
+    Buffered(Bytes),
+    Streamed(LibunitBodyStream, BodyReader),
+}
+
+/// Something a body can be read from, a chunk at a time.  `NxtRequestInfo`
+/// in production; the tests below fake a failing one.
+trait BodySource: Send + 'static {
+    /// Append up to `dst`'s spare capacity.  Appending nothing means the
+    /// body is over.
+    fn read_chunk(&mut self, dst: &mut BytesMut) -> Result<()>;
+}
+
+impl BodySource for NxtRequestInfo {
+    fn read_chunk(&mut self, dst: &mut BytesMut) -> Result<()> {
+        self.request_read(dst)
+    }
+}
+
+/// A request body as a `Stream` of chunks that a blocking-pool thread reads.
+///
+/// `poll_next()` never blocks and never calls into libunit: it takes what
+/// the reader has queued, and when nothing is queued it returns `Pending`
+/// and is woken by the reader's next send.
+struct LibunitBodyStream {
+    rx: mpsc::Receiver<std::io::Result<Bytes>>,
+}
+
+/// The thread that reads a streamed body.  It holds the request's pointer,
+/// so `finish()` must be awaited before the request is ended.
+struct BodyReader {
+    /// Dropped by `finish()`: the reader stops at its next chunk, or at
+    /// once if it is waiting for room in the queue.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+    /// Raised before the read error is queued for the guest.
+    failed: Arc<AtomicBool>,
+}
+
+impl LibunitBodyStream {
+    fn spawn(source: impl BodySource) -> (LibunitBodyStream, BodyReader) {
+        let (tx, rx) = mpsc::channel(BODY_QUEUE);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            read_body(source, tx, stopped, &flag)
+        });
+
+        (
+            LibunitBodyStream { rx },
+            BodyReader {
+                stop: Some(stop),
+                task,
+                failed,
+            },
+        )
+    }
+
+    fn into_http_body(self) -> BoxBody<Bytes, HttpError> {
+        StreamBody::new(futures::StreamExt::map(self, |chunk| {
+            chunk.map(Frame::data).map_err(|e| {
+                HttpError::from(P3ErrorCode::InternalError(Some(format!(
+                    "failed to read the request body: {e}"
+                ))))
+            })
+        }))
+        .boxed()
+    }
+}
+
+impl Stream for LibunitBodyStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl BodyReader {
+    /// Stop the reader and wait until it no longer touches the request.
+    async fn finish(mut self) {
+        drop(self.stop.take());
+
+        // A panic in the reader already aborted the process
+        // (`panic = 'abort'`); a cancelled blocking task never ran.  Either
+        // way it no longer reads.
+        let _ = (&mut self.task).await;
+    }
+}
+
+/// The reader's loop: read a chunk, queue it, until the body ends, the read
+/// fails, the guest drops the stream, or `finish()` says stop.
+fn read_body(
+    mut source: impl BodySource,
+    tx: mpsc::Sender<std::io::Result<Bytes>>,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+    failed: &AtomicBool,
+) {
+    loop {
+        // Closed, the only way it ends, means `finish()` was called.
+        if !matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            return;
+        }
+
+        let mut chunk = BytesMut::with_capacity(BODY_CHUNK);
+        let item = match source.read_chunk(&mut chunk) {
+            Ok(()) if chunk.is_empty() => return,
+            Ok(()) => Ok(chunk.freeze()),
+            Err(e) => {
+                failed.store(true, Ordering::Release);
+                Err(std::io::Error::other(format!("{e:#}")))
+            }
+        };
+        let last = item.is_err();
+
+        // Not `blocking_send()`: a guest that stops reading would leave
+        // this thread waiting for room forever, and `finish()` with it.
+        let send = std::pin::pin!(tx.send(item));
+        let sent = futures::executor::block_on(futures::future::select(
+            send,
+            &mut stopped,
+        ));
+
+        match sent {
+            futures::future::Either::Left((Ok(()), _)) if !last => {}
+            _ => return,
         }
     }
 }
@@ -1143,3 +1360,96 @@ impl WasiHttpView for StoreState {
 }
 
 impl StoreState {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+
+    /// A body of `len` bytes, `i % 251` each, whose reads fail once
+    /// `fail_at` bytes have been read.
+    struct FakeSource {
+        len: usize,
+        pos: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl BodySource for FakeSource {
+        fn read_chunk(&mut self, dst: &mut BytesMut) -> Result<()> {
+            if self.fail_at.is_some_and(|at| self.pos >= at) {
+                bail!("failed to read the request body");
+            }
+            let n = (self.len - self.pos).min(dst.capacity() - dst.len());
+            dst.extend((self.pos..self.pos + n).map(|i| (i % 251) as u8));
+            self.pos += n;
+            Ok(())
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().build().unwrap()
+    }
+
+    #[test]
+    fn streams_a_body_larger_than_the_queue() {
+        let len = BODY_CHUNK * BODY_QUEUE * 3 + 123;
+        runtime().block_on(async {
+            let (stream, reader) = LibunitBodyStream::spawn(FakeSource {
+                len,
+                pos: 0,
+                fail_at: None,
+            });
+            let chunks: Vec<_> = stream.collect().await;
+            reader.finish().await;
+
+            let body: Vec<u8> =
+                chunks.into_iter().flat_map(|c| c.unwrap()).collect();
+            let want: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            assert_eq!(body, want);
+        });
+    }
+
+    #[test]
+    fn a_failed_read_ends_the_stream_with_an_error() {
+        runtime().block_on(async {
+            let (stream, reader) = LibunitBodyStream::spawn(FakeSource {
+                len: BODY_CHUNK * 8,
+                pos: 0,
+                fail_at: Some(BODY_CHUNK * 2),
+            });
+            let failed = reader.failed.clone();
+            let chunks: Vec<_> = stream.collect().await;
+            reader.finish().await;
+
+            assert_eq!(chunks.len(), 3, "two chunks, then the error");
+            assert!(chunks[..2].iter().all(|c| c.is_ok()));
+            assert!(chunks[2].is_err());
+            assert!(failed.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn finish_stops_a_reader_whose_stream_is_never_read() {
+        let rt = runtime();
+        let (stream, reader) = rt.block_on(async {
+            LibunitBodyStream::spawn(FakeSource {
+                len: BODY_CHUNK * 64,
+                pos: 0,
+                fail_at: None,
+            })
+        });
+
+        // Let the reader fill the queue and wait for room.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            rt.block_on(reader.finish());
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("finish() returned");
+        drop(stream);
+    }
+}
