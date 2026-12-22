@@ -1493,7 +1493,7 @@ nxt_http_pass_query(nxt_task_t *task, nxt_http_request_t *r,
         return;
     }
 
-    nxt_http_request_action(task, r, action);
+    nxt_http_request_action_run(task, r, action);
 }
 
 
