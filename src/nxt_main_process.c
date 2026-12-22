@@ -123,6 +123,7 @@ static void nxt_main_port_access_log_handler(nxt_task_t *task,
 #if (NXT_TESTS)
 static nxt_uint_t  nxt_main_test_process_new_failure_count;
 static nxt_msec_t  nxt_main_test_store_delay;
+static nxt_uint_t  nxt_main_test_store_fork_failure_count;
 static nxt_uint_t  nxt_main_test_whoami_ready_failure_count;
 
 
@@ -858,6 +859,14 @@ void
 nxt_main_test_store_set_delay(nxt_msec_t delay)
 {
     nxt_main_test_store_delay = delay;
+}
+
+
+/* Make the next "failures" calls of fork() for a store child fail. */
+void
+nxt_main_test_store_fork_failures(nxt_uint_t failures)
+{
+    nxt_main_test_store_fork_failure_count = failures;
 }
 
 
@@ -3038,7 +3047,17 @@ nxt_main_store_fork(nxt_task_t *task)
 {
     nxt_pid_t  pid;
 
-    pid = fork();
+#if (NXT_TESTS)
+    if (nxt_main_test_store_fork_failure_count != 0) {
+        nxt_main_test_store_fork_failure_count--;
+        nxt_errno = NXT_EAGAIN;
+        pid = -1;
+
+    } else
+#endif
+    {
+        pid = fork();
+    }
 
     if (nxt_slow_path(pid < 0)) {
         nxt_alert(task, "fork() failed for the state store %E", nxt_errno);
@@ -3071,6 +3090,7 @@ nxt_main_store_fork(nxt_task_t *task)
 static void
 nxt_main_store_start(nxt_task_t *task, u_char *p, size_t size)
 {
+    nxt_int_t   ret;
     nxt_pid_t   pid;
     nxt_bool_t  version;
 
@@ -3084,13 +3104,16 @@ nxt_main_store_start(nxt_task_t *task, u_char *p, size_t size)
 
     if (nxt_slow_path(pid < 0)) {
         /* Do not lose the store: do it in main, as before the child. */
-        if (nxt_main_store_files(task, p, size, version) == NXT_OK
-            && version)
-        {
+        ret = nxt_main_store_files(task, p, size, version);
+
+        if (ret == NXT_OK && version) {
             nxt_conf_ver = NXT_VERNUM;
         }
 
         nxt_mem_munmap(p, size);
+
+        /* No child exits, so answer the controller here. */
+        nxt_main_store_reply(task, ret);
         return;
     }
 
