@@ -2315,6 +2315,59 @@ nxt_app_parse_type(u_char *p, size_t length)
 }
 
 
+/*
+ * Attributes of the worker threads of a language module.  "stack_size" is the
+ * "thread_stack_size" option, 0 if it is not set.  Returns 0 or an errno code.
+ *
+ * Without the option the stack is as large as the soft RLIMIT_STACK, up to
+ * NXT_APP_THREAD_STACK_MAX.  glibc does the same with its own default, but
+ * musl ignores the limit and gives 128K.  That is too small for a JVM, which
+ * keeps about 100K of it as guard zones, and for the C recursion of Python.
+ * The cap is for systems where the limit is much larger than the default of
+ * a thread, such as FreeBSD.  A larger default of the system is kept.
+ */
+
+#define NXT_APP_THREAD_STACK_MAX  (8 * 1024 * 1024)
+
+
+int
+nxt_app_thread_attr_init(pthread_attr_t *attr, size_t stack_size)
+{
+    int            err;
+    size_t         size;
+    struct rlimit  rlim;
+
+    err = pthread_attr_init(attr);
+    if (nxt_slow_path(err != 0)) {
+        return err;
+    }
+
+    if (stack_size != 0) {
+        return pthread_attr_setstacksize(attr, stack_size);
+    }
+
+    err = pthread_attr_getstacksize(attr, &size);
+    if (nxt_slow_path(err != 0)) {
+        return err;
+    }
+
+    if (nxt_slow_path(getrlimit(RLIMIT_STACK, &rlim) != 0)) {
+        return 0;
+    }
+
+    /* RLIM_INFINITY is larger than the cap. */
+
+    stack_size = nxt_min(rlim.rlim_cur, (rlim_t) NXT_APP_THREAD_STACK_MAX);
+    stack_size -= stack_size % nxt_pagesize;
+
+    if (stack_size <= size) {
+        return 0;
+    }
+
+    return pthread_attr_setstacksize(attr, stack_size);
+}
+
+
 nxt_int_t
 nxt_unit_default_init(nxt_task_t *task, nxt_unit_init_t *init,
     nxt_common_app_conf_t *conf)
