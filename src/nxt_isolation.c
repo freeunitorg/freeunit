@@ -1708,21 +1708,21 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
 undo:
 
     /*
-     * Unmount only the destinations that this call mounted.  A skipped or
-     * failed destination is not mounted, and its path can go through a
-     * symlink.  The walk is the one of nxt_isolation_unmount_all().
+     * With the array of ids, the main process unmounts what was mounted, after
+     * this process exits.  It can unmount the same destinations of an older
+     * prototype now, and the two processes would try to unmount the same
+     * mount: then the one below it stays.
+     *
+     * Without the array, unmount only the destinations that this call mounted.
+     * A skipped or failed destination is not mounted, and its path can go
+     * through a symlink.  The walk is the one of nxt_isolation_unmount_all().
      */
-    n = i;
+    n = (ids == NULL) ? i : 0;
 
     for (i = 0; i < n; i++) {
         if (mounted[i]) {
             nxt_isolation_unmount_dst(task, rootfs_fd, process, &mnt[i],
-                                      mnt[i].dst + rootfs_len + 1,
-                                      (ids != NULL) ? ids[i] : -1);
-
-            if (ids != NULL) {
-                ids[i] = 0;
-            }
+                                      mnt[i].dst + rootfs_len + 1, -1);
         }
     }
 
