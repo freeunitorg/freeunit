@@ -14,6 +14,11 @@ nxt_int_t nxt_isolation_prepare_rootfs(nxt_task_t *task,
     nxt_process_t *process);
 nxt_int_t nxt_isolation_change_root(nxt_task_t *task, nxt_process_t *process);
 
+#if (NXT_HAVE_CLONE_NEWNS)
+void nxt_isolation_mount_ns_refused(nxt_task_t *task,
+    const nxt_process_t *process);
+#endif
+
 #if (NXT_TESTS)
 /* The mount destination walk, for the mount destination test. */
 nxt_int_t nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,

@@ -9,6 +9,7 @@
 
 #include <nxt_application.h>
 #include <nxt_cgroup.h>
+#include <nxt_isolation.h>
 
 #if (NXT_HAVE_LINUX_NS)
 #include <nxt_clone.h>
@@ -609,16 +610,9 @@ nxt_process_unshare(nxt_task_t *task, nxt_process_t *process,
         if (nxt_slow_path(ret == -1)) {
             nxt_alert(task, "unshare() failed for %s %E", process->name,
                       nxt_errno);
-
 #if (NXT_HAVE_ISOLATION_ROOTFS) && (NXT_HAVE_CLONE_NEWNS)
-            if (process->isolation.automount_ns) {
-                nxt_log(task, NXT_LOG_ERR, "the mounts of a \"rootfs\" need "
-                        "a mount namespace: allow unshare(CLONE_NEWNS), or "
-                        "turn off \"procfs\", \"tmpfs\" and "
-                        "\"language_deps\" in \"automount\"");
-            }
+            nxt_isolation_mount_ns_refused(task, process);
 #endif
-
             goto fail;
         }
     }

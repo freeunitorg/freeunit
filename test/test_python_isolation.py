@@ -583,18 +583,30 @@ def test_python_isolation_rootfs_in_tree_link(
     assert not host_mounts(temp_dir), 'no mount left'
 
 
-# The number of the unshare() system call.
-UNSHARE = {'aarch64': 97, 'x86_64': 272}
+# The numbers of the unshare() and mount() system calls.
+SYSCALLS = {'aarch64': (97, 40), 'x86_64': (272, 165)}
 
 
-def refuse_unshare():
-    # Install a seccomp filter in this process: unshare() fails with EPERM
-    # and mount() works, as with "RestrictNamespaces=yes" of systemd.
+def refuse_mount_ns(call):
+    # Install a seccomp filter in this process.  With "unshare", unshare()
+    # fails with EPERM and mount() works, as with "RestrictNamespaces=yes" of
+    # systemd.  With "slave", only mount(MS_REC|MS_SLAVE) fails.
+    unshare, mount = SYSCALLS[platform.machine()]
+
+    if call == 'unshare':
+        match = ((0x15, 0, 1, unshare),)
+    else:
+        match = (
+            (0x15, 0, 3, mount),
+            (0x20, 0, 0, 40),  # Load the low half of the mount flags.
+            (0x15, 0, 1, 0x84000),  # MS_REC|MS_SLAVE
+        )
+
     program = b''.join(
         struct.pack('HBBI', *instruction)
         for instruction in (
             (0x20, 0, 0, 0),  # Load the number of the system call.
-            (0x15, 0, 1, UNSHARE[platform.machine()]),
+            *match,
             (0x06, 0, 0, 0x00050000 | errno.EPERM),  # SECCOMP_RET_ERRNO
             (0x06, 0, 0, 0x7FFF0000),  # SECCOMP_RET_ALLOW
         )
@@ -607,20 +619,27 @@ def refuse_unshare():
         raise OSError(ctypes.get_errno(), 'prctl(PR_SET_SECCOMP)')
 
 
+@pytest.mark.parametrize('call', ['unshare', 'slave'])
 def test_python_isolation_rootfs_mount_ns_refused_stored(
-    monkeypatch, require, requires_restart, skip_alert, wait_for_record
+    call, monkeypatch, require, requires_restart, skip_alert, wait_for_record
 ):
-    """The host refuses unshare(CLONE_NEWNS) and allows mount().  unitd
-    starts on the stored configuration.  An application with a "rootfs" is
-    refused with advice in the log, and no mount is made on the host.
-    Without the "rootfs" the application starts."""
+    """The host refuses unshare(CLONE_NEWNS), or MS_SLAVE in the new
+    namespace, and allows other mounts.  unitd starts on the stored
+    configuration.  An application with a "rootfs" is refused with advice in
+    the log, and no mount is made on the host.  Without the "rootfs" the
+    application starts."""
 
     require({'privileged_user': True})
 
-    if platform.machine() not in UNSHARE:
-        pytest.skip('unknown number of unshare()')
+    if platform.machine() not in SYSCALLS:
+        pytest.skip('unknown system call numbers')
 
-    skip_alert(r'unshare\(', r'failed to apply', r'process .* exited')
+    skip_alert(
+        r'unshare\(',
+        r'mount\("/", MS_REC\|MS_SLAVE\)',
+        r'failed to apply',
+        r'process .* exited',
+    )
 
     workdir = Path(tempfile.mkdtemp(prefix='unit-test-refused-'))
     workdir.chmod(0o755)
@@ -645,7 +664,9 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
             context.setattr(
                 subprocess,
                 'Popen',
-                functools.partial(subprocess.Popen, preexec_fn=refuse_unshare),
+                functools.partial(
+                    subprocess.Popen, preexec_fn=lambda: refuse_mount_ns(call)
+                ),
             )
             unit_run(state_dir=str(workdir / 'state'))
 
@@ -654,6 +675,13 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
             r'\[error\].+the mounts of a "rootfs" need a mount namespace'
         ), 'advice'
         assert not host_mounts(workdir), 'no mount on the host'
+
+        if call == 'unshare':
+            assert 'success' in client.conf(
+                {"mount": True}, 'applications/empty/isolation/namespaces'
+            )
+            assert client.get()['status'] == 503, '"mount" is refused'
+            assert not host_mounts(workdir), '"mount", no mount on the host'
 
         client.load('empty')
 
