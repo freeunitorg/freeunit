@@ -54,6 +54,7 @@ typedef enum {
     NXT_UNIT_MSG_TEST_PLAIN_HELD,
     NXT_UNIT_MSG_TEST_NO_CHUNK,
     NXT_UNIT_MSG_TEST_WRITE_FIRST,
+    NXT_UNIT_MSG_TEST_DEAD_SEGMENT,
 } nxt_unit_msg_test_mode_t;
 
 
@@ -96,6 +97,9 @@ static pid_t                    nxt_unit_msg_test_pid;
 static nxt_unit_ctx_t           *nxt_unit_msg_test_ctx;
 static nxt_unit_ctx_t           *nxt_unit_msg_test_follower;
 static nxt_port_mmap_header_t   *nxt_unit_msg_test_seg0;
+/* For nxt_unit_msg_test_dead_segment(). */
+static nxt_unit_request_info_t  *nxt_unit_msg_test_fail_mmap;
+static nxt_unit_buf_t           *nxt_unit_msg_test_other_buf;
 static uint16_t                 nxt_unit_msg_test_reply_port
                                     = NXT_UNIT_MSG_TEST_ROUTER_PORT;
 static uint32_t                 nxt_unit_msg_test_stream
@@ -126,6 +130,7 @@ static int nxt_unit_msg_test_respond_held(nxt_unit_request_info_t *req);
 static int nxt_unit_msg_test_respond_no_chunk(nxt_unit_request_info_t *req);
 static int nxt_unit_msg_test_respond_write_first(
     nxt_unit_request_info_t *req);
+static int nxt_unit_msg_test_dead_segment(nxt_unit_request_info_t *req);
 
 static void nxt_unit_msg_test_stall_step(const nxt_port_msg_t *msg);
 
@@ -283,6 +288,12 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
         nxt_unit_request_done(req, NXT_UNIT_OK);
 
         return;
+
+    case NXT_UNIT_MSG_TEST_DEAD_SEGMENT:
+        nxt_unit_msg_test_handler_ok =
+            nxt_unit_msg_test_dead_segment(req) == NXT_UNIT_OK;
+
+        break;
     }
 
     nxt_unit_request_done(req, NXT_UNIT_ERROR);
@@ -325,6 +336,17 @@ nxt_unit_msg_test_close(nxt_unit_request_info_t *req)
 }
 
 
+/* Takes a whole segment on a thread of its own. */
+static void *
+nxt_unit_msg_test_other_thread(void *data)
+{
+    nxt_unit_msg_test_other_buf =
+        nxt_unit_response_buf_alloc(data, PORT_MMAP_DATA_SIZE);
+
+    return NULL;
+}
+
+
 static ssize_t
 nxt_unit_msg_test_send(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     const void *buf, size_t buf_size, const void *oob, size_t oob_size)
@@ -334,6 +356,28 @@ nxt_unit_msg_test_send(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_unit_msg_test_dgram_t  *d;
 
     msg = buf;
+
+    /*
+     * The send of a new segment fails after another thread appended the
+     * next one.
+     */
+    if (nxt_unit_msg_test_fail_mmap != NULL
+        && msg->type == _NXT_PORT_MSG_MMAP)
+    {
+        pthread_t                thread;
+        nxt_unit_request_info_t  *req;
+
+        req = nxt_unit_msg_test_fail_mmap;
+        nxt_unit_msg_test_fail_mmap = NULL;
+
+        if (pthread_create(&thread, NULL, nxt_unit_msg_test_other_thread, req)
+            == 0)
+        {
+            pthread_join(thread, NULL);
+        }
+
+        return -1;
+    }
 
     if (nxt_unit_msg_test_full_fd != -1 && buf_size >= sizeof(nxt_port_msg_t)
         && (msg->type == _NXT_PORT_MSG_RPC_READY
@@ -2409,6 +2453,55 @@ nxt_unit_msg_test_respond_held(nxt_unit_request_info_t *req)
 }
 
 
+/*
+ * With a "shm" limit of two segments, one is live and the entry of the failed
+ * one stays.  The failed one must not count against the limit.
+ */
+static int
+nxt_unit_msg_test_dead_segment(nxt_unit_request_info_t *req)
+{
+    char     part[NXT_UNIT_MSG_TEST_WRITE_SIZE];
+    ssize_t  n;
+
+    if (nxt_unit_response_init(req, 200, 0, 0) != NXT_UNIT_OK) {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_unit_msg_test_fail_mmap = req;
+
+    if (nxt_unit_response_buf_alloc(req, PORT_MMAP_DATA_SIZE) != NULL
+        || nxt_unit_msg_test_other_buf == NULL)
+    {
+        return NXT_UNIT_ERROR;
+    }
+
+    memset(part, 'B', sizeof(part));
+
+    /* At the limit it writes nothing, and does not wait. */
+    n = nxt_unit_response_write_nb(req, part, sizeof(part), 0);
+
+    nxt_unit_buf_free(nxt_unit_msg_test_other_buf);
+
+    return (n == (ssize_t) sizeof(part)) ? NXT_UNIT_OK : NXT_UNIT_ERROR;
+}
+
+
+static int
+nxt_unit_msg_test_dead_segment_case(void *data)
+{
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_DEAD_SEGMENT;
+
+    if (nxt_unit_msg_test_send_request(2, NULL) != NXT_UNIT_OK
+        || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        return 2;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
 /* A header in shared memory, then a body part that finds no free chunk. */
 static int
 nxt_unit_msg_test_respond_no_chunk(nxt_unit_request_info_t *req)
@@ -4428,6 +4521,9 @@ main(void)
     init.callbacks.port_recv = nxt_unit_msg_test_recv;
     init.callbacks.quit = nxt_unit_msg_test_quit;
 
+    /* Two segments, for nxt_unit_msg_test_dead_segment_case(). */
+    init.shm_limit = 2 * PORT_MMAP_DATA_SIZE;
+
     init.ready_port.id.pid = getpid();
     init.ready_port.id.id = 1;
     init.ready_port.in_fd = -1;
@@ -4638,6 +4734,11 @@ main(void)
     nxt_unit_msg_test_in_child("without shared memory a response keeps its "
                                "order on the socket",
                                nxt_unit_msg_test_no_shm_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a segment whose send failed leaves room in "
+                               "the shm limit",
+                               nxt_unit_msg_test_dead_segment_case, NULL,
                                NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a plain buffer keeps its request on the "
