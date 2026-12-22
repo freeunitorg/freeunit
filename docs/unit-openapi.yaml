@@ -4292,6 +4292,103 @@ paths:
         "404":
           $ref: "#/components/responses/responseNotFound"
 
+  /config/settings/http/compression/compressors/{arrayIndex}/max_length:
+    summary: "Endpoint for the enabled compressor `max_length` object"
+    get:
+      operationId: getSettingsHttpCompressionCompressorsCompressorMaxLength
+      summary: "Retrieve the compressor max_length object"
+      description: "Retrieves the compressor `max_length` object that
+        represents the maximum length of data to compress.  A longer
+        response is not compressed; 0 means no limit.  It applies only to a
+        response of known length."
+
+      tags:
+        - settings
+        - config
+
+      parameters:
+        - $ref: "#/components/parameters/arrayIndex"
+
+      responses:
+        "200":
+          description: "OK; the compressor `max_length` object exists in the
+            configuration."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/configSettingsHttpCompressionCompressorsCompressorMaxLength"
+
+              examples:
+                example1:
+                  $ref: "#/components/examples/configSettingsHttpCompressionCompressorsCompressorMaxLength"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+    put:
+      operationId: updateSettingsHttpCompressionCompressorsCompressorMaxLength
+      summary: "Create or overwrite a compressors array max_length item in
+        HTTP compression"
+      description: "Overwrites the compressor `max_length` integer that
+        represents the maximum length of data to compress.  A longer
+        response is not compressed; 0 means no limit.  It applies only to a
+        response of known length."
+
+      tags:
+        - settings
+        - config
+
+      parameters:
+        - $ref: "#/components/parameters/arrayIndex"
+
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: integer
+
+            examples:
+              example1:
+                $ref: "#/components/examples/configSettingsHttpCompressionCompressorsCompressorMaxLength"
+
+      responses:
+        "200":
+          $ref: "#/components/responses/responseOkUpdated"
+
+        "400":
+          $ref: "#/components/responses/responseBadRequest"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+        "500":
+          $ref: "#/components/responses/responseInternalError"
+
+    delete:
+      operationId: deleteSettingsHttpCompressionCompressorsCompressorMaxLength
+      summary: "Delete a compressors array max_length item in HTTP
+        compression"
+      description: "Deletes the compressor `max_length` integer that
+        represents the maximum length of data to compress.  A longer
+        response is not compressed; 0 means no limit.  It applies only to a
+        response of known length."
+
+      tags:
+        - settings
+        - config
+
+      parameters:
+        - $ref: "#/components/parameters/arrayIndex"
+
+      responses:
+        "200":
+          $ref: "#/components/responses/responseOkDeleted"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
   /config/settings/http/discard_unsafe_fields:
     summary: "Endpoint for the `discard_unsafe_fields` option in `http`"
     get:
@@ -6731,6 +6828,11 @@ components:
       summary: "The minimum amount of data to consider for compression"
       value: 2048
 
+    # /config/settings/http/compression/compressors/{arrayIndex}/max_length
+    configSettingsHttpCompressionCompressorsCompressorMaxLength:
+      summary: "The maximum amount of data to compress"
+      value: 1048576
+
     # /config/settings/http/static
     configSettingsHttpStatic:
       summary: "Static content settings"
@@ -8439,6 +8541,17 @@ components:
               unknown length is compressed whatever its size.
               On 32-bit platforms, less than 2147483648."
 
+          max_length:
+            type: integer
+            format: int64
+            minimum: 0
+            description: "Maximum amount of data to compress; a longer
+              response is not compressed.  0, the default, means no limit.
+              If not 0, it must not be less than `min_length`.  It applies
+              only to a response of known length; a response of unknown
+              length is compressed whatever its size.
+              On 32-bit platforms, less than 2147483648."
+
     # /config/settings/http/compression/compressors/{arrayIndex}/encoding
     configSettingsHttpCompressionCompressorsCompressorEncoding:
       type: string
@@ -8456,6 +8569,15 @@ components:
       minimum: 0
       description: "An integer describing the minimum length of data to
         consider ofr compression.  On 32-bit platforms, less than
+        2147483648."
+
+    # /config/settings/http/compression/compressors/{arrayIndex}/max_length
+    configSettingsHttpCompressionCompressorsCompressorMaxLength:
+      type: integer
+      format: int64
+      minimum: 0
+      description: "An integer describing the maximum length of data to
+        compress; 0 means no limit.  On 32-bit platforms, less than
         2147483648."
 
     # /config/settings/http/static

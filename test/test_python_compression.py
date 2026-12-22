@@ -865,3 +865,40 @@ def test_python_compression_accept_ranges(names):
     assert 'Content-Encoding' not in headers, 'identity'
     assert sorted(ranges(headers)) == sorted(names.split(',')), 'identity'
     assert body == b'0123456789' * 10, 'identity body'
+
+
+@pytest.mark.parametrize(
+    ('limit', 'length', 'coded'),
+    [
+        (PARTS * SIZE, str(PARTS * SIZE), True),
+        (PARTS * SIZE - 1, str(PARTS * SIZE), False),
+        # A response of unknown length has nothing to compare with the limit.
+        (1, 'none', True),
+    ],
+)
+def test_python_compression_max_length(limit, length, coded):
+    setup_compression('gzip')
+
+    assert 'success' in client.conf(
+        str(limit), 'settings/http/compression/compressors/0/max_length'
+    ), 'max_length'
+
+    status, headers, body = fetch(
+        1, 'gzip', extra={'X-Content-Length': length}
+    )
+
+    assert status == 200
+    assert headers['Vary'] == 'Accept-Encoding'
+
+    if coded:
+        assert headers.get('Content-Encoding') == 'gzip'
+
+        if headers.get('Transfer-Encoding') == 'chunked':
+            body = dechunk(body)
+
+        assert gzip.decompress(body) == expected(1)
+
+    else:
+        assert 'Content-Encoding' not in headers
+        assert headers['Content-Length'] == length
+        assert body == expected(1)

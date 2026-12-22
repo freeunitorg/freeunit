@@ -58,6 +58,7 @@ struct nxt_http_comp_type_s {
 struct nxt_http_comp_opts_s {
     int                         level;
     nxt_off_t                   min_len;
+    nxt_off_t                   max_len;  /* 0 is no limit. */
 };
 
 /*
@@ -70,6 +71,9 @@ nxt_static_assert(sizeof(((nxt_http_comp_opts_t *) 0)->level) == sizeof(int),
 nxt_static_assert(sizeof(((nxt_http_comp_opts_t *) 0)->min_len)
                   == sizeof(off_t),
                   "\"min_length\" is mapped with NXT_CONF_MAP_OFF");
+nxt_static_assert(sizeof(((nxt_http_comp_opts_t *) 0)->max_len)
+                  == sizeof(off_t),
+                  "\"max_length\" is mapped with NXT_CONF_MAP_OFF");
 
 struct nxt_http_comp_compressor_s {
     const nxt_http_comp_type_t  *type;
@@ -143,6 +147,10 @@ static const nxt_conf_map_t  nxt_http_comp_compressors_opts_map[] = {
         nxt_string("min_length"),
         NXT_CONF_MAP_OFF,
         offsetof(nxt_http_comp_opts_t, min_len),
+    }, {
+        nxt_string("max_length"),
+        NXT_CONF_MAP_OFF,
+        offsetof(nxt_http_comp_opts_t, max_len),
     },
 };
 
@@ -981,8 +989,12 @@ nxt_http_comp_resp_length(const nxt_http_request_t *r)
 
 
 /*
- * Tells whether "min_length" refuses this response.  A body of unknown
- * length is compressed, so it is never below the minimum.
+ * Tells whether "min_length" or "max_length" refuses this response.  A body
+ * of unknown length is compressed, so it is never outside these limits.  A
+ * "max_length" of 0 is no limit.
+ *
+ * The maximum is for the router thread: it compresses a static file of any
+ * size by itself, while the other connections of the thread wait (#860).
  *
  * nxt_http_comp_negotiate() and nxt_http_comp_apply_compression() both
  * call this, and they must get the same answer.  The first decides
@@ -991,10 +1003,16 @@ nxt_http_comp_resp_length(const nxt_http_request_t *r)
  */
 
 static bool
-nxt_http_comp_below_min_len(nxt_off_t clen,
-                            const nxt_http_comp_compressor_t *compressor)
+nxt_http_comp_length_refused(nxt_off_t clen,
+                             const nxt_http_comp_compressor_t *compressor)
 {
-    return clen > -1 && clen < compressor->opts.min_len;
+    const nxt_http_comp_opts_t  *opts = &compressor->opts;
+
+    if (clen < 0) {
+        return false;
+    }
+
+    return clen < opts->min_len || (opts->max_len > 0 && clen > opts->max_len);
 }
 
 
@@ -1127,16 +1145,16 @@ nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
             }
 
             /*
-             * A coding below its own "min_length" is never applied.  So it
-             * cannot replace a refused identity, and it must not outrank a
-             * coding that can be applied.  "min_length" is set per
-             * compressor.  With gzip at 1000 and zstd at 0, a 100-byte
-             * response can be served as zstd.  Before, gzip was selected on
-             * its weight alone, and a request that could be satisfied was
-             * refused.
+             * A coding outside its own "min_length" and "max_length" is
+             * never applied.  So it cannot replace a refused identity, and
+             * it must not outrank a coding that can be applied.  The limits
+             * are set per compressor.  With a "min_length" of 1000 for gzip
+             * and 0 for zstd, a 100-byte response can be served as zstd.
+             * Before, gzip was selected on its weight alone, and a request
+             * that could be satisfied was refused.
              */
 
-            if (nxt_http_comp_below_min_len(clen, &conf->enabled[ecidx])) {
+            if (nxt_http_comp_length_refused(clen, &conf->enabled[ecidx])) {
                 continue;
             }
         }
@@ -1210,7 +1228,7 @@ nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
                     continue;
                 }
 
-                if (nxt_http_comp_below_min_len(clen, &conf->enabled[i])) {
+                if (nxt_http_comp_length_refused(clen, &conf->enabled[i])) {
                     continue;
                 }
 
@@ -1611,8 +1629,8 @@ nxt_http_comp_check_acceptable(nxt_task_t *task, nxt_http_request_t *r)
      *
      * A body of unknown length (-1) is negotiated and coded like any other:
      * it is sent chunked, and the last buffer of the response ends the
-     * stream.  "min_length" applies only to a known length, see
-     * nxt_http_comp_below_min_len().  Unknown length used to skip
+     * stream.  "min_length" and "max_length" apply only to a known length,
+     * see nxt_http_comp_length_refused().  Unknown length used to skip
      * compression as well, so a streamed application response, and any PHP
      * script that does not send Content-Length, was never compressed (#856).
      */
@@ -1748,8 +1766,8 @@ nxt_http_comp_check_acceptable(nxt_task_t *task, nxt_http_request_t *r)
      * A coding was selected, but the "types" rule below can still withdraw
      * it, and the fallback is always identity.  When the client refused
      * identity, that fallback does not exist.  So the answer is 406, not
-     * the bytes that the client refused.  "min_length" cannot reach here: a
-     * coding below it is not selected.
+     * the bytes that the client refused.  "min_length" and "max_length"
+     * cannot reach here: a coding that they refuse is not selected.
      */
 
     if (mime_type.start == NULL) {
@@ -1896,7 +1914,7 @@ nxt_http_comp_apply_compression(nxt_task_t *task, nxt_http_request_t *r)
 
     ctx->resp_clen = nxt_http_comp_resp_length(r);
 
-    if (nxt_http_comp_below_min_len(ctx->resp_clen, compressor)) {
+    if (nxt_http_comp_length_refused(ctx->resp_clen, compressor)) {
         return NXT_OK;
     }
 
@@ -1988,6 +2006,7 @@ nxt_http_comp_set_compressor(nxt_task_t *task, nxt_router_conf_t *rtcf,
     compr->type = &nxt_http_comp_compressors[cidx];
     compr->opts.level = compr->type->def_compr;
     compr->opts.min_len = -1;
+    compr->opts.max_len = 0;
 
     ret = nxt_conf_map_object(rtcf->mem_pool, comp,
                               nxt_http_comp_compressors_opts_map,
