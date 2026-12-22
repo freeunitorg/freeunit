@@ -90,6 +90,7 @@ typedef struct {
     u_char                   *rootfs;
     nxt_process_automount_t  automount;
     nxt_array_t              *mounts;     /* of nxt_mount_t */
+    int64_t                  *mount_ids;  /* shared with the main process */
 
     nxt_isolation_cleanup_t  cleanup;
 
