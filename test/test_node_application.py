@@ -541,3 +541,18 @@ def test_node_application_header_name_long(wait_for_record):
             resp['body'] == f'Response header name is too long ({length} '
             'bytes, the limit is 255)'
         ), f'caught body {length}'
+
+
+def test_node_application_write_after_end(wait_for_record):
+    client.load('write_after_end')
+
+    # The data of a write() after end() must not reach the client, and the
+    # callback runs once, with the error.
+    assert client.get()['body'] == 'end', 'body'
+    assert (
+        wait_for_record(r'error event: Write after end') is not None
+    ), 'error event'
+    assert (
+        wait_for_record(r'write returned false, callbacks: Write after end$')
+        is not None
+    ), 'return value and callback'

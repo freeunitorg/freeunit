@@ -340,7 +340,9 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
             if (typeof callback === 'function') {
                 callback(err);
             }
-        })
+        });
+
+        return false;
     }
 
     return this._writeBody(chunk, encoding, callback);
