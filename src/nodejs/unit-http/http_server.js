@@ -254,6 +254,11 @@ ServerResponse.prototype._sendHeaders = function _sendHeaders() {
 
 ServerResponse.prototype._write = unit_lib.response_write;
 
+function isUtf8(encoding) {
+    /* Buffer.byteLength() counts an unknown encoding as UTF-8. */
+    return !Buffer.isEncoding(encoding) || /^utf-?8$/i.test(encoding);
+}
+
 ServerResponse.prototype._writeBody = function(chunk, encoding, callback) {
     var contentLength = 0;
     var res, o;
@@ -280,7 +285,11 @@ ServerResponse.prototype._writeBody = function(chunk, encoding, callback) {
         if (typeof chunk === 'string') {
             contentLength = Buffer.byteLength(chunk, encoding);
 
-            if (contentLength > unit_lib.buf_min) {
+            /*
+             * response_write() copies a string as UTF-8, so a string in
+             * another encoding has to be converted here.
+             */
+            if (contentLength > unit_lib.buf_min || !isUtf8(encoding)) {
                 chunk = Buffer.from(chunk, encoding);
 
                 contentLength = chunk.length;
