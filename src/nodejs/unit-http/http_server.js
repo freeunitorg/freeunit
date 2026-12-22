@@ -581,17 +581,18 @@ Server.prototype.emit_drain = function () {
         }
     }
 
-    for (var resp of this._drain_resp) {
-
-        if (resp.socket.writable) {
-            continue;
-        }
-
+    /*
+     * write() returned false for each of these responses, also for one that
+     * was queued only behind the output of another response.
+     */
+    for (const resp of this._drain_resp) {
         resp.socket.writable = true;
         resp.writable = true;
 
         process.nextTick(() => {
-            resp.emit("drain");
+            if (!resp.finished) {
+                resp.emit("drain");
+            }
         });
     }
 
