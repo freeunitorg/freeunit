@@ -460,6 +460,27 @@ def test_python_application_start_response_exit():
     assert client.get()['status'] == 500, 'start response exit'
 
 
+def test_python_application_start_response_failed():
+    client.load('start_response_failed')
+
+    # The failed second call must not take the limit of the first one away.
+    resp = client.get()
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Content-Length'] == '3', 'content length'
+    assert resp['body'] == 'abc', 'body limited by content length'
+
+
+@pytest.mark.parametrize('status', ['1000', '65736'])
+def test_python_application_status_too_big(status):
+    client.load('start_response_failed')
+
+    assert client.get(url='/status?999')['status'] == 999, 'biggest status'
+
+    # 65736 is 200 in 16 bits.
+    assert client.get(url=f'/status?{status}')['status'] == 503, 'too big'
+
+
 def test_python_application_header_name_long(wait_for_record):
     client.load('header_name_long')
 
