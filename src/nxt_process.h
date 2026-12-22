@@ -102,6 +102,11 @@ typedef struct {
     nxt_clone_t              clone;
 #endif
 
+#if (NXT_HAVE_CLONE_NEWNS)
+    /* CLONE_NEWNS is set for the mounts only: the root is a chroot(). */
+    uint8_t                  automount_ns;  /* 1 bit */
+#endif
+
 #if (NXT_HAVE_PR_SET_NO_NEW_PRIVS)
     uint8_t                  new_privs;   /* 1 bit */
 #endif
