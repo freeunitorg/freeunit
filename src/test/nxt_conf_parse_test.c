@@ -106,6 +106,8 @@ nxt_http_route_addr_test(nxt_thread_t *thr)
         { nxt_string("\"127.0.0.1:-8\""),   0 },   /* leading dash */
         { nxt_string("\"11.0.0.0/33\""),    0 },   /* CIDR out of range */
         { nxt_string("\"256.0.0.1\""),      0 },   /* invalid octet */
+        /* 2^32 + 1, an octet that wraps around */
+        { nxt_string("\"127.0.0.4294967297\""), 0 },
     };
 
     nxt_thread_time_update(thr);
