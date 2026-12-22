@@ -238,6 +238,8 @@ static void nxt_router_gate_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_conf_data_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static void nxt_router_app_old_port_handler(nxt_task_t *task, void *obj,
+    void *data);
 static void nxt_router_app_restart_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_status_handler(nxt_task_t *task,
@@ -2283,6 +2285,13 @@ nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj, void *data)
 
 
 static void
+nxt_router_app_old_port_handler(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_port_use(task, obj, -1);
+}
+
+
+static void
 nxt_router_app_restart_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
     nxt_app_t            *app;
@@ -2351,10 +2360,33 @@ nxt_router_app_restart_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
         app->shared_port = shared_port;
 
+        /* No new process reads the old queue: send its requests again. */
+
+        nxt_queue_add(&app->requeue_req, &app->ack_waiting_req);
+        nxt_queue_init(&app->ack_waiting_req);
+
         nxt_thread_mutex_unlock(&app->mutex);
 
-        nxt_port_close(task, old_shared_port);
-        nxt_port_use(task, old_shared_port, -1);
+        nxt_router_app_resend_post(task, app);
+
+        /*
+         * Requests use the old port and its queue until they leave it, so
+         * nxt_port_release() closes the port.  A doorbell that waits for a
+         * full socket also holds the port.  With the read end closed here,
+         * the socket fails when the last old process exits, which drops the
+         * doorbell.  ->quit_sent makes that failure an info record.
+         */
+
+        nxt_fd_close(old_shared_port->pair[0]);
+        old_shared_port->pair[0] = -1;
+
+        (void) nxt_atomic_cmp_set(&old_shared_port->quit_sent, 0, 1);
+
+        /* The poll can have queued a write callback of the port already. */
+
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           nxt_router_app_old_port_handler, task,
+                           old_shared_port, NULL);
 
         if (proto_port != NULL) {
             (void) nxt_port_socket_write(task, proto_port, NXT_PORT_MSG_QUIT,
@@ -2377,6 +2409,17 @@ fail:
     nxt_port_socket_write(task, reply_port, reply, -1, msg->port_msg.stream,
                           0, NULL);
 }
+
+
+#if (NXT_TESTS)
+
+void
+nxt_router_test_app_restart(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_router_app_restart_handler(task, msg);
+}
+
+#endif
 
 
 static void
@@ -8990,8 +9033,9 @@ nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data)
 /*
  * Posts every request in app->requeue_req to its own engine to be sent
  * again.  Called by nxt_router_app_port_ready() once a process has
- * registered.  Each handler owns the link's memory pool reference, as the
- * drain in nxt_router_app_start_failed() does.
+ * registered, and by nxt_router_app_restart_handler(), which also puts the
+ * requests of ack_waiting_req there.  Each handler owns the link's memory
+ * pool reference, as the drain in nxt_router_app_start_failed() does.
  */
 
 static void
@@ -9034,12 +9078,10 @@ nxt_router_app_resend_post(nxt_task_t *task, nxt_app_t *app)
 
         r = nxt_container_of(link, nxt_http_request_t, app_link);
 
-        r->resend_app = app;
-
         r->requeue_work.handler = nxt_router_app_resend_handler;
         r->requeue_work.task = r->err_work.task;
         r->requeue_work.obj = r;
-        r->requeue_work.data = NULL;
+        r->requeue_work.data = app;
         r->requeue_work.next = NULL;
 
         nxt_event_engine_post(r->engine, &r->requeue_work);
@@ -9078,7 +9120,17 @@ nxt_router_app_resend_done(nxt_task_t *task, nxt_http_request_t *r)
 static void
 nxt_router_app_resend_handler(nxt_task_t *task, void *obj, void *data)
 {
-    nxt_router_app_resend(task, obj);
+    nxt_http_request_t  *r;
+
+    r = obj;
+
+    /*
+     * Set here and not at the post: at that time, an earlier
+     * nxt_router_app_resend() can still run for the request.
+     */
+    r->resend_app = data;
+
+    nxt_router_app_resend(task, r);
 }
 
 
@@ -9096,8 +9148,10 @@ nxt_router_app_resend_timer_handler(nxt_task_t *task, void *obj, void *data)
 
 
 /*
- * Sends a retracted request again, on its own engine, with the memory pool
- * reference that nxt_router_app_resend_post() handed over.
+ * Sends a request again, on its own engine, with the memory pool reference
+ * that nxt_router_app_resend_post() handed over.  Only a retracted request
+ * is sent: one that waits in the queue of a restarted application is
+ * retracted here.
  *
  * The request may have been answered meanwhile -- a client close or the
  * deadline -- and then it has no rpc data any more; the reference is all
@@ -9117,7 +9171,8 @@ nxt_router_app_resend(nxt_task_t *task, nxt_http_request_t *r)
     nxt_int_t               res;
     nxt_app_t               *app;
     nxt_buf_t               *buf;
-    nxt_bool_t              unlinked, start_process, unanswerable;
+    nxt_bool_t              unlinked, start_process, unanswerable, waits;
+    nxt_port_t              *old_port;
     nxt_request_rpc_data_t  *req_rpc_data;
 
     req_rpc_data = r->req_rpc_data;
@@ -9134,6 +9189,32 @@ nxt_router_app_resend(nxt_task_t *task, nxt_http_request_t *r)
 
     app = req_rpc_data->app;
     buf = req_rpc_data->msg_info.buf;
+    old_port = req_rpc_data->app_port;
+
+    if (!nxt_router_msg_retract(task, req_rpc_data)) {
+        /*
+         * An old process took the request before the restart, and runs it.
+         * Until the acknowledgement comes, the request waits for it.
+         */
+
+        waits = (old_port->id == NXT_SHARED_PORT_ID);
+
+        if (waits) {
+            nxt_thread_mutex_lock(&app->mutex);
+
+            nxt_router_app_request_park(app, &r->app_link, req_rpc_data);
+
+            nxt_thread_mutex_unlock(&app->mutex);
+        }
+
+        nxt_router_app_resend_done(task, r);
+
+        if (!waits) {
+            nxt_mp_release(r->mem_pool);
+        }
+
+        return;
+    }
 
     nxt_debug(task, "stream #%uD: sent again", req_rpc_data->stream);
 
@@ -9146,6 +9227,10 @@ nxt_router_app_resend(nxt_task_t *task, nxt_http_request_t *r)
     unanswerable = 0;
 
     nxt_thread_mutex_lock(&app->mutex);
+
+    /* A restart replaces the shared port. */
+    req_rpc_data->app_port = app->shared_port;
+    nxt_port_inc_use(app->shared_port);
 
     nxt_router_app_request_park(app, &r->app_link, req_rpc_data);
 
@@ -9163,6 +9248,8 @@ nxt_router_app_resend(nxt_task_t *task, nxt_http_request_t *r)
     }
 
     nxt_thread_mutex_unlock(&app->mutex);
+
+    nxt_port_use(task, old_port, -1);
 
     res = nxt_router_app_queue_send(task, req_rpc_data, buf, buf->mem.start,
                                     buf->mem.free - buf->mem.start);

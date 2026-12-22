@@ -792,6 +792,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_router_restart_port_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_router_access_log_test(thr) != NXT_OK) {
         return 1;
     }
