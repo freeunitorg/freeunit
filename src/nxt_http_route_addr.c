@@ -30,6 +30,7 @@ nxt_http_route_addr_pattern_parse(nxt_mp_t *mp,
     nxt_conf_get_string(cv, &addr);
 
     base = &pattern->base;
+    base->malformed = 0;
 
     if (addr.length > 0 && addr.start[0] == '!') {
         addr.start++;
@@ -246,15 +247,19 @@ nxt_http_route_addr_pattern_parse(nxt_mp_t *mp,
         inet->end = htonl(0xFFFFFFFF & (0xFFFFFFFFULL << (32 - cidr_prefix)));
 
         /*
-         * Check before the mask: INADDR_NONE has all the bits set.  It is
-         * also the value of 255.255.255.255, which is valid with a prefix
-         * below 32.
+         * INADDR_NONE has all the bits set, so the mask hides an error when
+         * the prefix is below 32.  Earlier versions accepted such a pattern,
+         * and a stored configuration can hold one.  So it is parsed as
+         * before and marked; the validator refuses it in an update.
+         *
+         * INADDR_NONE is also the value of 255.255.255.255, which is valid.
          */
         inet->start = nxt_inet_addr(addr.start, addr.length);
+
         if (nxt_slow_path(inet->start == INADDR_NONE
                           && !nxt_str_eq(&addr, "255.255.255.255", 15)))
         {
-            return NXT_ADDR_PATTERN_FORMAT_ERROR;
+            base->malformed = 1;
         }
 
         inet->start &= inet->end;

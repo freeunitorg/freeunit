@@ -916,6 +916,54 @@ def test_routes_match_host_idn_stored(
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+def test_routes_source_malformed_stored(
+    requires_restart, wait_for_record, monkeypatch
+):
+    """Earlier versions accepted a malformed IPv4 address with a prefix below
+    32.  unitd still loads a stored configuration with one, warns, and matches
+    the same addresses as before.  An update through the API is refused until
+    the pattern is corrected."""
+
+    routes = [
+        {"match": {"source": "10.0.0/8"}, "action": {"return": 403}},
+        {"match": {"destination": "192.168/16"}, "action": {"return": 403}},
+        {"match": {"source": "!10.0.0/8"}, "action": {"return": 200}},
+    ]
+    conf = client.conf_get()
+    conf['routes'] = routes
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('routes') == routes, 'stored configuration'
+
+        for pattern in ('10.0.0/8', '192.168/16', '!10.0.0/8'):
+            assert wait_for_record(
+                r'\[warn\].+the restored configuration has the address '
+                rf'pattern "{pattern}", which is not a valid IPv4 address'
+            ), pattern
+
+        assert client.get()['status'] == 200, 'served'
+
+        assert 'error' in client.conf(routes, 'routes'), 'update refused'
+
+        routes[0]['match']['source'] = '10.0.0.0/8'
+        routes[1]['match']['destination'] = '192.168.0.0/16'
+        routes[2]['match']['source'] = '!10.0.0.0/8'
+        assert 'success' in client.conf(routes, 'routes'), 'update'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
 def test_routes_match_host_port():
     route_match({"host": "example.com"})
 
