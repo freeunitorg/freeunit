@@ -690,21 +690,34 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
 
 #if (NXT_HAVE_CLONE_NEWNS)
 
-/* Whether nxt_isolation_prepare_rootfs() has a destination to mount. */
+/*
+ * Whether nxt_isolation_prepare_rootfs() has a destination to mount.  Like
+ * that function, it skips a host path that does not exist: an application
+ * without mounts must start without the right to call unshare().
+ */
 
 static nxt_bool_t
 nxt_isolation_has_mounts(nxt_process_t *process)
 {
     size_t          i, n;
+    struct stat     st;
     nxt_fs_mount_t  *mnt;
 
     n = process->isolation.mounts->nelts;
     mnt = process->isolation.mounts->elts;
 
     for (i = 0; i < n; i++) {
-        if (!mnt[i].deps || process->isolation.automount.language_deps) {
-            return 1;
+        if (mnt[i].deps && !process->isolation.automount.language_deps) {
+            continue;
         }
+
+        if (mnt[i].type == NXT_FS_BIND
+            && stat((const char *) mnt[i].src, &st) != 0)
+        {
+            continue;
+        }
+
+        return 1;
     }
 
     return 0;
