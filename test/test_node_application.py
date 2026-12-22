@@ -556,3 +556,29 @@ def test_node_application_write_after_end(wait_for_record):
         wait_for_record(r'write returned false, callbacks: Write after end$')
         is not None
     ), 'return value and callback'
+
+
+@pytest.mark.parametrize(
+    'name, codec',
+    [
+        ('utf8', 'utf-8'),
+        ('UTF-8', 'utf-8'),
+        ('latin1', 'latin-1'),
+        ('utf16le', 'utf-16-le'),
+    ],
+)
+def test_node_application_write_encoding(name, codec):
+    client.load('write_encoding')
+
+    resp = client.get(
+        headers={
+            'Host': 'localhost',
+            'X-Encoding': name,
+            'Connection': 'close',
+        },
+        encoding='latin-1',
+    )
+
+    assert resp['body'] == 'ab\u00e9\u00e9c'.encode(codec).decode(
+        'latin-1'
+    ), 'body bytes'
