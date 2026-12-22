@@ -1905,7 +1905,8 @@ nxt_unit_msg_test_unacked_case(void *data)
  */
 
 static int
-nxt_unit_msg_test_send_to_port(pid_t pid, uint16_t reply_port)
+nxt_unit_msg_test_ctx_send_to_port(nxt_unit_ctx_t *ctx, pid_t pid,
+    uint16_t reply_port)
 {
     u_char               *p;
     u_char               buf[sizeof(nxt_port_msg_t)
@@ -1934,8 +1935,15 @@ nxt_unit_msg_test_send_to_port(pid_t pid, uint16_t reply_port)
     memcpy(buf, &msg, sizeof(msg));
     memcpy(buf + sizeof(msg), &rec, sizeof(rec));
 
-    return nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, buf, sizeof(buf),
-                                     -1);
+    return nxt_unit_test_process_msg(ctx, buf, sizeof(buf), -1);
+}
+
+
+static int
+nxt_unit_msg_test_send_to_port(pid_t pid, uint16_t reply_port)
+{
+    return nxt_unit_msg_test_ctx_send_to_port(nxt_unit_msg_test_ctx, pid,
+                                              reply_port);
 }
 
 
@@ -2234,6 +2242,144 @@ nxt_unit_msg_test_port_not_ready_case(void *data)
         fflush(stdout);
 
         return 3;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
+ * A request waits in the awaiting_req list of its reply port until NEW_PORT
+ * comes.  A context that was freed, or that got a QUIT with no parameter,
+ * ended the request and left it in the list.  When the port came,
+ * nxt_unit_add_port() used the request and its context, which were freed.
+ *
+ * "end" 0: the context is freed.  1: it quits, then it is freed.  2: it
+ * stays and gets its request back when the port comes.
+ */
+
+static int
+nxt_unit_msg_test_port_wait_case(void *data)
+{
+    int             rc, end, pair[2];
+    void            *queue;
+    nxt_unit_ctx_t  *ctx, *ctx2;
+    nxt_port_msg_t  msg;
+
+    end = *(const int *) data;
+    ctx = nxt_unit_msg_test_ctx;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_BODY;
+
+    nxt_unit_msg_test_handler_calls = 0;
+    nxt_unit_msg_test_close_calls = 0;
+    nxt_unit_msg_test_get_ports = 0;
+
+    ctx2 = nxt_unit_ctx_alloc(ctx, NULL);
+    if (ctx2 == NULL) {
+        return 1;
+    }
+
+    rc = nxt_unit_msg_test_ctx_send_to_port(ctx2, nxt_unit_msg_test_pid, 9);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0
+        || nxt_unit_msg_test_get_ports != 1
+        || !nxt_unit_test_port_awaited(ctx, nxt_unit_msg_test_pid, 9))
+    {
+        printf("unit msg test: the request does not wait for its port: "
+               "rc %d, handler %d, %d GET_PORT\n", rc,
+               nxt_unit_msg_test_handler_calls, nxt_unit_msg_test_get_ports);
+        fflush(stdout);
+
+        return 1;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.last = 1;
+
+    if (end == 1) {
+        /* A QUIT with no parameter is NXT_PORT_QUIT_NORMAL. */
+        msg.type = _NXT_PORT_MSG_QUIT;
+
+        (void) nxt_unit_test_process_msg(ctx2, &msg, sizeof(msg), -1);
+
+        if (nxt_unit_msg_test_close_calls != 1) {
+            printf("unit msg test: the quit made %d close calls, expected "
+                   "1\n", nxt_unit_msg_test_close_calls);
+            fflush(stdout);
+
+            return 2;
+        }
+    }
+
+    if (end == 0) {
+        nxt_unit_done(ctx2);
+    }
+
+    if (end != 2 && nxt_unit_test_port_awaited(ctx, nxt_unit_msg_test_pid, 9)) {
+        printf("unit msg test: the request of a context that %s is still "
+               "in the list of its port\n",
+               (end == 0) ? "was freed" : "quit");
+        fflush(stdout);
+
+        return 3;
+    }
+
+    if (end == 1) {
+        nxt_unit_done(ctx2);
+    }
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == -1) {
+        return 4;
+    }
+
+    queue = mmap(NULL, sizeof(nxt_port_queue_t), PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (queue == MAP_FAILED) {
+        return 4;
+    }
+
+    nxt_port_queue_init(queue);
+
+    /* The NEW_PORT answer comes to the main context. */
+    rc = nxt_unit_test_add_queue_port(ctx, nxt_unit_msg_test_pid, 9, pair[0],
+                                      queue);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0
+        || nxt_unit_test_port_awaited(ctx, nxt_unit_msg_test_pid, 9))
+    {
+        printf("unit msg test: the port: rc %d, handler %d\n", rc,
+               nxt_unit_msg_test_handler_calls);
+        fflush(stdout);
+
+        return 5;
+    }
+
+    if (end == 2) {
+        /* Any message makes the context look at its ready requests. */
+        msg.type = _NXT_PORT_MSG_RPC_READY;
+
+        (void) nxt_unit_test_process_msg(ctx2, &msg, sizeof(msg), -1);
+
+        nxt_unit_done(ctx2);
+
+    } else {
+        /* The port is ready: a new request does not wait. */
+        rc = nxt_unit_msg_test_send_to_port(nxt_unit_msg_test_pid, 9);
+    }
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || nxt_unit_msg_test_get_ports != 1)
+    {
+        printf("unit msg test: after the port came: rc %d, handler %d, "
+               "%d GET_PORT, expected rc %d, handler 1, 1 GET_PORT\n", rc,
+               nxt_unit_msg_test_handler_calls, nxt_unit_msg_test_get_ports,
+               NXT_UNIT_OK);
+        fflush(stdout);
+
+        return 6;
     }
 
     return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
@@ -4495,6 +4641,7 @@ main(void)
 
     static const int  whole_frame = 1, short_frame = 0;
     static const int  get_port_fails = 1, process_not_found = 0;
+    static const int  ctx_freed = 0, ctx_quit = 1, ctx_stays = 2;
 
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, ready) == -1
         || socketpair(AF_UNIX, SOCK_DGRAM, 0, router) == -1
@@ -4711,6 +4858,21 @@ main(void)
                                "ready is reported as not ready",
                                nxt_unit_msg_test_port_not_ready_case, NULL,
                                NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a freed context leaves no request that "
+                               "waits for a port",
+                               nxt_unit_msg_test_port_wait_case,
+                               (void *) &ctx_freed, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a context that quit leaves no request that "
+                               "waits for a port",
+                               nxt_unit_msg_test_port_wait_case,
+                               (void *) &ctx_quit, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a request that waits for a port goes back "
+                               "to its context",
+                               nxt_unit_msg_test_port_wait_case,
+                               (void *) &ctx_stays, NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("preread offset changed after the check is "
                                "not followed",
