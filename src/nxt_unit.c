@@ -2645,7 +2645,19 @@ nxt_unit_request_info_get(nxt_unit_ctx_t *ctx)
 
     pthread_mutex_unlock(&ctx_impl->mutex);
 
-    req_impl->req.data = lib->request_data_size ? req_impl->extra_data : NULL;
+    req_impl->req.data = NULL;
+
+    /*
+     * nxt_unit_quit() calls close_handler() also for a request which still
+     * waits for its body, and request_handler() has not seen that one.  The
+     * zeros let the module tell it from a request it has set up; the memory
+     * is not initialized, or holds the data of an earlier request.
+     */
+    if (lib->request_data_size != 0) {
+        req_impl->req.data = req_impl->extra_data;
+
+        memset(req_impl->extra_data, 0, lib->request_data_size);
+    }
 
     return req_impl;
 }
