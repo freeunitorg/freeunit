@@ -599,3 +599,24 @@ def test_node_application_end_after_queued_write(wait_for_record):
 
     assert wait_for_record(r'write returned false') is not None, 'queued'
     assert len(body) == 32 * 1024 * 1024, 'body length'
+
+
+def test_node_application_drain_queued_responses(wait_for_record):
+    load_queued()
+
+    # The client does not read yet, so shared memory stays full, and the
+    # small response is queued behind the large one.
+    large = client.get(url='/large', no_recv=True)
+    assert wait_for_record(r'large returned false') is not None, 'large'
+
+    small = client.get(url='/small', no_recv=True)
+    assert wait_for_record(r'small returned false') is not None, 'small'
+
+    # Both applications wait for "drain" before they call end().
+    resp = client.recvall(large, buff_size=1024 * 1024)
+    large.close()
+    assert resp.endswith(b'\r\nend\r\n0\r\n\r\n'), 'large response ends'
+
+    resp = client.recvall(small)
+    small.close()
+    assert resp.endswith(b'\r\nend\r\n0\r\n\r\n'), 'small response ends'
