@@ -227,7 +227,7 @@ What to know about it:
   `chown`.  A tmpfs is created root-owned; see
   `test/security/docker/README.md` for the ownership a non-root container
   needs there.
-- **The control socket can have no file at all** (1.38.0 and later, Linux):
+- **The control socket can have no file at all** (1.37.4 and later, Linux):
   `--control unix:@unit-control`, then
   `curl --abstract-unix-socket unit-control http://localhost/`.  An abstract
   socket has no file permissions.  The controller accepts root, the user
