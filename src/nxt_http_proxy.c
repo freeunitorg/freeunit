@@ -295,6 +295,7 @@ static void
 nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data)
 {
     nxt_buf_t           *out;
+    nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
@@ -302,20 +303,41 @@ nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data)
     peer = data;
     out = peer->body;
 
+    /*
+     * A failed send calls nxt_http_proxy_error(), which closes an open peer
+     * and releases its pool reference.  Do not do that here a second time.
+     */
+    closed = peer->closed;
+
     if (out != NULL) {
         peer->body = NULL;
         nxt_http_request_send(task, r, out);
     }
 
-    if (!peer->closed) {
-        nxt_http_proto[peer->protocol].peer_read(task, peer);
-
-    } else {
+    if (closed) {
         nxt_http_proto[peer->protocol].peer_close(task, peer);
 
         nxt_mp_release(r->mem_pool);
+
+    } else if (!peer->closed) {
+        nxt_http_proto[peer->protocol].peer_read(task, peer);
     }
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_http_proxy_send_test.c: the body handler and its state. */
+
+void
+nxt_http_proxy_test_send_body(nxt_task_t *task, nxt_http_request_t *r)
+{
+    r->state = &nxt_http_proxy_read_state;
+
+    nxt_http_proxy_send_body(task, r, r->peer);
+}
+
+#endif
 
 
 nxt_buf_t *
@@ -342,6 +364,7 @@ static void
 nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
 {
     nxt_buf_t           *b, *next;
+    nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
@@ -349,6 +372,12 @@ nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
     r = data;
 
     peer = r->peer;
+
+    /*
+     * With a closed peer, the last release can destroy the pool, and peer
+     * with it.  An open peer holds its own reference to the pool.
+     */
+    closed = peer->closed;
 
     do {
         next = b->next;
@@ -358,7 +387,7 @@ nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
         b = next;
     } while (b != NULL);
 
-    if (!peer->closed) {
+    if (!closed) {
         nxt_http_proto[peer->protocol].peer_read(task, peer);
     }
 }
