@@ -263,6 +263,8 @@ static nxt_int_t nxt_conf_vldt_clone_namespaces(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 
 #if (NXT_HAVE_CLONE_NEWUSER)
+static nxt_int_t nxt_conf_vldt_clone_id(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_clone_uidmap(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_clone_gidmap(nxt_conf_validation_t *vldt,
@@ -1625,14 +1627,20 @@ static nxt_conf_vldt_object_t nxt_conf_vldt_app_procmap_members[] = {
         .name       = nxt_string("container"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .flags      = NXT_CONF_VLDT_REQUIRED,
+        .validator  = nxt_conf_vldt_clone_id,
+        .u.string   = "container",
     }, {
         .name       = nxt_string("host"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .flags      = NXT_CONF_VLDT_REQUIRED,
+        .validator  = nxt_conf_vldt_clone_id,
+        .u.string   = "host",
     }, {
         .name       = nxt_string("size"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .flags      = NXT_CONF_VLDT_REQUIRED,
+        .validator  = nxt_conf_vldt_clone_id,
+        .u.string   = "size",
     },
 
     NXT_CONF_VLDT_END
@@ -5047,6 +5055,28 @@ nxt_conf_vldt_isolation_mounts(nxt_conf_validation_t *vldt,
 
 
 #if (NXT_HAVE_CLONE_NEWUSER)
+
+/*
+ * The kernel reads each number of uid_map and gid_map as 32-bit unsigned, and
+ * nxt_clone_credential_map_set() has space for 10 digits.
+ */
+static nxt_int_t
+nxt_conf_vldt_clone_id(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
+    void *data)
+{
+    double      num;
+    const char  *option = data;
+
+    num = nxt_conf_get_number(value);
+
+    if (num < 0 || num > 4294967295.0) {
+        return nxt_conf_vldt_error(vldt, "The \"%s\" number must be between 0 "
+                                   "and 4294967295.", option);
+    }
+
+    return NXT_OK;
+}
+
 
 static nxt_int_t
 nxt_conf_vldt_clone_uidmap(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
