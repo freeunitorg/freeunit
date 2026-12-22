@@ -251,7 +251,7 @@ nxt_fs_unmount(const u_char *path)
  * symlink.  "path" is for the log only.
  */
 
-void
+nxt_int_t
 nxt_fs_unmount_fd(const u_char *path, int fd)
 {
     u_char  *p;
@@ -264,7 +264,10 @@ nxt_fs_unmount_fd(const u_char *path, int fd)
     if (nxt_slow_path(umount2((const char *) fdpath, MNT_DETACH) < 0)) {
         nxt_thread_log_error(NXT_LOG_WARN, "umount2(%s, MNT_DETACH) %E",
                              path, nxt_errno);
+        return NXT_ERROR;
     }
+
+    return NXT_OK;
 }
 
 #elif (NXT_HAVE_UNMOUNT)
@@ -280,10 +283,12 @@ nxt_fs_unmount(const u_char *path)
 
 /* unmount(2) takes no fd: the caller has walked the path without symlinks. */
 
-void
+nxt_int_t
 nxt_fs_unmount_fd(const u_char *path, int fd)
 {
     nxt_fs_unmount(path);
+
+    return NXT_OK;
 }
 
 #endif

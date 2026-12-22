@@ -13,6 +13,13 @@
 #endif
 
 
+/* From linux/mount.h, which older systems do not have. */
+#define NXT_OPEN_TREE_CLONE          0x01
+#define NXT_AT_RECURSIVE             0x8000
+#define NXT_MOVE_MOUNT_F_EMPTY_PATH  0x04
+#define NXT_MOVE_MOUNT_T_EMPTY_PATH  0x40
+
+
 static nxt_int_t nxt_isolation_set(nxt_task_t *task,
     nxt_conf_value_t *isolation, nxt_process_t *process);
 
@@ -49,11 +56,24 @@ static nxt_int_t nxt_isolation_set_lang_mounts(nxt_task_t *task,
     nxt_process_t *process, nxt_array_t *syspaths);
 static int nxt_cdecl nxt_isolation_mount_compare(const void *v1,
     const void *v2);
+static nxt_int_t nxt_isolation_mount_ids_create(nxt_task_t *task,
+    nxt_process_t *process);
+static void nxt_isolation_mount_ids_free(nxt_task_t *task, void *obj,
+    void *data);
+static int64_t nxt_isolation_bind_mount(const nxt_fs_mount_t *mnt,
+    int dst_fd);
+static int64_t nxt_isolation_mount_id(int fd);
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
 static void nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
-    const u_char *dst, const u_char *rel);
+    const nxt_process_t *process, const nxt_fs_mount_t *mnt,
+    const u_char *rel, int64_t id);
+static nxt_bool_t nxt_isolation_mount_same_point(int64_t id1, int64_t id2);
+static nxt_int_t nxt_isolation_unmount_covered(nxt_task_t *task,
+    const nxt_process_t *process, const nxt_fs_mount_t *mnt, int fd,
+    int64_t top, int64_t id);
 static nxt_int_t nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const u_char *dst, const u_char *rel, nxt_bool_t create, int *fdp);
+    const u_char *dst, const u_char *rel, nxt_bool_t create, nxt_bool_t links,
+    int *fdp);
 
 #if (NXT_HAVE_LINUX_PIVOT_ROOT) && (NXT_HAVE_CLONE_NEWNS)
 static nxt_int_t nxt_isolation_pivot_root(nxt_task_t *task, const char *rootfs);
@@ -661,7 +681,153 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
 
     process->isolation.cleanup = nxt_isolation_unmount_all;
 
+    return nxt_isolation_mount_ids_create(task, process);
+}
+
+
+/*
+ * The prototype mounts, and the main process unmounts after the prototype
+ * exited.  The kernel id of each mount goes to the main process in shared
+ * memory: 0 is "not mounted", -1 is "mounted, id not known".  Without the
+ * array the main process does not know what was mounted.
+ */
+
+static nxt_int_t
+nxt_isolation_mount_ids_create(nxt_task_t *task, nxt_process_t *process)
+{
+#if (NXT_LINUX)
+    void    *p;
+    size_t  size;
+
+    size = process->isolation.mounts->nelts * sizeof(int64_t);
+    if (size == 0) {
+        return NXT_OK;
+    }
+
+    p = nxt_mem_mmap(NULL, size, PROT_READ | PROT_WRITE, NXT_MEM_MAP_SHARED,
+                     -1, 0);
+    if (nxt_slow_path(p == MAP_FAILED)) {
+        return NXT_ERROR;
+    }
+
+    process->isolation.mount_ids = p;
+
+    if (nxt_slow_path(nxt_mp_cleanup(process->mem_pool,
+                                     nxt_isolation_mount_ids_free, task,
+                                     process, NULL)
+                      != NXT_OK))
+    {
+        nxt_isolation_mount_ids_free(task, process, NULL);
+        return NXT_ERROR;
+    }
+#endif
+
     return NXT_OK;
+}
+
+
+static void
+nxt_isolation_mount_ids_free(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_process_t  *process;
+
+    process = obj;
+
+    if (process->isolation.mount_ids != NULL) {
+        nxt_mem_munmap(process->isolation.mount_ids,
+                       process->isolation.mounts->nelts * sizeof(int64_t));
+        process->isolation.mount_ids = NULL;
+    }
+}
+
+
+/*
+ * Bind mount mnt on the directory dst_fd and return the kernel id of the
+ * mount, or -1 if nothing is mounted.
+ *
+ * mount(2) does not tell which mount it made, and the application user can
+ * rename the directories, so no path leads to it safely.  open_tree() gives
+ * the mount before it has a place in the tree.
+ */
+
+static int64_t
+nxt_isolation_bind_mount(const nxt_fs_mount_t *mnt, int dst_fd)
+{
+#if (NXT_LINUX) && defined(SYS_open_tree) && defined(SYS_move_mount)
+    int      fd;
+    int64_t  id;
+
+    fd = syscall(SYS_open_tree, AT_FDCWD, mnt->src,
+                 NXT_OPEN_TREE_CLONE | O_CLOEXEC | NXT_AT_RECURSIVE);
+    if (fd == -1) {
+        return -1;
+    }
+
+    id = nxt_isolation_mount_id(fd);
+
+    if (id != -1
+        && syscall(SYS_move_mount, fd, "", dst_fd, "",
+                   NXT_MOVE_MOUNT_F_EMPTY_PATH | NXT_MOVE_MOUNT_T_EMPTY_PATH)
+           == -1)
+    {
+        id = -1;
+    }
+
+    close(fd);
+
+    return id;
+#else
+    return -1;
+#endif
+}
+
+
+/* The kernel id of the mount that fd is on, or -1. */
+
+static int64_t
+nxt_isolation_mount_id(int fd)
+{
+#if (NXT_LINUX)
+    int        info;
+    char       *p;
+    ssize_t    n;
+    u_char     *end;
+    nxt_int_t  id;
+    char       buf[512];
+    u_char     path[sizeof("/proc/self/fdinfo/") + NXT_INT_T_LEN];
+
+    end = nxt_sprintf(path, path + sizeof(path) - 1, "/proc/self/fdinfo/%d",
+                      fd);
+    *end = '\0';
+
+    info = open((char *) path, O_RDONLY | O_CLOEXEC);
+    if (nxt_slow_path(info == -1)) {
+        return -1;
+    }
+
+    n = read(info, buf, sizeof(buf) - 1);
+
+    close(info);
+
+    if (nxt_slow_path(n <= 0)) {
+        return -1;
+    }
+
+    buf[n] = '\0';
+
+    p = strstr(buf, "\nmnt_id:\t");
+    if (nxt_slow_path(p == NULL)) {
+        return -1;
+    }
+
+    p += nxt_length("\nmnt_id:\t");
+
+    id = nxt_int_parse((u_char *) p, strcspn(p, "\n"));
+
+    return (id > 0) ? id : -1;
+#else
+    return -1;
+#endif
 }
 
 
@@ -805,6 +971,7 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
 {
     int                      rootfs_fd;
     size_t                   n, rootfs_len;
+    int64_t                  id, *ids;
     nxt_array_t              *mounts;
     const u_char             *rootfs_path;
     nxt_runtime_t            *rt;
@@ -860,6 +1027,7 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
 
     automount = &process->isolation.automount;
     mounts = process->isolation.mounts;
+    ids = process->isolation.mount_ids;
     n = mounts->nelts;
     mnt = mounts->elts;
 
@@ -878,36 +1046,208 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
             continue;
         }
 
-        nxt_isolation_unmount_dst(task, rootfs_fd, mnt[n].dst,
-                                  mnt[n].dst + rootfs_len + 1);
+        id = (ids != NULL) ? ids[n] : -1;
+
+        if (id != 0) {
+            nxt_isolation_unmount_dst(task, rootfs_fd, process, &mnt[n],
+                                      mnt[n].dst + rootfs_len + 1, id);
+        }
     }
 
     close(rootfs_fd);
+
+    /* The kernel can use the ids again. */
+    nxt_isolation_mount_ids_free(task, process, NULL);
 }
 
 
 /*
- * Unmount the mount at the destination dst, relative path rel.  The walk
- * follows no symlink and does not return the rootfs, so a symlink that the
- * application user put in the rootfs cannot send the unmount to another
- * mount or to the rootfs.
+ * Unmount the mount mnt at the relative path rel.  The application user can
+ * put a symlink in the rootfs, so the walk follows no symlink and does not
+ * return the rootfs.
+ *
+ * The mount follows links that stay in the rootfs, such as "lib -> usr/lib".
+ * So when the id of the mount is known, a walk that follows these links is
+ * tried first.  Its result is used only if it is the same mount, or if a new
+ * prototype of the application covered that mount with its own.
  */
 
 static void
-nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd, const u_char *dst,
-    const u_char *rel)
+nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
+    const nxt_process_t *process, const nxt_fs_mount_t *mnt,
+    const u_char *rel, int64_t id)
 {
     int        fd;
+    int64_t    top;
     nxt_int_t  ret;
 
-    ret = nxt_isolation_mount_dst_open(task, rootfs_fd, dst, rel, 0, &fd);
+    if (id > 0) {
+        ret = nxt_isolation_mount_dst_open(task, rootfs_fd, mnt->dst, rel,
+                                           0, 1, &fd);
+        if (ret != NXT_OK) {
+            if (ret == NXT_DECLINED) {
+                nxt_alert(task, "mount destination %s is gone, its mount "
+                          "stays", mnt->dst);
+            }
+
+            return;
+        }
+
+        top = nxt_isolation_mount_id(fd);
+
+        if (top == id) {
+            (void) nxt_fs_unmount_fd(mnt->dst, fd);
+
+        } else {
+            ret = nxt_isolation_unmount_covered(task, process, mnt, fd, top,
+                                                id);
+        }
+
+        close(fd);
+
+        if (ret != NXT_DECLINED) {
+            return;
+        }
+    }
+
+    ret = nxt_isolation_mount_dst_open(task, rootfs_fd, mnt->dst, rel,
+                                       0, 0, &fd);
     if (ret != NXT_OK) {
         return;
     }
 
-    nxt_fs_unmount_fd(dst, fd);
+    (void) nxt_fs_unmount_fd(mnt->dst, fd);
 
     close(fd);
+}
+
+
+/* Whether two mounts have the same mount point: then one covers the other. */
+
+static nxt_bool_t
+nxt_isolation_mount_same_point(int64_t id1, int64_t id2)
+{
+#if (NXT_LINUX)
+    int         point, end;
+    FILE        *file;
+    char        *line, *path;
+    size_t      size;
+    long long   id;
+    nxt_bool_t  same;
+
+    file = fopen("/proc/self/mountinfo", "re");
+    if (nxt_slow_path(file == NULL)) {
+        return 0;
+    }
+
+    line = NULL;
+    path = NULL;
+    size = 0;
+    same = 0;
+
+    while (getline(&line, &size, file) != -1) {
+        end = 0;
+
+        /* id, parent id, device, root, mount point */
+        (void) sscanf(line, "%lld %*s %*s %*s %n%*s%n", &id, &point, &end);
+
+        if (end == 0 || (id != id1 && id != id2)) {
+            continue;
+        }
+
+        line[end] = '\0';
+
+        if (path != NULL) {
+            same = (strcmp(path, &line[point]) == 0);
+            break;
+        }
+
+        path = strdup(&line[point]);
+        if (nxt_slow_path(path == NULL)) {
+            break;
+        }
+    }
+
+    free(path);
+    free(line);
+    fclose(file);
+
+    return same;
+#else
+    return 0;
+#endif
+}
+
+
+/*
+ * After a restart the new prototype mounts the same destinations over the
+ * mounts of the old one, which can exit later.  The mount "id" of the old
+ * one cannot be unmounted then: the mount "top" covers it.
+ *
+ * So unmount "top" and let the new prototype own "id".  But the application
+ * user can also have changed a link between the two mounts: then they are in
+ * different directories, and "top" stays.  The language files
+ * are the same in both.  The new prototype gets the tmpfs and the procfs of
+ * the old one, as with an unmount by path.
+ */
+
+static nxt_int_t
+nxt_isolation_unmount_covered(nxt_task_t *task, const nxt_process_t *process,
+    const nxt_fs_mount_t *mnt, int fd, int64_t top, int64_t id)
+{
+    size_t          i, n;
+    int64_t         *ids;
+    nxt_runtime_t   *rt;
+    nxt_process_t   *other;
+    nxt_fs_mount_t  *m;
+
+    rt = task->thread->runtime;
+
+    nxt_runtime_process_each(rt, other) {
+
+        ids = other->isolation.mount_ids;
+
+        if (other == process || ids == NULL) {
+            continue;
+        }
+
+#if (NXT_HAVE_CLONE_NEWNS)
+        if (nxt_is_clone_flag_set(other->isolation.clone.flags, NEWNS)) {
+            continue;
+        }
+#endif
+
+        n = other->isolation.mounts->nelts;
+        m = other->isolation.mounts->elts;
+
+        for (i = 0; i < n; i++) {
+            if (nxt_strcmp(m[i].dst, mnt->dst) != 0
+                || nxt_strcmp(m[i].src, mnt->src) != 0
+                || m[i].type != mnt->type)
+            {
+                continue;
+            }
+
+            if (top > 0 && ids[i] == top) {
+                if (!nxt_isolation_mount_same_point(top, id)) {
+                    nxt_alert(task, "mount destination %s is gone, its mount "
+                              "stays", mnt->dst);
+                    return NXT_ERROR;
+                }
+
+                if (nxt_fs_unmount_fd(mnt->dst, fd) != NXT_OK) {
+                    return NXT_ERROR;
+                }
+
+                ids[i] = id;
+
+                return NXT_OK;
+            }
+        }
+
+    } nxt_runtime_process_loop;
+
+    return NXT_DECLINED;
 }
 
 
@@ -932,9 +1272,11 @@ static nxt_bool_t  nxt_isolation_no_openat2;
  *
  * Without "create" nothing is created, and a missing component returns
  * NXT_DECLINED with no alert: nxt_isolation_unmount_dst() opens what may
- * have been mounted.  Also, no symlink is followed, in the rootfs or out of
- * it: the unmount runs as root, after the application user had time to
- * change the rootfs.
+ * have been mounted.
+ *
+ * Without "links" no symlink is followed, in the rootfs or out of it: the
+ * unmount runs as root, after the application user had time to change the
+ * rootfs.
  *
  * The result is never the rootfs.  A link such as "tmp -> ." gives a new
  * fd for the rootfs, so the check compares st_dev and st_ino.
@@ -942,7 +1284,8 @@ static nxt_bool_t  nxt_isolation_no_openat2;
 
 static nxt_int_t
 nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const u_char *dst, const u_char *rel, nxt_bool_t create, int *fdp)
+    const u_char *dst, const u_char *rel, nxt_bool_t create, nxt_bool_t links,
+    int *fdp)
 {
     int        fd, parent, flags;
     nxt_int_t  ret;
@@ -1031,7 +1374,7 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
             how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
 
-            if (!create) {
+            if (!links) {
                 how.resolve |= RESOLVE_NO_SYMLINKS;
             }
 
@@ -1067,7 +1410,7 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
                 }
 
                 /* RESOLVE_NO_SYMLINKS gives ELOOP for a symlink. */
-                if (!create && (err == ELOOP || err == ENOTDIR)) {
+                if (!links && (err == ELOOP || err == ENOTDIR)) {
                     nxt_alert(task, "mount destination %s: component \"%s\" "
                               "is a symlink or not a directory", dst, comp);
                     goto fail;
@@ -1179,7 +1522,7 @@ fail_rootfs:
 
 /*
  * Lets src/test/nxt_isolation_mount_dst_test.c run the walk above.  When
- * create is not set, the walk is the one of the unmount.  When fallback is
+ * create is not set, the walk is one of the unmount.  When fallback is
  * set, the walk does not call openat2().  It takes the O_NOFOLLOW branch,
  * as after ENOSYS, EPERM or EINVAL.  *openat2_used is set when the walk did
  * not switch to that branch.
@@ -1187,7 +1530,7 @@ fail_rootfs:
 
 nxt_int_t
 nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const char *rel, nxt_bool_t create, nxt_bool_t fallback,
+    const char *rel, nxt_bool_t create, nxt_bool_t links, nxt_bool_t fallback,
     nxt_bool_t *openat2_used, int *fdp)
 {
     nxt_int_t  ret;
@@ -1197,7 +1540,8 @@ nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 #endif
 
     ret = nxt_isolation_mount_dst_open(task, rootfs_fd, (const u_char *) rel,
-                                       (const u_char *) rel, create, fdp);
+                                       (const u_char *) rel, create, links,
+                                       fdp);
 
 #if (NXT_HAVE_OPENAT2)
     *openat2_used = !nxt_isolation_no_openat2;
@@ -1217,6 +1561,7 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
     int                      rootfs_fd, mnt_dst_fd;
     u_char                   *mounted;
     size_t                   i, n, rootfs_len;
+    int64_t                  id, *ids;
     nxt_int_t                ret;
     struct stat              st;
     nxt_array_t              *mounts;
@@ -1226,6 +1571,7 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
 
     automount = &process->isolation.automount;
     mounts = process->isolation.mounts;
+    ids = process->isolation.mount_ids;
 
     n = mounts->nelts;
     mnt = mounts->elts;
@@ -1317,25 +1663,45 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
         }
 
         ret = nxt_isolation_mount_dst_open(task, rootfs_fd, dst,
-                                           dst + rootfs_len + 1, 1,
+                                           dst + rootfs_len + 1, 1, 1,
                                            &mnt_dst_fd);
         if (nxt_slow_path(ret != NXT_OK)) {
             goto undo;
         }
 
-        ret = nxt_fs_mount(task, &mnt[i], mnt_dst_fd);
+        /* Set before the mount: the prototype can be killed at any time. */
+        if (ids != NULL) {
+            ids[i] = -1;
+        }
+
+        id = -1;
+
+        if (ids != NULL && mnt[i].type == NXT_FS_BIND && mnt[i].flags == 0) {
+            id = nxt_isolation_bind_mount(&mnt[i], mnt_dst_fd);
+        }
+
+        ret = (id != -1) ? NXT_OK : nxt_fs_mount(task, &mnt[i], mnt_dst_fd);
+
+        if (nxt_fast_path(ret == NXT_OK)) {
+            mounted[i] = 1;
+        }
+
+        if (ids != NULL) {
+            ids[i] = mounted[i] ? id : 0;
+        }
 
         close(mnt_dst_fd);
 
         if (nxt_slow_path(ret != NXT_OK)) {
             goto undo;
         }
-
-        mounted[i] = 1;
     }
 
     nxt_free(mounted);
     close(rootfs_fd);
+
+    /* The application must not have the array. */
+    nxt_isolation_mount_ids_free(task, process, NULL);
 
     return NXT_OK;
 
@@ -1350,8 +1716,13 @@ undo:
 
     for (i = 0; i < n; i++) {
         if (mounted[i]) {
-            nxt_isolation_unmount_dst(task, rootfs_fd, mnt[i].dst,
-                                      mnt[i].dst + rootfs_len + 1);
+            nxt_isolation_unmount_dst(task, rootfs_fd, process, &mnt[i],
+                                      mnt[i].dst + rootfs_len + 1,
+                                      (ids != NULL) ? ids[i] : -1);
+
+            if (ids != NULL) {
+                ids[i] = 0;
+            }
         }
     }
 
