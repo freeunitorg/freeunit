@@ -87,6 +87,7 @@ static void nxt_controller_router_ready_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_controller_remove_pid_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static void nxt_controller_conf_release(void);
 static nxt_int_t nxt_controller_conf_default(void);
 static void nxt_controller_conf_init_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
@@ -183,8 +184,9 @@ static nxt_uint_t              nxt_controller_router_ready;
 static nxt_controller_conf_t   nxt_controller_conf;
 /*
  * The configuration on the disk while it differs from the running one: while
- * main stores a new one, and after a store that failed.  The next start loads
- * it, so the files that it names must stay.  Its pool is NULL otherwise.
+ * main stores a new one, after a store that failed, and after a start that
+ * could not apply it.  The next start loads it, so the files that it names
+ * must stay.  Its pool is NULL otherwise.
  */
 static nxt_controller_conf_t   nxt_controller_stored_conf;
 static nxt_queue_t             nxt_controller_waiting_requests;
@@ -548,7 +550,7 @@ nxt_controller_send_current_conf(nxt_task_t *task)
             return;
         }
 
-        nxt_mp_destroy(nxt_controller_conf.pool);
+        nxt_controller_conf_release();
 
         if (nxt_slow_path(nxt_controller_conf_default() != NXT_OK)) {
             nxt_abort();
@@ -614,6 +616,22 @@ nxt_controller_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 }
 
 
+/*
+ * Another configuration replaces the running one.  Keep the running one when
+ * it is the one on the disk, and destroy it otherwise.
+ */
+static void
+nxt_controller_conf_release(void)
+{
+    if (nxt_controller_stored_conf.pool == NULL) {
+        nxt_controller_stored_conf = nxt_controller_conf;
+
+    } else {
+        nxt_mp_destroy(nxt_controller_conf.pool);
+    }
+}
+
+
 static nxt_int_t
 nxt_controller_conf_default(void)
 {
@@ -657,7 +675,7 @@ nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     if (msg->port_msg.type != NXT_PORT_MSG_RPC_READY) {
         nxt_alert(task, "failed to apply previous configuration");
 
-        nxt_mp_destroy(nxt_controller_conf.pool);
+        nxt_controller_conf_release();
 
         if (nxt_slow_path(nxt_controller_conf_default() != NXT_OK)) {
             nxt_abort();
@@ -3123,13 +3141,7 @@ nxt_controller_conf_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_memzero(&resp, sizeof(nxt_controller_response_t));
 
     if (msg->port_msg.type == NXT_PORT_MSG_RPC_READY) {
-        if (nxt_controller_stored_conf.pool == NULL) {
-            nxt_controller_stored_conf = nxt_controller_conf;
-
-        } else {
-            /* This one did not reach the disk. */
-            nxt_mp_destroy(nxt_controller_conf.pool);
-        }
+        nxt_controller_conf_release();
 
         nxt_controller_conf = req->conf;
 
