@@ -4880,39 +4880,22 @@ nxt_conf_vldt_boolean_member(nxt_conf_value_t *object, const nxt_str_t *name,
 
 
 /*
- * A prototype that enters a new user namespace (CLONE_NEWUSER, from
- * "namespaces": {"credential": true}) without a new mount namespace
- * (CLONE_NEWNS, from "namespaces": {"mount": true}) stays in the parent's
- * mount namespace, which is owned by the initial user namespace.  mount(2)
- * there requires CAP_SYS_ADMIN in *that* namespace, which the child does not
- * have, so the automount loop in nxt_isolation_prepare_rootfs()
- * (src/nxt_isolation.c:926) fails with EPERM at src/nxt_fs_mount.c:93 and the
- * prototype dies before it can serve -- with only "Failed to apply new
- * configuration." on the control API.  This is a kernel invariant, so refuse
- * the combination here instead.
+ * A rootfs with "namespaces": {"credential": true} needs "mount": true, too.
  *
- * The rootfs switch itself does not need CLONE_NEWNS:
- * nxt_isolation_change_root() (src/nxt_isolation.c:1058) falls back to
- * chroot(2), which needs only CAP_SYS_CHROOT in the new user namespace.  So
- * refuse only the configurations that have a mount to perform: the "tmpfs"
- * and "procfs" automounts (unconditional builtins, added in
- * nxt_isolation_set_lang_mounts(), src/nxt_isolation.c:703 and :729), and the
- * "language_deps" automount when the module declares language dependency
- * mounts (every lang mount carries deps = 1, src/nxt_main_process.c:1768, and
- * is skipped when "language_deps" is false, src/nxt_isolation.c:926).  A
- * config that disables every applicable automount does start and serve, and
- * stays valid.
+ * Without it the prototype still gets a mount namespace for its mounts, see
+ * nxt_isolation_set_mounts(), but the root is changed with chroot() only.  An
+ * application that runs as root has all capabilities in its user namespace,
+ * CAP_SYS_CHROOT too, and can leave that root.  With "mount": true the root
+ * is changed with pivot_root(), and the old root is unmounted.
  *
- * The "language_deps" arm asks what the module declares, not what the runtime
- * would end up mounting: the same loop also skips a bind mount whose source is
- * missing on the host (src/nxt_isolation.c:930), so a module whose every
- * declared dependency happens to be absent -- copied into the rootfs already,
- * say -- would in fact have started.  Answering that here would mean stat()ing
- * host paths from the validator, which runs in the controller as the unitd
- * user while the prototype mounts as root, so it would be wrong in the other
- * direction just as easily.  Declared-but-absent is therefore the line: it
- * needs no filesystem access, it does not change under the app's feet, and the
- * error names the automount to switch off.
+ * The procfs also needs "pid": true: mount() checks CAP_SYS_ADMIN in the user
+ * namespace that owns the PID namespace, and only a new PID namespace belongs
+ * to the new user namespace.
+ *
+ * A configuration without automounts was always accepted and stays valid.
+ * "language_deps" counts when the module declares language dependency mounts.
+ * Whether the host paths exist is not checked here: the controller runs as
+ * the unitd user, while the prototype mounts as root.
  */
 static nxt_int_t
 nxt_conf_vldt_isolation_mounts(nxt_conf_validation_t *vldt,
@@ -4921,6 +4904,7 @@ nxt_conf_vldt_isolation_mounts(nxt_conf_validation_t *vldt,
     u_char            *p, *q;
     u_char            names_buf[64], disable_buf[96];
     nxt_str_t         names, disable;
+    nxt_bool_t        need_pid;
     nxt_uint_t        i, n;
     nxt_conf_value_t  *isolation, *namespaces, *automount;
     const nxt_str_t   *enabled[3];
@@ -4931,6 +4915,7 @@ nxt_conf_vldt_isolation_mounts(nxt_conf_validation_t *vldt,
     static const nxt_str_t  rootfs_str = nxt_string("rootfs");
     static const nxt_str_t  credential_str = nxt_string("credential");
     static const nxt_str_t  mount_str = nxt_string("mount");
+    static const nxt_str_t  pid_str = nxt_string("pid");
     static const nxt_str_t  tmpfs_str = nxt_string("tmpfs");
     static const nxt_str_t  procfs_str = nxt_string("procfs");
     static const nxt_str_t  langdeps_str = nxt_string("language_deps");
@@ -4970,9 +4955,11 @@ nxt_conf_vldt_isolation_mounts(nxt_conf_validation_t *vldt,
      */
 
     n = 0;
+    need_pid = 0;
 
     if (nxt_conf_vldt_boolean_member(automount, &procfs_str, 1)) {
         enabled[n++] = &procfs_str;
+        need_pid = !nxt_conf_vldt_boolean_member(namespaces, &pid_str, 0);
     }
 
     if (nxt_conf_vldt_boolean_member(automount, &tmpfs_str, 1)) {
@@ -5013,16 +5000,16 @@ nxt_conf_vldt_isolation_mounts(nxt_conf_validation_t *vldt,
     return nxt_conf_vldt_error(vldt,
                                "The \"isolation\" object sets \"rootfs\" with "
                                "\"namespaces\": {\"credential\": true} but "
-                               "without \"namespaces\": {\"mount\": true}; a "
-                               "process in a new user namespace but in the "
-                               "parent mount namespace cannot mount the %V "
-                               "%s (EPERM), so the application could never "
-                               "start.  Set \"namespaces\": {\"mount\": true}, "
+                               "without \"namespaces\": {\"mount\": true}; "
+                               "this is not allowed with the %V %s.  Set "
+                               "\"namespaces\": {\"mount\": true%s}, "
                                "drop \"namespaces\": {\"credential\": true}, "
                                "or set \"automount\": {%V}.",
                                &names,
                                (n == 1) ? (u_char *) "automount"
                                         : (u_char *) "automounts",
+                               need_pid ? (u_char *) ", \"pid\": true"
+                                        : (u_char *) "",
                                &disable);
 }
 
