@@ -1,15 +1,26 @@
+import ctypes
+import errno
+import functools
+import json
 import os
+import platform
 import re
+import shutil
 import signal
+import struct
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from conftest import unit_run
+from conftest import unit_stop
 from unit.applications.lang.python import ApplicationPython
 from unit.option import option
+from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}, 'features': {'isolation': True}}
 
@@ -554,6 +565,115 @@ def test_python_isolation_rootfs_in_tree_link(
 
     assert waitfor(lambda: app_gone('empty')), 'application exited'
     assert not host_mounts(temp_dir), 'no mount left'
+
+
+# The number of the unshare() system call.
+UNSHARE = {'aarch64': 97, 'x86_64': 272}
+
+
+def refuse_unshare():
+    # Install a seccomp filter in this process: unshare() fails with EPERM
+    # and mount() works, as with "RestrictNamespaces=yes" of systemd.
+    program = b''.join(
+        struct.pack('HBBI', *instruction)
+        for instruction in (
+            (0x20, 0, 0, 0),  # Load the number of the system call.
+            (0x15, 0, 1, UNSHARE[platform.machine()]),
+            (0x06, 0, 0, 0x00050000 | errno.EPERM),  # SECCOMP_RET_ERRNO
+            (0x06, 0, 0, 0x7FFF0000),  # SECCOMP_RET_ALLOW
+        )
+    )
+    buffer = ctypes.create_string_buffer(program)
+    fprog = struct.pack('HP', len(program) // 8, ctypes.addressof(buffer))
+
+    # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+    if ctypes.CDLL(None, use_errno=True).prctl(22, 2, fprog) != 0:
+        raise OSError(ctypes.get_errno(), 'prctl(PR_SET_SECCOMP)')
+
+
+def test_python_isolation_rootfs_mount_ns_refused_stored(
+    findall, monkeypatch, require, requires_restart, skip_alert,
+    wait_for_record
+):
+    """The host refuses unshare(CLONE_NEWNS) and allows mount().  An
+    application with a "rootfs" started there before unitd made the mounts
+    in a mount namespace.  It still starts from the stored configuration
+    then, with the mounts on the host and a warning, and no mount is left.
+    An application that asks for "mount" is refused."""
+
+    require({'privileged_user': True})
+
+    if platform.machine() not in UNSHARE:
+        pytest.skip('unknown number of unshare()')
+
+    skip_alert(r'unshare\(', r'failed to apply', r'process .* exited')
+
+    # The link needs openat2().
+    link = have_openat2(findall)
+    workdir = Path(tempfile.mkdtemp(prefix='unit-test-refused-'))
+    workdir.chmod(0o755)
+
+    try:
+        rootfs = linked_rootfs(workdir, 'tmpfs' if link else None, [])
+
+        client.load('empty', isolation={'rootfs': str(rootfs)})
+
+        assert client.get()['status'] == 200, 'mount namespace'
+        assert not host_mounts(workdir), 'mount namespace, no host mount'
+
+        conf = client.conf_get()
+
+        unit_stop()
+
+        (workdir / 'state').mkdir()
+        (workdir / 'state/conf.json').write_text(json.dumps(conf))
+
+        with monkeypatch.context() as context:
+            context.setattr(Status, '_check_zeros', lambda: None)
+            context.setattr(
+                subprocess,
+                'Popen',
+                functools.partial(subprocess.Popen, preexec_fn=refuse_unshare),
+            )
+            unit_run(state_dir=str(workdir / 'state'))
+
+        assert client.get()['status'] == 200, 'stored configuration'
+        assert wait_for_record(
+            r'\[warn\].+the host refuses a mount namespace for "empty"'
+        ), 'warning'
+
+        assert mount_ns(app_pids('empty')[0]) == mount_ns(), 'no namespace'
+
+        mounts = host_mounts(workdir)
+        assert f'{rootfs}/{"var/tmp" if link else "tmp"}' in mounts, 'tmpfs'
+
+        assert 'success' in client.conf_get(
+            '/control/applications/empty/restart'
+        ), 'restart'
+        assert client.get()['status'] == 200, 'restarted'
+        assert host_mounts(workdir) == mounts, 'the same mounts'
+
+        assert 'success' in client.conf(
+            {"mount": True}, 'applications/empty/isolation/namespaces'
+        )
+        assert client.get()['status'] == 503, '"mount" is refused'
+        assert waitfor(lambda: not host_mounts(workdir)), 'no mount left'
+
+        assert 'success' in client.conf_delete(
+            'applications/empty/isolation/namespaces'
+        )
+        assert client.get()['status'] == 200, 'without "mount"'
+
+        client.conf({"listeners": {}, "applications": {}})
+
+        assert waitfor(lambda: app_gone('empty')), 'application exited'
+        assert not host_mounts(workdir), 'no mount left at the end'
+
+    finally:
+        unit_stop()
+
+        if not host_mounts(workdir):
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 @pytest.mark.parametrize('change', ['removed', 'foreign', 'renamed'])
