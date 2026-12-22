@@ -641,7 +641,16 @@ nxt_main_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     app_conf->name.start = start;
     app_conf->name.length = nxt_strlen(start);
 
-    init->name = (const char *) start;
+    /*
+     * The prototype uses the name until it exits.  The message is in a buffer
+     * of main's port, which the port reuses and frees, so take a copy.
+     */
+    init->name = nxt_str_cstrz(process->mem_pool, &app_conf->name);
+    if (nxt_slow_path(init->name == NULL)) {
+        goto failed;
+    }
+
+    app_conf->name.start = (u_char *) init->name;
 
     process->name = nxt_mp_alloc(process->mem_pool, app_conf->name.length
                                  + sizeof("\"\" prototype") + 1);
