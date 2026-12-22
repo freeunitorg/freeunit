@@ -221,6 +221,9 @@ NXT_EXPORT nxt_int_t nxt_unit_default_init(nxt_task_t *task,
 
 NXT_EXPORT nxt_int_t nxt_app_set_logs(void);
 
+NXT_EXPORT int nxt_app_thread_attr_init(pthread_attr_t *attr,
+    size_t stack_size);
+
 /* Reports a reaped child of the prototype; see nxt_proto_sigchld_handler(). */
 void nxt_proto_child_exited(nxt_task_t *task, nxt_process_t *process);
 

@@ -712,25 +712,15 @@ nxt_java_init_threads(nxt_java_app_conf_t *c)
         return NXT_UNIT_OK;
     }
 
-    if (c->thread_stack_size > 0) {
-        res = pthread_attr_init(&attr);
-        if (nxt_slow_path(res != 0)) {
-            nxt_unit_alert(NULL, "thread attr init failed: %s (%d)",
-                           strerror(res), res);
+    res = nxt_app_thread_attr_init(&attr, c->thread_stack_size);
+    if (nxt_slow_path(res != 0)) {
+        nxt_unit_alert(NULL, "thread attr init failed: %s (%d)",
+                       strerror(res), res);
 
-            return NXT_UNIT_ERROR;
-        }
-
-        res = pthread_attr_setstacksize(&attr, c->thread_stack_size);
-        if (nxt_slow_path(res != 0)) {
-            nxt_unit_alert(NULL, "thread attr set stack size failed: %s (%d)",
-                           strerror(res), res);
-
-            return NXT_UNIT_ERROR;
-        }
-
-        nxt_java_thread_attr = &attr;
+        return NXT_UNIT_ERROR;
     }
+
+    nxt_java_thread_attr = &attr;
 
     nxt_java_threads = nxt_unit_malloc(NULL,
                                        sizeof(pthread_t) * (c->threads - 1));
