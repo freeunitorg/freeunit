@@ -1252,6 +1252,7 @@ jobs:
       # test_response_headers_name_reserved_stored_null and
       # test_routes_match_host_idn_stored start unitd on a stored
       # configuration.
+      # test_quit_race.py stops unitd in the middle of a start.
       # All need --restart, which the run above does not pass, so they skip
       # there.  Run them again, off the default base port: no other step runs
       # a requires_restart test with --port.
@@ -1265,6 +1266,7 @@ jobs:
             /usr/bin/pytest-3 --print-log --restart --port 18080 \
             test/test_asgi_lifespan.py \
             test/test_njs_modules.py \
+            test/test_quit_race.py \
             test/test_state_store.py \
             test/test_python_shm_limit.py::test_python_shm_limit_stored \
             test/test_settings.py::test_settings_timeout_stored \
