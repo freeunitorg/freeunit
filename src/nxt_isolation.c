@@ -59,7 +59,6 @@ static int nxt_cdecl nxt_isolation_mount_compare(const void *v1,
     const void *v2);
 #if (NXT_HAVE_CLONE_NEWNS)
 static nxt_bool_t nxt_isolation_has_mounts(nxt_process_t *process);
-static nxt_err_t nxt_isolation_test_mount_ns(nxt_task_t *task);
 #endif
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
 static int nxt_isolation_lock_rootfs(nxt_task_t *task, nxt_process_t *process,
@@ -656,9 +655,6 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
     nxt_int_t              ret, cap_chroot;
     nxt_runtime_t          *rt;
     nxt_app_lang_module_t  *lang;
-#if (NXT_HAVE_CLONE_NEWNS)
-    nxt_err_t              err;
-#endif
 
     rt = task->thread->runtime;
     cap_chroot = rt->capabilities.chroot;
@@ -694,35 +690,12 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
      * mounts of an old one.
      *
      * Without "mount" in "namespaces" the root is still changed by chroot().
-     *
-     * The host can refuse the namespace and allow the mounts, for example
-     * with user.max_mnt_namespaces=0 or "RestrictNamespaces=" of systemd.
-     * Up to 1.37.3 the application started there, so the mounts are then
-     * made in the namespace of the main process, as before, with a warning.
-     * This is deprecated: 1.38 is to refuse the start.
-     *
-     * The main process follows no symlink when it unmounts them: the
-     * application user can point one at a mount of the host.  So a mount
-     * behind a symlink of the rootfs, such as "tmp -> var/tmp", stays then.
      */
     if (!nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
         && nxt_isolation_has_mounts(process))
     {
-        err = nxt_isolation_test_mount_ns(task);
-
-        if (nxt_fast_path(err == 0)) {
-            process->isolation.clone.flags |= CLONE_NEWNS;
-            process->isolation.automount_ns = 1;
-
-        } else {
-            nxt_log(task, NXT_LOG_WARN, "the host refuses a mount namespace "
-                    "for %s %E.  Its mounts, such as /tmp, are made on the "
-                    "host, and applications with the same \"rootfs\" share "
-                    "them.  This is deprecated: Unit 1.38 will not start the "
-                    "application.  Allow unshare(CLONE_NEWNS), or turn off "
-                    "\"procfs\", \"tmpfs\" and \"language_deps\" in "
-                    "\"automount\"", process->name, err);
-        }
+        process->isolation.clone.flags |= CLONE_NEWNS;
+        process->isolation.automount_ns = 1;
     }
 #endif
 
@@ -763,47 +736,6 @@ nxt_isolation_has_mounts(nxt_process_t *process)
     }
 
     return 0;
-}
-
-
-/*
- * Try the two calls that a mount namespace for the mounts needs, in a child
- * process, so that the main process stays where it is.  Returns 0 or the
- * error.  A seccomp filter can also kill the child.
- */
-
-static nxt_err_t
-nxt_isolation_test_mount_ns(nxt_task_t *task)
-{
-    int        status;
-    nxt_pid_t  pid, ret;
-
-    pid = fork();
-
-    if (nxt_slow_path(pid == -1)) {
-        nxt_alert(task, "fork() failed %E", nxt_errno);
-        return 0;
-    }
-
-    if (pid == 0) {
-        if (unshare(CLONE_NEWNS) != 0
-            || mount("", "/", "", MS_REC | MS_SLAVE, "") != 0)
-        {
-            _exit(nxt_errno);
-        }
-
-        _exit(0);
-    }
-
-    do {
-        ret = waitpid(pid, &status, 0);
-    } while (ret == -1 && nxt_errno == EINTR);
-
-    if (nxt_slow_path(ret != pid || !WIFEXITED(status))) {
-        return EPERM;
-    }
-
-    return WEXITSTATUS(status);
 }
 
 #endif
@@ -962,7 +894,7 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
      * nxt_isolation_set_mounts().  The kernel removed them with the last
      * process in that namespace, and they were never in the namespace of
      * the main process.  The walk below is for systems without mount
-     * namespaces and for a host that refuses them.
+     * namespaces.
      */
     if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
         return;
