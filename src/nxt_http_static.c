@@ -26,7 +26,23 @@ typedef struct {
     nxt_uint_t                  resolve;
 #endif
     nxt_http_route_rule_t       *types;
+    /* "precompressed": indexes in nxt_http_static_codings[]. */
+    uint8_t                     nprecompressed;
+    uint8_t                     precompressed[NXT_HTTP_COMP_PRECOMPRESSED_MAX];
 } nxt_http_static_conf_t;
+
+
+typedef struct {
+    nxt_str_t                   token;
+    nxt_str_t                   suffix;
+} nxt_http_static_coding_t;
+
+
+static const nxt_http_static_coding_t  nxt_http_static_codings[] = {
+    { nxt_string("br"),   nxt_string(".br") },
+    { nxt_string("gzip"), nxt_string(".gz") },
+    { nxt_string("zstd"), nxt_string(".zst") },
+};
 
 
 #define NXT_HTTP_STATIC_BUF_COUNT  2
@@ -162,7 +178,7 @@ nxt_http_static_buf_freelist_drain(void)
  * Last-Modified and the ETag body are pure functions of the whole-second
  * mtime and the size of the file.  A small table per thread keeps the
  * formatted strings, so they are not formatted again for each response.
- * "W/" and the "-gzip" suffix are added per response.  The table is
+ * "W/" and the coding suffix are added per response.  The table is
  * direct-mapped: a slot keeps the last key that hashed to it.  The memory is
  * fixed, and a miss costs the old formatting plus one copy.  No invalidation
  * is needed: a changed key formats new strings, and an unchanged key gives
@@ -178,7 +194,7 @@ typedef struct {
     uint8_t     date_length;
     uint8_t     etag_length;
     u_char      date[NXT_HTTP_DATE_LEN];
-    /* The ETag without "W/", the "-gzip" suffix and the closing quote. */
+    /* The ETag without "W/", the coding suffix and the closing quote. */
     u_char      etag[nxt_length("\"-") + NXT_TIME_T_HEXLEN + 1
                      + NXT_OFF_T_HEXLEN];
 } nxt_http_static_meta_t;
@@ -237,6 +253,12 @@ static nxt_int_t nxt_http_static_iterate(nxt_task_t *task,
     nxt_http_request_t *r, nxt_http_static_ctx_t *ctx);
 static nxt_int_t nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_static_ctx_t *ctx);
+static nxt_int_t nxt_http_static_open(nxt_task_t *task,
+    nxt_http_static_conf_t *conf, nxt_http_static_ctx_t *ctx, nxt_file_t *file,
+    u_char *fname);
+static nxt_int_t nxt_http_static_precompressed(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_http_static_ctx_t *ctx, nxt_file_t *f,
+    nxt_file_info_t *fi, const nxt_str_t **token);
 static nxt_http_status_t nxt_http_static_preconditions(nxt_http_request_t *r,
     nxt_str_t *etag, nxt_bool_t weak, nxt_time_t mtime, nxt_bool_t date_ok);
 static nxt_bool_t nxt_http_static_etag_match(nxt_str_t *list, nxt_str_t *etag,
@@ -361,6 +383,27 @@ nxt_http_static_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
         conf->types = nxt_http_route_types_rule_create(task, mp, acf->types);
         if (nxt_slow_path(conf->types == NULL)) {
             return NXT_ERROR;
+        }
+    }
+
+    if (acf->precompressed != NULL) {
+        uint32_t          n;
+        nxt_uint_t        k;
+        nxt_conf_value_t  *name;
+
+        /* The validator keeps the names known and unique. */
+        n = nxt_conf_array_elements_count_or_1(acf->precompressed);
+
+        for (i = 0; i < n; i++) {
+            name = nxt_conf_get_array_element_or_itself(acf->precompressed, i);
+            nxt_conf_get_string(name, &str);
+
+            for (k = 0; k < nxt_nitems(nxt_http_static_codings); k++) {
+                if (nxt_strstr_eq(&str, &nxt_http_static_codings[k].token)) {
+                    conf->precompressed[conf->nprecompressed++] = k;
+                    break;
+                }
+            }
         }
     }
 
@@ -611,6 +654,7 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_work_handler_t      body_handler;
     nxt_http_static_conf_t  *conf;
     nxt_http_static_meta_t  *meta;
+    const nxt_str_t         *precompressed;
 
     static const nxt_str_t  svgz_exten = nxt_string(".svgz");
     static const nxt_str_t  svg_mtype = nxt_string("image/svg+xml");
@@ -622,6 +666,7 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
     f = NULL;
     mtype = NULL;
     coding = NULL;
+    precompressed = NULL;
 
     shr = &ctx->share;
     index = &conf->index;
@@ -669,65 +714,19 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
     file.name = fname;
 
 #if (NXT_HAVE_OPENAT2)
-    if (conf->resolve != 0 || ctx->chroot.length > 0) {
-        nxt_str_t                *chr;
-        nxt_uint_t               resolve;
+    if (ctx->chroot.length > 0) {
         nxt_http_static_share_t  *share;
 
         share = &conf->shares[ctx->share_idx];
 
-        resolve = conf->resolve;
-        chr = &ctx->chroot;
-
-        if (chr->length > 0) {
-            resolve |= RESOLVE_IN_ROOT;
-
-            fname = share->is_const
-                    ? share->fname
-                    : nxt_http_static_chroot_match(chr->start, file.name);
-
-            if (fname != NULL) {
-                file.name = chr->start;
-                ret = nxt_file_open(task, &file, NXT_FILE_SEARCH, NXT_FILE_OPEN,
-                                    0);
-
-            } else {
-                file.error = NXT_EACCES;
-                ret = NXT_ERROR;
-            }
-
-        } else if (fname[0] == '/') {
-            file.name = (u_char *) "/";
-            ret = nxt_file_open(task, &file, NXT_FILE_SEARCH, NXT_FILE_OPEN, 0);
-
-        } else {
-            file.name = (u_char *) ".";
-            file.fd = AT_FDCWD;
-            ret = NXT_OK;
-        }
-
-        if (nxt_fast_path(ret == NXT_OK)) {
-            nxt_file_t  af;
-
-            af = file;
-            nxt_memzero(&file, sizeof(nxt_file_t));
-            file.name = fname;
-
-            ret = nxt_file_openat2(task, &file, NXT_FILE_RDONLY,
-                                   NXT_FILE_OPEN, 0, af.fd, resolve);
-
-            if (af.fd != AT_FDCWD) {
-                nxt_file_close(task, &af);
-            }
-        }
-
-    } else {
-        ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
+        /* NULL if the path is not under "chroot". */
+        fname = share->is_const
+                ? share->fname
+                : nxt_http_static_chroot_match(ctx->chroot.start, file.name);
     }
-
-#else
-    ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
 #endif
+
+    ret = nxt_http_static_open(task, conf, ctx, &file, fname);
 
     if (nxt_slow_path(ret != NXT_OK)) {
 
@@ -807,6 +806,49 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
 
     if (nxt_fast_path(nxt_is_file(&fi))) {
         r->status = NXT_HTTP_OK;
+
+        if (exten.start == NULL) {
+            nxt_http_static_extract_extension(shr, &exten);
+        }
+
+        if (mtype == NULL) {
+            mtype = nxt_http_static_mtype_get(&rtcf->mtypes_hash, &exten);
+        }
+
+        /*
+         * A ".svgz" file is an SVG image stored with gzip coding, so it is
+         * sent with "Content-Encoding: gzip", as Apache does with
+         * "AddEncoding gzip svgz".  The coding is not negotiated.  A client
+         * without gzip in Accept-Encoding still gets the gzip bytes, because
+         * no other representation exists.
+         *
+         * The extension must also resolve to image/svg+xml.  An operator who
+         * maps ".svgz" to another type in "mime_types" gets no coding.
+         *
+         * The decision is made here because it also changes the ETag below.
+         */
+
+        svgz = (nxt_strcasestr_eq(&exten, &svgz_exten)
+                && nxt_strcasestr_eq(mtype, &svg_mtype));
+
+        if (conf->nprecompressed != 0) {
+            /*
+             * The request chooses the representation, so every response from
+             * here carries "Vary: Accept-Encoding", the identity one too.
+             * nxt_http_request_header_send() adds it.
+             */
+            r->resp.vary_accept_encoding = 1;
+
+            /* A ".svgz" file is coded already. */
+            if (!svgz) {
+                ret = nxt_http_static_precompressed(task, r, ctx, f, &fi,
+                                                    &precompressed);
+                if (nxt_slow_path(ret != NXT_OK)) {
+                    goto fail;
+                }
+            }
+        }
+
         r->resp.content_length_n = nxt_file_size(&fi);
 
         meta = nxt_http_static_meta(nxt_file_mtime(&fi), nxt_file_size(&fi),
@@ -840,30 +882,6 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
             field->value_length = meta->date_length;
             nxt_memcpy(p, meta->date, meta->date_length);
         }
-
-        if (exten.start == NULL) {
-            nxt_http_static_extract_extension(shr, &exten);
-        }
-
-        if (mtype == NULL) {
-            mtype = nxt_http_static_mtype_get(&rtcf->mtypes_hash, &exten);
-        }
-
-        /*
-         * A ".svgz" file is an SVG image stored with gzip coding, so it is
-         * sent with "Content-Encoding: gzip", as Apache does with
-         * "AddEncoding gzip svgz".  The coding is not negotiated.  A client
-         * without gzip in Accept-Encoding still gets the gzip bytes, because
-         * no other representation exists.
-         *
-         * The extension must also resolve to image/svg+xml.  An operator who
-         * maps ".svgz" to another type in "mime_types" gets no coding.
-         *
-         * The decision is made here because it also changes the ETag below.
-         */
-
-        svgz = (nxt_strcasestr_eq(&exten, &svgz_exten)
-                && nxt_strcasestr_eq(mtype, &svg_mtype));
 
         field = nxt_http_resp_field_zero_add(&r->resp, r->mem_pool);
         if (nxt_slow_path(field == NULL)) {
@@ -913,6 +931,8 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
          * to the tag of a response it compresses.
          */
 
+        /* "-gzip" and "-zstd" are the longest suffixes. */
+
         length = nxt_length("W/") + meta->etag_length
                  + nxt_length("-gzip\"");
 
@@ -932,6 +952,14 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
 
         if (svgz) {
             end = nxt_cpymem(end, "-gzip", nxt_length("-gzip"));
+
+        } else if (precompressed != NULL) {
+            /*
+             * The codings of one file can have the same mtime and size, so
+             * the coding is part of the tag.
+             */
+            *end++ = '-';
+            end = nxt_cpymem(end, precompressed->start, precompressed->length);
         }
 
         *end++ = '"';
@@ -963,14 +991,14 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
         r->resp.mime_type = mtype;
 
         /*
-         * The Content-Encoding of a ".svgz" file is added before the
-         * acceptability check below.  That check skips a response that
-         * already has a Content-Encoding.  So the file is not compressed a
-         * second time, its ETag stays strong, and a Range applies to the
-         * stored bytes.
+         * The Content-Encoding of a ".svgz" file, or of a precompressed
+         * one, is added before the acceptability check below.  That check
+         * skips a response that already has a Content-Encoding.  So the file
+         * is not compressed a second time, its ETag stays strong, and a
+         * Range applies to the stored bytes.
          */
 
-        if (svgz) {
+        if (svgz || precompressed != NULL) {
             field = nxt_http_resp_field_zero_add(&r->resp, r->mem_pool);
             if (nxt_slow_path(field == NULL)) {
                 goto fail;
@@ -978,8 +1006,14 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
 
             nxt_http_field_name_set(field, "Content-Encoding");
 
-            field->value = (u_char *) "gzip";
-            field->value_length = nxt_length("gzip");
+            if (svgz) {
+                field->value = (u_char *) "gzip";
+                field->value_length = nxt_length("gzip");
+
+            } else {
+                field->value = precompressed->start;
+                field->value_length = precompressed->length;
+            }
 
             coding = field;
         }
@@ -1018,9 +1052,19 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
          * sends If-None-Match or an entity-tag in If-Range is not affected.
          */
 
+        /*
+         * A precompressed file is different: it is not older than the
+         * original, so a date that is not older than it is not older than
+         * the original either, and a 304 keeps a copy with the right
+         * content.  If-Range below does not get this exception: a range
+         * must not be joined to the bytes of another coding.
+         */
+
         pcond = nxt_http_static_preconditions(r, &etag, etag_weak,
                                               nxt_file_mtime(&fi),
-                                              coding == NULL && date_ok);
+                                              (coding == NULL
+                                               || precompressed != NULL)
+                                              && date_ok);
 
         if (pcond != NXT_HTTP_OK) {
             nxt_file_close(task, f);
@@ -1339,6 +1383,10 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
 
         f = NULL;
 
+        if (conf->nprecompressed != 0) {
+            r->resp.vary_accept_encoding = 1;
+        }
+
         r->status = NXT_HTTP_MOVED_PERMANENTLY;
         r->resp.content_length_n = 0;
 
@@ -1395,6 +1443,170 @@ fail:
     }
 
     nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
+
+    return NXT_OK;
+}
+
+
+/*
+ * Opens a file of the share under the "chroot", "follow_symlinks" and
+ * "traverse_mounts" restrictions.  With "chroot", "fname" is the part of the
+ * path under it, or NULL if the path is not under it.  The caller sets
+ * file->name to the whole path.
+ */
+
+static nxt_int_t
+nxt_http_static_open(nxt_task_t *task, nxt_http_static_conf_t *conf,
+    nxt_http_static_ctx_t *ctx, nxt_file_t *file, u_char *fname)
+{
+#if (NXT_HAVE_OPENAT2)
+    nxt_int_t   ret;
+    nxt_str_t   *chr;
+    nxt_uint_t  resolve;
+    nxt_file_t  af;
+
+    if (conf->resolve != 0 || ctx->chroot.length > 0) {
+        resolve = conf->resolve;
+        chr = &ctx->chroot;
+
+        if (chr->length > 0) {
+            resolve |= RESOLVE_IN_ROOT;
+
+            if (fname != NULL) {
+                file->name = chr->start;
+                ret = nxt_file_open(task, file, NXT_FILE_SEARCH, NXT_FILE_OPEN,
+                                    0);
+
+            } else {
+                file->error = NXT_EACCES;
+                ret = NXT_ERROR;
+            }
+
+        } else if (fname[0] == '/') {
+            file->name = (u_char *) "/";
+            ret = nxt_file_open(task, file, NXT_FILE_SEARCH, NXT_FILE_OPEN, 0);
+
+        } else {
+            file->name = (u_char *) ".";
+            file->fd = AT_FDCWD;
+            ret = NXT_OK;
+        }
+
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return ret;
+        }
+
+        af = *file;
+        nxt_memzero(file, sizeof(nxt_file_t));
+        file->name = fname;
+
+        ret = nxt_file_openat2(task, file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0,
+                               af.fd, resolve);
+
+        if (af.fd != AT_FDCWD) {
+            nxt_file_close(task, &af);
+        }
+
+        return ret;
+    }
+#endif
+
+    file->name = fname;
+
+    return nxt_file_open(task, file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
+}
+
+
+/*
+ * Looks for a precompressed file next to the original "f", in the order of
+ * the client's weights.  A file that can be used takes the place of the
+ * original in "f" and "fi", and "token" names its coding.  Else all three
+ * stay as they are.  A file that is missing, cannot be opened, is not a
+ * regular file, is empty or is older than the original is passed over.
+ */
+
+static nxt_int_t
+nxt_http_static_precompressed(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_static_ctx_t *ctx, nxt_file_t *f, nxt_file_info_t *fi,
+    const nxt_str_t **token)
+{
+    size_t                          length;
+    u_char                          *name, *p;
+    nxt_int_t                       n, i;
+    nxt_file_t                      file;
+    nxt_str_t                       tokens[NXT_HTTP_COMP_PRECOMPRESSED_MAX];
+    nxt_uint_t                      k, order[NXT_HTTP_COMP_PRECOMPRESSED_MAX];
+    nxt_file_info_t                 info;
+    nxt_http_static_conf_t          *conf;
+    nxt_http_set_header_op_t        op;
+    const nxt_http_static_coding_t  *coding;
+
+    /*
+     * "response_headers" with a Content-Encoding says what the coding of the
+     * original is, or removes the field.  Both are wrong for another file.
+     */
+
+    op = nxt_http_set_headers_encoding_op(r);
+
+    if (nxt_slow_path(op == NXT_HTTP_SET_HEADER_ERROR)) {
+        return NXT_ERROR;
+    }
+
+    if (op != NXT_HTTP_SET_HEADER_NONE) {
+        return NXT_OK;
+    }
+
+    conf = ctx->action->u.conf;
+
+    for (k = 0; k < conf->nprecompressed; k++) {
+        tokens[k] = nxt_http_static_codings[conf->precompressed[k]].token;
+    }
+
+    n = nxt_http_comp_precompressed_order(r, tokens, conf->nprecompressed,
+                                          order);
+    if (n <= 0) {
+        return n;
+    }
+
+    length = nxt_strlen(f->name);
+
+    name = nxt_mp_nget(r->mem_pool, length + nxt_length(".zst") + 1);
+    if (nxt_slow_path(name == NULL)) {
+        return NXT_ERROR;
+    }
+
+    p = nxt_cpymem(name, f->name, length);
+
+    for (i = 0; i < n; i++) {
+        coding = &nxt_http_static_codings[conf->precompressed[order[i]]];
+
+        nxt_memcpy(p, coding->suffix.start, coding->suffix.length);
+        p[coding->suffix.length] = '\0';
+
+        nxt_memzero(&file, sizeof(nxt_file_t));
+        file.name = name;
+
+        if (nxt_http_static_open(task, conf, ctx, &file, name) != NXT_OK) {
+            continue;
+        }
+
+        if (nxt_file_info(&file, &info) != NXT_OK
+            || !nxt_is_file(&info)
+            || nxt_file_size(&info) == 0
+            || nxt_file_mtime(&info) < nxt_file_mtime(fi))
+        {
+            nxt_file_close(task, &file);
+            continue;
+        }
+
+        nxt_file_close(task, f);
+
+        *f = file;
+        *fi = info;
+        *token = &coding->token;
+
+        break;
+    }
 
     return NXT_OK;
 }

@@ -998,6 +998,158 @@ nxt_http_comp_below_min_len(nxt_off_t clen,
 }
 
 
+/*
+ * To ease parsing the Accept-Encoding header, removes all optional
+ * whitespace, which holds no semantic meaning.
+ *
+ * OWS is SP or HTAB (RFC 9110 Sect. 5.6.3), and it is legal on either
+ * side of the weight's semicolon.  Removing only the space left
+ * "identity;<HTAB>q=0" unparsed, so the element read as an unknown
+ * coding and the refusal it carried was lost -- which handed a client
+ * that refused identity a 206 of exactly those bytes.
+ */
+
+static void
+nxt_http_comp_strip_ows(char *str)
+{
+    char  *cur, *tail;
+
+    cur = tail = str;
+
+    for (; *cur != '\0'; cur++) {
+        if (*cur == ' ' || *cur == '\t') {
+            continue;
+        }
+
+        *tail++ = *cur;
+    }
+
+    *tail = '\0';
+}
+
+
+/*
+ * Splits one element of the Accept-Encoding list, without whitespace, into
+ * the coding name and the weight.  Returns false for an element whose weight
+ * does not parse: such an element is ignored.
+ */
+
+static bool
+nxt_http_comp_parse_element(char *tkn, nxt_str_t *enc, double *qval)
+{
+    char  *qptr;
+
+    *qval = 1.0;
+
+    qptr = nxt_http_comp_find_weight(tkn);
+    if (qptr != NULL && !nxt_http_comp_parse_weight(qptr + 3, qval)) {
+        return false;
+    }
+
+    enc->start = (u_char *) tkn;
+    enc->length = qptr != NULL ? (size_t) (qptr - tkn) : strlen(tkn);
+
+    return true;
+}
+
+
+/*
+ * Orders the codings of a "precompressed" share by the weights of the
+ * client.  "order" gets the indexes in "codings" of the codings that the
+ * client accepts and does not rank below identity: the highest weight first,
+ * and the order of "codings" among equal weights.  Returns the number of
+ * indexes, or NXT_ERROR.
+ *
+ * Nothing is compressed here, so the compression configuration and the
+ * compressors of this build are not consulted.
+ */
+
+nxt_int_t
+nxt_http_comp_precompressed_order(nxt_http_request_t *r,
+    const nxt_str_t *codings, nxt_uint_t ncodings, nxt_uint_t *order)
+{
+    char        *str, *tkn;
+    double      q, identity_qval, wildcard_qval;
+    double      qvals[NXT_HTTP_COMP_PRECOMPRESSED_MAX];
+    nxt_str_t   value, enc;
+    nxt_uint_t  i, j, n;
+
+    static const nxt_str_t  identity = nxt_string("identity");
+    static const nxt_str_t  wildcard = nxt_string("*");
+
+    if (nxt_slow_path(nxt_http_comp_accept_encoding(r, &value) != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    if (value.length == 0) {
+        return 0;
+    }
+
+    str = nxt_str_cstrz(r->mem_pool, &value);
+    if (nxt_slow_path(str == NULL)) {
+        return NXT_ERROR;
+    }
+
+    nxt_http_comp_strip_ows(str);
+
+    /* A weight of -1 stands for a name that the field does not have. */
+
+    identity_qval = -1;
+    wildcard_qval = -1;
+
+    for (i = 0; i < ncodings; i++) {
+        qvals[i] = -1;
+    }
+
+    while ((tkn = strsep(&str, ","))) {
+        if (!nxt_http_comp_parse_element(tkn, &enc, &q)) {
+            continue;
+        }
+
+        if (nxt_strstr_eq(&enc, &wildcard)) {
+            wildcard_qval = q;
+
+        } else if (nxt_strcasestr_eq(&enc, &identity)) {
+            identity_qval = q;
+
+        } else {
+            for (i = 0; i < ncodings; i++) {
+                if (nxt_strcasestr_eq(&enc, &codings[i])) {
+                    qvals[i] = q;
+                }
+            }
+        }
+    }
+
+    if (identity_qval < 0) {
+        identity_qval = wildcard_qval;
+    }
+
+    n = 0;
+
+    for (i = 0; i < ncodings; i++) {
+        if (qvals[i] < 0) {
+            qvals[i] = wildcard_qval;
+        }
+
+        if (qvals[i] <= 0 || qvals[i] < identity_qval) {
+            continue;
+        }
+
+        /* Insert after every index with the same or a higher weight. */
+
+        for (j = n; j > 0 && qvals[order[j - 1]] < qvals[i]; j--) {
+            order[j] = order[j - 1];
+        }
+
+        order[j] = i;
+        n++;
+    }
+
+    return n;
+}
+
+
 static nxt_int_t
 nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
                         nxt_http_request_t *r, const nxt_str_t *token,
@@ -1014,7 +1166,7 @@ nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
     bool             identity_named = false;
     bool             identity_named_ok = false;
     bool             wildcard_seen = false;
-    char             *str, *tkn, *tail, *cur;
+    char             *str, *tkn;
     double           weight = 0.0;
     double           wildcard_qval = 0.0;
     uint32_t         named = 0;
@@ -1038,42 +1190,19 @@ nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
         return NXT_HTTP_COMP_SCHEME_IDENTITY;
     }
 
-    cur = tail = str;
-    /*
-     * To ease parsing the Accept-Encoding header, remove all optional
-     * whitespace, which holds no semantic meaning.
-     *
-     * OWS is SP or HTAB (RFC 9110 Sect. 5.6.3), and it is legal on either
-     * side of the weight's semicolon.  Removing only the space left
-     * "identity;<HTAB>q=0" unparsed, so the element read as an unknown
-     * coding and the refusal it carried was lost -- which handed a client
-     * that refused identity a 206 of exactly those bytes.
-     */
-    for (; *cur != '\0'; cur++) {
-        if (*cur == ' ' || *cur == '\t') {
-            continue;
-        }
-
-        *tail++ = *cur;
-    }
-    *tail = '\0';
+    nxt_http_comp_strip_ows(str);
 
     identity = &nxt_http_comp_compressors[NXT_HTTP_COMP_SCHEME_IDENTITY].token;
 
     while ((tkn = strsep(&str, ","))) {
         bool        wildcard;
-        char        *qptr;
-        double      qval = 1.0;
+        double      qval;
         nxt_str_t   enc;
         nxt_uint_t  ecidx;
 
-        qptr = nxt_http_comp_find_weight(tkn);
-        if (qptr != NULL && !nxt_http_comp_parse_weight(qptr + 3, &qval)) {
+        if (!nxt_http_comp_parse_element(tkn, &enc, &qval)) {
             continue;
         }
-
-        enc.start = (u_char *)tkn;
-        enc.length = qptr != NULL ? (size_t)(qptr - tkn) : strlen(tkn);
 
         /*
          * The wildcard is the whole token, not merely its first character:

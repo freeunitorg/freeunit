@@ -129,6 +129,8 @@ static nxt_int_t nxt_conf_vldt_share(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_share_element(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
+static nxt_int_t nxt_conf_vldt_precompressed(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_proxy(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_python(nxt_conf_validation_t *vldt,
@@ -936,6 +938,10 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_share_action_members[] = {
         .name       = nxt_string("types"),
         .type       = NXT_CONF_VLDT_STRING | NXT_CONF_VLDT_ARRAY,
         .validator  = nxt_conf_vldt_match_patterns,
+    }, {
+        .name       = nxt_string("precompressed"),
+        .type       = NXT_CONF_VLDT_STRING | NXT_CONF_VLDT_ARRAY,
+        .validator  = nxt_conf_vldt_precompressed,
     }, {
         .name       = nxt_string("fallback"),
         .type       = NXT_CONF_VLDT_OBJECT,
@@ -2727,6 +2733,62 @@ nxt_conf_vldt_share_element(nxt_conf_validation_t *vldt,
 
     if (nxt_is_tstr(&str)) {
         return nxt_conf_vldt_var(vldt, &share, &str);
+    }
+
+    return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_conf_vldt_precompressed(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    uint32_t          i, n;
+    nxt_str_t         str;
+    nxt_uint_t        bit, seen;
+    nxt_conf_value_t  *element;
+
+    n = nxt_conf_array_elements_count_or_1(value);
+
+    if (n == 0) {
+        return nxt_conf_vldt_error(vldt, "The \"precompressed\" array must "
+                                   "contain at least one element.");
+    }
+
+    seen = 0;
+
+    for (i = 0; i < n; i++) {
+        element = nxt_conf_get_array_element_or_itself(value, i);
+
+        if (nxt_conf_type(element) != NXT_CONF_STRING) {
+            return nxt_conf_vldt_error(vldt, "The \"precompressed\" array "
+                                       "must contain only string values.");
+        }
+
+        nxt_conf_get_string(element, &str);
+
+        if (nxt_str_eq(&str, "br", 2)) {
+            bit = 1;
+
+        } else if (nxt_str_eq(&str, "gzip", 4)) {
+            bit = 2;
+
+        } else if (nxt_str_eq(&str, "zstd", 4)) {
+            bit = 4;
+
+        } else {
+            return nxt_conf_vldt_error(vldt, "The \"precompressed\" coding "
+                                       "\"%V\" is unknown; the known codings "
+                                       "are \"br\", \"gzip\" and \"zstd\".",
+                                       &str);
+        }
+
+        if (seen & bit) {
+            return nxt_conf_vldt_error(vldt, "The \"precompressed\" array "
+                                       "names \"%V\" more than once.", &str);
+        }
+
+        seen |= bit;
     }
 
     return NXT_OK;
