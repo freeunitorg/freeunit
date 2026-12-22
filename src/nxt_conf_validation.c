@@ -225,6 +225,8 @@ static nxt_int_t nxt_conf_vldt_environment(nxt_conf_validation_t *vldt,
     nxt_str_t *name, nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_c_string(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_python_name(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets_exclusive(
@@ -1063,12 +1065,12 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_python_target_members[] = {
         .name       = nxt_string("module"),
         .type       = NXT_CONF_VLDT_STRING,
         .flags      = NXT_CONF_VLDT_REQUIRED,
-        .validator  = nxt_conf_vldt_c_string,
+        .validator  = nxt_conf_vldt_python_name,
         .u.string   = "module",
     }, {
         .name       = nxt_string("callable"),
         .type       = NXT_CONF_VLDT_STRING,
-        .validator  = nxt_conf_vldt_c_string,
+        .validator  = nxt_conf_vldt_python_name,
         .u.string   = "callable",
     }, {
         .name       = nxt_string("factory"),
@@ -1088,12 +1090,12 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_python_notargets_members[] = {
         .name       = nxt_string("module"),
         .type       = NXT_CONF_VLDT_STRING,
         .flags      = NXT_CONF_VLDT_REQUIRED,
-        .validator  = nxt_conf_vldt_c_string,
+        .validator  = nxt_conf_vldt_python_name,
         .u.string   = "module",
     }, {
         .name       = nxt_string("callable"),
         .type       = NXT_CONF_VLDT_STRING,
-        .validator  = nxt_conf_vldt_c_string,
+        .validator  = nxt_conf_vldt_python_name,
         .u.string   = "callable",
     }, {
         .name       = nxt_string("factory"),
@@ -4703,6 +4705,45 @@ nxt_conf_vldt_c_string(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 }
 
 
+/*
+ * The "module" and "callable" of a Python application.  Earlier versions
+ * accepted an empty string and a null character here.  A stored configuration
+ * with one is still loaded, with a warning, as nxt_conf_vldt_size() does.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_python_name(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
+    void *data)
+{
+    nxt_str_t   str, pointer;
+    const char  *name;
+
+    if (!vldt->restored) {
+        return nxt_conf_vldt_c_string(vldt, value, data);
+    }
+
+    name = data;
+    nxt_conf_get_string(value, &str);
+
+    if (str.length != 0 && memchr(str.start, '\0', str.length) == NULL) {
+        return NXT_OK;
+    }
+
+    pointer = vldt->pointer;
+    nxt_conf_vldt_render_pointer(vldt);
+
+    nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has a "
+                         "\"%s\" value at \"%V\" that is empty or has a null "
+                         "character.  The control API now refuses it.  It is "
+                         "kept, and it works as before; correct it to be able "
+                         "to update the configuration.", name, &vldt->pointer);
+
+    vldt->pointer = pointer;
+
+    return NXT_OK;
+}
+
+
 static nxt_int_t
 nxt_conf_vldt_targets_exclusive(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data)
@@ -5069,12 +5110,17 @@ nxt_conf_vldt_clone_id(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 
     num = nxt_conf_get_number(value);
 
-    if (num < 0 || num > 4294967295.0) {
+    if (num >= 0 && num <= 4294967295.0) {
+        return NXT_OK;
+    }
+
+    if (!vldt->restored) {
         return nxt_conf_vldt_error(vldt, "The \"%s\" number must be between 0 "
                                    "and 4294967295.", option);
     }
 
-    return NXT_OK;
+    return nxt_conf_vldt_restored_range(vldt, option, 0, 4294967295,
+                                        "it works as before");
 }
 
 

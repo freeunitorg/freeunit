@@ -1,12 +1,18 @@
+import json
 import re
+import shutil
 import socket
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
+from conftest import unit_run, unit_stop
 
 from unit.control import Control
 from unit.log import Log
 from unit import port as port_map
+from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}}
 
@@ -345,6 +351,56 @@ def test_applications_cstring_nul():
     assert 'success' in conf_app(
         {**base, "working_directory": "/tmp", "home": "/tmp"}
     ), 'valid values'
+
+
+@pytest.mark.parametrize('value', ['', 'app\0x'])
+@pytest.mark.parametrize('field', ['module', 'callable'])
+@pytest.mark.parametrize('target', [False, True])
+def test_applications_python_name_stored(
+    requires_restart, monkeypatch, wait_for_record, target, field, value
+):
+    """Earlier versions accepted these values.  unitd still loads a stored
+    configuration with one, and the control API refuses a new one."""
+
+    names = {'module': 'wsgi', 'callable': 'app', field: value}
+    app = {'type': 'python', 'processes': {'spare': 0}}
+    app.update({'targets': {'t': names}} if target else names)
+
+    conf = {
+        'listeners': {},
+        'routes': [{'action': {'return': 204}}],
+        'applications': {'app': app},
+    }
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    # unit_run() checks that /status lists no application.  The stored
+    # configuration has one.
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('applications/app') == app, 'stored'
+
+        path = '/applications/app/' + ('targets/t/' if target else '') + field
+
+        assert wait_for_record(
+            rf'\[warn\].+the restored configuration has a "{field}" value at '
+            rf'"{path}"'
+        ), 'warning'
+
+        # The control API validates the whole configuration.
+        resp = client.conf([{'action': {'return': 200}}], 'routes')
+        assert 'error' in resp, 'update refused'
+        assert resp['location']['path'] == path, 'pointer'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
 
 
 def test_listeners_unix_path_nul(system):

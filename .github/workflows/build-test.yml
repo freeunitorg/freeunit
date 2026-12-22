@@ -1250,6 +1250,7 @@ jobs:
       # test_python_shm_limit_stored, test_settings_timeout_stored,
       # test_settings_size_negative_stored,
       # test_access_log_credential_header_stored,
+      # test_applications_python_name_stored, test_python_isolation_stored.py,
       # test_compressors_level_stored, test_compressors_missing_stored,
       # test_response_headers_name_reserved_stored,
       # test_response_headers_name_reserved_stored_null and
@@ -1277,6 +1278,8 @@ jobs:
             test/test_settings.py::test_settings_size_negative_stored \
             test/test_routing.py::test_routes_source_malformed_stored \
             test/test_config_validation_errors.py::test_access_log_credential_header_stored \
+            test/test_configuration.py::test_applications_python_name_stored \
+            test/test_python_isolation_stored.py \
             test/test_conf_compressors_object.py::test_compressors_level_stored \
             test/test_conf_compressors_object.py::test_compressors_missing_stored \
             test/test_response_headers.py::test_response_headers_name_reserved_stored \
