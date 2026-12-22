@@ -1766,7 +1766,7 @@ jobs:
   hardening-strict-fedora:
     name: hardening-strict-fedora (${{ matrix.cc }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -1783,17 +1783,30 @@ jobs:
       # git before checkout: without it actions/checkout downloads the tree
       # through the REST API.  auto/cc/test needs which.  binutils and
       # diffutils give check-test-hooks.sh nm, objcopy and cmp.
-      # dnf already gives up on a mirror after 30 s without data (its default
-      # timeout); the step limit bounds the whole install.  It takes 15-33 s.
+      # It takes 15-33 s.  A mirror can be so slow that it takes more than 5
+      # minutes, and dnf stays with it while it sends 1000 B/s.  So leave a
+      # mirror below 100 kB/s, and try three times, 4 minutes each.  The
+      # packages that are complete stay in the cache.
       - name: Install packages
-        timeout-minutes: 5
+        timeout-minutes: 14
         run: |
-          dnf -y install --setopt=install_weak_deps=False \
-              git gcc make which binutils diffutils findutils \
-              openssl-devel pcre2-devel
-          if [ "${{ matrix.cc }}" = clang ]; then
-            dnf -y install --setopt=install_weak_deps=False clang
-          fi
+          for n in 1 2 3; do
+            if timeout 240 \
+                 dnf -y install --setopt=install_weak_deps=False \
+                   --setopt=minrate=100k --setopt=timeout=20 \
+                   --setopt=keepcache=True \
+                   git gcc make which binutils diffutils findutils \
+                   openssl-devel pcre2-devel \
+                   ${{ matrix.cc == 'clang' && 'clang' || '' }}
+            then
+              break
+            fi
+            if [ "$n" = 3 ]; then
+              exit 1
+            fi
+            echo "Install attempt $n failed, retrying"
+            sleep $((n * 10))
+          done
 
       - uses: actions/checkout@v7
 
@@ -1925,20 +1938,35 @@ jobs:
   # uses.  The container runs as root, so there is no sudo.
   c-tests-almalinux8:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     container:
       image: almalinux:8
 
     steps:
-      # dnf already gives up on a mirror after 30 s without data (its default
-      # timeout); the step limit bounds the whole install.  It takes 15-33 s.
+      # It takes 15-33 s.  A mirror can be so slow that it takes more than 5
+      # minutes, and dnf stays with it while it sends 1000 B/s.  So leave a
+      # mirror below 100 kB/s, and try three times, 4 minutes each.  The
+      # packages that are complete stay in the cache.
       - name: Install packages
-        timeout-minutes: 5
+        timeout-minutes: 14
         run: |
-          dnf -y install --setopt=install_weak_deps=False \
-              git gcc make which binutils diffutils findutils \
-              openssl-devel pcre2-devel
+          for n in 1 2 3; do
+            if timeout 240 \
+                 dnf -y install --setopt=install_weak_deps=False \
+                   --setopt=minrate=100k --setopt=timeout=20 \
+                   --setopt=keepcache=True \
+                   git gcc make which binutils diffutils findutils \
+                   openssl-devel pcre2-devel
+            then
+              break
+            fi
+            if [ "$n" = 3 ]; then
+              exit 1
+            fi
+            echo "Install attempt $n failed, retrying"
+            sleep $((n * 10))
+          done
 
       - uses: actions/checkout@v7
 
