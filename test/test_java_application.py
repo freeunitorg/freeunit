@@ -3,6 +3,8 @@ import re
 import time
 from pathlib import Path
 
+import pytest
+
 from unit.applications.lang.java import ApplicationJava
 from unit.option import option
 from unit.utils import public_dir
@@ -1191,6 +1193,39 @@ def test_java_input_readline_bounds():
         )['status']
         == 200
     ), 'worker survived'
+
+
+@pytest.mark.parametrize('buffer_size', [1024, 16])
+def test_java_input_skip(buffer_size):
+    # With the small buffer the body is in a file, not in shared memory.
+    client.load('input_skip')
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': buffer_size}}, 'settings'
+    )
+
+    body = '0123456789' * 8
+
+    def check(skip, skipped):
+        resp = client.post(
+            headers={
+                'Host': 'localhost',
+                'X-Skip': str(skip),
+                'Connection': 'close',
+            },
+            body=body,
+        )
+
+        assert resp['status'] == 200, f'status {skip}'
+        assert resp['headers']['X-Skipped'] == str(skipped), f'skipped {skip}'
+        assert resp['body'] == body[skipped:], f'body {skip}'
+
+    check(5, 5)
+    check(79, 79)
+    check(80, 80)
+    check(1000, 80)
+    check(0, 0)
+    check(-1, 0)
 
 
 def test_java_cstring_nul():
