@@ -245,10 +245,13 @@ nxt_http_route_addr_pattern_parse(nxt_mp_t *mp,
         addr.length = delim - addr.start;
         inet->end = htonl(0xFFFFFFFF & (0xFFFFFFFFULL << (32 - cidr_prefix)));
 
-        inet->start = nxt_inet_addr(addr.start, addr.length) & inet->end;
+        /* Check before the mask: INADDR_NONE has all the bits set. */
+        inet->start = nxt_inet_addr(addr.start, addr.length);
         if (nxt_slow_path(inet->start == INADDR_NONE)) {
             return NXT_ADDR_PATTERN_FORMAT_ERROR;
         }
+
+        inet->start &= inet->end;
 
         if (cidr_prefix == 0) {
             base->match_type = NXT_HTTP_ROUTE_ADDR_ANY;
