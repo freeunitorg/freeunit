@@ -25,6 +25,7 @@ typedef struct {
     uint64_t                 bytes_sent;
     PyObject                 *send_body;
     Py_ssize_t               send_body_off;
+    uint8_t                  send_body_last;
     uint8_t                  complete;
     uint8_t                  closed;
     uint8_t                  request_received;
@@ -32,6 +33,7 @@ typedef struct {
 
 
 static PyObject *nxt_py_asgi_http_receive(PyObject *self, PyObject *none);
+static PyObject *nxt_py_asgi_http_receive_done(void);
 static PyObject *nxt_py_asgi_http_read_msg(nxt_py_asgi_http_t *http);
 static PyObject *nxt_py_asgi_http_send(PyObject *self, PyObject *dict);
 static PyObject *nxt_py_asgi_http_response_start(nxt_py_asgi_http_t *http,
@@ -103,6 +105,7 @@ nxt_py_asgi_http_create(nxt_unit_request_info_t *req)
         http->bytes_sent = 0;
         http->send_body = NULL;
         http->send_body_off = 0;
+        http->send_body_last = 0;
         http->complete = 0;
         http->closed = 0;
         http->request_received = 0;
@@ -124,8 +127,7 @@ nxt_py_asgi_http_receive(PyObject *self, PyObject *none)
     req = http->req;
 
     if (nxt_slow_path(req == NULL)) {
-        return PyErr_Format(PyExc_RuntimeError,
-                            "receive() called after the request is done");
+        return nxt_py_asgi_http_receive_done();
     }
 
     nxt_unit_req_debug(req, "asgi_http_receive");
@@ -193,31 +195,74 @@ nxt_py_asgi_http_receive(PyObject *self, PyObject *none)
 
 
 /*
- * Drops the waiters that are already done from the head of the list: a
- * future cancelled by a timeout, as asyncio.wait_for() does, must not take
- * a body part that nobody will read.  Returns 1 if a waiter is left.
+ * The ASGI specification gives http.disconnect to a receive() that comes
+ * after the response.  The request and its context are not there any more,
+ * so asyncio makes the awaitable on the loop of the caller.
+ */
+static PyObject *
+nxt_py_asgi_http_receive_done(void)
+{
+    PyObject  *asyncio, *msg, *coro, *task;
+
+    asyncio = PyImport_ImportModule("asyncio");
+    if (nxt_slow_path(asyncio == NULL)) {
+        return NULL;
+    }
+
+    task = NULL;
+
+    msg = nxt_py_asgi_new_msg(NULL, nxt_py_http_disconnect_str);
+
+    if (nxt_fast_path(msg != NULL)) {
+        /* sleep(0) lets a loop that calls receive() yield. */
+        coro = PyObject_CallMethod(asyncio, "sleep", "iO", 0, msg);
+
+        if (nxt_fast_path(coro != NULL)) {
+            task = PyObject_CallMethod(asyncio, "ensure_future", "O", coro);
+            Py_DECREF(coro);
+        }
+
+        Py_DECREF(msg);
+    }
+
+    Py_DECREF(asyncio);
+
+    return task;
+}
+
+
+/*
+ * Drops the waiters that are already done: a future cancelled by a timeout,
+ * as asyncio.wait_for() does, must not take a body part that nobody will
+ * read, and must not stay behind a waiter that waits for long.  Returns 1
+ * if a waiter is left.
  */
 static int
 nxt_py_asgi_http_waiter_pending(nxt_py_asgi_http_t *http)
 {
+    Py_ssize_t  i;
+
     if (http->receive_waiters == NULL) {
         return 0;
     }
 
-    while (PyList_GET_SIZE(http->receive_waiters) > 0) {
-        if (!nxt_py_asgi_future_done(
-                 PyList_GET_ITEM(http->receive_waiters, 0)))
-        {
-            return 1;
-        }
+    i = 0;
 
-        if (nxt_slow_path(PySequence_DelItem(http->receive_waiters, 0) != 0)) {
+    while (i < PyList_GET_SIZE(http->receive_waiters)) {
+        if (!nxt_py_asgi_future_done(
+                 PyList_GET_ITEM(http->receive_waiters, i)))
+        {
+            i++;
+
+        } else if (nxt_slow_path(PySequence_DelItem(http->receive_waiters, i)
+                                 != 0))
+        {
             nxt_python_print_exception();
             return 0;
         }
     }
 
-    return 0;
+    return i > 0;
 }
 
 
@@ -510,6 +555,7 @@ nxt_py_asgi_http_response_body(nxt_py_asgi_http_t *http, PyObject *dict)
                 http->send_body = body;
                 Py_INCREF(http->send_body);
                 http->send_body_off = body_off;
+                http->send_body_last = (more_body != Py_True);
 
                 nxt_py_asgi_drain_wait(http->req, &http->link);
 
@@ -702,6 +748,13 @@ nxt_py_asgi_http_drain(nxt_queue_link_t *lnk)
 
     future = http->send_future;
     http->send_future = NULL;
+
+    /* What nxt_py_asgi_http_response_body() does when it does not wait. */
+    if (http->send_body_last) {
+        http->complete = 1;
+
+        nxt_py_asgi_http_emit_disconnect(http);
+    }
 
     nxt_py_asgi_http_set_result(http, future, Py_None);
 
