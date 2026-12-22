@@ -1335,6 +1335,8 @@ nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 /*
  * Says what to change when the host refused the mount namespace, or a mount
  * in it.  An explicit "mount" is the choice of the operator: no advice then.
+ * The text says "if", because one unshare() asks for all namespaces, and the
+ * host can also have refused another one.
  */
 
 void
@@ -1342,9 +1344,9 @@ nxt_isolation_mount_ns_refused(nxt_task_t *task, const nxt_process_t *process)
 {
     if (process->isolation.automount_ns) {
         nxt_log(task, NXT_LOG_ERR, "the mounts of a \"rootfs\" need a mount "
-                "namespace: allow unshare(CLONE_NEWNS) and "
-                "mount(MS_REC|MS_SLAVE), or turn off \"procfs\", \"tmpfs\" "
-                "and \"language_deps\" in \"automount\"");
+                "namespace: if the host refuses unshare(CLONE_NEWNS) or "
+                "mount(MS_REC|MS_SLAVE), allow it, or turn off \"procfs\", "
+                "\"tmpfs\" and \"language_deps\" in \"automount\"");
     }
 }
 
