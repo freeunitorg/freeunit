@@ -867,11 +867,15 @@ def test_python_isolation_rootfs_prototype_killed(
 
         time.sleep(0.5)
 
+        # Read first, then check that the process still runs: a process that
+        # is gone has neither.  The file tells its tmpfs from a new one,
+        # because the kernel uses the id of a mount again.
+        kept = keeps_mounts(worker, mounts)
+        log = tmp_log(worker)
+
         if worker in app_pids('requeue_count'):
-            assert (
-                keeps_mounts(worker, mounts) or not app_mounts(worker)
-            ), 'mounts of the process'
-            assert tmp_log(worker) in ('one\n', None), 'and its tmpfs'
+            assert kept, 'mounts of the process'
+            assert log == 'one\n', 'and its tmpfs'
 
         assert not host_mounts(temp_dir), 'no mount in the namespace of unitd'
 
