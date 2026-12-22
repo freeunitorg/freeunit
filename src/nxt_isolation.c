@@ -137,6 +137,7 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 
 #if (NXT_HAVE_ISOLATION_ROOTFS)
     if (process->isolation.rootfs != NULL) {
+        nxt_uid_t  uid;
         nxt_int_t  has_mnt;
 
         ret = nxt_isolation_set_mounts(task, process, &app_conf->type);
@@ -151,7 +152,11 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
         has_mnt = 0;
 #endif
 
-        if (process->user_cred->uid == 0 && !has_mnt) {
+        /* Without CAP_SETUID the application keeps the user of unitd. */
+        uid = (process->user_cred != NULL) ? process->user_cred->uid
+                                           : nxt_euid;
+
+        if (uid == 0 && !has_mnt) {
             nxt_log(task, NXT_LOG_WARN,
                     "setting user \"root\" with \"rootfs\" is unsafe without "
                     "\"mount\" namespace isolation");
@@ -936,15 +941,8 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
     size_t                   n, rootfs_len;
     nxt_array_t              *mounts;
     const u_char             *rootfs_path;
-    nxt_runtime_t            *rt;
     nxt_fs_mount_t           *mnt;
     nxt_process_automount_t  *automount;
-
-    rt = task->thread->runtime;
-
-    if (!rt->capabilities.setid) {
-        return;
-    }
 
     nxt_debug(task, "unmount all (%s)", process->name);
 
