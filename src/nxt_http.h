@@ -566,6 +566,13 @@ nxt_int_t nxt_http_route_test_regex(nxt_http_request_t *r, nxt_regex_t *re,
     u_char *start, size_t length);
 #endif
 
+#if (NXT_TESTS)
+/* For src/test/nxt_http_proxy_send_test.c. */
+extern nxt_uint_t  nxt_http_test_buf_mem_failures;
+
+void nxt_http_proxy_test_send_body(nxt_task_t *task, nxt_http_request_t *r);
+#endif
+
 nxt_int_t nxt_http_action_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *cv, nxt_http_action_t *action);
 void nxt_http_request_action(nxt_task_t *task, nxt_http_request_t *r,
