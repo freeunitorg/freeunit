@@ -582,3 +582,20 @@ def test_node_application_write_encoding(name, codec):
     assert resp['body'] == 'ab\u00e9\u00e9c'.encode(codec).decode(
         'latin-1'
     ), 'body bytes'
+
+
+def load_queued():
+    # The large body does not fit in shared memory, so its tail is queued.
+    client.load('write_queued', processes=1)
+    assert 'success' in client.conf(
+        {'shm': 10 * 1024 * 1024}, 'applications/write_queued/limits'
+    ), 'shm limit'
+
+
+def test_node_application_end_after_queued_write(wait_for_record):
+    load_queued()
+
+    body = client.get(url='/end', read_buffer_size=1024 * 1024)['body']
+
+    assert wait_for_record(r'write returned false') is not None, 'queued'
+    assert len(body) == 32 * 1024 * 1024, 'body length'

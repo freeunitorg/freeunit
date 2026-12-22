@@ -316,6 +316,16 @@ ServerResponse.prototype._writeBody = function(chunk, encoding, callback) {
 
             return false;
         }
+
+    } else if (this.server._output.some((o) => o.resp === this)) {
+        /*
+         * A part of this response still waits for shared memory.  Put the
+         * callback after it: the callback of end() finishes the response.
+         */
+        o = new BufferedOutput(this, 0, null, null, callback);
+        this.server._output.push(o);
+
+        return false;
     }
 
     if (typeof callback === 'function') {
@@ -539,7 +549,10 @@ Server.prototype.emit_drain = function () {
     while (this._output.length > 0) {
         o = this._output[0];
 
-        if (typeof o.chunk === 'string') {
+        if (o.chunk === null) {
+            l = 0;
+
+        } else if (typeof o.chunk === 'string') {
             l = Buffer.byteLength(o.chunk, o.encoding);
 
         } else {
@@ -547,7 +560,7 @@ Server.prototype.emit_drain = function () {
         }
 
         try {
-            res = o.resp._write(o.chunk, o.offset, l);
+            res = (o.chunk !== null) ? o.resp._write(o.chunk, o.offset, l) : 0;
 
         } catch (e) {
             this._output.shift();
