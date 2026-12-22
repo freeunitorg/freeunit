@@ -547,6 +547,14 @@ nxt_http_static_iterate(nxt_task_t *task, nxt_http_request_t *r,
                 ctx->status = NXT_HTTP_NOT_FOUND;
                 return NXT_DECLINED;
             }
+
+            /* An empty "chroot" must not turn the confinement off. */
+            if (nxt_slow_path(ctx->chroot.length == 0)) {
+                nxt_log(task, NXT_LOG_ERR, "rejected empty \"chroot\" path");
+                ctx->share_idx = conf->nshares - 1;
+                ctx->status = NXT_HTTP_NOT_FOUND;
+                return NXT_DECLINED;
+            }
         }
 #endif
 
