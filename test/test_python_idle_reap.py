@@ -14,9 +14,16 @@ the test needs:
   not be answered 503 at once (#1103);
 - a process that does not exit after the QUIT gives its slot back after
   NXT_ROUTER_IDLE_QUIT_WAIT (5 s), so a new request gets a new process.
+
+A client that leaves makes its process idle, but the script still runs:
+
+- requests must not wait until a WSGI script ends;
+- an ASGI application that ignores http.disconnect must be ended;
+- a WebSocket that a stopping process took must not block other requests.
 """
 
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -25,6 +32,7 @@ import time
 import pytest
 
 from unit.applications.lang.python import ApplicationPython
+from unit.applications.websockets import ApplicationWebsocket
 
 prerequisites = {'modules': {'python': 'any'}}
 
@@ -265,3 +273,109 @@ def test_python_idle_reap_stuck_process(threads, skip_alert, wait_for_record):
     assert _wait(lambda: stuck not in _app_pids()), (
         'the stuck process did not exit'
     )
+
+
+def _load_stream(module, threads=1):
+    client.load(
+        'idle_stream',
+        name=NAME,
+        module=module,
+        threads=threads,
+        processes={"max": 1, "spare": 0, "idle_timeout": 1},
+    )
+
+
+def _stream_and_leave():
+    sock = client.get(url='/stream', no_recv=True)
+
+    resp = b''
+    while b'\r\n\r\n' not in resp:
+        resp += sock.recv(4096)
+
+    sock.close()
+
+    return int(re.search(rb'X-Pid: (\d+)', resp, re.I).group(1))
+
+
+def _kill(pid):
+    if pid in _app_pids():
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_python_idle_reap_abandoned_script(skip_alert):
+    """The only process runs a script whose client has left.  Requests that
+    wait must get a new process."""
+
+    skip_alert(r'exited on signal 9')
+
+    _load_stream('wsgi')
+
+    pid = _stream_and_leave()
+
+    try:
+        resp = client.get(read_timeout=READ_TIMEOUT)
+
+        assert resp['status'] == 200
+        assert int(resp['headers']['X-Pid']) != pid
+
+    finally:
+        _kill(pid)
+
+
+@pytest.mark.parametrize('threads', [1, 4])
+def test_python_idle_reap_asgi_ignores_disconnect(threads, skip_alert):
+    """The graceful QUIT waits for a request that never ends.  The process
+    must get a QUIT that does not wait."""
+
+    skip_alert(r'exited on signal 9')
+
+    _load_stream('asgi', threads)
+
+    pid = _stream_and_leave()
+
+    try:
+        assert _wait(lambda: pid not in _app_pids(), 15), (
+            f'the process did not exit: {_status()}'
+        )
+
+    finally:
+        _kill(pid)
+
+
+def test_python_idle_reap_websocket():
+    """A context of the stopped process takes a WebSocket.  Other requests
+    must not wait until it closes."""
+
+    _load_stream('asgi', 4)
+
+    pid = _start_one()
+
+    os.kill(pid, signal.SIGSTOP)
+
+    try:
+        _wait_stopped()
+
+        ws = ApplicationWebsocket()
+        sock = ws.get(
+            headers={
+                'Host': 'localhost',
+                'Upgrade': 'websocket',
+                'Connection': 'Upgrade',
+                'Sec-WebSocket-Key': ws.key(),
+                'Sec-WebSocket-Version': 13,
+            },
+            no_recv=True,
+        )
+
+        time.sleep(0.5)
+
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+    sock.settimeout(READ_TIMEOUT)
+    assert b' 101 ' in sock.recv(4096)
+
+    thread, results = _start_request()
+    _join(thread, results)
+
+    sock.close()

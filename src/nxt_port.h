@@ -545,8 +545,8 @@ struct nxt_port_s {
      * While it is set, nxt_router_app_port_idle() does not put the port
      * in an idle queue.
      * The idle timer sets it to NXT_PORT_QUIT_SLOT_FREE when it gave the
-     * slot of the process back before the process exited; see
-     * nxt_router_app_quit_expire().
+     * slot of the process back before the process exited, and then to
+     * NXT_PORT_QUIT_NORMAL_SENT; see nxt_router_app_quit_expire().
      * A READ_QUEUE wake-up can be pending already when the QUIT goes into
      * the shared queue (notify == 0).  That wake-up wakes the peer for
      * the QUIT too, so its failure is logged at info like the QUIT's own.

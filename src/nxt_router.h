@@ -292,16 +292,25 @@ struct nxt_app_s {
  * has no work left, in ms.  After that the timer gives its slot back, so a
  * process that never exits (a thread that keeps the interpreter alive, for
  * example) cannot keep the application from starting another one.  The
- * port then has ->quit_sent set to NXT_PORT_QUIT_SLOT_FREE.
+ * port then has ->quit_sent set to NXT_PORT_QUIT_SLOT_FREE, and
+ * NXT_PORT_QUIT_NORMAL_SENT once the process got a QUIT with no parameter.
  */
 #define NXT_ROUTER_IDLE_QUIT_WAIT  5000
 #define NXT_PORT_QUIT_SLOT_FREE    2
+#define NXT_PORT_QUIT_NORMAL_SENT  3
+
+/*
+ * How long the idle timer lets requests wait for an idle process that does
+ * not take them, or for a stopped one that does not exit, in ms.
+ */
+#define NXT_ROUTER_IDLE_REQ_WAIT   2000
 
 
 /*
  * Whether the idle timer has given back the slot of the process of "port":
- * then the ports of the process count neither in app->processes nor in
- * app->port_hash_count, and nothing may uncount them again.
+ * then the process does not count in app->processes, and it counts in
+ * app->port_hash_count only for the requests that it still runs, not for
+ * its ports.  Nothing may uncount the ports again.
  */
 
 nxt_inline nxt_bool_t
@@ -311,7 +320,7 @@ nxt_router_port_slot_free(nxt_port_t *port)
 
     main_port = (port->main_app_port != NULL) ? port->main_app_port : port;
 
-    return nxt_atomic_load(&main_port->quit_sent) == NXT_PORT_QUIT_SLOT_FREE;
+    return nxt_atomic_load(&main_port->quit_sent) >= NXT_PORT_QUIT_SLOT_FREE;
 }
 
 
@@ -389,12 +398,13 @@ nxt_router_app_request_unpark(nxt_queue_link_t *app_link,
 
 
 /*
- * The idle timer does not stop a process while a request waits for one:
- * acknowledged by nobody yet, retracted for a new process, or on its way
- * from the one list to the other.  Otherwise, with "idle_timeout": 0, the
- * timer can stop each new process before the waiting request reaches it,
- * and the request is never served (#1102, found by the Promela model of
- * the fix).  Called with app->mutex held.
+ * The idle timer does not stop a process while a request waits for one, for
+ * at most NXT_ROUTER_IDLE_REQ_WAIT ms: acknowledged by nobody yet, retracted
+ * for a new process, or on its way from the one list to the other.
+ * Otherwise, with "idle_timeout": 0, the timer can stop each new process
+ * before the waiting request reaches it, and the request is never served
+ * (#1102, found by the Promela model of the fix).  Called with app->mutex
+ * held.
  */
 
 nxt_inline nxt_bool_t
