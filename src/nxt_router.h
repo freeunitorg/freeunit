@@ -597,6 +597,7 @@ void nxt_router_test_app_restart(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 
 /* The idle timer of an application, for the idle QUIT test. */
 void nxt_router_test_adjust_idle_timer(nxt_task_t *task, nxt_app_t *app);
+void nxt_router_test_free_app(nxt_task_t *task, nxt_app_joint_t *app_joint);
 
 /*
  * The access log record write, the loss of a record that could not be built,
