@@ -598,6 +598,12 @@ nxt_java_close_handler(nxt_unit_request_info_t *req)
     env = req->ctx->data;
     data = req->data;
 
+    if (data->jreq == NULL) {
+        /* The request handler has not seen this request. */
+        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        return;
+    }
+
     nxt_java_Request_close(env, data->jreq);
 
     if (data->jresp != NULL) {
