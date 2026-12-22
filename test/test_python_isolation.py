@@ -191,9 +191,11 @@ def language_deps_mounts(name):
     # "pythonX.Y".  It is /usr/lib/pythonX.Y only when unit was built against
     # the system interpreter; a toolcache, venv or /usr/local build mounts a
     # different prefix, so match the stdlib directory rather than assuming one.
+    # The prototype makes the mounts, and it is also there when no process of
+    # the application starts.
     return [
         point
-        for pid in app_pids(name)[:1]
+        for pid in app_pids(name, 'prototype')
         for point in app_points(pid)
         if re.search(r'/python\d+\.\d+', point)
     ]
@@ -216,7 +218,8 @@ def test_python_isolation_rootfs_no_language_deps(require, temp_dir):
     client.load('empty', isolation=isolation)
 
     assert client.get()['status'] != 200, 'disabled language_deps'
-    assert not language_deps_mounts('empty')
+    assert app_pids('empty', 'prototype'), 'prototype'
+    assert not language_deps_mounts('empty'), 'no language_deps mount'
 
     isolation['automount']['language_deps'] = True
 
