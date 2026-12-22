@@ -136,15 +136,19 @@ nxt_http_route_addr_test(nxt_thread_t *thr)
             return NXT_ERROR;
         }
 
-        nxt_memzero(&pattern, sizeof(nxt_http_route_addr_pattern_t));
+        /* The router does not clear the memory of a pattern. */
+        nxt_memset(&pattern, 0xFF, sizeof(nxt_http_route_addr_pattern_t));
 
         ret = nxt_http_route_addr_pattern_parse(mp, &pattern, cv);
-        ok = (ret == NXT_OK);
+        /* The validator refuses a malformed pattern in an update. */
+        ok = (ret == NXT_OK && !pattern.base.malformed);
 
         if (ok != tests[i].ok) {
             nxt_log_alert(thr->log, "nxt_http_route_addr_pattern_parse(%V) "
-                          "test failed: ret=%d, expected %s", &tests[i].json,
-                          (int) ret, tests[i].ok ? "NXT_OK" : "error");
+                          "test failed: ret=%d, malformed=%d, expected %s",
+                          &tests[i].json, (int) ret,
+                          (int) pattern.base.malformed,
+                          tests[i].ok ? "NXT_OK" : "error");
             nxt_mp_destroy(mp);
             return NXT_ERROR;
         }

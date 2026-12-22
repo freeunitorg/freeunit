@@ -3564,11 +3564,33 @@ static nxt_int_t
 nxt_conf_vldt_match_addr(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value)
 {
+    nxt_str_t                      str;
     nxt_http_route_addr_pattern_t  pattern;
 
     switch (nxt_http_route_addr_pattern_parse(vldt->pool, &pattern, value)) {
 
     case NXT_OK:
+        if (nxt_fast_path(!pattern.base.malformed)) {
+            return NXT_OK;
+        }
+
+        if (!vldt->restored) {
+            return nxt_conf_vldt_error(vldt, "The \"address\" format is "
+                                             "invalid.");
+        }
+
+        /* Refusing it would leave unitd with no configuration. */
+
+        nxt_conf_get_string(value, &str);
+
+        nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has "
+                             "the address pattern \"%V\", which is not a "
+                             "valid IPv4 address with a prefix.  The control "
+                             "API now refuses it.  It is kept, and it matches "
+                             "the same addresses as before, not the ones it "
+                             "seems to name.  Correct it to be able to update "
+                             "the configuration.", &str);
+
         return NXT_OK;
 
     case NXT_ADDR_PATTERN_PORT_ERROR:
