@@ -620,6 +620,15 @@ nxt_py_asgi_http_data_handler(nxt_unit_request_info_t *req)
     PyObject            *msg, *future;
     nxt_py_asgi_http_t  *http;
 
+    /*
+     * libunit has one data handler for all requests.  The data of a WebSocket
+     * handshake is not an nxt_py_asgi_http_t, and ASGI has no event for its
+     * body.
+     */
+    if (req->request->websocket_handshake) {
+        return;
+    }
+
     http = req->data;
 
     nxt_unit_req_debug(req, "asgi_http_data_handler");
