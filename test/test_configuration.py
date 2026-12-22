@@ -331,6 +331,16 @@ def test_applications_cstring_nul():
     assert 'success' in conf_app({**python, **target}), 'module valid'
     assert 'success' in conf_app({**python, "targets": {"t": target}}), 'target'
 
+    # The version in "type".
+    for tail in ["\0A", "\0" + "A" * 1000]:
+        assert 'error' in conf_app(
+            {
+                "type": f"external {tail}",
+                "processes": {"spare": 0},
+                "executable": "/bin/true",
+            }
+        ), 'type nul'
+
     # Valid values are still accepted.
     assert 'success' in conf_app(
         {**base, "working_directory": "/tmp", "home": "/tmp"}
