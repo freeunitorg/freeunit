@@ -2906,8 +2906,23 @@ nxt_router_conf_wait(nxt_task_t *task, void *obj, void *data)
 
     job = obj;
 
-    nxt_router_conf_ready(task, job->tmcf);
+    /* The task of the job is in tmcf->mem_pool, which is released here. */
+
+    nxt_router_conf_ready(&job->tmcf->engine->task, job->tmcf);
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_router_conf_overlap_test.c. */
+
+void
+nxt_router_test_conf_wait(nxt_joint_job_t *job)
+{
+    nxt_router_conf_wait(&job->task, job, NULL);
+}
+
+#endif
 
 
 /*
