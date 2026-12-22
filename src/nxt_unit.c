@@ -567,6 +567,8 @@ struct nxt_unit_mmaps_s {
     pthread_mutex_t          mutex;
     uint32_t                 size;
     uint32_t                 cap;
+    /* Of "size": the segments that nxt_unit_new_mmap() could not remove. */
+    uint32_t                 dead;
     nxt_atomic_t             allocated_chunks;
     nxt_unit_mmap_t          *elts;
 };
@@ -5264,7 +5266,7 @@ nxt_unit_mmap_get(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_chunk_id_t *c, int *n, int min_n, int probe)
 {
     int                     res, nchunks, i;
-    uint32_t                outgoing_size;
+    uint32_t                outgoing_size, live;
     nxt_unit_mmap_t         *mm, *mm_end;
     nxt_unit_impl_t         *lib;
     nxt_port_mmap_header_t  *hdr;
@@ -5338,7 +5340,12 @@ retry:
         }
     }
 
-    if (outgoing_size >= lib->shm_mmap_limit) {
+    live = outgoing_size - lib->outgoing.dead;
+
+    /* The router refuses a segment id from NXT_PORT_MMAP_MAX_SEGMENTS on. */
+    if (live >= lib->shm_mmap_limit
+        || outgoing_size >= NXT_PORT_MMAP_MAX_SEGMENTS)
+    {
         /* Cannot allocate more shared memory. */
         nxt_atomic_store(&lib->shm, NXT_UNIT_SHM_FULL);
 
@@ -5354,7 +5361,7 @@ retry:
 
         if (nxt_slow_path(nxt_atomic_load(&lib->outgoing.allocated_chunks)
                           + min_n
-                          >= lib->shm_mmap_limit * PORT_MMAP_CHUNK_COUNT))
+                          >= live * PORT_MMAP_CHUNK_COUNT))
         {
             /* Memory allocated by application, but not send to router. */
             return NULL;
@@ -5695,7 +5702,8 @@ nxt_unit_new_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, int n)
      * only while the mutex is held and only if the entry is still the last
      * one.  Otherwise it stays as a segment with no free chunk, which nothing
      * allocates from, until nxt_unit_mmaps_destroy(): removing it with
-     * "size--" dropped the other thread's entry instead.
+     * "size--" dropped the other thread's entry instead.  It does not count
+     * against the "shm" limit.
      */
     if (hdr->id == lib->outgoing.size - 1) {
         munmap(mem, PORT_MMAP_SIZE);
@@ -5704,6 +5712,8 @@ nxt_unit_new_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, int n)
 
     } else {
         memset(hdr->free_map, 0, sizeof(hdr->free_map));
+
+        lib->outgoing.dead++;
     }
 
     goto fail;
@@ -6229,6 +6239,7 @@ nxt_unit_mmaps_init(nxt_unit_mmaps_t *mmaps)
 {
     mmaps->size = 0;
     mmaps->cap = 0;
+    mmaps->dead = 0;
     mmaps->elts = NULL;
     mmaps->allocated_chunks = 0;
 
