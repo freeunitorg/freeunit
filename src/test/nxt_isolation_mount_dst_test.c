@@ -10,8 +10,9 @@
  * branch.  This test runs each case twice: once as unitd runs it, and once
  * with the second branch forced through nxt_isolation_test_mount_dst_open().
  *
- * The walk of the unmount creates nothing and refuses each symlink in both
- * branches.  No walk returns the rootfs.
+ * The walks of the unmount create nothing.  One refuses each symlink in both
+ * branches, the other follows links as the mount does.  No walk returns the
+ * rootfs.
  *
  * The walk needs no privileges, so the test runs as any user.
  *
@@ -46,6 +47,8 @@ typedef struct {
     nxt_bool_t  openat2_only;
     /* The walk of the mount, not of the unmount. */
     nxt_bool_t  create;
+    /* The walk follows links inside the rootfs. */
+    nxt_bool_t  links;
     /* openat2() resolves the destination to the rootfs. */
     nxt_bool_t  rootfs;
 } nxt_isolation_mount_dst_case_t;
@@ -62,15 +65,17 @@ typedef struct {
 
 
 static const nxt_isolation_mount_dst_case_t  nxt_mount_dst_cases[] = {
-    { "symlink out of rootfs", "usr/lib/python3.12", NULL, "usr", 0, 1, 0 },
+    { "symlink out of rootfs", "usr/lib/python3.12", NULL, "usr", 0, 1, 1, 0 },
     { "symlink out of rootfs below a directory", "a/esc/lib", NULL, "esc",
-      0, 1, 0 },
-    { "symlink inside rootfs", "lib/x", "real/lib/x", "lib", 1, 1, 0 },
-    { "symlink to the rootfs", "self", NULL, "self", 0, 1, 1 },
-    { "no symlink", "a/b/c", "a/b/c", NULL, 0, 1, 0 },
-    { "unmount, symlink inside rootfs", "lib", NULL, "lib", 0, 0, 0 },
-    { "unmount, symlink to the rootfs", "self", NULL, "self", 0, 0, 0 },
-    { "unmount, no symlink", "real/lib", "real/lib", NULL, 0, 0, 0 },
+      0, 1, 1, 0 },
+    { "symlink inside rootfs", "lib/x", "real/lib/x", "lib", 1, 1, 1, 0 },
+    { "symlink to the rootfs", "self", NULL, "self", 0, 1, 1, 1 },
+    { "no symlink", "a/b/c", "a/b/c", NULL, 0, 1, 1, 0 },
+    { "unmount, symlink inside rootfs", "lib", NULL, "lib", 0, 0, 0, 0 },
+    { "unmount, symlink to the rootfs", "self", NULL, "self", 0, 0, 0, 0 },
+    { "unmount, no symlink", "real/lib", "real/lib", NULL, 0, 0, 0, 0 },
+    { "unmount, link followed", "lib", "real/lib", "lib", 1, 0, 1, 0 },
+    { "unmount, link out of rootfs", "a/esc", NULL, "esc", 0, 0, 1, 0 },
 };
 
 
@@ -203,8 +208,9 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
     fd = -1;
 
     ret = nxt_isolation_test_mount_dst_open(&task, rootfs_fd, tc->rel,
-                                            tc->create, ctx->fallback,
-                                            &openat2_used, &fd);
+                                            tc->create, tc->links,
+                                            ctx->fallback, &openat2_used,
+                                            &fd);
 
     use_openat2 = !ctx->fallback && ctx->have_openat2;
     refused = (tc->comp != NULL && (!tc->openat2_only || !use_openat2));
@@ -238,7 +244,7 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
             } else {
                 (void) nxt_sprintf(want_msg, want_msg + sizeof(want_msg),
                                    "component \"%s\" %s%Z", tc->comp,
-                                   (use_openat2 && tc->create)
+                                   (use_openat2 && tc->links)
                                    ? "escapes rootfs or is not a directory: "
                                    : "is a symlink or not a directory");
             }
@@ -252,7 +258,7 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
         }
 #endif
 
-        if (tc->opened != NULL) {
+        if (tc->opened != NULL && tc->create) {
             NXT_TEST_CHECK(ctx->log,
                            fstatat(rootfs_fd, tc->opened, &st, 0) != 0,
                            "mount dst test: %s, %s: \"%s\" was created",
