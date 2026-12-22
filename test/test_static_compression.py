@@ -1326,9 +1326,14 @@ def test_static_compression_tmpdir_full(
         f'"{tmp_path}$uri"', 'routes/0/action/share'
     ), 'share'
 
-    subprocess.check_call(
-        ['mount', '-t', 'tmpfs', '-o', 'size=64k,mode=1777', 'tmpfs', temp_dir]
+    mounted = subprocess.run(
+        ['mount', '-t', 'tmpfs', '-o', 'size=64k,mode=1777', 'tmpfs', temp_dir],
+        check=False,
+        capture_output=True,
     )
+
+    if mounted.returncode != 0:
+        pytest.skip(f'could not mount a tmpfs: {mounted.stderr.decode()}')
 
     try:
         assert get_gzip('/random.css').get('status') == 500, 'no space'
