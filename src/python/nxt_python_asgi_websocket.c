@@ -338,10 +338,16 @@ nxt_py_asgi_websocket_accept(nxt_py_asgi_websocket_t *ws, PyObject *dict)
 
     headers = PyDict_GetItem(dict, nxt_py_headers_str);
     if (headers != NULL) {
+        /* The headers are read twice, and an iterator gives them once. */
+        headers = PySequence_Fast(headers, "'headers' is not an iterable");
+        if (nxt_slow_path(headers == NULL)) {
+            return NULL;
+        }
+
         res = nxt_py_asgi_enum_headers(headers, nxt_py_asgi_calc_size,
                                        &calc_size_ctx);
         if (nxt_slow_path(res == NULL)) {
-            return NULL;
+            goto fail;
         }
 
         Py_DECREF(res);
@@ -352,7 +358,7 @@ nxt_py_asgi_websocket_accept(nxt_py_asgi_websocket_t *ws, PyObject *dict)
         subprotocol_str = PyUnicode_AsUTF8AndSize(subprotocol,
                                                   &subprotocol_len);
         if (nxt_slow_path(subprotocol_str == NULL)) {
-            return NULL;
+            goto fail;
         }
 
         calc_size_ctx.fields_size += ws_protocol.length + subprotocol_len;
@@ -367,8 +373,9 @@ nxt_py_asgi_websocket_accept(nxt_py_asgi_websocket_t *ws, PyObject *dict)
                                 calc_size_ctx.fields_count,
                                 calc_size_ctx.fields_size);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
-        return PyErr_Format(PyExc_RuntimeError,
-                            "failed to allocate response object");
+        PyErr_SetString(PyExc_RuntimeError,
+                        "failed to allocate response object");
+        goto fail;
     }
 
     add_field_ctx.req = ws->req;
@@ -378,7 +385,7 @@ nxt_py_asgi_websocket_accept(nxt_py_asgi_websocket_t *ws, PyObject *dict)
         res = nxt_py_asgi_enum_headers(headers, nxt_py_asgi_add_field,
                                        &add_field_ctx);
         if (nxt_slow_path(res == NULL)) {
-            return NULL;
+            goto fail;
         }
 
         Py_DECREF(res);
@@ -390,21 +397,30 @@ nxt_py_asgi_websocket_accept(nxt_py_asgi_websocket_t *ws, PyObject *dict)
                                          ws_protocol.length,
                                          subprotocol_str, subprotocol_len);
         if (nxt_slow_path(rc != NXT_UNIT_OK)) {
-            return PyErr_Format(PyExc_RuntimeError,
-                                "failed to add header");
+            PyErr_SetString(PyExc_RuntimeError, "failed to add header");
+            goto fail;
         }
     }
 
     rc = nxt_unit_response_send(ws->req);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
-        return PyErr_Format(PyExc_RuntimeError, "failed to send response");
+        PyErr_SetString(PyExc_RuntimeError, "failed to send response");
+        goto fail;
     }
+
+    Py_XDECREF(headers);
 
     ws->state = NXT_WS_ACCEPTED;
 
     Py_INCREF(ws);
 
     return (PyObject *) ws;
+
+fail:
+
+    Py_XDECREF(headers);
+
+    return NULL;
 }
 
 

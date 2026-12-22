@@ -438,10 +438,16 @@ nxt_py_asgi_http_response_start(nxt_py_asgi_http_t *http, PyObject *dict)
 
     headers = PyDict_GetItem(dict, nxt_py_headers_str);
     if (headers != NULL) {
+        /* The headers are read twice, and an iterator gives them once. */
+        headers = PySequence_Fast(headers, "'headers' is not an iterable");
+        if (nxt_slow_path(headers == NULL)) {
+            return NULL;
+        }
+
         res = nxt_py_asgi_enum_headers(headers, nxt_py_asgi_calc_size,
                                        &calc_size_ctx);
         if (nxt_slow_path(res == NULL)) {
-            return NULL;
+            goto fail;
         }
 
         Py_DECREF(res);
@@ -451,8 +457,9 @@ nxt_py_asgi_http_response_start(nxt_py_asgi_http_t *http, PyObject *dict)
                                 calc_size_ctx.fields_count,
                                 calc_size_ctx.fields_size);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
-        return PyErr_Format(PyExc_RuntimeError,
-                            "failed to allocate response object");
+        PyErr_SetString(PyExc_RuntimeError,
+                        "failed to allocate response object");
+        goto fail;
     }
 
     add_field_ctx.req = http->req;
@@ -462,16 +469,24 @@ nxt_py_asgi_http_response_start(nxt_py_asgi_http_t *http, PyObject *dict)
         res = nxt_py_asgi_enum_headers(headers, nxt_py_asgi_add_field,
                                        &add_field_ctx);
         if (nxt_slow_path(res == NULL)) {
-            return NULL;
+            goto fail;
         }
 
         Py_DECREF(res);
     }
 
+    Py_XDECREF(headers);
+
     http->content_length = add_field_ctx.content_length;
 
     Py_INCREF(http);
     return (PyObject *) http;
+
+fail:
+
+    Py_XDECREF(headers);
+
+    return NULL;
 }
 
 
