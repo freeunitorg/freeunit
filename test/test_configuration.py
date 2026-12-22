@@ -315,6 +315,22 @@ def test_applications_cstring_nul():
         {"type": "external", "processes": {"spare": 0}, "executable": ""}
     ), 'executable empty'
 
+    # "module" and "callable" of a Python app, also inside "targets".
+    target = {"module": "wsgi", "callable": "app"}
+    python = {"type": "python", "processes": {"spare": 0}}
+
+    for field in target:
+        for value in ["app\0x", ""]:
+            bad = {**target, field: value}
+
+            assert 'error' in conf_app({**python, **bad}), f'{field} {value!r}'
+            assert 'error' in conf_app(
+                {**python, "targets": {"t": bad}}
+            ), f'target {field} {value!r}'
+
+    assert 'success' in conf_app({**python, **target}), 'module valid'
+    assert 'success' in conf_app({**python, "targets": {"t": target}}), 'target'
+
     # Valid values are still accepted.
     assert 'success' in conf_app(
         {**base, "working_directory": "/tmp", "home": "/tmp"}

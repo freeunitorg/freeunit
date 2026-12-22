@@ -1061,9 +1061,13 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_python_target_members[] = {
         .name       = nxt_string("module"),
         .type       = NXT_CONF_VLDT_STRING,
         .flags      = NXT_CONF_VLDT_REQUIRED,
+        .validator  = nxt_conf_vldt_c_string,
+        .u.string   = "module",
     }, {
         .name       = nxt_string("callable"),
         .type       = NXT_CONF_VLDT_STRING,
+        .validator  = nxt_conf_vldt_c_string,
+        .u.string   = "callable",
     }, {
         .name       = nxt_string("factory"),
         .type       = NXT_CONF_VLDT_BOOLEAN,
@@ -1082,9 +1086,13 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_python_notargets_members[] = {
         .name       = nxt_string("module"),
         .type       = NXT_CONF_VLDT_STRING,
         .flags      = NXT_CONF_VLDT_REQUIRED,
+        .validator  = nxt_conf_vldt_c_string,
+        .u.string   = "module",
     }, {
         .name       = nxt_string("callable"),
         .type       = NXT_CONF_VLDT_STRING,
+        .validator  = nxt_conf_vldt_c_string,
+        .u.string   = "callable",
     }, {
         .name       = nxt_string("factory"),
         .type       = NXT_CONF_VLDT_BOOLEAN,
