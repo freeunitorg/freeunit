@@ -668,6 +668,32 @@ nxt_main_start_process_reply_test(nxt_thread_t *thr)
     }
 
     /*
+     * Main has started to exit: the start is refused and answered.  The armed
+     * failure must stay armed, because no process may be created.
+     */
+
+    nxt_main_test_process_new_failures(1);
+    nxt_main_test_store_set_exiting(task, 1);
+
+    msg.port_msg.stream = 0x99999999;
+
+    ret = nxt_main_start_process_reply_test_case(thr, task, &msg, router_port,
+                                                 foreign_port,
+                                                 "an exiting main");
+
+    nxt_main_test_store_set_exiting(task, 0);
+
+    if (nxt_slow_path(nxt_main_test_process_new_failures(0) != 1)) {
+        nxt_log_alert(thr->log, "main start process reply test: an exiting "
+                      "main went on to create a process");
+        ret = NXT_ERROR;
+    }
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    /*
      * Nothing to answer on.  The sender is a pid the runtime knows no port
      * for, so the reply-port lookup fails; the handler logs and must leave
      * every queue untouched rather than answering somebody else.  Both pid
