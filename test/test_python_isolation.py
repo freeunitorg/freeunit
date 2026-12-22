@@ -170,6 +170,13 @@ def app_mounts(pid):
     return sorted((line.split(' ')[4], int(line.split(' ')[0])) for line in lines)
 
 
+def keeps_mounts(pid, mounts):
+    # Whether the process still has all these mounts.  It can have more: a
+    # mount of the host, for example of another run of the tests, reaches it
+    # when the host mounts are shared.
+    return set(mounts) <= set(app_mounts(pid))
+
+
 def app_points(pid):
     return [point for point, _ in app_mounts(pid)]
 
@@ -831,7 +838,7 @@ def test_python_isolation_rootfs_restart_overlap(
 
         time.sleep(0.5)
 
-        assert app_mounts(new[0]) == mounts, 'the new prototype keeps its mounts'
+        assert keeps_mounts(new[0], mounts), 'the new prototype keeps its mounts'
         assert tmp_log(new[0]) == f'{tag}\n', 'and its tmpfs'
         assert request() == 200, 'after the old prototype'
 
@@ -874,7 +881,7 @@ def test_python_isolation_rootfs_two_applications(require, temp_dir):
 
     time.sleep(0.5)
 
-    assert app_mounts(two) == mounts, 'the second keeps its mounts'
+    assert keeps_mounts(two, mounts), 'the second keeps its mounts'
     assert request(tag='more', port=8081) == 200
     assert tmp_log(two) == 'two\nmore\n', 'and its tmpfs'
 
@@ -919,7 +926,9 @@ def test_python_isolation_rootfs_prototype_killed(
         time.sleep(0.5)
 
         if worker in app_pids('requeue_count'):
-            assert app_mounts(worker) in (mounts, []), 'mounts of the process'
+            assert (
+                keeps_mounts(worker, mounts) or not app_mounts(worker)
+            ), 'mounts of the process'
             assert tmp_log(worker) in ('one\n', None), 'and its tmpfs'
 
         assert not host_mounts(temp_dir), 'no mount in the namespace of unitd'
