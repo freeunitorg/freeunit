@@ -609,6 +609,7 @@ void nxt_router_test_conf_data_handler(nxt_task_t *task,
 void nxt_router_test_conf_applying_set(nxt_bool_t applying);
 nxt_bool_t nxt_router_test_conf_applying(void);
 nxt_bool_t nxt_router_test_conf_deferred(void);
+void nxt_router_test_conf_wait(nxt_joint_job_t *job);
 void nxt_router_test_app_rpc_create(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf, nxt_app_t *app);
 
