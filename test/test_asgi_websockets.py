@@ -271,6 +271,16 @@ def test_asgi_websockets_subprotocol_field_name():
     assert resp['headers']['x-subprotocols'] == "('chat',)", 'subprotocols'
 
 
+def test_asgi_websockets_accept_header_iterator():
+    client.load('websockets/accept_header_iterator')
+
+    resp, sock, _ = ws.upgrade()
+    sock.close()
+
+    assert resp['status'] == 101, 'status'
+    assert resp['headers']['x-iterator'] == 'value', 'header'
+
+
 def test_asgi_websockets_subprotocol_utf8():
     client.load('websockets/subprotocol_utf8')
 
