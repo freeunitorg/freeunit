@@ -600,6 +600,18 @@ def test_asgi_application_header_name_long(wait_for_record):
         ), f'error log {length}'
 
 
+def test_asgi_application_header_iterator():
+    client.load('header_iterator')
+
+    # The headers are read once for their size and once for their value.
+    resp = client.get()
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['x-iterator'] == 'value', 'header'
+    assert resp['headers']['content-length'] == '4', 'content length'
+    assert resp['body'] == 'body', 'body'
+
+
 def test_asgi_application_receive_concurrent(wait_for_record):
     client.load('receive_waiters')
 
