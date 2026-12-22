@@ -2097,6 +2097,40 @@ def test_asgi_websockets_close_after_frame_over_buffer_limit():
 # settings
 
 
+def test_asgi_websockets_handshake_body():
+    client.load('websockets/mirror')
+
+    # More than "body_buffer_size": the body comes after the request starts.
+    body = 'a' * 256 * 1024
+
+    sock = client.get(
+        headers={
+            'Host': 'localhost',
+            'Upgrade': 'websocket',
+            'Connection': 'Upgrade',
+            'Sec-WebSocket-Key': ws.key(),
+            'Sec-WebSocket-Version': 13,
+            'Content-Length': len(body),
+        },
+        no_recv=True,
+    )
+    time.sleep(0.2)
+    sock.sendall(body.encode())
+
+    resp = b''
+    while b'\r\n\r\n' not in resp:
+        data = sock.recv(4096)
+        assert data, 'connection closed'
+        resp += data
+
+    assert resp.startswith(b'HTTP/1.1 101'), 'handshake'
+
+    ws.frame_write(sock, ws.OP_TEXT, 'blah')
+    assert ws.frame_read(sock)['data'].decode() == 'blah', 'mirror'
+
+    sock.close()
+
+
 def test_asgi_websockets_max_frame_size():
     client.load('websockets/mirror')
 
