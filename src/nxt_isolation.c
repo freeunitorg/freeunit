@@ -51,6 +51,9 @@ static int nxt_cdecl nxt_isolation_mount_compare(const void *v1,
     const void *v2);
 #if (NXT_HAVE_CLONE_NEWNS)
 static nxt_bool_t nxt_isolation_has_mounts(nxt_process_t *process);
+static nxt_err_t nxt_isolation_test_mount_ns(nxt_task_t *task);
+static void nxt_isolation_resolve_mounts(nxt_task_t *task,
+    nxt_process_t *process);
 #endif
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
 static void nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
@@ -640,6 +643,9 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
     nxt_int_t              ret, cap_chroot;
     nxt_runtime_t          *rt;
     nxt_app_lang_module_t  *lang;
+#if (NXT_HAVE_CLONE_NEWNS)
+    nxt_err_t              err;
+#endif
 
     rt = task->thread->runtime;
     cap_chroot = rt->capabilities.chroot;
@@ -675,12 +681,33 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
      * mounts of an old one.
      *
      * Without "mount" in "namespaces" the root is still changed by chroot().
+     *
+     * The host can refuse the namespace and allow the mounts, for example
+     * with user.max_mnt_namespaces=0 or "RestrictNamespaces=" of systemd.
+     * Up to 1.37.3 the application started there, so the mounts are then
+     * made in the namespace of the main process, as before, with a warning.
+     * This is deprecated: 1.38 is to refuse the start.
      */
     if (!nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
         && nxt_isolation_has_mounts(process))
     {
-        process->isolation.clone.flags |= CLONE_NEWNS;
-        process->isolation.automount_ns = 1;
+        err = nxt_isolation_test_mount_ns(task);
+
+        if (nxt_fast_path(err == 0)) {
+            process->isolation.clone.flags |= CLONE_NEWNS;
+            process->isolation.automount_ns = 1;
+
+        } else {
+            nxt_log(task, NXT_LOG_WARN, "the host refuses a mount namespace "
+                    "for %s %E.  Its mounts, such as /tmp, are made on the "
+                    "host, and applications with the same \"rootfs\" share "
+                    "them.  This is deprecated: Unit 1.38 will not start the "
+                    "application.  Allow unshare(CLONE_NEWNS), or turn off "
+                    "\"procfs\", \"tmpfs\" and \"language_deps\" in "
+                    "\"automount\"", process->name, err);
+
+            nxt_isolation_resolve_mounts(task, process);
+        }
     }
 #endif
 
@@ -721,6 +748,172 @@ nxt_isolation_has_mounts(nxt_process_t *process)
     }
 
     return 0;
+}
+
+
+/*
+ * Try the two calls that a mount namespace for the mounts needs, in a child
+ * process, so that the main process stays where it is.  Returns 0 or the
+ * error.  A seccomp filter can also kill the child.
+ */
+
+static nxt_err_t
+nxt_isolation_test_mount_ns(nxt_task_t *task)
+{
+    int        status;
+    nxt_pid_t  pid, ret;
+
+    pid = fork();
+
+    if (nxt_slow_path(pid == -1)) {
+        nxt_alert(task, "fork() failed %E", nxt_errno);
+        return 0;
+    }
+
+    if (pid == 0) {
+        if (unshare(CLONE_NEWNS) != 0
+            || mount("", "/", "", MS_REC | MS_SLAVE, "") != 0)
+        {
+            _exit(nxt_errno);
+        }
+
+        _exit(0);
+    }
+
+    do {
+        ret = waitpid(pid, &status, 0);
+    } while (ret == -1 && nxt_errno == EINTR);
+
+    if (nxt_slow_path(ret != pid || !WIFEXITED(status))) {
+        return EPERM;
+    }
+
+    return WEXITSTATUS(status);
+}
+
+
+/*
+ * Without a mount namespace the main process unmounts the destinations after
+ * the prototype exited, and it follows no symlink then, because the
+ * application user can have changed it.  So replace the symlinks of the
+ * rootfs, such as "tmp -> var/tmp", in the destinations before the prototype
+ * mounts there.  A destination that cannot be resolved stays as it is.
+ */
+
+static void
+nxt_isolation_resolve_mounts(nxt_task_t *task, nxt_process_t *process)
+{
+#if (NXT_HAVE_OPENAT2)
+    int              rootfs_fd, fd;
+    u_char           *dst, *rel, *end, *p, save;
+    size_t           i, n, rootfs_len, root_len;
+    ssize_t          len;
+    nxt_fs_mount_t   *mnt;
+    struct open_how  how;
+    u_char           fdpath[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
+    u_char           root[NXT_MAX_PATH_LEN], path[NXT_MAX_PATH_LEN];
+
+    rootfs_len = nxt_strlen(process->isolation.rootfs);
+
+    rootfs_fd = open((const char *) process->isolation.rootfs,
+                     O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (nxt_slow_path(rootfs_fd == -1)) {
+        return;
+    }
+
+    (void) nxt_sprintf(fdpath, fdpath + sizeof(fdpath), "/proc/self/fd/%d%Z",
+                       rootfs_fd);
+
+    len = readlink((char *) fdpath, (char *) root, sizeof(root));
+    if (nxt_slow_path(len <= 1 || (size_t) len == sizeof(root))) {
+        goto done;
+    }
+
+    root_len = len;
+
+    nxt_memzero(&how, sizeof(how));
+    how.flags = O_PATH | O_CLOEXEC;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+
+    n = process->isolation.mounts->nelts;
+    mnt = process->isolation.mounts->elts;
+
+    for (i = 0; i < n; i++) {
+        dst = mnt[i].dst;
+
+        /* nxt_isolation_prepare_rootfs() refuses any other destination. */
+        if (nxt_slow_path(nxt_strlen(dst) <= rootfs_len
+                          || dst[rootfs_len] != '/'))
+        {
+            continue;
+        }
+
+        rel = dst + rootfs_len;
+
+        while (*rel == '/') {
+            rel++;
+        }
+
+        /* Find the longest prefix that exists. */
+
+        end = rel + nxt_strlen(rel);
+
+        do {
+            save = *end;
+            *end = '\0';
+
+            fd = syscall(SYS_openat2, rootfs_fd, rel, &how, sizeof(how));
+
+            *end = save;
+
+            if (fd != -1 || nxt_errno != ENOENT) {
+                break;
+            }
+
+            do {
+                end--;
+            } while (end > rel && *end != '/');
+
+        } while (end > rel);
+
+        if (fd == -1) {
+            continue;
+        }
+
+        (void) nxt_sprintf(fdpath, fdpath + sizeof(fdpath),
+                           "/proc/self/fd/%d%Z", fd);
+
+        len = readlink((char *) fdpath, (char *) path, sizeof(path));
+
+        close(fd);
+
+        if (nxt_slow_path(len == -1 || (size_t) len == sizeof(path)
+                          || (size_t) len <= root_len
+                          || memcmp(path, root, root_len) != 0
+                          || path[root_len] != '/'))
+        {
+            continue;
+        }
+
+        len -= root_len;
+
+        dst = nxt_mp_alloc(process->mem_pool,
+                           rootfs_len + len + nxt_strlen(end) + 1);
+        if (nxt_slow_path(dst == NULL)) {
+            goto done;
+        }
+
+        p = nxt_cpymem(dst, process->isolation.rootfs, rootfs_len);
+        p = nxt_cpymem(p, path + root_len, len);
+        nxt_memcpy(p, end, nxt_strlen(end) + 1);
+
+        mnt[i].dst = dst;
+    }
+
+done:
+
+    close(rootfs_fd);
+#endif
 }
 
 #endif
@@ -886,7 +1079,7 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
      * nxt_isolation_set_mounts().  The kernel removed them with the last
      * process in that namespace, and they were never in the namespace of
      * the main process.  The walk below is for systems without mount
-     * namespaces.
+     * namespaces and for a host that refuses them.
      */
     if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
         return;

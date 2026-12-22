@@ -1244,6 +1244,8 @@ jobs:
       # unitd on its own state directory and stops it while a store runs.
       # test_njs_modules.py stores njs modules and starts unitd again to
       # check what it loads from the state directory.
+      # test_python_isolation_rootfs_mount_ns_refused_stored starts unitd on a
+      # stored configuration with a seccomp filter that refuses unshare().
       # test_python_shm_limit_stored, test_settings_timeout_stored,
       # test_settings_size_negative_stored,
       # test_access_log_credential_header_stored,
@@ -1275,6 +1277,7 @@ jobs:
             test/test_response_headers.py::test_response_headers_name_reserved_stored \
             test/test_response_headers.py::test_response_headers_name_reserved_stored_null \
             test/test_routing.py::test_routes_match_host_idn_stored \
+            test/test_python_isolation.py::test_python_isolation_rootfs_mount_ns_refused_stored \
             test/test_tls.py::test_tls_certificate_update_restart
         if: ${{ !cancelled() && steps.metadata.outputs.module == 'python' }}
 
