@@ -36,9 +36,13 @@ typedef struct {
     PyObject_HEAD
     nxt_unit_request_info_t  *req;
     PyObject                 *receive_future;
+    PyObject                 *receive_older;
     PyObject                 *receive_exc_str;
     int                      state;
     int                      close_rc;
+    /* No event follows: each later receive() gets the disconnect. */
+    int                      receive_disconnect;
+    uint16_t                 disconnect_code;
     nxt_queue_t              pending_frames;
     uint64_t                 pending_payload_len;
     int                      pending_fins;
@@ -54,6 +58,11 @@ static PyObject *nxt_py_asgi_websocket_close(nxt_py_asgi_websocket_t *ws,
 static PyObject *nxt_py_asgi_websocket_send_frame(nxt_py_asgi_websocket_t *ws,
     PyObject *dict);
 static void nxt_py_asgi_websocket_receive_drop(nxt_py_asgi_websocket_t *ws);
+static int nxt_py_asgi_websocket_receive_keep(nxt_py_asgi_websocket_t *ws);
+static void nxt_py_asgi_websocket_older_take(nxt_py_asgi_websocket_t *ws);
+static void nxt_py_asgi_websocket_older_disconnect(
+    nxt_py_asgi_websocket_t *ws);
+static void nxt_py_asgi_websocket_emit_disconnect(nxt_py_asgi_websocket_t *ws);
 static void nxt_py_asgi_websocket_receive_done(nxt_py_asgi_websocket_t *ws,
     PyObject *msg);
 static void nxt_py_asgi_websocket_receive_fail(nxt_py_asgi_websocket_t *ws,
@@ -96,6 +105,12 @@ static PyTypeObject nxt_py_asgi_websocket_type = {
 };
 
 /*
+ * What send() raises for a client that left.  The ASGI specification asks
+ * for an OSError since 2.4; applications know it as a RuntimeError.
+ */
+static PyObject  *nxt_py_asgi_websocket_disconnected_exc;
+
+/*
  * Bounds the payload bytes a connection holds that the application has not
  * yet received: the fragments of a message in progress, and complete messages
  * waiting for receive().  The per-frame limit is the operator's
@@ -111,9 +126,28 @@ static PyTypeObject nxt_py_asgi_websocket_type = {
 int
 nxt_py_asgi_websocket_init(void)
 {
+    PyObject  *bases;
+
     if (nxt_slow_path(PyType_Ready(&nxt_py_asgi_websocket_type) != 0)) {
         nxt_unit_alert(NULL,
               "Python failed to initialize the \"asgi_websocket\" type object");
+        return NXT_UNIT_ERROR;
+    }
+
+    bases = PyTuple_Pack(2, PyExc_OSError, PyExc_RuntimeError);
+
+    if (nxt_fast_path(bases != NULL)) {
+        nxt_py_asgi_websocket_disconnected_exc =
+            PyErr_NewException("unit.ClientDisconnected", bases, NULL);
+
+        Py_DECREF(bases);
+    }
+
+    if (nxt_slow_path(nxt_py_asgi_websocket_disconnected_exc == NULL)) {
+        nxt_unit_alert(NULL,
+                       "Python failed to create the disconnect exception");
+        nxt_python_print_exception();
+
         return NXT_UNIT_ERROR;
     }
 
@@ -131,9 +165,12 @@ nxt_py_asgi_websocket_create(nxt_unit_request_info_t *req)
     if (nxt_fast_path(ws != NULL)) {
         ws->req = req;
         ws->receive_future = NULL;
+        ws->receive_older = NULL;
         ws->receive_exc_str = NULL;
         ws->state = NXT_WS_INIT;
         ws->close_rc = NXT_UNIT_OK;
+        ws->receive_disconnect = 0;
+        ws->disconnect_code = NXT_WEBSOCKET_CR_GOING_AWAY;
         nxt_queue_init(&ws->pending_frames);
         ws->pending_payload_len = 0;
         ws->pending_fins = 0;
@@ -161,10 +198,6 @@ nxt_py_asgi_websocket_receive(PyObject *self, PyObject *none)
 
     /* See nxt_py_asgi_http_receive(). */
     nxt_py_asgi_websocket_receive_drop(ws);
-
-    if (ws->receive_future != NULL) {
-        return PyErr_Format(PyExc_RuntimeError, "Concurrent receive");
-    }
 
     /* If exception happened out of receive() call, raise it now. */
     if (nxt_slow_path(ws->receive_exc_str != NULL)) {
@@ -208,10 +241,21 @@ nxt_py_asgi_websocket_receive(PyObject *self, PyObject *none)
         return nxt_py_asgi_set_result_soon(ws->req, ctx_data, future, msg);
     }
 
-    if (nxt_slow_path(ws->state == NXT_WS_DISCONNECTED)) {
+    if (nxt_slow_path(ws->state == NXT_WS_DISCONNECTED
+                      || ws->receive_disconnect))
+    {
         msg = nxt_py_asgi_websocket_disconnect_msg(ws);
 
         return nxt_py_asgi_set_result_soon(ws->req, ctx_data, future, msg);
+    }
+
+    if (ws->receive_future != NULL
+        && nxt_slow_path(nxt_py_asgi_websocket_receive_keep(ws)
+                         != NXT_UNIT_OK))
+    {
+        Py_DECREF(future);
+
+        return NULL;
     }
 
     ws->receive_future = future;
@@ -300,7 +344,8 @@ nxt_py_asgi_websocket_accept(nxt_py_asgi_websocket_t *ws, PyObject *dict)
         return PyErr_Format(PyExc_RuntimeError, "WebSocket already accepted");
 
     case NXT_WS_DISCONNECTED:
-        return PyErr_Format(PyExc_RuntimeError, "WebSocket disconnected");
+        return PyErr_Format(nxt_py_asgi_websocket_disconnected_exc,
+                            "WebSocket disconnected");
 
     case NXT_WS_CLOSED:
         return PyErr_Format(PyExc_RuntimeError, "WebSocket already closed");
@@ -402,7 +447,8 @@ nxt_py_asgi_websocket_close(nxt_py_asgi_websocket_t *ws, PyObject *dict)
     }
 
     if (nxt_slow_path(ws->state == NXT_WS_DISCONNECTED)) {
-        return PyErr_Format(PyExc_RuntimeError, "WebSocket disconnected");
+        return PyErr_Format(nxt_py_asgi_websocket_disconnected_exc,
+                            "WebSocket disconnected");
     }
 
     if (nxt_slow_path(ws->state == NXT_WS_CLOSED)) {
@@ -467,7 +513,8 @@ nxt_py_asgi_websocket_send_frame(nxt_py_asgi_websocket_t *ws, PyObject *dict)
     }
 
     if (nxt_slow_path(ws->state == NXT_WS_DISCONNECTED)) {
-        return PyErr_Format(PyExc_RuntimeError, "WebSocket disconnected");
+        return PyErr_Format(nxt_py_asgi_websocket_disconnected_exc,
+                            "WebSocket disconnected");
     }
 
     if (nxt_slow_path(ws->state == NXT_WS_CLOSED)) {
@@ -582,6 +629,10 @@ nxt_py_asgi_websocket_handler(nxt_unit_websocket_frame_t *frame)
         goto too_big;
     }
 
+    if (opcode == NXT_WEBSOCKET_OP_CLOSE && ws->receive_future == NULL) {
+        nxt_py_asgi_websocket_older_take(ws);
+    }
+
     if (ws->receive_future == NULL || frame->header->fin == 0) {
         nxt_py_asgi_websocket_suspend_frame(frame);
 
@@ -616,6 +667,10 @@ nxt_py_asgi_websocket_handler(nxt_unit_websocket_frame_t *frame)
     }
 
     nxt_py_asgi_websocket_receive_done(ws, msg);
+
+    if (opcode == NXT_WEBSOCKET_OP_CLOSE) {
+        nxt_py_asgi_websocket_older_disconnect(ws);
+    }
 
     return;
 
@@ -682,6 +737,112 @@ nxt_py_asgi_websocket_receive_drop(nxt_py_asgi_websocket_t *ws)
     {
         Py_CLEAR(ws->receive_future);
     }
+}
+
+
+/*
+ * A new receive() takes the messages over from one that still waits, as in
+ * 1.37.3.  The older future is kept, to get websocket.disconnect.
+ */
+static int
+nxt_py_asgi_websocket_receive_keep(nxt_py_asgi_websocket_t *ws)
+{
+    PyObject    *older;
+    Py_ssize_t  i;
+
+    if (ws->receive_older == NULL) {
+        ws->receive_older = PyList_New(0);
+        if (nxt_slow_path(ws->receive_older == NULL)) {
+            return NXT_UNIT_ERROR;
+        }
+    }
+
+    older = ws->receive_older;
+    i = 0;
+
+    while (i < PyList_GET_SIZE(older)) {
+        if (!nxt_py_asgi_future_done(PyList_GET_ITEM(older, i))) {
+            i++;
+
+        } else if (nxt_slow_path(PySequence_DelItem(older, i) != 0)) {
+            return NXT_UNIT_ERROR;
+        }
+    }
+
+    if (nxt_slow_path(PyList_Append(older, ws->receive_future) != 0)) {
+        return NXT_UNIT_ERROR;
+    }
+
+    Py_CLEAR(ws->receive_future);
+
+    return NXT_UNIT_OK;
+}
+
+
+/* Makes the newest older receive() that still waits the current one. */
+
+static void
+nxt_py_asgi_websocket_older_take(nxt_py_asgi_websocket_t *ws)
+{
+    PyObject    *future;
+    Py_ssize_t  i;
+
+    if (ws->receive_older == NULL) {
+        return;
+    }
+
+    for (i = PyList_GET_SIZE(ws->receive_older) - 1; i >= 0; i--) {
+        future = PyList_GET_ITEM(ws->receive_older, i);
+
+        if (!nxt_py_asgi_future_done(future)) {
+            Py_INCREF(future);
+            ws->receive_future = future;
+
+            /* It gets a result before the list is used again. */
+            return;
+        }
+    }
+}
+
+
+static void
+nxt_py_asgi_websocket_older_disconnect(nxt_py_asgi_websocket_t *ws)
+{
+    PyObject    *older, *future, *msg, *res;
+    Py_ssize_t  i;
+
+    older = ws->receive_older;
+    if (older == NULL) {
+        return;
+    }
+
+    ws->receive_older = NULL;
+
+    for (i = 0; i < PyList_GET_SIZE(older); i++) {
+        future = PyList_GET_ITEM(older, i);
+
+        if (nxt_py_asgi_future_done(future)) {
+            continue;
+        }
+
+        msg = nxt_py_asgi_websocket_disconnect_msg(ws);
+        if (nxt_slow_path(msg == NULL)) {
+            nxt_python_print_exception();
+            break;
+        }
+
+        res = PyObject_CallMethodObjArgs(future, nxt_py_set_result_str, msg,
+                                         NULL);
+        if (nxt_slow_path(res == NULL)) {
+            nxt_unit_req_alert(ws->req, "'set_result' call failed");
+            nxt_python_print_exception();
+        }
+
+        Py_XDECREF(res);
+        Py_DECREF(msg);
+    }
+
+    Py_DECREF(older);
 }
 
 
@@ -903,6 +1064,9 @@ nxt_py_asgi_websocket_pop_msg(nxt_py_asgi_websocket_t *ws,
             code = NXT_WEBSOCKET_CR_NORMAL;
         }
 
+        ws->receive_disconnect = 1;
+        ws->disconnect_code = code;
+
         nxt_unit_websocket_done(frame);
 
         data = PyLong_FromLong(code);
@@ -1054,7 +1218,6 @@ nxt_py_asgi_websocket_pop_frame(nxt_py_asgi_websocket_t *ws)
 void
 nxt_py_asgi_websocket_close_handler(nxt_unit_request_info_t *req)
 {
-    PyObject                 *msg, *exc;
     nxt_py_asgi_websocket_t  *ws;
 
     ws = req->data;
@@ -1067,11 +1230,32 @@ nxt_py_asgi_websocket_close_handler(nxt_unit_request_info_t *req)
 
     nxt_py_asgi_websocket_receive_drop(ws);
 
-    /*
-     * Also when a receive() waits: it gets the disconnect below, and a
-     * later receive() or send() must see the state, as no event follows.
-     */
-    ws->state = NXT_WS_DISCONNECTED;
+    if (ws->receive_future == NULL) {
+        ws->state = NXT_WS_DISCONNECTED;
+
+    } else {
+        /*
+         * The waiting receive() gets the disconnect below.  A later one
+         * must get it too, as no event follows.  The state stays: send()
+         * and close() did not fail here in 1.37.3, and the router drops
+         * what they send.
+         */
+        ws->receive_disconnect = 1;
+    }
+
+    nxt_py_asgi_websocket_emit_disconnect(ws);
+}
+
+
+/* Gives websocket.disconnect to every receive() that waits. */
+
+static void
+nxt_py_asgi_websocket_emit_disconnect(nxt_py_asgi_websocket_t *ws)
+{
+    PyObject  *msg, *exc;
+
+    nxt_py_asgi_websocket_older_disconnect(ws);
+    nxt_py_asgi_websocket_receive_drop(ws);
 
     if (ws->receive_future == NULL) {
         return;
@@ -1101,7 +1285,7 @@ nxt_py_asgi_websocket_disconnect_msg(nxt_py_asgi_websocket_t *ws)
         return NULL;
     }
 
-    code = PyLong_FromLong(NXT_WEBSOCKET_CR_GOING_AWAY);
+    code = PyLong_FromLong(ws->disconnect_code);
     if (nxt_slow_path(code == NULL)) {
         nxt_unit_req_alert(ws->req, "Python failed to create long");
         nxt_python_print_exception();
@@ -1193,7 +1377,8 @@ nxt_py_asgi_websocket_request_done(PyObject *self, int rc)
         nxt_unit_websocket_done(nxt_py_asgi_websocket_pop_frame(ws));
     }
 
-    Py_CLEAR(ws->receive_future);
+    /* A task still waiting in receive() learns that the request is over. */
+    nxt_py_asgi_websocket_emit_disconnect(ws);
 
     nxt_unit_request_done(ws->req, rc);
 
