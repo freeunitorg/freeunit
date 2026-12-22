@@ -160,19 +160,82 @@ def test_asgi_websockets_disconnect_pending_receive(wait_for_record):
     client.load('websockets/disconnect_twice')
 
     # The client drops the connection while receive() waits.  That receive()
-    # gets websocket.disconnect, and so does the next one at once, and
-    # send() refuses.
+    # gets websocket.disconnect, and so does the next one at once.  send()
+    # and close() do not fail.
     _, sock, _ = ws.upgrade()
     time.sleep(0.2)
     sock.close()
 
     assert (
         wait_for_record(
-            r'disconnect: websocket.disconnect websocket.disconnect '
-            r'WebSocket disconnected'
+            r'disconnect: websocket.disconnect websocket.disconnect sent'
         )
         is not None
     ), 'state after disconnect'
+
+
+def test_asgi_websockets_disconnect_send(wait_for_record):
+    client.load('websockets/disconnect_send')
+
+    # No receive() waits, so send() tells that the client left.
+    _, sock, _ = ws.upgrade()
+    sock.close()
+
+    assert (
+        wait_for_record(r'send: WebSocket disconnected, RuntimeError True')
+        is not None
+    ), 'send after disconnect'
+
+
+def test_asgi_websockets_receive_overlap(wait_for_record):
+    client.load('websockets/receive_overlap')
+
+    # The newest receive() gets the message.  At the disconnect, the older
+    # one that still waits gets it too.
+    _, sock, _ = ws.upgrade()
+    time.sleep(0.5)
+
+    ws.frame_write(sock, ws.OP_TEXT, 'hello')
+    check_frame(ws.frame_read(sock), True, ws.OP_TEXT, 'hello')
+
+    sock.close()
+
+    assert (
+        wait_for_record(r'overlap: websocket.disconnect websocket.disconnect')
+        is not None
+    ), 'disconnect'
+
+
+def test_asgi_websockets_receive_close_frame(wait_for_record):
+    client.load('websockets/receive_close_frame')
+
+    # The router reads nothing after a CLOSE frame, so this frame must end
+    # each receive(): the waiting ones and a later one.
+    for mode in ['wait', 'cancel']:
+        _, sock, _ = ws.upgrade()
+        ws.frame_write(sock, ws.OP_TEXT, mode)
+        check_frame(ws.frame_read(sock), True, ws.OP_TEXT, 'ready')
+
+        ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close(code=1003))
+        check_close(sock, 1000, no_close=True)
+        sock.close()
+
+        assert (
+            wait_for_record(rf'{mode}: \[1003, 1003, 1003\]') is not None
+        ), mode
+
+
+def test_asgi_websockets_receive_at_end(wait_for_record):
+    client.load('websockets/receive_at_end')
+
+    _, sock, _ = ws.upgrade()
+    ws.frame_write(sock, ws.OP_TEXT, 'go')
+    check_close(sock)
+
+    assert (
+        wait_for_record(r'end: websocket.disconnect websocket.disconnect')
+        is not None
+    ), 'receive at the end of the request'
 
 
 def test_asgi_websockets_subprotocol():
