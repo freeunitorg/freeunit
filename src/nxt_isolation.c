@@ -806,7 +806,7 @@ nxt_isolation_resolve_mounts(nxt_task_t *task, nxt_process_t *process)
 #if (NXT_HAVE_OPENAT2)
     int              rootfs_fd, fd;
     u_char           *dst, *rel, *end, *p, save;
-    size_t           i, n, rootfs_len, root_len;
+    size_t           i, n, rootfs_len, root_len, end_len;
     ssize_t          len;
     nxt_fs_mount_t   *mnt;
     struct open_how  how;
@@ -897,15 +897,16 @@ nxt_isolation_resolve_mounts(nxt_task_t *task, nxt_process_t *process)
 
         len -= root_len;
 
-        dst = nxt_mp_alloc(process->mem_pool,
-                           rootfs_len + len + nxt_strlen(end) + 1);
+        end_len = nxt_strlen(end) + 1;
+
+        dst = nxt_mp_alloc(process->mem_pool, rootfs_len + len + end_len);
         if (nxt_slow_path(dst == NULL)) {
             goto done;
         }
 
         p = nxt_cpymem(dst, process->isolation.rootfs, rootfs_len);
         p = nxt_cpymem(p, path + root_len, len);
-        nxt_memcpy(p, end, nxt_strlen(end) + 1);
+        nxt_memcpy(p, end, end_len);
 
         mnt[i].dst = dst;
     }
