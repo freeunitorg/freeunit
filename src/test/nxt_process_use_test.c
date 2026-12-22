@@ -9,10 +9,15 @@
  * the alarm killed the child.  The lookup then still finds the process and
  * takes a reference under the mutex.  Runs in a child, so a crash or a hang
  * is a failure.
+ *
+ * nxt_process_do_start(): a process whose exit has begun does not run its
+ * setup().  A worker can read a QUIT before the reply that starts it, and
+ * its application then ran for ever.
  */
 
 #include <nxt_main.h>
 #include <nxt_runtime.h>
+#include <nxt_event_engine.h>
 #include "nxt_tests.h"
 
 
@@ -111,6 +116,87 @@ nxt_process_use_test_child(void *data)
 }
 
 
+static nxt_uint_t  nxt_process_start_test_setups;
+
+
+static nxt_int_t
+nxt_process_start_test_setup(nxt_task_t *task, nxt_process_t *process)
+{
+    nxt_process_start_test_setups++;
+
+    return NXT_ERROR;
+}
+
+
+static void
+nxt_process_start_test_enable_read(nxt_event_engine_t *engine,
+    nxt_fd_event_t *ev)
+{
+}
+
+
+/* Starts a process in an engine that exits, and then in one that does not. */
+
+static int
+nxt_process_start_test_child(void *data)
+{
+    nxt_int_t           ret;
+    nxt_port_t          *port;
+    nxt_task_t          *task;
+    nxt_uint_t          n;
+    nxt_thread_t        *thr;
+    nxt_process_t       *process;
+    nxt_runtime_t       *rt;
+    nxt_process_init_t  *init;
+
+    static nxt_event_engine_t  engine;
+
+    rt = data;
+    thr = nxt_thread();
+    task = thr->task;
+
+    engine.event.enable_read = nxt_process_start_test_enable_read;
+
+    thr->runtime = rt;
+    thr->engine = &engine;
+
+    for (n = 0; n < 2; n++) {
+        process = nxt_process_new(rt);
+        port = nxt_port_new(task, 0, nxt_pid, NXT_PROCESS_APP);
+
+        if (process == NULL || port == NULL) {
+            return 2;
+        }
+
+        process->name = "test";
+        process->pid = nxt_pid + n;
+
+        init = nxt_process_init(process);
+        init->setup = nxt_process_start_test_setup;
+
+        nxt_process_port_add(task, process, port);
+
+        engine.shutdown = (n == 0);
+
+        ret = nxt_process_test_do_start(task, process);
+
+        if (ret != ((n == 0) ? NXT_OK : NXT_ERROR)
+            || nxt_process_start_test_setups != n)
+        {
+            return 3 + n;
+        }
+
+        /* The runtime then holds the port, which the read handler uses. */
+
+        if (!process->registered) {
+            return 5;
+        }
+    }
+
+    return 0;
+}
+
+
 nxt_int_t
 nxt_process_use_test(nxt_thread_t *thr)
 {
@@ -140,9 +226,15 @@ nxt_process_use_test(nxt_thread_t *thr)
     rc = nxt_test_in_child(thr, "process use test",
                            nxt_process_use_test_child, rt);
 
+    NXT_TEST_CHECK(thr->log, rc == 0, "process use test failed at step %d",
+                   rc);
+
+    rc = nxt_test_in_child(thr, "process start test",
+                           nxt_process_start_test_child, rt);
+
     nxt_mp_destroy(mp);
 
-    NXT_TEST_CHECK(thr->log, rc == 0, "process use test failed at step %d",
+    NXT_TEST_CHECK(thr->log, rc == 0, "process start test failed at step %d",
                    rc);
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "process use test passed");

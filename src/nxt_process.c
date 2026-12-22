@@ -1065,6 +1065,16 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, port, init->port_handlers);
 
+    /*
+     * A QUIT that came before the WHOAMI reply has started the exit, and the
+     * event loop ends it.  An application does not return to the event loop,
+     * so it must not start.
+     */
+    if (nxt_slow_path(task->thread->engine->shutdown)) {
+        nxt_debug(task, "%s is exiting, not started", process->name);
+        return NXT_OK;
+    }
+
     ret = init->setup(task, process);
     if (nxt_slow_path(ret != NXT_OK)) {
         return NXT_ERROR;
@@ -1099,6 +1109,18 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 
     return ret;
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process)
+{
+    return nxt_process_do_start(task, process);
+}
+
+#endif
 
 
 static nxt_int_t

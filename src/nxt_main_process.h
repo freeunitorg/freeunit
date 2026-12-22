@@ -73,7 +73,7 @@ extern const nxt_sig_event_t  nxt_process_signals[];
 extern const nxt_sig_event_t  nxt_discovery_signals[];
 
 #if (NXT_TESTS)
-void nxt_main_test_process_new_failures(nxt_uint_t failures);
+nxt_uint_t nxt_main_test_process_new_failures(nxt_uint_t failures);
 void nxt_main_test_run_start_process_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 void nxt_main_test_run_whoami_handler(nxt_task_t *task,

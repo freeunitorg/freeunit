@@ -285,6 +285,7 @@ rlim_t nxt_process_nofile_target(rlim_t cur, rlim_t max);
 nxt_int_t nxt_process_nofile_raise(nxt_task_t *task);
 
 #if (NXT_TESTS)
+nxt_int_t nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process);
 void nxt_process_test_nofile_failure(nxt_err_t err);
 #endif
 
