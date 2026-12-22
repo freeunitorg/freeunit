@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -243,6 +244,63 @@ def test_state_store_failed_certificate(requires_restart, skip_alert):
         subprocess.run(
             ['umount', str(statedir)], check=False, capture_output=True
         )
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_failed_start_certificate(requires_restart, skip_alert):
+    """When a start cannot apply the stored configuration, unitd runs with an
+    empty one.  The certificate that the stored one names must stay."""
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    skip_alert(
+        r'bind\(.*failed',
+        r'failed to apply (new conf|previous configuration)',
+    )
+
+    def delete_cert():
+        return client_tls.conf_delete('/certificates/default')
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        client_tls.certificate()
+        assert 'success' in client_tls.conf(
+            {
+                "listeners": {
+                    "*:8080": {
+                        "pass": "routes",
+                        "tls": {"certificate": "default"},
+                    }
+                },
+                "routes": [{"action": {"return": 200}}],
+            }
+        ), 'the TLS store'
+
+        unit_stop()
+
+        with socket.socket() as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            busy.bind(('0.0.0.0', port_map.port(8080)))
+            busy.listen(1)
+
+            unit_run(state_dir=str(statedir))
+
+            assert client_tls.conf_get('listeners') == {}, 'the port is busy'
+            assert 'error' in delete_cert(), 'the disk names the certificate'
+
+        unit_stop()
+        unit_run(state_dir=str(statedir))
+
+        assert client_tls.get_ssl()['status'] == 200, 'loaded on restart'
+
+        assert 'success' in client_tls.conf(SMALL_CONF), 'a new store'
+        assert 'success' in delete_cert(), 'nothing names the certificate'
+
+    finally:
+        unit_stop()
         shutil.rmtree(statedir, ignore_errors=True)
 
 
