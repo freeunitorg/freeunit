@@ -606,6 +606,11 @@ nxt_java_close_handler(nxt_unit_request_info_t *req)
 
     nxt_java_Request_close(env, data->jreq);
 
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+
     if (data->jresp != NULL) {
         (*env)->DeleteGlobalRef(env, data->jresp);
         data->jresp = NULL;
