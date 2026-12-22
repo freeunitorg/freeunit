@@ -310,15 +310,20 @@ WebSocketConnection.prototype.handleCloseTimer = function() {
     if (this.waitingForCloseResponse) {
         this._debug('Close response not received from client.  Forcing socket end.');
         this.waitingForCloseResponse = false;
-        this.state = STATE_CLOSED;
         this.socket.end();
+
+        // The socket of Unit does not emit 'close' after end().
+        this.handleSocketClose(false);
 
         this._end();
     }
 };
 
 WebSocketConnection.prototype.processFrame = function(frame) {
-    if (!this.connected) {
+    // After close() only the CLOSE frame of the peer matters: it completes
+    // the closing handshake.
+    if (!this.connected &&
+        !(this.waitingForCloseResponse && frame.opcode === 0x08)) {
         return;
     }
 
@@ -459,8 +464,8 @@ WebSocketConnection.prototype.processFrame = function(frame) {
                 this._debug('---- Got close response from peer.  Completing closing handshake.');
                 this.clearCloseTimer();
                 this.waitingForCloseResponse = false;
-                this.state = STATE_CLOSED;
                 this.socket.end();
+                this.handleSocketClose(false);
 
                 this._end();
                 return;
