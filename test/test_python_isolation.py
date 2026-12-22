@@ -598,29 +598,34 @@ def refuse_unshare():
 
 
 def test_python_isolation_rootfs_mount_ns_refused_stored(
-    findall, monkeypatch, require, requires_restart, skip_alert,
-    wait_for_record
+    monkeypatch, require, requires_restart, skip_alert, wait_for_record
 ):
     """The host refuses unshare(CLONE_NEWNS) and allows mount().  An
     application with a "rootfs" started there before unitd made the mounts
     in a mount namespace.  It still starts from the stored configuration
     then, with the mounts on the host and a warning, and no mount is left.
-    An application that asks for "mount" is refused."""
+    An application that asks for "mount" is refused.  A symlink that the
+    application user made in the rootfs does not lead the unmount to a mount
+    of the host."""
 
     require({'privileged_user': True})
 
     if platform.machine() not in UNSHARE:
         pytest.skip('unknown number of unshare()')
 
-    skip_alert(r'unshare\(', r'failed to apply', r'process .* exited')
+    skip_alert(
+        r'unshare\(',
+        r'mount destination .*',
+        r'failed to apply',
+        r'process .* exited',
+    )
 
-    # The link needs openat2().
-    link = have_openat2(findall)
     workdir = Path(tempfile.mkdtemp(prefix='unit-test-refused-'))
     workdir.chmod(0o755)
 
     try:
-        rootfs = linked_rootfs(workdir, 'tmpfs' if link else None, [])
+        rootfs = workdir / 'r'
+        rootfs.mkdir()
 
         client.load('empty', isolation={'rootfs': str(rootfs)})
 
@@ -651,7 +656,7 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
         assert mount_ns(app_pids('empty')[0]) == mount_ns(), 'no namespace'
 
         mounts = host_mounts(workdir)
-        assert f'{rootfs}/{"var/tmp" if link else "tmp"}' in mounts, 'tmpfs'
+        assert f'{rootfs}/tmp' in mounts, 'tmpfs'
 
         assert 'success' in client.conf_get(
             '/control/applications/empty/restart'
@@ -675,8 +680,35 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
         assert waitfor(lambda: app_gone('empty')), 'application exited'
         assert not host_mounts(workdir), 'no mount left at the end'
 
+        # The start fails at "proc".  "tmp" leads to a mount of the host.
+        rootfs = workdir / 's'
+        (rootfs / 'other').mkdir(parents=True)
+        (rootfs / 'tmp').symlink_to('other')
+        (rootfs / 'proc').symlink_to('../out')
+
+        subprocess.check_call(
+            ['mount', '-t', 'tmpfs', 'none', str(rootfs / 'other')]
+        )
+        theirs = host_mount_id(rootfs / 'other')
+
+        client.load('empty', isolation={'rootfs': str(rootfs)})
+
+        assert client.get()['status'] == 503, 'proc out of the rootfs'
+
+        client.conf({"listeners": {}, "applications": {}})
+
+        assert waitfor(lambda: app_gone('empty')), 'second exited'
+
+        time.sleep(0.5)
+
+        assert host_mount_id(rootfs / 'other') == theirs, 'theirs stays'
+        assert host_mounts(workdir) == [f'{rootfs}/other'], 'no other mount'
+
     finally:
         unit_stop()
+
+        if host_mounts(workdir):
+            subprocess.call(['umount', '-l', str(workdir / 's/other')])
 
         if not host_mounts(workdir):
             shutil.rmtree(workdir, ignore_errors=True)
