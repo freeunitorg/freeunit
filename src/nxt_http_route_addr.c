@@ -245,9 +245,15 @@ nxt_http_route_addr_pattern_parse(nxt_mp_t *mp,
         addr.length = delim - addr.start;
         inet->end = htonl(0xFFFFFFFF & (0xFFFFFFFFULL << (32 - cidr_prefix)));
 
-        /* Check before the mask: INADDR_NONE has all the bits set. */
+        /*
+         * Check before the mask: INADDR_NONE has all the bits set.  It is
+         * also the value of 255.255.255.255, which is valid with a prefix
+         * below 32.
+         */
         inet->start = nxt_inet_addr(addr.start, addr.length);
-        if (nxt_slow_path(inet->start == INADDR_NONE)) {
+        if (nxt_slow_path(inet->start == INADDR_NONE
+                          && !nxt_str_eq(&addr, "255.255.255.255", 15)))
+        {
             return NXT_ADDR_PATTERN_FORMAT_ERROR;
         }
 

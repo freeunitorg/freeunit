@@ -802,7 +802,7 @@ nxt_inet_addr(u_char *buf, size_t length)
     in_addr_t   addr;
     nxt_uint_t  digit, octet, dots;
 
-    if (nxt_slow_path(*(buf + length - 1) == '.')) {
+    if (nxt_slow_path(length == 0 || *(buf + length - 1) == '.')) {
         return INADDR_NONE;
     }
 
