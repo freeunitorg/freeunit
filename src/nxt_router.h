@@ -576,6 +576,9 @@ void nxt_router_test_detached_handler(nxt_task_t *task,
 void nxt_router_test_app_port_release(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, nxt_apr_action_t action);
 
+/* The restart of an application, for the restart port test. */
+void nxt_router_test_app_restart(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+
 /* The idle timer of an application, for the idle QUIT test. */
 void nxt_router_test_adjust_idle_timer(nxt_task_t *task, nxt_app_t *app);
 
