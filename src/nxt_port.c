@@ -237,6 +237,12 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
 
     port->app = NULL;
 
+    /* Still open if nxt_router_app_restart_handler() replaced it. */
+
+    if (port->id == NXT_SHARED_PORT_ID && port->pair[1] != -1) {
+        nxt_port_close(task, port);
+    }
+
     /*
      * port->socket is embedded in the port, so it dies with the memory pool
      * released at the end of this function.  A change queued for it is held

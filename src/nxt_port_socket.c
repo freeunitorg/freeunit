@@ -213,6 +213,10 @@ getsockopt_fail:
 
 socketpair_fail:
 
+    /* nxt_port_release() must not close the numbers again. */
+    port->pair[0] = -1;
+    port->pair[1] = -1;
+
     return NXT_ERROR;
 }
 
