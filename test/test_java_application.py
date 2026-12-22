@@ -1170,6 +1170,46 @@ def test_java_application_threads():
     assert len(socks) == len(threads), 'threads differs'
 
 
+def test_java_application_threads_stack():
+    # musl gives a thread 128K of stack, and the JVM keeps most of it as
+    # guard zones: a worker thread answered 500 with a StackOverflowError.
+
+    client.load('threads')
+
+    assert 'success' in client.conf(
+        '4', 'applications/threads/threads'
+    ), 'configure 4 threads'
+
+    socks = []
+
+    for _ in range(4):
+        sock = client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '2',
+                'X-Depth': '2000',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+
+        socks.append(sock)
+
+        time.sleep(0.25)  # required to avoid greedy request reading
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
+
+
 def test_java_input_readline_bounds():
     client.load('input_readline_bounds')
 
