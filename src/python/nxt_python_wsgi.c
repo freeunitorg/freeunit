@@ -1085,7 +1085,11 @@ nxt_py_start_resp(PyObject *self, PyObject *args)
                             "failed to allocate response object");
     }
 
-    /* A failure above leaves the previous headers and their length. */
+    /*
+     * An error in the arguments leaves the previous response and its length.
+     * A failure of nxt_unit_response_init() does not: the previous response
+     * can be gone, and the request ends with 503.
+     */
     pctx->content_length = -1;
 
     for (i = 0; i < fields_count; i++) {
