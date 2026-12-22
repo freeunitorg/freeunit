@@ -42,6 +42,8 @@
  *     exits.  A DELETE that follows a PUT of the same bundle runs after
  *     it, so the bundle is gone at the end, and it answers the controller
  *     only when its child has removed the file.
+ *   - When fork() fails, main stores conf.json itself and answers the
+ *     controller at once.
  */
 
 #include <nxt_main.h>
@@ -1142,6 +1144,38 @@ nxt_main_store_test_put(nxt_task_t *task, nxt_main_store_test_paths_t *paths,
 }
 
 
+/* A conf.json store, as nxt_controller_conf_store() sends it. */
+static nxt_int_t
+nxt_main_store_test_conf(nxt_task_t *task, nxt_main_store_test_paths_t *paths,
+    nxt_port_t *port, const char *content, uint32_t stream)
+{
+    size_t               size;
+    nxt_fd_t             fd;
+    nxt_buf_t            b;
+    nxt_port_recv_msg_t  msg;
+
+    if (nxt_main_store_test_write(paths->bundle, content) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    fd = open(paths->bundle, O_RDONLY);
+    if (fd == -1) {
+        return NXT_ERROR;
+    }
+
+    size = nxt_strlen(content);
+
+    nxt_main_store_test_msg(&msg, &b, (u_char *) &size, sizeof(size_t), port,
+                            stream, fd);
+    msg.port_msg.type = _NXT_PORT_MSG_CONF_STORE;
+
+    /* The handler closes the descriptor. */
+    nxt_main_test_run_port_handler(task, &msg);
+
+    return NXT_OK;
+}
+
+
 /* DELETE /certificates/<name>, as nxt_cert_store_delete() sends it. */
 static void
 nxt_main_store_test_delete(nxt_task_t *task, nxt_port_t *port,
@@ -1447,6 +1481,44 @@ nxt_main_store_test_certs(nxt_thread_t *thr, nxt_task_t *task,
 
     if (nxt_main_store_test_alerts != 0) {
         nxt_main_store_test_fail(thr, "%ui alerts", nxt_main_store_test_alerts);
+    }
+
+    /*
+     * When fork() fails, main stores conf.json itself.  No child exits
+     * then, so main must answer the controller at once.
+     */
+
+    nxt_main_test_store_fork_failures(1);
+
+    if (nxt_main_store_test_conf(task, paths, port, "{\"g\":7}", 0x55555555)
+        != NXT_OK)
+    {
+        nxt_main_store_test_fail(thr, "cannot send the conf.json store");
+    }
+
+    nxt_main_test_store_fork_failures(0);
+
+    if (nxt_main_test_store_pid() != 0) {
+        nxt_main_store_test_fail(thr, "the failed fork() started a child");
+    }
+
+    if (nxt_main_store_test_reply(thr, port, 5, 0x55555555,
+                                  "a conf.json store without fork()")
+        != NXT_OK)
+    {
+        goto done;
+    }
+
+    if (!nxt_main_store_test_holds(paths->conf, "{\"g\":7}")) {
+        nxt_main_store_test_fail(thr, "\"%s\" does not hold the "
+                                 "configuration that main stored",
+                                 paths->conf);
+    }
+
+    /* The alert about fork(). */
+    if (nxt_main_store_test_alerts != 1) {
+        nxt_main_store_test_fail(thr, "%ui alerts after a failed fork() "
+                                 "(expected 1)", nxt_main_store_test_alerts);
     }
 
     ret = NXT_OK;
