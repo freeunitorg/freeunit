@@ -53,11 +53,11 @@ want_unit_esc=$(printf '%s\n' "$want_unit" | sed 's/[.[\*^$\\]/\\&/g')
 
 # The first PHP version of each branch that carries the fix of the critical
 # RCEs.
-php_min_8_2=8.2.35
-php_min_8_3=8.3.36
-php_min_8_4=8.4.27
-php_min_8_5=8.5.12
-php_min_8_6=8.6.0
+php_min_8_2=8.2.37
+php_min_8_3=8.3.38
+php_min_8_4=8.4.29
+php_min_8_5=8.5.14
+php_min_8_6=8.6.1
 
 # The first libbrotli1 version that carries the fix of the overflow.
 brotli_min=1.1.0-2+deb13u1

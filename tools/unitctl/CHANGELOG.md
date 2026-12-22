@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A control socket in the abstract namespace (`unix:@name`) is reached.
+  unitctl used to look for a file named `@name` and reported that the socket
+  was not found.
+
 ## [1.37.3] - 2026-11-27
 
 ### Security

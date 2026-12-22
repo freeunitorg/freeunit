@@ -574,8 +574,13 @@ impl GlobalState {
             .context("failed to build URI")?;
         request = request.uri(uri);
 
+        // The value is a lossy UTF-8 copy and can contain U+FFFD. Since
+        // http 1.6, a string header value accepts only visible ASCII and
+        // tab. Give the bytes, which also accept octets 128 to 255.
         for (name, value) in info.fields() {
-            request = request.header(name.as_ref(), value.as_ref());
+            let value = http::HeaderValue::from_bytes(value.as_bytes())
+                .context("failed to convert a request header value")?;
+            request = request.header(name.as_ref(), value);
         }
         Ok(request)
     }

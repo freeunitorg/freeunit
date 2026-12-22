@@ -26,6 +26,8 @@ static int nxt_python_asgi_run(nxt_unit_ctx_t *ctx);
 
 static void nxt_py_asgi_remove_reader(nxt_unit_ctx_t *ctx,
     nxt_unit_port_t *port);
+static void nxt_py_asgi_request_fail(nxt_unit_request_info_t *req,
+    PyObject *asgi);
 static void nxt_py_asgi_request_handler(nxt_unit_request_info_t *req);
 static void nxt_py_asgi_close_handler(nxt_unit_request_info_t *req);
 
@@ -485,7 +487,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     receive = PyObject_GetAttrString(asgi, "receive");
     if (nxt_slow_path(receive == NULL)) {
         nxt_unit_req_alert(req, "Python failed to get 'receive' method");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         goto release_asgi;
     }
@@ -493,7 +495,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     send = PyObject_GetAttrString(asgi, "send");
     if (nxt_slow_path(send == NULL)) {
         nxt_unit_req_alert(req, "Python failed to get 'send' method");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         goto release_receive;
     }
@@ -501,7 +503,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     done = PyObject_GetAttrString(asgi, "_done");
     if (nxt_slow_path(done == NULL)) {
         nxt_unit_req_alert(req, "Python failed to get '_done' method");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         goto release_send;
     }
@@ -513,7 +515,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     state = PyObject_GetAttr(lifespan, nxt_py_state_str);
     if (nxt_slow_path(state == NULL)) {
         nxt_unit_req_alert(req, "Python failed to get 'state' attribute");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         goto release_done;
     }
@@ -521,7 +523,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     newstate = PyDict_Copy(state);
     if (nxt_slow_path(newstate == NULL)) {
         nxt_unit_req_alert(req, "Python failed to call state.copy()");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
         Py_DECREF(state);
         goto release_done;
     }
@@ -529,7 +531,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
 
     scope = nxt_py_asgi_create_http_scope(req, target);
     if (nxt_slow_path(scope == NULL)) {
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
         Py_DECREF(newstate);
         goto release_done;
     }
@@ -538,7 +540,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
                       == -1))
     {
         nxt_unit_req_alert(req, "Python failed to set 'scope.state' item");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
         Py_DECREF(newstate);
         goto release_scope;
     }
@@ -558,7 +560,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
         if (nxt_slow_path(res == NULL)) {
             nxt_unit_req_error(req, "Python failed to call legacy app stage1");
             nxt_python_print_exception();
-            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+            nxt_py_asgi_request_fail(req, asgi);
 
             goto release_scope;
         }
@@ -566,7 +568,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
         if (nxt_slow_path(PyCallable_Check(res) == 0)) {
             nxt_unit_req_error(req,
                               "Legacy ASGI application returns not a callable");
-            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+            nxt_py_asgi_request_fail(req, asgi);
 
             Py_DECREF(res);
 
@@ -583,14 +585,14 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     if (nxt_slow_path(res == NULL)) {
         nxt_unit_req_error(req, "Python failed to call the application");
         nxt_python_print_exception();
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         goto release_scope;
     }
 
     if (nxt_slow_path(!PyCoro_CheckExact(res))) {
         nxt_unit_req_error(req, "Application result type is not a coroutine");
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         Py_DECREF(res);
 
@@ -602,7 +604,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
     if (nxt_slow_path(task == NULL)) {
         nxt_unit_req_error(req, "Python failed to call the create_task");
         nxt_python_print_exception();
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         Py_DECREF(res);
 
@@ -617,7 +619,7 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
         nxt_unit_req_error(req,
                            "Python failed to call 'task.add_done_callback'");
         nxt_python_print_exception();
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        nxt_py_asgi_request_fail(req, asgi);
 
         goto release_task;
     }
@@ -635,6 +637,23 @@ release_receive:
     Py_DECREF(receive);
 release_asgi:
     Py_DECREF(asgi);
+}
+
+
+/*
+ * Ends a request that failed after its asgi object was made.  The object
+ * forgets the request, as after _done(): the application may have stored
+ * receive() and send() before it failed.
+ */
+static void
+nxt_py_asgi_request_fail(nxt_unit_request_info_t *req, PyObject *asgi)
+{
+    if (req->request->websocket_handshake) {
+        nxt_py_asgi_websocket_request_done(asgi, NXT_UNIT_ERROR);
+
+    } else {
+        nxt_py_asgi_http_request_done(asgi, NXT_UNIT_ERROR);
+    }
 }
 
 
@@ -1537,6 +1556,32 @@ cleanup_result:
     Py_DECREF(result);
 
     return future;
+}
+
+
+/*
+ * Tells whether future.done() is true.  A failed call counts as done, so
+ * that a caller drops a future it cannot query rather than wait on it.
+ */
+int
+nxt_py_asgi_future_done(PyObject *future)
+{
+    int       done;
+    PyObject  *res;
+
+    res = PyObject_CallMethodObjArgs(future, nxt_py_done_str, NULL);
+    if (nxt_slow_path(res == NULL)) {
+        nxt_unit_alert(NULL, "Python failed to call 'future.done()'");
+        nxt_python_print_exception();
+
+        return 1;
+    }
+
+    done = (res == Py_True);
+
+    Py_DECREF(res);
+
+    return done;
 }
 
 

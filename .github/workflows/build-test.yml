@@ -564,6 +564,7 @@ jobs:
               test/test_idle_close_wait.py:12
               test/test_status.py:11
               test/test_access_log.py:11
+              test/test_app_remove_respawn.py:10
             "
 
             shared=""
@@ -952,7 +953,10 @@ jobs:
 
       - name: Make wasmtime
         run: |
-          make -C pkg/contrib .wasmtime
+          # If the mirror does not have the archive yet, use the Wasmtime
+          # release on GitHub.  SHA512SUMS is checked in both cases.
+          make -C pkg/contrib .wasmtime \
+            WASMTIME_URL='https://github.com/bytecodealliance/wasmtime/releases/download/v$(WASMTIME_VERSION)/wasmtime-v$(WASMTIME_VERSION)-src.tar.gz'
         if: steps.metadata.outputs.module == 'wasm' && steps.cache-wasmtime.outputs.cache-hit != 'true'
 
       - name: Configure wasm
@@ -989,7 +993,20 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo apt install -y clang lld
-          sudo apt install -y "libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev-wasm32"
+          rt="libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev-wasm32"
+          sudo apt install -y "$rt"
+          # The package ships the builtins only as
+          # lib/wasi/libclang_rt.builtins-wasm32.a, and clang looks for
+          # the wasm32-wasip1 ones under another directory and name
+          # (clang 21: .../libclang_rt.builtins.a).  The archive is the
+          # same for both targets: take it from the package's file list.
+          wasip1=$(clang --target=wasm32-wasip1 -rtlib=compiler-rt -print-libgcc-file-name)
+          wasi=$(dpkg -L "$rt" | grep '/libclang_rt\.builtins[^/]*\.a$' | head -n 1)
+          if [ ! -e "$wasip1" ]; then
+            ls -l "$wasi"
+            sudo mkdir -p "$(dirname "$wasip1")"
+            sudo ln -s "$wasi" "$wasip1"
+          fi
         if: steps.metadata.outputs.module == 'wasm'
 
       ##
@@ -1004,7 +1021,7 @@ jobs:
       # Prebuilt binary instead of `cargo install cargo-component` (which
       # compiles it from source on every run). Same tool, much faster.
       - name: Install cargo-component
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-component
         if: steps.metadata.outputs.module == 'wasm-wasi-component'
@@ -1487,6 +1504,11 @@ jobs:
       fail-fast: false
       matrix:
         sanitizer: [none, address]
+        # A pull request runs the address leg only: it builds and runs the
+        # same JIT cases, under ASan.  The plain leg runs on the master push
+        # and in the weekly run.
+        exclude:
+          - sanitizer: ${{ github.event_name == 'pull_request' && 'none' || 'no-such-leg' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -1618,6 +1640,11 @@ jobs:
       fail-fast: false
       matrix:
         cc: [clang, gcc]
+        # A pull request runs the clang leg only, c-tests-jit (address)
+        # builds with gcc and ASan.  The gcc leg runs on the master push and
+        # in the weekly run.
+        exclude:
+          - cc: ${{ github.event_name == 'pull_request' && 'gcc' || 'no-such-cc' }}
 
     steps:
       - uses: actions/checkout@v7

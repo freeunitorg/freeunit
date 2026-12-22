@@ -269,12 +269,50 @@ struct nxt_app_s {
      */
     nxt_queue_t            requeue_req;
 
+    /*
+     * Requests between app->requeue_req and ack_waiting_req: posted to their
+     * engines by nxt_router_app_resend_post(), or waiting there for a retry
+     * because the shared queue was full.  Such a request is in neither list,
+     * so the idle timer reads this counter as well before it stops a
+     * process.  See nxt_router_adjust_idle_timer().  Each request is counted
+     * once, through nxt_http_request_t.resend_app.
+     */
+    nxt_atomic_t           resend_pending;
+
     nxt_app_joint_t        *joint;
     nxt_port_t             *shared_port;
     nxt_port_t             *proto_port;
 
     nxt_port_mmaps_t       outgoing;
 };
+
+
+/*
+ * How long a process that the idle timer stopped may take to exit once it
+ * has no work left, in ms.  After that the timer gives its slot back, so a
+ * process that never exits (a thread that keeps the interpreter alive, for
+ * example) cannot keep the application from starting another one.  The
+ * port then has ->quit_sent set to NXT_PORT_QUIT_SLOT_FREE.
+ */
+#define NXT_ROUTER_IDLE_QUIT_WAIT  5000
+#define NXT_PORT_QUIT_SLOT_FREE    2
+
+
+/*
+ * Whether the idle timer has given back the slot of the process of "port":
+ * then the ports of the process count neither in app->processes nor in
+ * app->port_hash_count, and nothing may uncount them again.
+ */
+
+nxt_inline nxt_bool_t
+nxt_router_port_slot_free(nxt_port_t *port)
+{
+    nxt_port_t  *main_port;
+
+    main_port = (port->main_app_port != NULL) ? port->main_app_port : port;
+
+    return nxt_atomic_load(&main_port->quit_sent) == NXT_PORT_QUIT_SLOT_FREE;
+}
 
 
 /*
@@ -347,6 +385,25 @@ nxt_router_app_request_unpark(nxt_queue_link_t *app_link,
     nxt_atomic_cmp_set(&req_rpc_data->app_linked, 1, 0);
 
     return 1;
+}
+
+
+/*
+ * The idle timer does not stop a process while a request waits for one:
+ * acknowledged by nobody yet, retracted for a new process, or on its way
+ * from the one list to the other.  Otherwise, with "idle_timeout": 0, the
+ * timer can stop each new process before the waiting request reaches it,
+ * and the request is never served (#1102, found by the Promela model of
+ * the fix).  Called with app->mutex held.
+ */
+
+nxt_inline nxt_bool_t
+nxt_router_app_requests_wait(nxt_app_t *app)
+{
+    return !nxt_queue_is_empty(&app->ack_waiting_req)
+           || !nxt_queue_is_empty(&app->requeue_req)
+           || nxt_atomic_load(&app->resend_pending) != 0
+           || nxt_atomic_load(&app->requeue_pending) != 0;
 }
 
 
@@ -519,6 +576,9 @@ void nxt_router_test_detached_handler(nxt_task_t *task,
 void nxt_router_test_app_port_release(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, nxt_apr_action_t action);
 
+/* The idle timer of an application, for the idle QUIT test. */
+void nxt_router_test_adjust_idle_timer(nxt_task_t *task, nxt_app_t *app);
+
 /*
  * The access log record write, the loss of a record that could not be built,
  * the reopen reply and the write faults, for the access log test.
@@ -567,11 +627,20 @@ void nxt_router_test_listen_socket_update(nxt_task_t *task,
 void nxt_router_test_app_port_get(nxt_task_t *task, nxt_app_t *app,
     nxt_request_rpc_data_t *req_rpc_data);
 
-/* Process deaths, failed starts and resends, for the app-timeout test. */
+/*
+ * Process deaths, failed starts, resends and the replies to process starts,
+ * for the app-timeout test.
+ */
 void nxt_router_test_app_port_close(nxt_task_t *task, nxt_port_t *port);
+void nxt_router_test_app_port_close_hook_set(void (*hook)(nxt_task_t *task,
+    nxt_app_t *app));
+void nxt_router_test_app_port_ready_hook_set(void (*hook)(nxt_task_t *task,
+    nxt_app_t *app));
 void nxt_router_test_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count);
 void nxt_router_test_app_resend_post(nxt_task_t *task, nxt_app_t *app);
+void nxt_router_test_app_port_ready(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, uint32_t generation);
 void nxt_router_test_http_request_error(nxt_task_t *task, void *obj,
     void *data);
 extern nxt_bool_t  nxt_router_test_app_start_hold;

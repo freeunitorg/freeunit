@@ -1,5 +1,5 @@
 /*
- * Copyright (C) F5, Inc.
+ * Copyright (C) FreeUnit contributors.
  */
 
 /*
@@ -29,6 +29,10 @@
  *   - Stores start in the order they came.  A conf.json store that
  *     replaces a pending one takes its place.  So a DELETE never runs
  *     before an older conf.json store.
+ *   - nxt_main_process_exit_waits() is the test nxt_runtime_quit() makes
+ *     before it leaves the end of the exit to the SIGCHLD handler.  It is
+ *     true for a process besides main in the registry, and for a store
+ *     child until main has reaped it, with nothing else to wait for.
  *   - Certificate bundles (with TLS).  nxt_cert_store_put_handler() gives
  *     the bundle to a store child and answers the controller only when the
  *     child exits: nothing is on the reply port while the child runs.  Two
@@ -49,6 +53,10 @@
 #if (NXT_TLS)
 #include <nxt_cert.h>
 #endif
+#if (NXT_HAVE_NJS)
+#include <nxt_conf.h>
+#include <nxt_script.h>
+#endif
 #include "nxt_tests.h"
 
 #include <poll.h>
@@ -64,6 +72,10 @@
         nxt_log_alert((thr)->log, "main store test: " __VA_ARGS__);           \
         goto done;                                                            \
     } while (0)
+
+
+/* NXT_CERT_NAME_MAX_LENGTH and NXT_SCRIPT_NAME_MAX_LENGTH. */
+#define NXT_MAIN_STORE_TEST_NAME_MAX  255
 
 
 typedef struct {
@@ -953,7 +965,117 @@ done:
 }
 
 
-#if (NXT_TLS)
+/*
+ * nxt_runtime_quit() leaves the end of the exit of main to the SIGCHLD
+ * handler only while nxt_main_process_exit_waits() is true.  The store
+ * child is not in the process registry.  With no other process it is all
+ * that keeps main from an exit before the last configuration is stored.
+ */
+static nxt_int_t
+nxt_main_store_test_exit_waits(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_runtime_t *rt)
+{
+    int         status;
+    nxt_int_t   ret;
+    nxt_pid_t   pid;
+    nxt_uint_t  nprocesses;
+
+    ret = NXT_ERROR;
+
+    nprocesses = rt->nprocesses;
+
+    nxt_main_store_test_alerts = 0;
+
+    nxt_main_test_store_set_delay(0);
+
+    /* The registry: empty, main alone, main and one more process. */
+
+    rt->nprocesses = 0;
+
+    if (nxt_main_process_exit_waits(rt)) {
+        nxt_main_store_test_fail(thr, "the exit waits with an empty "
+                                 "registry and no store child");
+    }
+
+    rt->nprocesses = 1;
+
+    if (nxt_main_process_exit_waits(rt)) {
+        nxt_main_store_test_fail(thr, "the exit waits with main alone in "
+                                 "the registry and no store child");
+    }
+
+    rt->nprocesses = 2;
+
+    if (!nxt_main_process_exit_waits(rt)) {
+        nxt_main_store_test_fail(thr, "the exit does not wait for a "
+                                 "process in the registry");
+    }
+
+    /* Main alone, and a store child. */
+
+    rt->nprocesses = 1;
+
+    if (nxt_main_store_test_schedule(task, "{\"w\":1}") != NXT_OK) {
+        nxt_main_store_test_fail(thr, "cannot map the store");
+    }
+
+    pid = nxt_main_test_store_pid();
+    if (pid == 0) {
+        nxt_main_store_test_fail(thr, "the store started no child");
+    }
+
+    if (!nxt_main_process_exit_waits(rt)) {
+        nxt_main_store_test_fail(thr, "the exit does not wait for the "
+                                 "store child %PI", pid);
+    }
+
+    if (nxt_main_store_test_wait(pid, &status) != 0) {
+        nxt_main_store_test_fail(thr, "waitpid(%PI) failed %E", pid,
+                                 nxt_errno);
+    }
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        nxt_main_store_test_fail(thr, "the store failed: status 0x%Xi",
+                                 (nxt_uint_t) status);
+    }
+
+    /* The child has exited, and main has not reaped it yet. */
+
+    if (!nxt_main_process_exit_waits(rt)) {
+        nxt_main_store_test_fail(thr, "the exit does not wait for the "
+                                 "store child %PI that main has not reaped",
+                                 pid);
+    }
+
+    (void) nxt_main_test_store_exited(task, pid, status);
+
+    if (nxt_main_test_store_pid() != 0) {
+        nxt_main_store_test_fail(thr, "a store child runs with nothing "
+                                 "pending");
+    }
+
+    if (nxt_main_process_exit_waits(rt)) {
+        nxt_main_store_test_fail(thr, "the exit waits after the store "
+                                 "child was reaped");
+    }
+
+    if (nxt_main_store_test_alerts != 0) {
+        nxt_main_store_test_fail(thr, "%ui alerts", nxt_main_store_test_alerts);
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    rt->nprocesses = nprocesses;
+
+    nxt_main_store_test_reap_all(task);
+
+    return ret;
+}
+
+
+#if (NXT_TLS || NXT_HAVE_NJS)
 
 /* A message of the controller, as the port layer gives it to main. */
 static void
@@ -979,6 +1101,8 @@ nxt_main_store_test_msg(nxt_port_recv_msg_t *msg, nxt_buf_t *b, u_char *buf,
 #endif
 }
 
+
+#if (NXT_TLS)
 
 /* PUT /certificates/<name>, as nxt_cert_store_put() sends it. */
 static nxt_int_t
@@ -1038,6 +1162,9 @@ nxt_main_store_test_delete(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+#endif
+
+
 /* The number of answers on the port, and the last one. */
 static nxt_uint_t
 nxt_main_store_test_replies(nxt_port_t *port, nxt_port_send_msg_t **last)
@@ -1059,6 +1186,8 @@ nxt_main_store_test_replies(nxt_port_t *port, nxt_port_send_msg_t **last)
     return n;
 }
 
+
+#if (NXT_TLS)
 
 static nxt_int_t
 nxt_main_store_test_reply(nxt_thread_t *thr, nxt_port_t *port, nxt_uint_t n,
@@ -1365,7 +1494,245 @@ done:
     return ret;
 }
 
-#endif /* NXT_TLS */
+
+#endif
+
+
+/*
+ * CERT_GET and SCRIPT_GET from the router: main must refuse each invalid
+ * name with RPC_ERROR and no descriptor, and open a valid one.
+ */
+static nxt_int_t
+nxt_main_store_test_get_invalid(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_runtime_t *rt, nxt_main_store_test_paths_t *paths, const char *what,
+    nxt_str_t *store, nxt_port_handler_t handler)
+{
+    char                    sub[NXT_MAX_PATH_LEN];
+    char                    hidden[NXT_MAX_PATH_LEN];
+    char                    sub_leaf[NXT_MAX_PATH_LEN];
+    char                    valid_path[NXT_MAX_PATH_LEN];
+    u_char                  *p;
+    u_char                  long_name[NXT_MAIN_STORE_TEST_NAME_MAX + 2];
+    size_t                  len;
+    uint32_t                stream;
+    nxt_fd_t                fd;
+    nxt_mp_t                *mp;
+    nxt_buf_t               b, next;
+    nxt_int_t               ret;
+    nxt_uint_t              i, count, expected;
+    nxt_port_t              *port;
+    nxt_port_recv_msg_t     msg;
+    nxt_port_send_msg_t     *sent;
+    nxt_event_engine_t      engine, *saved_engine;
+
+    static const struct {
+        const char  *label;
+        const char  *data;
+        size_t      len;
+        nxt_uint_t  kind;
+    } cases[] = {
+        { "dotdot traversal",  "../bundle",     10, 0 },
+        { "leading dot",       ".hidden",        8, 0 },
+        { "nested slash",      "sub/leaf",       9, 0 },
+        { "trailing bytes",    "valid\0extra",   11, 0 },
+        { "missing nul",       "valid",          5, 0 },
+        { "empty name",        "",               1, 0 },
+        { "empty buf",         "",               0, 0 },
+        { "null buf",          "",               0, 1 },
+        { "next buf",          "valid",          6, 2 },
+        { "too long",          "",               0, 3 },
+    };
+
+    ret = NXT_ERROR;
+    port = NULL;
+    sub[0] = '\0';
+    hidden[0] = '\0';
+    sub_leaf[0] = '\0';
+    valid_path[0] = '\0';
+
+    if (mkdir(paths->certs, 0700) != 0) {
+        nxt_log_alert(thr->log, "main store test: mkdir(\"%s\") failed %E",
+                      paths->certs, nxt_errno);
+        return NXT_ERROR;
+    }
+
+    store->start = (u_char *) paths->certs;
+    store->length = nxt_strlen(paths->certs);
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(mp == NULL)) {
+        (void) rmdir(paths->certs);
+        return NXT_ERROR;
+    }
+
+    nxt_memzero(&engine, sizeof(engine));
+    nxt_work_queue_cache_create(&engine.work_queue_cache, 1024);
+    engine.fast_work_queue.cache = &engine.work_queue_cache;
+    nxt_work_queue_name(&engine.fast_work_queue, "fast");
+    engine.mem_pool = mp;
+
+    saved_engine = thr->engine;
+    thr->engine = &engine;
+    rt->main_engine = &engine;
+
+    port = nxt_port_new(task, 0, nxt_pid, NXT_PROCESS_ROUTER);
+    if (nxt_slow_path(port == NULL)) {
+        goto done;
+    }
+
+    port->pair[0] = -1;
+    port->pair[1] = -1;
+    port->socket.fd = -1;
+
+    if (nxt_slow_path(nxt_port_hash_add(&rt->ports, port) != NXT_OK)) {
+        nxt_port_use(task, port, -1);
+        port = NULL;
+        goto done;
+    }
+
+    (void) nxt_sprintf((u_char *) hidden, (u_char *) hidden + sizeof(hidden),
+                       "%s.hidden%Z", paths->certs);
+    (void) nxt_sprintf((u_char *) sub, (u_char *) sub + sizeof(sub),
+                       "%ssub%Z", paths->certs);
+    (void) nxt_sprintf((u_char *) sub_leaf,
+                       (u_char *) sub_leaf + sizeof(sub_leaf),
+                       "%s/leaf%Z", sub);
+    (void) nxt_sprintf((u_char *) valid_path,
+                       (u_char *) valid_path + sizeof(valid_path),
+                       "%svalid%Z", paths->certs);
+
+    if (mkdir(sub, 0700) != 0) {
+        nxt_log_alert(thr->log, "main store test: mkdir(\"%s\") failed %E",
+                      sub, nxt_errno);
+        goto done;
+    }
+
+    if (nxt_main_store_test_write(paths->bundle, "outside") != NXT_OK
+        || nxt_main_store_test_write(hidden, "hidden") != NXT_OK
+        || nxt_main_store_test_write(sub_leaf, "sub") != NXT_OK
+        || nxt_main_store_test_write(valid_path, "valid-cert") != NXT_OK)
+    {
+        goto done;
+    }
+
+    nxt_main_store_test_alerts = 0;
+    expected = 0;
+
+    for (i = 0; i < nxt_nitems(cases); i++) {
+        stream = 0x55550001u + i;
+        p = (u_char *) cases[i].data;
+        len = cases[i].len;
+
+        if (cases[i].kind == 3) {
+            /* One byte over the limit, then the NUL. */
+            nxt_memset(long_name, 'a', NXT_MAIN_STORE_TEST_NAME_MAX + 1);
+            long_name[NXT_MAIN_STORE_TEST_NAME_MAX + 1] = '\0';
+            p = long_name;
+            len = sizeof(long_name);
+        }
+
+        /* A GET request has no descriptor.  Main must close this one. */
+        fd = dup(STDERR_FILENO);
+        nxt_main_store_test_msg(&msg, &b, p, len, port, stream, fd);
+
+        if (cases[i].kind == 1) {
+            msg.buf = NULL;
+
+        } else if (cases[i].kind == 2) {
+            /* A valid name, and more bytes in a second buffer. */
+            nxt_memzero(&next, sizeof(nxt_buf_t));
+            next.mem.pos = (u_char *) "extra";
+            next.mem.free = next.mem.pos + 5;
+            b.next = &next;
+        }
+
+        handler(task, &msg);
+
+        expected++;
+        count = nxt_main_store_test_replies(port, &sent);
+
+        if (count != expected || sent->port_msg.type != _NXT_PORT_MSG_RPC_ERROR
+            || sent->fd[0] != -1 || fd == -1 || msg.fd[0] != -1)
+        {
+            nxt_log_alert(thr->log, "main store test: %s invalid case "
+                          "\"%s\" replied count=%ui (expected %ui), type=%d, "
+                          "fd=%d, request fd=%d (expected -1)", what,
+                          cases[i].label, count, expected,
+                          (sent != NULL) ? (int) sent->port_msg.type : -1,
+                          (sent != NULL) ? (int) sent->fd[0] : -1, msg.fd[0]);
+
+            if (sent != NULL && sent->fd[0] != -1) {
+                (void) close(sent->fd[0]);
+                sent->fd[0] = -1;
+            }
+
+            goto done;
+        }
+    }
+
+    /* Positive control: a valid name succeeds and returns an fd. */
+    fd = dup(STDERR_FILENO);
+    nxt_main_store_test_msg(&msg, &b, (u_char *) "valid", 6, port,
+                            0x555500ffu, fd);
+    handler(task, &msg);
+
+    expected++;
+    count = nxt_main_store_test_replies(port, &sent);
+
+    if (count != expected || sent->port_msg.type != _NXT_PORT_MSG_RPC_READY
+        || sent->port_msg.last != 1 || sent->fd[0] == -1 || fd == -1
+        || msg.fd[0] != -1)
+    {
+        nxt_log_alert(thr->log, "main store test: %s valid case replied "
+                      "count=%ui (expected %ui), type=%d, last=%d, fd=%d, "
+                      "request fd=%d (expected -1)", what, count, expected,
+                      (sent != NULL) ? (int) sent->port_msg.type : -1,
+                      (sent != NULL) ? (int) sent->port_msg.last : -1,
+                      (sent != NULL) ? (int) sent->fd[0] : -1, msg.fd[0]);
+        goto done;
+    }
+
+    (void) close(sent->fd[0]);
+    sent->fd[0] = -1;
+
+    ret = NXT_OK;
+
+done:
+
+    if (port != NULL) {
+        nxt_port_test_run_error_handler(task, port);
+
+        (void) nxt_port_hash_remove(&rt->ports, port);
+        nxt_port_use(task, port, -1);
+    }
+
+    thr->engine = saved_engine;
+    rt->main_engine = NULL;
+    nxt_str_null(store);
+
+    nxt_work_queue_cache_destroy(&engine.work_queue_cache);
+    nxt_mp_destroy(mp);
+
+    (void) unlink(paths->bundle);
+    if (hidden[0] != '\0') {
+        (void) unlink(hidden);
+    }
+    if (sub_leaf[0] != '\0') {
+        (void) unlink(sub_leaf);
+    }
+    if (valid_path[0] != '\0') {
+        (void) unlink(valid_path);
+    }
+    if (sub[0] != '\0') {
+        (void) rmdir(sub);
+    }
+
+    (void) rmdir(paths->certs);
+
+    return ret;
+}
+
+#endif /* NXT_TLS || NXT_HAVE_NJS */
 
 
 static void
@@ -1448,9 +1815,27 @@ nxt_main_store_test(nxt_thread_t *thr)
         ret = nxt_main_store_test_order(thr, task, &paths);
     }
 
+    if (ret == NXT_OK) {
+        ret = nxt_main_store_test_exit_waits(thr, task, &rt);
+    }
+
 #if (NXT_TLS)
     if (ret == NXT_OK) {
         ret = nxt_main_store_test_certs(thr, task, &rt, &paths);
+    }
+
+    if (ret == NXT_OK) {
+        ret = nxt_main_store_test_get_invalid(thr, task, &rt, &paths,
+                                              "CERT_GET", &rt.certs,
+                                              nxt_cert_store_get_handler);
+    }
+#endif
+
+#if (NXT_HAVE_NJS)
+    if (ret == NXT_OK) {
+        ret = nxt_main_store_test_get_invalid(thr, task, &rt, &paths,
+                                              "SCRIPT_GET", &rt.scripts,
+                                              nxt_script_store_get_handler);
     }
 #endif
 

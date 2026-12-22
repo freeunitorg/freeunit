@@ -780,6 +780,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_router_idle_quit_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_router_prepare_msg_test(thr) != NXT_OK) {
         return 1;
     }
@@ -867,6 +871,10 @@ main(int argc, char **argv)
     }
 
     if (nxt_conn_close_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_conn_sendfile_test(thr) != NXT_OK) {
         return 1;
     }
 

@@ -216,6 +216,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_router_sender_test.c \
     src/test/nxt_router_stale_joint_test.c \
     src/test/nxt_router_websocket_test.c \
+    src/test/nxt_router_idle_quit_test.c \
     src/test/nxt_router_engine_port_test.c \
     src/test/nxt_router_access_log_test.c \
     src/test/nxt_main_start_process_reply_test.c \
@@ -238,6 +239,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_checked_test.c \
     src/test/nxt_timer_rearm_test.c \
     src/test/nxt_conn_close_test.c \
+    src/test/nxt_conn_sendfile_test.c \
     src/test/nxt_router_prepare_msg_test.c \
     src/test/nxt_router_response_parse_test.c \
     src/test/nxt_port_frag_test.c \

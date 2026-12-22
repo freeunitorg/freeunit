@@ -86,6 +86,89 @@ def test_static_fallback_nested():
     assert resp['body'] == '', 'fallback nested'
 
 
+def test_static_fallback_action():
+    # The fallback is the action of the request for every method.  So the
+    # "rewrite" of the share runs once, and the "response_headers" of the
+    # fallback apply.  POST got Location "/a/a/" before.
+    action_update(
+        {
+            "share": "/blah",
+            "rewrite": "/a$uri",
+            "fallback": {
+                "return": 301,
+                "location": "$uri",
+                "response_headers": {"X-Fallback": "yes"},
+            },
+        }
+    )
+
+    for method in ('GET', 'HEAD', 'POST'):
+        resp = client.http(method)
+        assert resp['status'] == 301, f'{method} status'
+        assert resp['headers']['Location'] == '/a/', f'{method} rewrite once'
+        assert resp['headers'].get('X-Fallback') == 'yes', f'{method} headers'
+
+
+def test_static_fallback_shares_many():
+    # Each share that has no file used one more nested call, so 50000 such
+    # shares overflowed the stack of the router thread.
+    shares = ['/blah'] * 50000
+
+    action_update({"share": shares})
+    assert client.get()['status'] == 404, 'many shares status'
+
+    action_update({"share": shares, "fallback": {"return": 200}})
+    assert client.get()['status'] == 200, 'many shares fallback status'
+
+
+def test_static_fallback_cycle():
+    # Each fallback used one more nested call.  The pass limit stops the
+    # cycle, but on musl the 128 KiB thread stack overflowed first.
+    action_update({"share": "/blah", "fallback": {"pass": "routes"}})
+
+    assert client.get()['status'] == 500, 'fallback cycle status'
+    assert client.get()['status'] == 500, 'fallback cycle status again'
+
+
+def test_static_fallback_pass_limit():
+    # A fallback is one pass, and the route that it passes to is one more.
+    # So 127 such actions fit in the limit of 255 passes, and the fallback
+    # of action 128 does not.  The old code did not count a fallback on GET
+    # and HEAD, and the chain of 128 actions got the 200 response.
+    def fallback_chain(count):
+        routes = {}
+
+        for i in range(count):
+            fallback = {"pass": f"routes/r{i + 1}"}
+
+            if i == count - 1:
+                fallback = {"return": 200}
+
+            routes[f"r{i}"] = [
+                {"action": {"share": "/blah", "fallback": fallback}}
+            ]
+
+        assert 'success' in client.conf(
+            {
+                "listeners": {"*:8080": {"pass": "routes/r0"}},
+                "routes": routes,
+                "applications": {},
+            }
+        )
+
+    fallback_chain(127)
+
+    assert client.get()['status'] == 200, 'chain 127 GET'
+    assert client.head()['status'] == 200, 'chain 127 HEAD'
+    assert client.post()['status'] == 200, 'chain 127 POST'
+
+    fallback_chain(128)
+
+    assert client.get()['status'] == 500, 'chain 128 GET'
+    assert client.head()['status'] == 500, 'chain 128 HEAD'
+    assert client.post()['status'] == 500, 'chain 128 POST'
+
+
 def test_static_fallback_share(temp_dir):
     action_update(
         {

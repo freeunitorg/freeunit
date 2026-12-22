@@ -11,6 +11,19 @@
 #include <nxt_usdt.h>
 
 
+/*
+ * port->socket_msg: the one socket message that was read ahead of its
+ * READ_SOCKET marker and is kept until the marker arrives.  dropped_after
+ * counts the messages read ahead after it and dropped; their markers come
+ * after its marker.  A negative port->from_socket counts the dropped
+ * messages whose markers are next.
+ */
+typedef struct {
+    nxt_port_recv_msg_t  msg;
+    nxt_int_t            dropped_after;
+} nxt_port_suspended_msg_t;
+
+
 #define NXT_PORT_MAX_ENQUEUE_BUF_SIZE \
           (int) (NXT_PORT_QUEUE_MSG_SIZE - sizeof(nxt_port_msg_t))
 
@@ -36,6 +49,7 @@ static nxt_int_t nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     nxt_port_send_msg_t *msg, nxt_bool_t skip_backlogged);
 static nxt_port_send_msg_t *nxt_port_msg_alloc(const nxt_port_send_msg_t *m);
 static nxt_int_t nxt_port_msg_dup_fds(nxt_port_send_msg_t *msg);
+static void nxt_port_drop_ahead(nxt_port_t *port);
 static nxt_int_t nxt_port_write_msgs(nxt_task_t *task, void *obj,
     void *data, nxt_bool_t *send_failed);
 static void nxt_port_write_handler(nxt_task_t *task, void *obj, void *data);
@@ -2063,6 +2077,22 @@ fail:
 
 
 static void
+nxt_port_drop_ahead(nxt_port_t *port)
+{
+    nxt_port_recv_msg_t  *smsg;
+
+    smsg = port->socket_msg;
+
+    if (smsg != NULL && smsg->size != 0) {
+        ((nxt_port_suspended_msg_t *) smsg)->dropped_after++;
+
+    } else {
+        port->from_socket--;
+    }
+}
+
+
+static void
 nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
 {
     ssize_t              n;
@@ -2101,7 +2131,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         msg.cmsg_pid = -1;
 #endif
 
-        if (port->from_socket == 0) {
+        if (port->from_socket <= 0) {
             n = nxt_port_queue_recv(queue, qmsg);
 
             if (n < 0 && !port->socket.read_ready) {
@@ -2116,6 +2146,12 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
             }
 
             if (n == 1 && qmsg[0] == _NXT_PORT_MSG_READ_SOCKET) {
+                /*
+                 * While from_socket is negative, the marker is that of a
+                 * socket message that was read ahead of it and dropped:
+                 * it only brings from_socket back to 0, so the handler does
+                 * not wait on the socket for a message that is gone.
+                 */
                 port->from_socket++;
 
                 nxt_debug(task, "port{%d,%d} %d: dequeue 1 read_socket %d",
@@ -2144,6 +2180,11 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                 smsg->size = 0;
 
                 port->from_socket--;
+
+                /* The markers of the messages dropped after it are next. */
+                port->from_socket -=
+                    ((nxt_port_suspended_msg_t *) smsg)->dropped_after;
+                ((nxt_port_suspended_msg_t *) smsg)->dropped_after = 0;
 
                 nxt_debug(task, "port{%d,%d} %d: use suspended message %d",
                           (int) port->pid, (int) port->id, port->socket.fd,
@@ -2241,6 +2282,10 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                      */
                     if (port->from_socket > 0) {
                         port->from_socket--;
+
+                    } else {
+                        /* Ahead of its marker: see nxt_port_suspended_msg_t. */
+                        nxt_port_drop_ahead(port);
                     }
 
                     nxt_port_buf_free(port, b);
@@ -2275,7 +2320,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                       (int) n);
 
             if (n > 0) {
-                if (port->from_socket == 0) {
+                if (port->from_socket <= 0) {
                     nxt_debug(task, "port{%d,%d} %d: suspend message %d",
                               (int) port->pid, (int) port->id, port->socket.fd,
                               (int) n);
@@ -2283,8 +2328,8 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                     smsg = port->socket_msg;
 
                     if (nxt_slow_path(smsg == NULL)) {
-                        smsg = nxt_mp_alloc(port->mem_pool,
-                                            sizeof(nxt_port_recv_msg_t));
+                        smsg = nxt_mp_zalloc(port->mem_pool,
+                                          sizeof(nxt_port_suspended_msg_t));
 
                         if (nxt_slow_path(smsg == NULL)) {
                             nxt_alert(task, "port{%d,%d} %d: suspend message "
@@ -2292,9 +2337,18 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                       (int) port->pid, (int) port->id,
                                       port->socket.fd);
 
+                            /*
+                             * Drop the message and keep draining, as the
+                             * OOB error above does.  A bare return kept the
+                             * nitems credit, so no later queue message was
+                             * announced on the socket and the port stalled;
+                             * it also leaked the buffer.
+                             */
                             nxt_port_close_fds(msg.fd);
+                            nxt_port_buf_free(port, b);
+                            nxt_port_drop_ahead(port);
 
-                            return;
+                            continue;
                         }
 
                         port->socket_msg = smsg;
@@ -2306,9 +2360,12 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                       (int) port->pid, (int) port->id,
                                       port->socket.fd);
 
+                            /* See the allocation failure above. */
                             nxt_port_close_fds(msg.fd);
+                            nxt_port_buf_free(port, b);
+                            nxt_port_drop_ahead(port);
 
-                            return;
+                            continue;
                         }
                     }
 

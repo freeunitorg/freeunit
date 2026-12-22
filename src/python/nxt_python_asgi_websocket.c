@@ -53,6 +53,7 @@ static PyObject *nxt_py_asgi_websocket_close(nxt_py_asgi_websocket_t *ws,
     PyObject *dict);
 static PyObject *nxt_py_asgi_websocket_send_frame(nxt_py_asgi_websocket_t *ws,
     PyObject *dict);
+static void nxt_py_asgi_websocket_receive_drop(nxt_py_asgi_websocket_t *ws);
 static void nxt_py_asgi_websocket_receive_done(nxt_py_asgi_websocket_t *ws,
     PyObject *msg);
 static void nxt_py_asgi_websocket_receive_fail(nxt_py_asgi_websocket_t *ws,
@@ -151,7 +152,19 @@ nxt_py_asgi_websocket_receive(PyObject *self, PyObject *none)
 
     ws = (nxt_py_asgi_websocket_t *) self;
 
+    if (nxt_slow_path(ws->req == NULL)) {
+        return PyErr_Format(PyExc_RuntimeError,
+                            "receive() called after the request is done");
+    }
+
     nxt_unit_req_debug(ws->req, "asgi_websocket_receive");
+
+    /* See nxt_py_asgi_http_receive(). */
+    nxt_py_asgi_websocket_receive_drop(ws);
+
+    if (ws->receive_future != NULL) {
+        return PyErr_Format(PyExc_RuntimeError, "Concurrent receive");
+    }
 
     /* If exception happened out of receive() call, raise it now. */
     if (nxt_slow_path(ws->receive_exc_str != NULL)) {
@@ -221,6 +234,11 @@ nxt_py_asgi_websocket_send(PyObject *self, PyObject *dict)
     static const nxt_str_t  websocket_send = nxt_string("websocket.send");
 
     ws = (nxt_py_asgi_websocket_t *) self;
+
+    if (nxt_slow_path(ws->req == NULL)) {
+        return PyErr_Format(PyExc_RuntimeError,
+                            "send() called after the request is done");
+    }
 
     type = PyDict_GetItem(dict, nxt_py_type_str);
     if (nxt_slow_path(type == NULL || !PyUnicode_Check(type))) {
@@ -514,6 +532,13 @@ nxt_py_asgi_websocket_handler(nxt_unit_websocket_frame_t *frame)
 
     nxt_unit_req_debug(ws->req, "asgi_websocket_handler");
 
+    /*
+     * A receive() cancelled by a timeout leaves its future here.  Setting a
+     * result on it fails, and the message was lost: keep the frame for the
+     * next receive() instead.
+     */
+    nxt_py_asgi_websocket_receive_drop(ws);
+
     opcode = frame->header->opcode;
     if (nxt_slow_path(opcode != NXT_WEBSOCKET_OP_CONT
                       && opcode != NXT_WEBSOCKET_OP_TEXT
@@ -644,6 +669,19 @@ too_big:
 raise:
 
     nxt_py_asgi_websocket_receive_fail(ws, exc);
+}
+
+
+/* Drops a receive future that is already done, as a cancelled one is. */
+
+static void
+nxt_py_asgi_websocket_receive_drop(nxt_py_asgi_websocket_t *ws)
+{
+    if (ws->receive_future != NULL
+        && nxt_py_asgi_future_done(ws->receive_future))
+    {
+        Py_CLEAR(ws->receive_future);
+    }
 }
 
 
@@ -1027,9 +1065,15 @@ nxt_py_asgi_websocket_close_handler(nxt_unit_request_info_t *req)
         return;
     }
 
-    if (ws->receive_future == NULL) {
-        ws->state = NXT_WS_DISCONNECTED;
+    nxt_py_asgi_websocket_receive_drop(ws);
 
+    /*
+     * Also when a receive() waits: it gets the disconnect below, and a
+     * later receive() or send() must see the state, as no event follows.
+     */
+    ws->state = NXT_WS_DISCONNECTED;
+
+    if (ws->receive_future == NULL) {
         return;
     }
 
@@ -1132,6 +1176,19 @@ nxt_py_asgi_websocket_done(PyObject *self, PyObject *future)
         rc = ws->close_rc;
     }
 
+    nxt_py_asgi_websocket_request_done((PyObject *) ws, rc);
+
+    Py_RETURN_NONE;
+}
+
+
+void
+nxt_py_asgi_websocket_request_done(PyObject *self, int rc)
+{
+    nxt_py_asgi_websocket_t  *ws;
+
+    ws = (nxt_py_asgi_websocket_t *) self;
+
     while (!nxt_queue_is_empty(&ws->pending_frames)) {
         nxt_unit_websocket_done(nxt_py_asgi_websocket_pop_frame(ws));
     }
@@ -1140,7 +1197,9 @@ nxt_py_asgi_websocket_done(PyObject *self, PyObject *future)
 
     nxt_unit_request_done(ws->req, rc);
 
-    Py_RETURN_NONE;
+    /* See nxt_py_asgi_http_request_done(). */
+    ws->req = NULL;
+    ws->state = NXT_WS_CLOSED;
 }
 
 

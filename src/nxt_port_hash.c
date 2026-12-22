@@ -48,6 +48,33 @@ nxt_port_hash_retrieve(nxt_lvlhsh_t *port_hash)
 }
 
 
+/* The number of ports of the process "pid" in the hash. */
+
+nxt_uint_t
+nxt_port_hash_count_pid(nxt_lvlhsh_t *port_hash, nxt_pid_t pid)
+{
+    nxt_uint_t         n;
+    nxt_port_t         *port;
+    nxt_lvlhsh_each_t  lhe;
+
+    n = 0;
+
+    nxt_lvlhsh_each_init(&lhe, &lvlhsh_ports_proto);
+
+    for ( ;; ) {
+        port = nxt_lvlhsh_each(port_hash, &lhe);
+
+        if (port == NULL) {
+            return n;
+        }
+
+        if (port->pid == pid) {
+            n++;
+        }
+    }
+}
+
+
 nxt_inline void
 nxt_port_hash_lhq(nxt_lvlhsh_query_t *lhq, nxt_pid_port_id_t *pid_port)
 {

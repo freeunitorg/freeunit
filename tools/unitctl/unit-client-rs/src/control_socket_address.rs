@@ -104,6 +104,11 @@ impl TryFrom<Uri> for ControlSocket {
                     control_socket_address: socket_uri.to_string(),
                 })?;
                 let path = String::from_utf8_lossy(&bytes);
+                // create_uri_with_path() writes an abstract name with a
+                // leading NUL byte.
+                if let Some(name) = path.strip_prefix('\0') {
+                    return Ok(UnixLocalAbstractSocket(name.to_string()));
+                }
                 ControlSocket::parse_address(path)
             }
             Some("http") | Some("https") => ControlSocket::tcp_socket(socket_uri),
@@ -155,7 +160,11 @@ impl ControlSocket {
     pub fn create_uri_with_path(&self, str_path: &str) -> Uri {
         match self {
             UnixLocalAbstractSocket(name) => {
-                let socket_path = PathBuf::from(format!("@{}", name));
+                // An abstract name starts with a NUL byte.  hyperlocal passes
+                // the path to tokio, and tokio connects to the abstract name
+                // on Linux.  "@name" would be a file name in the current
+                // directory.
+                let socket_path = PathBuf::from(format!("\0{}", name));
                 hyperlocal::Uri::new(socket_path, str_path).into()
             }
             UnixLocalSocket(socket_path) => hyperlocal::Uri::new(socket_path, str_path).into(),
@@ -219,12 +228,47 @@ impl ControlSocket {
         Ok(())
     }
 
+    /// An abstract name has no file to look at.  Connect to it instead: the
+    /// kernel refuses the connection when nothing is bound to the name.
+    #[cfg(target_os = "linux")]
+    pub fn validate_abstract_address(name: &str) -> Result<(), UnitClientError> {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+
+        let control_socket_address = format!("@{}", name);
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|error| {
+            UnitClientError::UnixSocketAddressError {
+                source: error,
+                control_socket_address: control_socket_address.clone(),
+            }
+        })?;
+
+        match UnixStream::connect_addr(&address) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                Err(UnitClientError::UnixSocketNotFound { control_socket_address })
+            }
+            Err(error) => Err(UnitClientError::UnixSocketAddressError {
+                source: error,
+                control_socket_address,
+            }),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn validate_abstract_address(name: &str) -> Result<(), UnitClientError> {
+        Err(UnitClientError::UnixSocketAddressError {
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "abstract unix sockets are supported on Linux only",
+            ),
+            control_socket_address: format!("@{}", name),
+        })
+    }
+
     pub fn validate(&self) -> Result<Self, UnitClientError> {
         match self {
-            UnixLocalAbstractSocket(socket_name) => {
-                let socket_path = PathBuf::from(format!("@{}", socket_name));
-                Self::validate_unix_address(socket_path.clone())
-            }
+            UnixLocalAbstractSocket(socket_name) => Self::validate_abstract_address(socket_name),
             UnixLocalSocket(socket_path) => Self::validate_unix_address(socket_path.clone()),
             TcpSocket(socket_uri) => Self::validate_http_address(socket_uri.clone()),
         }
@@ -349,6 +393,10 @@ mod tests {
 
     impl TempSocket {
         fn shutdown(&mut self) -> io::Result<()> {
+            // An abstract name has no file to remove.
+            if self.socket_path.to_string_lossy().starts_with('@') {
+                return Ok(());
+            }
             fs::remove_file(&self.socket_path)
         }
     }
@@ -600,15 +648,43 @@ mod tests {
         })
     }
 
+    /// Binds a name in the abstract namespace.  The socket_path keeps the
+    /// "@name" spelling that users type.  No file is made.
     #[cfg(target_os = "linux")]
     fn create_abstract_socket() -> Result<TempSocket, io::Error> {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+
         let random = Alphanumeric.sample_string(&mut rand::rng(), 10);
-        let socket_name = format!("@unit-client-socket-test-{}.sock", random);
-        let socket_path = PathBuf::from(socket_name);
-        let listener = UnixListener::bind(&socket_path)?;
+        let socket_name = format!("unit-client-socket-test-{}.sock", random);
+        let address = SocketAddr::from_abstract_name(socket_name.as_bytes())?;
+        let listener = UnixListener::bind_addr(&address)?;
         Ok(TempSocket {
-            socket_path,
+            socket_path: PathBuf::from(format!("@{}", socket_name)),
             _listener: listener,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn will_error_with_nonexistent_abstract_socket() {
+        let random = Alphanumeric.sample_string(&mut rand::rng(), 10);
+        let control_socket = ControlSocket::try_from(format!("unix:@unit-client-missing-{}", random))
+            .expect("No error should be returned until validate() is called");
+        match control_socket.validate() {
+            Err(UnitClientError::UnixSocketNotFound { .. }) => {}
+            other => panic!("expected UnixSocketNotFound, got {:?}", other),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abstract_socket_uri_round_trips() {
+        let control_socket = ControlSocket::try_from("unix:@unit-client-round-trip").expect("parse");
+        let uri = control_socket.create_uri_with_path("");
+        match ControlSocket::try_from(uri) {
+            Ok(UnixLocalAbstractSocket(name)) => assert_eq!(name, "unit-client-round-trip"),
+            other => panic!("expected an abstract socket, got {:?}", other),
+        }
     }
 }

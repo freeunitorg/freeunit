@@ -48,6 +48,8 @@ mprotect
 munmap
 newfstatat
 openat
+pipe2
+poll
 prctl
 pread64
 prlimit64
