@@ -9698,7 +9698,12 @@ nxt_router_free_app(nxt_task_t *task, void *obj, void *data)
 
         nxt_port_close(task, port);
 
-        nxt_port_use(task, port, -1);
+        /*
+         * A context port: rt->ports holds its only reference.  The main port
+         * is in app->ports, and it stays in rt->ports until REMOVE_PID.
+         */
+
+        nxt_runtime_port_remove(task, port);
     }
 
     proto_port = app->proto_port;
@@ -9757,6 +9762,19 @@ nxt_router_free_app(nxt_task_t *task, void *obj, void *data)
         nxt_router_app_joint_use(task, app_joint, -1);
     }
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_port_release_test.c. */
+
+void
+nxt_router_test_free_app(nxt_task_t *task, nxt_app_joint_t *app_joint)
+{
+    nxt_router_free_app(task, app_joint, NULL);
+}
+
+#endif
 
 
 /*
