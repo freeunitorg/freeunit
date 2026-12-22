@@ -8950,10 +8950,6 @@ nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data)
         }
     }
 
-    if (!parked) {
-        nxt_mp_release(r->mem_pool);
-    }
-
     if (nxt_atomic_fetch_add(&app->requeue_pending, -1) == 1) {
 
         if (nxt_slow_path(task->thread->engine->shutdown)) {
@@ -8969,6 +8965,12 @@ nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data)
     }
 
     nxt_router_app_use(task, app, -1);
+
+    /* The last: the task is inside of the request. */
+
+    if (!parked) {
+        nxt_mp_release(r->mem_pool);
+    }
 }
 
 
