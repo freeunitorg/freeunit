@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import unit_instance
 from conftest import unit_run
 from conftest import unit_stop
 from unit.applications.lang.python import ApplicationPython
@@ -137,13 +138,18 @@ def host_shared(path):
 
 
 def app_pids(name, kind='application'):
+    # Another run of the tests on this host can have an application with the
+    # same name.  All processes of a unitd are in its process group.
     output = subprocess.check_output(
-        ['ps', 'ax', '-o', 'pid', '-o', 'cmd']
+        ['ps', 'ax', '-o', 'pgid', '-o', 'pid', '-o', 'cmd']
     ).decode()
 
     return [
         int(pid)
-        for pid in re.findall(fr'(\d+)\s*unit: "{name}" {kind}', output)
+        for pgid, pid in re.findall(
+            fr'^\s*(\d+)\s+(\d+)\s+unit: "{name}" {kind}', output, re.M
+        )
+        if int(pgid) == unit_instance['pgid']
     ]
 
 
