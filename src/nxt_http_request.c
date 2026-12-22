@@ -647,27 +647,39 @@ void
 nxt_http_request_action(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_action_t *action)
 {
-    nxt_int_t  ret;
+    if (nxt_fast_path(action != NULL
+                      && nxt_http_rewrite(task, r) == NXT_OK))
+    {
+        nxt_http_request_action_run(task, r, action);
+        return;
+    }
 
-    if (nxt_fast_path(action != NULL)) {
+    nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
+}
 
-        do {
-            ret = nxt_http_rewrite(task, r);
-            if (nxt_slow_path(ret != NXT_OK)) {
-                break;
-            }
 
-            action = action->handler(task, r, action);
+/*
+ * Run an action without the "rewrite" of r->action, which has run already.
+ * A "pass" with variables needs this: the action that it resolves to is not
+ * stored in r->action, so r->action is still the action with the "pass".
+ */
+void
+nxt_http_request_action_run(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_action_t *action)
+{
+    for ( ;; ) {
+        action = action->handler(task, r, action);
 
-            if (action == NULL) {
-                return;
-            }
+        if (action == NULL) {
+            return;
+        }
 
-            if (action == NXT_HTTP_ACTION_ERROR) {
-                break;
-            }
-
-        } while (r->pass_count++ < 255);
+        if (nxt_slow_path(action == NXT_HTTP_ACTION_ERROR
+                          || r->pass_count++ >= 255
+                          || nxt_http_rewrite(task, r) != NXT_OK))
+        {
+            break;
+        }
     }
 
     nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
