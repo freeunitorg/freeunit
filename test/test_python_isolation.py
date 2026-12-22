@@ -960,12 +960,11 @@ def test_python_isolation_rootfs_credential_language_deps(
 
     client.load('empty')
 
-    # A new user namespace without a new mount namespace cannot mount
-    # anything.  With "procfs" and "tmpfs" off the only mounts left are the
-    # language dependencies, which this module always declares (auto/modules/
-    # python emits at least the stdlib directory), so the config still could
-    # never start and must be refused -- naming "language_deps", and only
-    # "language_deps", as the automount to switch off.
+    # With "procfs" and "tmpfs" off the only mounts left are the language
+    # dependencies, which this module always declares (auto/modules/python
+    # emits at least the stdlib directory).  So the config must be refused,
+    # naming "language_deps", and only "language_deps", as the automount to
+    # switch off.
     resp = client.conf(
         {
             'rootfs': temp_dir,
@@ -982,6 +981,8 @@ def test_python_isolation_rootfs_credential_language_deps(
     assert '"language_deps": false' in detail, 'detail names the knob'
     assert 'procfs' not in detail, 'disabled procfs not named'
     assert 'tmpfs' not in detail, 'disabled tmpfs not named'
+    assert '{"mount": true}' in detail, 'detail names mount'
+    assert '"pid"' not in detail, 'no procfs, no PID namespace needed'
 
     # Nothing left to mount, so the very same config becomes valid.
     assert 'success' in client.conf(
