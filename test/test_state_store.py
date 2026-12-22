@@ -39,11 +39,13 @@ import pytest
 
 from conftest import unit_run, unit_stop
 from unit.applications.proto import ApplicationProto
+from unit.applications.tls import ApplicationTLS
 from unit.log import Log
 from unit import port as port_map
 from unit.utils import waitforsocket
 
 client = ApplicationProto()
+client_tls = ApplicationTLS()
 
 
 SMALL_CONF = {
@@ -172,6 +174,75 @@ def test_state_store_full_filesystem(requires_restart, skip_alert):
         )
         # A failed umount would make rmdir() raise out of the finally and
         # mask whichever assertion above actually failed.
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_failed_certificate(requires_restart, skip_alert):
+    """After a failed store the disk still has the configuration before it.
+    A certificate that only that configuration names must stay, or the next
+    start refuses the configuration."""
+
+    if os.geteuid() != 0:
+        pytest.skip('requires root to mount a tmpfs')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    mounted = subprocess.run(
+        ['mount', '-t', 'tmpfs', '-o', 'size=64k', 'none', str(statedir)],
+        check=False,
+        capture_output=True,
+    )
+
+    if mounted.returncode != 0:
+        shutil.rmtree(statedir, ignore_errors=True)
+        pytest.skip(f'could not mount a tmpfs: {mounted.stderr.decode()}')
+
+    skip_alert(
+        r'failed to store current configuration',
+        r'write\(.*conf\.json\.tmp',
+        r'state store child \d+ failed',
+    )
+
+    tls_conf = {
+        "listeners": {
+            "*:8080": {"pass": "routes", "tls": {"certificate": "default"}}
+        },
+        "routes": [{"action": {"return": 200}}],
+    }
+
+    def delete_cert():
+        return client_tls.conf_delete('/certificates/default')
+
+    try:
+        os.chmod(statedir, 0o755)
+
+        unit_run(state_dir=str(statedir))
+
+        client_tls.certificate()
+        assert 'success' in client_tls.conf(tls_conf), 'the TLS store'
+
+        # Each configuration runs, but none reaches the disk.
+        for routes in (400, 401):
+            assert 'error' in client_tls.conf(big_conf(routes)), 'large PUT'
+            assert 'error' in delete_cert(), 'the disk names the certificate'
+
+        unit_stop()
+        unit_run(state_dir=str(statedir))
+
+        assert client_tls.get_ssl()['status'] == 200, 'loaded on restart'
+
+        # A store that succeeds releases the certificate.
+        assert 'error' in client_tls.conf(big_conf(400)), 'large PUT again'
+        assert 'success' in client_tls.conf(SMALL_CONF), 'the small store'
+        assert 'success' in delete_cert(), 'nothing names the certificate'
+
+    finally:
+        unit_stop()
+        subprocess.run(
+            ['umount', str(statedir)], check=False, capture_output=True
+        )
         shutil.rmtree(statedir, ignore_errors=True)
 
 
