@@ -1,4 +1,4 @@
-import subprocess
+import os
 import time
 from pathlib import Path
 
@@ -130,22 +130,29 @@ def test_asgi_lifespan_error_auto(wait_for_record):
 def test_asgi_lifespan_returned():
     # The application returns after "lifespan.startup.complete", so it never
     # answers "lifespan.shutdown".  Its process must exit all the same.
-    def processes():
-        output = subprocess.check_output(['ps', 'ax', '-o', 'args']).decode()
-
-        return output.count('unit: "lifespan/returned" application')
-
     client.load('lifespan/returned')
 
-    assert client.get()['status'] == 204
-    assert processes() == 1, 'process'
+    resp = client.get()
+    assert resp['status'] == 204
+
+    pid = int(resp['headers']['x-pid'])
+
+    def running():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+
+        return True
+
+    assert running(), 'process'
 
     assert 'success' in client.conf({"listeners": {}, "applications": {}})
 
     for _ in range(50):
-        if processes() == 0:
+        if not running():
             break
 
         time.sleep(0.1)
 
-    assert processes() == 0, 'process exit'
+    assert not running(), 'process exit'

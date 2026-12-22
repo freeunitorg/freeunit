@@ -1,3 +1,6 @@
+import os
+
+
 async def application(scope, receive, send):
     if scope['type'] == 'lifespan':
         await receive()
@@ -10,6 +13,9 @@ async def application(scope, receive, send):
         {
             'type': 'http.response.start',
             'status': 204,
-            'headers': [(b'content-length', b'0')],
+            'headers': [
+                (b'content-length', b'0'),
+                (b'x-pid', str(os.getpid()).encode()),
+            ],
         }
     )

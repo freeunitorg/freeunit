@@ -178,10 +178,12 @@ def test_state_store_full_filesystem(requires_restart, skip_alert):
         shutil.rmtree(statedir, ignore_errors=True)
 
 
-def test_state_store_failed_certificate(requires_restart, skip_alert):
+def test_state_store_failed_certificate(requires_restart, require, skip_alert):
     """After a failed store the disk still has the configuration before it.
     A certificate that only that configuration names must stay, or the next
     start refuses the configuration."""
+
+    require({'modules': {'openssl': 'any'}})
 
     if os.geteuid() != 0:
         pytest.skip('requires root to mount a tmpfs')
@@ -247,9 +249,13 @@ def test_state_store_failed_certificate(requires_restart, skip_alert):
         shutil.rmtree(statedir, ignore_errors=True)
 
 
-def test_state_store_failed_start_certificate(requires_restart, skip_alert):
+def test_state_store_failed_start_certificate(
+    requires_restart, require, skip_alert
+):
     """When a start cannot apply the stored configuration, unitd runs with an
     empty one.  The certificate that the stored one names must stay."""
+
+    require({'modules': {'openssl': 'any'}})
 
     unit_stop()
 
