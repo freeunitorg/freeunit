@@ -63,6 +63,7 @@ static PyObject *nxt_py_asgi_websocket_pop_msg(nxt_py_asgi_websocket_t *ws,
     nxt_unit_websocket_frame_t *frame);
 static uint64_t nxt_py_asgi_websocket_pending_len(
     nxt_py_asgi_websocket_t *ws);
+static void nxt_py_asgi_websocket_drop_unfinished(nxt_py_asgi_websocket_t *ws);
 static nxt_unit_websocket_frame_t *nxt_py_asgi_websocket_pop_frame(
     nxt_py_asgi_websocket_t *ws);
 static PyObject *nxt_py_asgi_websocket_disconnect_msg(
@@ -590,6 +591,10 @@ nxt_py_asgi_websocket_handler(nxt_unit_websocket_frame_t *frame)
         limit = frame->payload_len;
     }
 
+    if (opcode == NXT_WEBSOCKET_OP_CLOSE) {
+        nxt_py_asgi_websocket_drop_unfinished(ws);
+    }
+
     if (nxt_slow_path(opcode != NXT_WEBSOCKET_OP_CLOSE
                       && ws->pending_payload_len > limit - frame->payload_len))
     {
@@ -1064,6 +1069,39 @@ nxt_py_asgi_websocket_pop_frame(nxt_py_asgi_websocket_t *ws)
                        frame->header->fin);
 
     return frame;
+}
+
+
+/*
+ * A client can send CLOSE between the fragments of a message.  No other
+ * frame follows a CLOSE, so the fragments at the end of the queue never
+ * become a message.  Without this, CLOSE is taken for their last fragment.
+ */
+
+static void
+nxt_py_asgi_websocket_drop_unfinished(nxt_py_asgi_websocket_t *ws)
+{
+    nxt_queue_link_t             *lnk;
+    nxt_unit_websocket_frame_t   *frame;
+    nxt_py_asgi_penging_frame_t  *p;
+
+    while (!nxt_queue_is_empty(&ws->pending_frames)) {
+        lnk = nxt_queue_last(&ws->pending_frames);
+        p = nxt_queue_link_data(lnk, nxt_py_asgi_penging_frame_t, link);
+
+        frame = p->frame;
+
+        if (frame->header->fin) {
+            return;
+        }
+
+        nxt_queue_remove(lnk);
+
+        ws->pending_payload_len -= frame->payload_len;
+
+        nxt_unit_free(frame->req->ctx, p);
+        nxt_unit_websocket_done(frame);
+    }
 }
 
 

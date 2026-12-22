@@ -2074,6 +2074,39 @@ def test_asgi_websockets_second_frame_over_buffer_limit():
     check_close(sock, 1009)  # 1009 - CLOSE_TOO_LARGE
 
 
+@pytest.mark.parametrize('delay', ['0', '1'])
+def test_asgi_websockets_close_between_fragments(wait_for_record, delay):
+    client.load('websockets/slow_receive')
+
+    _, sock, _ = ws.upgrade(
+        headers={
+            'Host': 'localhost',
+            'Upgrade': 'websocket',
+            'Connection': 'Upgrade',
+            'Sec-WebSocket-Key': ws.key(),
+            'Sec-WebSocket-Version': 13,
+            'X-Delay': delay,
+        }
+    )
+
+    # A client can close the connection before the last fragment.  The
+    # application gets the whole message before it and then the disconnect,
+    # not a message made of the fragment and the data of CLOSE.
+    ws.frame_write(sock, ws.OP_TEXT, 'whole')
+    ws.frame_write(sock, ws.OP_TEXT, 'part', fin=False)
+    ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close())
+
+    assert (
+        wait_for_record(
+            r"events: \['websocket.receive', \"'whole'\", "
+            r"'websocket.disconnect'\] 1000"
+        )
+        is not None
+    ), 'message, then disconnect'
+
+    sock.close()
+
+
 def test_asgi_websockets_close_after_frame_over_buffer_limit():
     client.load('websockets/mirror')
 
