@@ -490,6 +490,92 @@ nxt_main_start_process_reply_test_proto_exiting(nxt_thread_t *thr,
 }
 
 
+/*
+ * The prototype keeps the application name for its whole life, but
+ * START_PROCESS arrives in a buffer of main's port, which the port reuses and
+ * frees.  A name left in that buffer was read after free when a prototype was
+ * told to quit while it was still starting.
+ *
+ * The case starts a prototype for real, in a forked child of the test, and
+ * then overwrites the message.  The fork handler ends the prototype process
+ * at once: only what main keeps, and the prototype inherits, is checked.
+ */
+
+static void
+nxt_main_start_process_reply_test_exit(void)
+{
+    _exit(0);
+}
+
+
+static int
+nxt_main_start_process_reply_test_name(void *data)
+{
+    nxt_buf_t              b;
+    nxt_task_t             *task;
+    nxt_bool_t             found;
+    nxt_thread_t           *thr;
+    nxt_runtime_t          *rt;
+    nxt_process_t          *process;
+    nxt_port_recv_msg_t    *msg;
+    nxt_process_init_t     *init;
+    nxt_common_app_conf_t  *app_conf;
+
+    static u_char           payload[] = "name\0{\"type\":\"python\"}";
+    static const nxt_str_t  name = nxt_string("name");
+
+    msg = data;
+    thr = nxt_thread();
+    task = thr->task;
+    rt = thr->runtime;
+
+    nxt_memzero(&b, sizeof(nxt_buf_t));
+    b.mem.start = payload;
+    b.mem.pos = payload;
+    b.mem.free = payload + nxt_length(payload);
+    b.mem.end = b.mem.free;
+
+    msg->buf = &b;
+    msg->size = nxt_length(payload);
+    msg->fd[0] = open("/dev/null", O_RDONLY);
+    msg->fd[1] = open("/dev/null", O_RDONLY);
+
+    rt->user_cred.user = "nobody";
+
+    if (pthread_atfork(NULL, NULL, nxt_main_start_process_reply_test_exit)
+        != 0)
+    {
+        return 1;
+    }
+
+    nxt_main_test_run_start_process_handler(task, msg);
+
+    nxt_memset(payload, 'x', nxt_length(payload));
+
+    found = 0;
+
+    nxt_runtime_process_each(rt, process) {
+
+        init = nxt_process_init(process);
+        app_conf = process->data.app;
+
+        if (!nxt_strstr_eq(&app_conf->name, &name)
+            || nxt_strcmp(init->name, "name") != 0)
+        {
+            nxt_log_alert(task->log, "main start process reply test: the "
+                          "application name did not survive the reuse of "
+                          "the message buffer");
+            return 1;
+        }
+
+        found = 1;
+
+    } nxt_runtime_process_loop;
+
+    return found ? 0 : 1;
+}
+
+
 nxt_int_t
 nxt_main_start_process_reply_test(nxt_thread_t *thr)
 {
@@ -817,6 +903,16 @@ nxt_main_start_process_reply_test(nxt_thread_t *thr)
                                                           foreign_port);
 
     if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    msg.port_msg.stream = 0x99999999;
+
+    if (nxt_test_in_child(thr, "main start process reply test",
+                          nxt_main_start_process_reply_test_name, &msg)
+        != 0)
+    {
+        ret = NXT_ERROR;
         goto done;
     }
 
