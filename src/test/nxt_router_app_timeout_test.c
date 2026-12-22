@@ -1383,7 +1383,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
      * timer counts it in resend_pending, which holds the application.
      */
 
-    if (app->resend_pending != 1 || lost.r->resend_app != app
+    if (app->resend_pending != 1 || lost.r->requeue_work.data != app
         || app->use_count != resend_use + 1)
     {
         nxt_log_error(NXT_LOG_NOTICE, thr->log,
@@ -1391,7 +1391,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
                       "counted (resend_pending %uD, counted %d, use %uD; "
                       "expected 1, 1, %uD)",
                       (uint32_t) app->resend_pending,
-                      lost.r->resend_app == app,
+                      lost.r->requeue_work.data == app,
                       (uint32_t) app->use_count, (uint32_t) resend_use + 1);
         goto done;
     }
@@ -1426,6 +1426,32 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
                                              &app->ack_waiting_req, lost.r),
                       (uint32_t) app->pending_processes,
                       nxt_router_test_app_starts);
+        goto done;
+    }
+
+    /*
+     * A worker takes the request, then a restart posts it again.  It waits
+     * for the acknowledgement and is not sent a second time.
+     */
+
+    (void) nxt_router_app_timeout_test_claim(queue);
+    (void) nxt_router_app_timeout_test_claim(queue);
+
+    nxt_queue_remove(&lost.r->app_link);
+    nxt_queue_insert_tail(&app->requeue_req, &lost.r->app_link);
+
+    nxt_router_test_app_resend_post(task, app);
+    nxt_router_app_timeout_test_run_posted(task, &engine);
+
+    if (!nxt_router_app_timeout_test_linked(&app->ack_waiting_req, lost.r)
+        || nxt_app_queue_depth(queue) != 0 || app->use_count != resend_use)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: a request that a worker took "
+                      "was sent again (parked %d, queued %uD)",
+                      (int) nxt_router_app_timeout_test_linked(
+                                             &app->ack_waiting_req, lost.r),
+                      nxt_app_queue_depth(queue));
         goto done;
     }
 
