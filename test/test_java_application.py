@@ -1228,6 +1228,27 @@ def test_java_input_skip(buffer_size):
     check(-1, 0)
 
 
+def test_java_upgrade_error():
+    client.load('upgrade_error', processes=1)
+
+    # The service() call fails after the upgrade, and the client gets a 500.
+    # The request must end: the router sends no frames and no close for it.
+    resp = client.get(url='/error')
+    assert resp['status'] == 500, 'error status'
+    assert 'after upgrade' in resp['body'], 'error body'
+
+    for _ in range(50):
+        active = client.conf_get(
+            '/status/applications/upgrade_error/requests/active'
+        )
+        if active == 0:
+            break
+
+        time.sleep(0.1)
+
+    assert active == 0, 'no active requests'
+
+
 def test_java_cstring_nul():
     # "webapp" (required) and "unit_jars" are consumed as NUL-terminated C
     # strings; an embedded NUL (survives JSON parsing) or an empty value must

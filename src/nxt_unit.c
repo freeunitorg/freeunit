@@ -3319,6 +3319,14 @@ nxt_unit_response_send(nxt_unit_request_info_t *req)
 
     if (req->request->websocket_handshake && req->response->status == 101) {
         nxt_unit_response_upgrade(req);
+
+    } else {
+        /*
+         * The application can replace the response after the upgrade, with an
+         * error page for example.  The router does not switch the protocol
+         * then, so there will be no frames and no close.
+         */
+        req_impl->websocket = 0;
     }
 
     nxt_unit_req_debug(req, "send: %"PRIu32" fields, %d bytes",
