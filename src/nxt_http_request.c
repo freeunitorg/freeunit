@@ -43,6 +43,11 @@ static nxt_http_name_value_t *nxt_http_cookie(nxt_array_t *array, u_char *name,
     size_t name_length, u_char *start, const u_char *end);
 
 
+#if (NXT_TESTS)
+nxt_uint_t  nxt_http_test_buf_mem_failures;
+#endif
+
+
 #define NXT_HTTP_COOKIE_HASH                                                  \
     (nxt_http_field_hash_end(                                                 \
      nxt_http_field_hash_char(                                                \
@@ -1157,6 +1162,14 @@ nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r, size_t size)
     nxt_buf_t  *b;
 
     b = nxt_buf_mem_alloc(r->mem_pool, size, 0);
+
+#if (NXT_TESTS)
+    if (nxt_http_test_buf_mem_failures > 0) {
+        nxt_http_test_buf_mem_failures--;
+        b = NULL;
+    }
+#endif
+
     if (nxt_fast_path(b != NULL)) {
         b->completion_handler = nxt_http_request_mem_buf_completion;
         b->parent = r;
