@@ -1,5 +1,8 @@
 import io
+import os
 import re
+import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -1247,6 +1250,92 @@ def test_java_upgrade_error():
         time.sleep(0.1)
 
     assert active == 0, 'no active requests'
+
+
+def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
+    # The application gets the headers of a request and then QUIT, but no body.
+    # libunit calls the close handler for the request, which the request
+    # handler has not seen.
+    skip_alert(r'.*')
+
+    client.load('threads', processes=1)
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': 16}}, 'settings'
+    )
+    assert client.get()['status'] == 200, 'init'
+
+    ps = subprocess.check_output(
+        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
+    ).decode()
+
+    def child(ppid, name):
+        m = re.search(fr'^\s*(\d+)\s+{ppid}\s+unit: {name}', ps, re.M)
+        assert m is not None, name
+        return int(m.group(1))
+
+    router = child(unit_pid, 'router')
+    prototype = child(unit_pid, '"threads" prototype')
+    app = child(prototype, '"threads" application')
+
+    # The router queues both requests while the application is stopped.
+    os.kill(app, signal.SIGSTOP)
+
+    try:
+        socks = [
+            client.post(
+                headers={'Host': 'localhost', 'Connection': 'close'},
+                body='0123456789' * 8,
+                no_recv=True,
+            )
+        ]
+
+        # Different threads of the router can serve the two connections, and
+        # the application must read this request first.
+        time.sleep(0.3)
+
+        socks.append(
+            client.get(
+                headers={
+                    'Host': 'localhost',
+                    'X-Delay': '2',
+                    'Connection': 'close',
+                },
+                no_recv=True,
+            )
+        )
+        time.sleep(0.3)
+
+        # The router does not run any more, so it does not send the body.
+        os.kill(router, signal.SIGSTOP)
+        os.kill(app, signal.SIGCONT)
+        time.sleep(0.7)
+
+        os.kill(prototype, signal.SIGTERM)
+
+        assert (
+            wait_for_record(r'active request on ctx quit') is not None
+        ), 'the request is active'
+
+        # The application exits after the slow request.
+        for _ in range(50):
+            if not Path(f'/proc/{app}').exists():
+                break
+
+            time.sleep(0.1)
+
+    finally:
+        os.kill(router, signal.SIGCONT)
+
+        if Path(f'/proc/{app}').exists():
+            os.kill(app, signal.SIGCONT)
+
+    for sock in socks:
+        sock.close()
+
+    assert (
+        wait_for_record(fr'process {app} exited on signal', wait=10) is None
+    ), 'the application did not crash'
 
 
 def test_java_cstring_nul():
