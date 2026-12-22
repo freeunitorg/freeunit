@@ -1,4 +1,5 @@
 import re
+import socket
 import time
 
 import pytest
@@ -300,6 +301,36 @@ def test_asgi_application_body_bytearray():
     large_body = '0123456789AB' * 1024 * 1024
     resp = client.post(body=large_body, read_buffer_size=1024 * 1024)
     assert resp['body'] == large_body, 'bytearray drain across shm_ack'
+
+
+def test_asgi_application_send_final_drain(wait_for_record):
+    client.load('send_drain', limits={'shm': 1})
+
+    length = 32 * 1024 * 1024
+
+    with socket.create_connection(('127.0.0.1', port_map.port(8080))) as sock:
+        sock.settimeout(10)
+        sock.sendall(
+            b'GET / HTTP/1.1\r\nHost: localhost\r\n'
+            b'X-Length: %d\r\n\r\n' % length
+        )
+
+        # Let the application run out of shared memory before reading.
+        time.sleep(1)
+
+        while length > 0:
+            data = sock.recv(1024 * 1024)
+            assert data, 'response'
+            length -= len(data)
+
+        # The connection stays open: only the response is complete.  send()
+        # returns before a receive() gets the disconnect.
+        assert (
+            wait_for_record(
+                r'drain: True send http.disconnect http.disconnect'
+            )
+            is not None
+        ), 'receive after the drained send'
 
 
 def test_asgi_keepalive_body():
@@ -615,6 +646,13 @@ def test_asgi_application_receive_concurrent(wait_for_record):
     ), 'every waiter disconnected'
 
 
+def test_asgi_application_receive_cancelled():
+    client.load('receive_waiters')
+
+    # The cancelled waiters behind a pending one are released.
+    assert client.get(url='/cancelled')['body'] == '0', 'released'
+
+
 def test_asgi_application_receive_send_after_done(wait_for_record):
     client.load('receive_waiters')
 
@@ -626,6 +664,5 @@ def test_asgi_application_receive_send_after_done(wait_for_record):
         is not None
     ), 'send after done'
     assert (
-        wait_for_record(r'receive after done: .+after the request is done')
-        is not None
+        wait_for_record(r'receive after done: http.disconnect') is not None
     ), 'receive after done'
