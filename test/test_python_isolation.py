@@ -637,3 +637,38 @@ def test_python_isolation_rootfs_dotdot_valid(is_su, require, temp_dir):
     assert not (
         client.getjson(url=f'/?path={temp_dir}')['body']['FileExists']
     ), 'rootfs with ".." is confined'
+
+
+def test_python_isolation_idmap_range(is_su, require):
+    if not is_su:
+        pytest.skip('requires root')
+
+    require({'features': {'isolation': ['user']}})
+
+    def check(option, name, value):
+        entry = {'container': 0, 'host': 0, 'size': 1, name: value}
+
+        return client.conf(
+            {
+                'app': {
+                    'type': client.get_application_type(),
+                    'processes': {'spare': 0},
+                    'module': 'wsgi',
+                    'isolation': {
+                        'namespaces': {'credential': True},
+                        option: [entry],
+                    },
+                }
+            },
+            'applications',
+        )
+
+    for option in ['uidmap', 'gidmap']:
+        for name in ['container', 'host', 'size']:
+            for value in [-1, 4294967296, 99999999999999]:
+                resp = check(option, name, value)
+
+                assert 'error' in resp, f'{option} {name} {value}'
+                assert f'"{name}" number' in resp['detail'], 'detail'
+
+        assert 'success' in check(option, 'size', 4294967295), f'{option} max'
