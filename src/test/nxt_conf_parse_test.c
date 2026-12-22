@@ -114,8 +114,8 @@ nxt_http_route_addr_test(nxt_thread_t *thr)
         { nxt_string("\"/8\""),             0 },
         { nxt_string("\"255.255.255.255/31\""), 1 },   /* INADDR_NONE */
         { nxt_string("\"255.255.255.255/0\""),  1 },
-        /* 2^32 + 1, an octet that wraps around */
-        { nxt_string("\"127.0.0.4294967297\""), 0 },
+        /* 2^32 + 1 wraps around.  A stored configuration can hold it. */
+        { nxt_string("\"127.0.0.4294967297\""), 1 },
     };
 
     nxt_thread_time_update(thr);

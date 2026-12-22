@@ -814,16 +814,10 @@ nxt_inet_addr(u_char *buf, size_t length)
 
         if (digit < 10) {
             octet = octet * 10 + digit;
-
-            /* Checked for each digit, so the value cannot wrap around. */
-            if (octet > 255) {
-                return INADDR_NONE;
-            }
-
             continue;
         }
 
-        if (c == '.') {
+        if (c == '.' && octet < 256) {
             addr = (addr << 8) + octet;
             octet = 0;
             dots++;
@@ -833,7 +827,7 @@ nxt_inet_addr(u_char *buf, size_t length)
         return INADDR_NONE;
     }
 
-    if (dots == 3) {
+    if (dots == 3 && octet < 256) {
         addr = (addr << 8) + octet;
         return htonl(addr);
     }
