@@ -126,10 +126,16 @@ static nxt_msec_t  nxt_main_test_store_delay;
 static nxt_uint_t  nxt_main_test_whoami_ready_failure_count;
 
 
-void
+/* Returns the failures that were still armed. */
+nxt_uint_t
 nxt_main_test_process_new_failures(nxt_uint_t failures)
 {
+    nxt_uint_t  armed;
+
+    armed = nxt_main_test_process_new_failure_count;
     nxt_main_test_process_new_failure_count = failures;
+
+    return armed;
 }
 
 
@@ -591,6 +597,16 @@ nxt_main_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      */
     process = NULL;
 
+    /*
+     * Main sends QUIT to its processes once, when it starts to exit.  A
+     * prototype started after that gets no QUIT, and main waits for it for
+     * ever.  The router can send START_PROCESS before it reads its own QUIT.
+     */
+    if (nxt_slow_path(nxt_exiting)) {
+        nxt_debug(task, "main is exiting, start process refused");
+        goto failed;
+    }
+
     port = rt->port_by_type[NXT_PROCESS_ROUTER];
     if (nxt_slow_path(port == NULL)) {
         nxt_alert(task, "router port not found");
@@ -770,11 +786,13 @@ failed:
          * Nothing to answer on: the sender is gone, or never had the port it
          * named.  A dead sender's RPCs die with it, so this is only worth a
          * diagnostic -- but a silent drop here is exactly the shape of the
-         * defect above, so it is not left silent.
+         * defect above, so it is not left silent.  At exit it is expected:
+         * the router exits before main has read all its messages.
          */
-        nxt_alert(task, "cannot report a failed start back: reply port %d of "
-                  "process %PI not found", (int) msg->port_msg.reply_port,
-                  nxt_recv_msg_cmsg_pid(msg));
+        nxt_log(task, nxt_exiting ? NXT_LOG_INFO : NXT_LOG_ALERT,
+                "cannot report a failed start back: reply port %d of "
+                "process %PI not found", (int) msg->port_msg.reply_port,
+                nxt_recv_msg_cmsg_pid(msg));
     }
 
     nxt_fd_close(msg->fd[0]);
@@ -1894,6 +1912,16 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
             switch (err = nxt_errno) {
 
             case NXT_ECHILD:
+                /*
+                 * The count at the end of this loop can be too high.  When
+                 * a write to a process that has exited fails, its record
+                 * stays until the port error handler runs.  No other
+                 * SIGCHLD comes after the last child, so end the exit here.
+                 */
+                if (nxt_exiting) {
+                    nxt_runtime_quit(task, 0);
+                }
+
                 return;
 
             case NXT_EINTR:
