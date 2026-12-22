@@ -165,9 +165,10 @@ class Discovery:
             '-ldep',
         )
 
-    def start(self, env=None):
-        def no_core():
+    def start(self, env=None, sigchld=signal.SIG_DFL):
+        def preexec():
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            signal.signal(signal.SIGCHLD, sigchld)
 
         self.process = subprocess.Popen(
             [
@@ -190,7 +191,7 @@ class Discovery:
             stderr=subprocess.DEVNULL,
             env=None if env is None else {**os.environ, **env},
             start_new_session=True,
-            preexec_fn=no_core,
+            preexec_fn=preexec,
         )
 
         # main starts the controller and the router only after the module
@@ -268,6 +269,27 @@ def test_discovery_same_library_name(discovery):
     # discovery reaps its children itself: their SIGCHLD is not news.
     log = discovery.text()
     assert not re.search(r'SIGCHLD\) received, ignored', log), log
+
+
+def test_discovery_sigchld_ignored(discovery):
+    # exec() keeps an ignored SIGCHLD of the parent.  The kernel then reaps
+    # the children, and waitpid() returns ECHILD.
+    discovery.module('a', '90.1')
+
+    log = discovery.start(sigchld=signal.SIG_IGN)
+
+    assert re.search(STARTED, log), f'router started:\n{log}'
+    assert not re.search(r'\[alert\]', log), f'no alert:\n{log}'
+    assert discovery.versions() == ['90.1'], 'main has a'
+
+    # Applications inherit the action of main.
+    status = Path(f'/proc/{discovery.process.pid}/status').read_text()
+    ignored = int(re.search(r'SigIgn:\s*(\w+)', status).group(1), 16)
+    assert not ignored & (1 << (signal.SIGCHLD - 1)), 'default action'
+
+    # Main ends its exit when it gets the SIGCHLD of its last child.
+    discovery.process.send_signal(signal.SIGTERM)
+    assert discovery.process.wait(timeout=15) == 0, 'main exits'
 
 
 def test_discovery_same_version(discovery):
