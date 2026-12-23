@@ -253,10 +253,14 @@ nxt_http_route_addr_pattern_parse(nxt_mp_t *mp,
          * before and marked; the validator refuses it in an update.
          *
          * INADDR_NONE is also the value of 255.255.255.255, which is valid.
+         *
+         * With the prefix 0 no bit of the address is compared: "0/0" is a
+         * usual way to write any address, and it matches what it names.
          */
         inet->start = nxt_inet_addr(addr.start, addr.length);
 
         if (nxt_slow_path(inet->start == INADDR_NONE
+                          && cidr_prefix != 0
                           && !nxt_str_eq(&addr, "255.255.255.255", 15)))
         {
             base->malformed = 1;

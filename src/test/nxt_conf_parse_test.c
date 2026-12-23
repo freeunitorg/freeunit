@@ -110,7 +110,11 @@ nxt_http_route_addr_test(nxt_thread_t *thr)
         { nxt_string("\"0.0.0.0/0\""),      1 },
         { nxt_string("\"127.0.0.300/1\""),  0 },   /* bad octet, prefix */
         { nxt_string("\"256.0.0.0/8\""),    0 },
-        { nxt_string("\"example/0\""),      0 },   /* no address */
+        /* With the prefix 0 the address is not compared, as before. */
+        { nxt_string("\"0/0\""),            1 },
+        { nxt_string("\"!0.0/0\""),         1 },
+        { nxt_string("\"example/0\""),      1 },
+        { nxt_string("\"0/1\""),            0 },
         { nxt_string("\"/8\""),             0 },
         { nxt_string("\"255.255.255.255/31\""), 1 },   /* INADDR_NONE */
         { nxt_string("\"255.255.255.255/0\""),  1 },

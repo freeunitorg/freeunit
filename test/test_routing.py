@@ -2290,6 +2290,23 @@ def test_routes_source_cidr():
     assert get_ipv6()['status'] == 404, '0 ipv6'
 
 
+def test_routes_source_cidr_zero_prefix(findall):
+    # With the prefix 0 no bit of the address is compared, so the short
+    # forms name any IPv4 address, as they did before 1.37.4.
+    for pattern in ('0/0', '0.0/0', '0.0.0/0'):
+        route_match({"source": pattern})
+        assert client.get()['status'] == 200, pattern
+
+    route_match({"source": "!0/0"})
+    assert client.get()['status'] == 404, 'negative'
+
+    route_match({"destination": "0/0"})
+    assert client.get()['status'] == 200, 'destination'
+
+    # The patterns are valid, so there is no warning about them.
+    assert not findall(r'which is not a valid IPv4 address'), 'no warning'
+
+
 def test_routes_source_cidr_ipv6():
     assert 'success' in client.conf(
         {
