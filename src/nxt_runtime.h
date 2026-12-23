@@ -145,6 +145,9 @@ nxt_bool_t nxt_controller_peer_allowed(nxt_uid_t uid, nxt_gid_t gid,
     nxt_uid_t ctl_uid, nxt_gid_t ctl_gid);
 nxt_listen_socket_t *nxt_runtime_listen_socket_add(nxt_runtime_t *rt,
     nxt_sockaddr_t *sa);
+#if (NXT_HAVE_UNIX_DOMAIN)
+void nxt_runtime_listen_sockets_unlink(nxt_runtime_t *rt);
+#endif
 nxt_int_t nxt_runtime_listen_sockets_create(nxt_task_t *task,
     nxt_runtime_t *rt);
 nxt_int_t nxt_runtime_listen_sockets_enable(nxt_task_t *task,
