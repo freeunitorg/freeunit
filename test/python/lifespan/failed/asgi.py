@@ -3,7 +3,12 @@ async def application(scope, receive, send):
         while True:
             message = await receive()
             if message['type'] == 'lifespan.startup':
-                await send({"type": "lifespan.startup.failed"})
+                await send(
+                    {
+                        "type": "lifespan.startup.failed",
+                        "message": "Message blah",
+                    }
+                )
                 raise Exception('Exception blah')
 
             if message['type'] == 'lifespan.shutdown':

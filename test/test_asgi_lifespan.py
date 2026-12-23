@@ -108,6 +108,7 @@ def test_asgi_lifespan_failed(wait_for_record):
     assert (
         wait_for_record(r'\[error\].*Application startup failed') is not None
     ), 'error message'
+    assert wait_for_record(r'\[error\].*Message blah') is not None, 'message'
     assert wait_for_record(r'Exception blah') is not None, 'exception'
 
 
