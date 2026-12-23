@@ -1514,6 +1514,48 @@ nxt_port_post(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+/*
+ * Drops the works of nxt_port_post() that an engine has not run.  Its thread
+ * must have ended, and its port must belong to the engine of the caller.
+ */
+
+void
+nxt_port_post_cancel(nxt_task_t *task, nxt_event_engine_t *engine)
+{
+    void                *obj, *data;
+    nxt_task_t          *work_task;
+    nxt_port_t          *port;
+    nxt_work_handler_t  handler;
+
+    /* The queue belongs to the thread that has ended. */
+    nxt_work_queue_thread_adopt(&engine->fast_work_queue);
+
+    for ( ;; ) {
+        handler = nxt_locked_work_queue_pop(&engine->locked_work_queue,
+                                            &work_task, &obj, &data);
+
+        if (handler == NULL) {
+            /* The thread has moved these from the locked queue. */
+
+            if (engine->fast_work_queue.head == NULL) {
+                return;
+            }
+
+            handler = nxt_work_queue_pop(&engine->fast_work_queue, &work_task,
+                                         &obj, &data);
+        }
+
+        if (handler == nxt_port_post_handler) {
+            port = ((nxt_port_work_t *) obj)->port;
+
+            nxt_free(obj);
+
+            nxt_port_use(task, port, -1);
+        }
+    }
+}
+
+
 static void
 nxt_port_release_work_handler(nxt_task_t *task, void *obj, void *data)
 {
