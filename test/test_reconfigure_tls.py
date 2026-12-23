@@ -79,6 +79,12 @@ def test_reconfigure_tls():
 
     ssl_sock.sendall("""GET / HTTP/1.1\r\n""".encode())
 
+    # Let the router read the request line: a connection with nothing read is
+    # idle, and a reconfiguration closes it.  With OpenSSL 4.1 the server sends
+    # no session ticket here, so Nagle's algorithm in the client holds the line
+    # until the delayed ACK of the handshake.
+    time.sleep(0.5)
+
     clear_conf()
 
     ssl_sock.sendall(
