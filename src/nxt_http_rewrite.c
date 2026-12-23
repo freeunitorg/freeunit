@@ -6,6 +6,7 @@
 
 #include <nxt_router.h>
 #include <nxt_http.h>
+#include <nxt_http_target.h>
 
 
 nxt_int_t
@@ -34,11 +35,11 @@ nxt_http_rewrite_init(nxt_router_conf_t *rtcf, nxt_http_action_t *action,
 nxt_int_t
 nxt_http_rewrite(nxt_task_t *task, nxt_http_request_t *r)
 {
-    nxt_int_t                 ret;
-    nxt_str_t                 str;
-    nxt_router_conf_t         *rtcf;
-    nxt_http_action_t         *action;
-    nxt_http_request_parse_t  rp;
+    nxt_int_t          ret;
+    nxt_str_t          str;
+    nxt_router_conf_t  *rtcf;
+    nxt_http_action_t  *action;
+    nxt_http_target_t  target;
 
     action = r->action;
 
@@ -64,14 +65,14 @@ nxt_http_rewrite(nxt_task_t *task, nxt_http_request_t *r)
         }
     }
 
-    nxt_memzero(&rp, sizeof(nxt_http_request_parse_t));
+    nxt_memzero(&target, sizeof(nxt_http_target_t));
 
-    rp.mem_pool = r->mem_pool;
+    target.mem_pool = r->mem_pool;
 
-    rp.target_start = str.start;
-    rp.target_end = str.start + str.length;
+    target.start = str.start;
+    target.end = str.start + str.length;
 
-    ret = nxt_http_parse_complex_target(&rp);
+    ret = nxt_http_parse_complex_target(&target);
     if (nxt_slow_path(ret != NXT_OK)) {
         return NXT_ERROR;
     }
@@ -82,7 +83,9 @@ nxt_http_rewrite(nxt_task_t *task, nxt_http_request_t *r)
      * result that does not start with "/" is an error.
      */
 
-    if (nxt_slow_path(rp.path.length == 0 || rp.path.start[0] != '/')) {
+    if (nxt_slow_path(target.path.length == 0
+                      || target.path.start[0] != '/'))
+    {
         nxt_log(task, NXT_LOG_ERR, "\"rewrite\" result \"%V\" does not start "
                 "with \"/\"", &str);
         return NXT_ERROR;
@@ -93,7 +96,7 @@ nxt_http_rewrite(nxt_task_t *task, nxt_http_request_t *r)
         return NXT_ERROR;
     }
 
-    *r->path = rp.path;
+    *r->path = target.path;
 
     r->uri_changed = 1;
 

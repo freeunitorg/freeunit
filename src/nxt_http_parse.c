@@ -6,12 +6,15 @@
 
 #include <nxt_main.h>
 #include <nxt_http_parse.h>
+#include <nxt_http_target.h>
 
 
 static nxt_int_t nxt_http_parse_unusual_target(nxt_http_request_parse_t *rp,
     u_char **pos, const u_char *end);
 static nxt_int_t nxt_http_parse_request_line(nxt_http_request_parse_t *rp,
     u_char **pos, const u_char *end);
+static nxt_noinline nxt_int_t nxt_http_parse_encoded_target(
+    nxt_http_request_parse_t *rp);
 static nxt_int_t nxt_http_parse_field_name(nxt_http_request_parse_t *rp,
     u_char **pos, const u_char *end);
 static nxt_int_t nxt_http_parse_field_value(nxt_http_request_parse_t *rp,
@@ -429,7 +432,7 @@ space_after_target:
         rp->request_line_end = p;
 
         if (rp->complex_target || rp->quoted_target) {
-            rc = nxt_http_parse_complex_target(rp);
+            rc = nxt_http_parse_encoded_target(rp);
 
             if (nxt_slow_path(rc != NXT_OK)) {
                 return rc;
@@ -501,6 +504,29 @@ nxt_http_parse_unusual_target(nxt_http_request_parse_t *rp, u_char **pos,
     /* TODO */
 
     return NXT_HTTP_PARSE_INVALID;
+}
+
+
+static nxt_noinline nxt_int_t
+nxt_http_parse_encoded_target(nxt_http_request_parse_t *rp)
+{
+    nxt_int_t          ret;
+    nxt_http_target_t  target;
+
+    nxt_memzero(&target, sizeof(nxt_http_target_t));
+
+    target.mem_pool = rp->mem_pool;
+    target.start = rp->target_start;
+    target.end = rp->target_end;
+    target.encoded_slashes = rp->encoded_slashes;
+
+    ret = nxt_http_parse_complex_target(&target);
+
+    rp->path = target.path;
+    rp->args = target.args;
+    rp->quoted_target |= target.quoted;
+
+    return (ret == NXT_DECLINED) ? NXT_HTTP_PARSE_INVALID : ret;
 }
 
 

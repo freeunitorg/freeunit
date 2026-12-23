@@ -5,7 +5,7 @@
  */
 
 #include <nxt_main.h>
-#include <nxt_http_parse.h>
+#include <nxt_http_target.h>
 
 
 #define nxt_http_is_normal(c)                                                 \
@@ -34,7 +34,7 @@ static const uint8_t  nxt_http_normal[32]  nxt_aligned(32) = {
 
 
 nxt_int_t
-nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
+nxt_http_parse_complex_target(nxt_http_target_t *target)
 {
     u_char  *p, *u, c, ch, high, *args;
 
@@ -51,20 +51,20 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
 
     state = sw_normal;
     saved_state = sw_normal;
-    p = rp->target_start;
+    p = target->start;
 
-    u = nxt_mp_alloc(rp->mem_pool, rp->target_end - p + 1);
+    u = nxt_mp_alloc(target->mem_pool, target->end - p + 1);
     if (nxt_slow_path(u == NULL)) {
         return NXT_ERROR;
     }
 
-    rp->path.length = 0;
-    rp->path.start = u;
+    target->path.length = 0;
+    target->path.start = u;
 
     high = '\0';
     args = NULL;
 
-    while (p < rp->target_end) {
+    while (p < target->end) {
 
         ch = *p++;
 
@@ -184,8 +184,8 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
                 u -= 5;
 
                 for ( ;; ) {
-                    if (u < rp->path.start) {
-                        return NXT_HTTP_PARSE_INVALID;
+                    if (u < target->path.start) {
+                        return NXT_DECLINED;
                     }
 
                     if (*u == '/') {
@@ -222,7 +222,7 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
             break;
 
         case sw_quoted:
-            rp->quoted_target = 1;
+            target->quoted = 1;
 
             if (ch >= '0' && ch <= '9') {
                 high = (u_char) (ch - '0');
@@ -237,7 +237,7 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
                 continue;
             }
 
-            return NXT_HTTP_PARSE_INVALID;
+            return NXT_DECLINED;
 
         case sw_quoted_second:
             if (ch >= '0' && ch <= '9') {
@@ -247,7 +247,7 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
                     state = sw_normal;
                     *u++ = '%';
 
-                    if (rp->encoded_slashes) {
+                    if (target->encoded_slashes) {
                         *u++ = '2';
                         *u++ = '5';
                     }
@@ -262,7 +262,7 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
                 }
 
                 if (ch == '\0') {
-                    return NXT_HTTP_PARSE_INVALID;
+                    return NXT_DECLINED;
                 }
 
                 state = saved_state;
@@ -279,7 +279,7 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
                     continue;
                 }
 
-                if (ch == '/' && rp->encoded_slashes) {
+                if (ch == '/' && target->encoded_slashes) {
                     state = sw_normal;
                     *u++ = '%';
                     *u++ = '2';
@@ -291,13 +291,13 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
                 goto again;
             }
 
-            return NXT_HTTP_PARSE_INVALID;
+            return NXT_DECLINED;
         }
     }
 
     if (state >= sw_dot) {
         if (state >= sw_quoted) {
-            return NXT_HTTP_PARSE_INVALID;
+            return NXT_DECLINED;
         }
 
         /* "/." and "/.." must be normalized similar to "/./" and "/../". */
@@ -307,20 +307,20 @@ nxt_http_parse_complex_target(nxt_http_request_parse_t *rp)
 
 args:
 
-    for (/* void */; p < rp->target_end; p++) {
+    for (/* void */; p < target->end; p++) {
         if (*p == '#') {
             break;
         }
     }
 
     if (args != NULL) {
-        rp->args.length = p - args;
-        rp->args.start = args;
+        target->args.length = p - args;
+        target->args.start = args;
     }
 
 done:
 
-    rp->path.length = u - rp->path.start;
+    target->path.length = u - target->path.start;
 
     return NXT_OK;
 }
