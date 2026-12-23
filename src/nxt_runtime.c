@@ -1193,6 +1193,7 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
         "\n"
         "  --status ADDRESS     set address of the read-only status socket,\n"
         "                       which serves only GET /status\n"
+        "                       and GET /metrics\n"
         "                       default: none\n"
         "\n"
         "  --status-mode MODE   set mode of the status socket\n"

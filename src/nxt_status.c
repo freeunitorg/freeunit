@@ -7,10 +7,64 @@
 #include <nxt_conf.h>
 #include <nxt_status.h>
 #include <nxt_application.h>
+#include <nxt_utf8.h>
+
+
+typedef struct {
+    const char        *name;
+    const char        *type;
+    const char        *help;
+    size_t            offset;       /* uint32_t in nxt_status_app_t */
+} nxt_status_app_metric_t;
+
+
+typedef struct {
+    const char        *name;
+    const char        *type;
+    const char        *help;
+    uint64_t          value;
+    nxt_bool_t        skip;
+} nxt_status_metric_t;
+
+
+static nxt_int_t nxt_status_label(nxt_mp_t *mp, nxt_str_t *dst,
+    const nxt_str_t *src);
+
+
+/*
+ * The names are an interface: monitoring rules refer to them.  Add a metric
+ * rather than rename one or change what it counts.
+ */
+
+static const nxt_status_app_metric_t  nxt_status_app_metrics[] = {
+    { "unit_application_requests_active", "gauge",
+      "Requests of the application in progress.",
+      offsetof(nxt_status_app_t, active_requests) },
+
+    { "unit_application_processes_running", "gauge",
+      "Running processes of the application, idle ones included.",
+      offsetof(nxt_status_app_t, processes) },
+
+    { "unit_application_processes_starting", "gauge",
+      "Processes of the application that are being started.",
+      offsetof(nxt_status_app_t, pending_processes) },
+
+    { "unit_application_processes_idle", "gauge",
+      "Idle processes of the application.",
+      offsetof(nxt_status_app_t, idle_processes) },
+
+    { "unit_application_processes_unaccounted", "gauge",
+      "The \"unaccounted\" processes of /status.",
+      offsetof(nxt_status_app_t, unaccounted_processes) },
+
+    { "unit_application_processes_detached", "gauge",
+      "The \"detached\" processes of /status.",
+      offsetof(nxt_status_app_t, detached_processes) },
+};
 
 
 nxt_conf_value_t *
-nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
+nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp, nxt_bool_t paths)
 {
     size_t                 i, nr_langs;
     uint16_t               lang_cnts[NXT_APP_UNKNOWN] = { 1 };
@@ -108,7 +162,7 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
             a = 0;
 
             if (lang_cnts[type] == 1) {
-                mod_obj = nxt_conf_create_object(mp, 2);
+                mod_obj = nxt_conf_create_object(mp, 1 + (paths != 0));
                 obj = mod_obj;
             } else {
                 mod_obj = nxt_conf_create_array(mp, lang_cnts[type]);
@@ -124,7 +178,7 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
         }
 
         if (lang_cnts[type] > 1) {
-            obj = nxt_conf_create_object(mp, 2);
+            obj = nxt_conf_create_object(mp, 1 + (paths != 0));
             if (nxt_slow_path(obj == NULL)) {
                 return NULL;
             }
@@ -136,9 +190,11 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
         item.length = nxt_strlen(modules[i].version);
         nxt_conf_set_member_string(obj, &version_str, &item, 0);
 
-        item.start = (u_char *)modules[i].file;
-        item.length = strlen(modules[i].file);
-        nxt_conf_set_member_string(obj, &lib_str, &item, 1);
+        if (paths) {
+            item.start = (u_char *)modules[i].file;
+            item.length = strlen(modules[i].file);
+            nxt_conf_set_member_string(obj, &lib_str, &item, 1);
+        }
 
         prev_type = type;
     }
@@ -167,9 +223,7 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
     nxt_conf_set_member_integer(obj, &total_str, report->requests, 0);
 
     if (report->access_log_configured) {
-        nxt_str_t  path;
-
-        obj = nxt_conf_create_object(mp, 2);
+        obj = nxt_conf_create_object(mp, 1 + (paths != 0));
         if (nxt_slow_path(obj == NULL)) {
             return NULL;
         }
@@ -178,6 +232,10 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
 
         nxt_conf_set_member_integer(obj, &lost_str,
                                     (int64_t) report->access_log_lost, 0);
+    }
+
+    if (report->access_log_configured && paths) {
+        nxt_str_t  path;
 
         path.length = report->access_log_path.length;
         path.start = nxt_pointer_to(report,
@@ -279,4 +337,248 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
     }
 
     return status;
+}
+
+
+/*
+ * Escapes a label value: "\\", "\"" and the line feed.  A byte that is not
+ * valid UTF-8 becomes U+FFFD, because Prometheus rejects the whole page for
+ * one invalid label.
+ */
+
+static nxt_int_t
+nxt_status_label(nxt_mp_t *mp, nxt_str_t *dst, const nxt_str_t *src)
+{
+    u_char      c, *p;
+    size_t      i;
+    nxt_str_t   str;
+
+    if (nxt_slow_path(nxt_utf8_sanitize(mp, &str, src) != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    /* The "+ 1" is for an empty name. */
+    p = nxt_mp_nget(mp, str.length * 2 + 1);
+    if (nxt_slow_path(p == NULL)) {
+        return NXT_ERROR;
+    }
+
+    dst->start = p;
+
+    for (i = 0; i < str.length; i++) {
+        c = str.start[i];
+
+        if (c == '\\' || c == '"' || c == '\n') {
+            *p++ = '\\';
+            c = (c == '\n') ? 'n' : c;
+        }
+
+        *p++ = c;
+    }
+
+    dst->length = p - dst->start;
+
+    return NXT_OK;
+}
+
+
+#define NXT_STATUS_HEAD      "# HELP %s %s\n# TYPE %s %s\n"
+#define NXT_STATUS_VALUE     "%s %uL\n"
+#define NXT_STATUS_APP       "%s{application=\"%V\"} %uD\n"
+#define NXT_STATUS_BUILD     "unit_build_info{version=\"" NXT_VERSION "\"} 1\n"
+#define NXT_STATUS_MODULE                                                     \
+    "unit_module_info{module=\"%V\",version=\"%V\"} 1\n"
+
+
+nxt_buf_t *
+nxt_status_metrics(nxt_status_report_t *report, nxt_mp_t *mp)
+{
+    u_char                         *p, *end;
+    size_t                         size, names;
+    uint64_t                       busy, closed;
+    nxt_buf_t                      *b;
+    nxt_str_t                      str, *apps, *mods;
+    nxt_uint_t                     i, k, nmods;
+    nxt_array_t                    *langs;
+    nxt_thread_t                   *thr;
+    nxt_status_app_t               *app;
+    nxt_app_lang_module_t          *modules;
+    const nxt_status_metric_t      *m;
+    const nxt_status_app_metric_t  *am;
+
+    static const char  build[] = "unit_build_info";
+    static const char  build_help[] = "The version of the server.";
+    static const char  module[] = "unit_module_info";
+    static const char  module_help[] = "A loaded language module.";
+    static const char  gauge[] = "gauge";
+
+    /*
+     * The counters are read one by one while they change, so the difference
+     * can be below zero for a moment.
+     */
+    closed = report->closed_conns + report->idle_conns;
+    busy = (report->accepted_conns > closed) ? report->accepted_conns - closed
+                                             : 0;
+
+    const nxt_status_metric_t  metrics[] = {
+        { "unit_connections_accepted_total", "counter",
+          "Accepted client connections.", report->accepted_conns, 0 },
+
+        { "unit_connections_closed_total", "counter",
+          "Closed client connections.", report->closed_conns, 0 },
+
+        { "unit_connections_active", gauge,
+          "Client connections that are not idle.", busy, 0 },
+
+        { "unit_connections_idle", gauge,
+          "Idle client connections.", report->idle_conns, 0 },
+
+        { "unit_requests_total", "counter",
+          "Client requests.", report->requests, 0 },
+
+        { "unit_access_log_lost_records_total", "counter",
+          "Access log records that were not written.",
+          report->access_log_lost, !report->access_log_configured },
+
+        { "unit_telemetry_spans_exported_total", "counter",
+          "OpenTelemetry spans that were exported.",
+          report->otel_spans_exported, !report->otel_configured },
+
+        { "unit_telemetry_spans_failed_total", "counter",
+          "OpenTelemetry spans that failed to export.",
+          report->otel_spans_failed, !report->otel_configured },
+    };
+
+    /* The labels.  The first language is NXT_APP_EXTERNAL, not a module. */
+
+    thr = nxt_thread();
+    langs = thr->runtime->languages;
+    modules = langs->elts;
+    nmods = (langs->nelts > 1) ? langs->nelts - 1 : 0;
+
+    apps = nxt_mp_get(mp, (report->apps_count + nmods * 2 + 1)
+                          * sizeof(nxt_str_t));
+    if (nxt_slow_path(apps == NULL)) {
+        return NULL;
+    }
+
+    mods = apps + report->apps_count;
+    names = 0;
+
+    for (i = 0; i < report->apps_count; i++) {
+        app = &report->apps[i];
+
+        str.length = app->name.length;
+        str.start = nxt_pointer_to(report, (uintptr_t) app->name.start);
+
+        if (nxt_slow_path(nxt_status_label(mp, &apps[i], &str) != NXT_OK)) {
+            return NULL;
+        }
+
+        names += apps[i].length;
+    }
+
+    /* The size, with the format strings counted whole. */
+
+    size = 2 * nxt_length(NXT_STATUS_HEAD)
+           + 2 * (nxt_length(build) + nxt_length(module) + nxt_length(gauge))
+           + nxt_length(build_help) + nxt_length(module_help)
+           + nxt_length(NXT_STATUS_BUILD);
+
+    for (i = 0; i < nmods; i++) {
+        str.start = (u_char *) modules[i + 1].name;
+        str.length = nxt_strlen(modules[i + 1].name);
+
+        if (nxt_slow_path(nxt_status_label(mp, &mods[i * 2], &str)
+                          != NXT_OK))
+        {
+            return NULL;
+        }
+
+        str.start = modules[i + 1].version;
+        str.length = nxt_strlen(modules[i + 1].version);
+
+        if (nxt_slow_path(nxt_status_label(mp, &mods[i * 2 + 1], &str)
+                          != NXT_OK))
+        {
+            return NULL;
+        }
+
+        size += nxt_length(NXT_STATUS_MODULE) + mods[i * 2].length
+                + mods[i * 2 + 1].length;
+    }
+
+    for (i = 0; i < nxt_nitems(metrics); i++) {
+        m = &metrics[i];
+
+        size += nxt_length(NXT_STATUS_HEAD) + nxt_length(NXT_STATUS_VALUE)
+                + 3 * nxt_strlen(m->name) + nxt_strlen(m->type)
+                + nxt_strlen(m->help) + NXT_INT64_T_LEN;
+    }
+
+    for (k = 0; k < nxt_nitems(nxt_status_app_metrics); k++) {
+        am = &nxt_status_app_metrics[k];
+
+        size += nxt_length(NXT_STATUS_HEAD) + 2 * nxt_strlen(am->name)
+                + nxt_strlen(am->type) + nxt_strlen(am->help) + names
+                + report->apps_count * (nxt_length(NXT_STATUS_APP)
+                                        + nxt_strlen(am->name)
+                                        + NXT_INT64_T_LEN);
+    }
+
+    b = nxt_buf_mem_alloc(mp, size, 0);
+    if (nxt_slow_path(b == NULL)) {
+        return NULL;
+    }
+
+    p = b->mem.free;
+    end = b->mem.end;
+
+    p = nxt_sprintf(p, end, NXT_STATUS_HEAD, build, build_help, build, gauge);
+    p = nxt_sprintf(p, end, NXT_STATUS_BUILD);
+
+    if (nmods != 0) {
+        p = nxt_sprintf(p, end, NXT_STATUS_HEAD, module, module_help, module,
+                        gauge);
+    }
+
+    for (i = 0; i < nmods; i++) {
+        p = nxt_sprintf(p, end, NXT_STATUS_MODULE, &mods[i * 2],
+                        &mods[i * 2 + 1]);
+    }
+
+    for (i = 0; i < nxt_nitems(metrics); i++) {
+        m = &metrics[i];
+
+        if (m->skip) {
+            continue;
+        }
+
+        p = nxt_sprintf(p, end, NXT_STATUS_HEAD, m->name, m->help, m->name,
+                        m->type);
+        p = nxt_sprintf(p, end, NXT_STATUS_VALUE, m->name, m->value);
+    }
+
+    /* All samples of a metric have to stand together. */
+
+    for (k = 0; k < nxt_nitems(nxt_status_app_metrics); k++) {
+        am = &nxt_status_app_metrics[k];
+
+        if (report->apps_count == 0) {
+            break;
+        }
+
+        p = nxt_sprintf(p, end, NXT_STATUS_HEAD, am->name, am->help, am->name,
+                        am->type);
+
+        for (i = 0; i < report->apps_count; i++) {
+            p = nxt_sprintf(p, end, NXT_STATUS_APP, am->name, &apps[i],
+                            *(uint32_t *) nxt_pointer_to(&report->apps[i],
+                                                         am->offset));
+        }
+    }
+
+    b->mem.free = p;
+
+    return b;
 }

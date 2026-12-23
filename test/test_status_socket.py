@@ -1,6 +1,7 @@
 """The read-only status socket ("--status").
 
-The second control socket serves "GET /status" and its subpaths only.  It
+The second control socket serves "GET /status", its subpaths and
+"GET /metrics" only.  It
 exists so that a process which must not change the configuration, such as
 a web application worker, can still read /status.  Every other method is
 refused with 405 and every other path with 404, and the control socket
@@ -13,6 +14,7 @@ temporary directory of that unitd.
 
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -211,6 +213,9 @@ def test_status_socket_refuses_the_rest(unitd):
         ('get', '/js_modules', None, 404),
         ('get', '/control/applications/x/restart', None, 404),
         ('get', '/statusx', None, 404),
+        ('put', '/metrics', '{}', 405),
+        ('get', '/metrics/x', None, 404),
+        ('get', '/metricsx', None, 404),
         ('get', '/status/../config', None, 404),
         ('get', '/%63onfig', None, 404),
     ]:
@@ -384,21 +389,30 @@ def test_status_socket_other_user(unitd):
     assert resp == '', 'control socket rejects nobody'
 
 
-def test_status_socket_tcp(unitd):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(('127.0.0.1', 0))
-    port = s.getsockname()[1]
-    s.close()
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
 
-    unit = unitd('--status', f'127.0.0.1:{port}')
 
-    for _ in range(50):
+def wait_port(port):
+    deadline = time.monotonic() + 5
+
+    while True:
         try:
             socket.create_connection(('127.0.0.1', port), timeout=1).close()
-            break
+            return
 
         except OSError:
+            assert time.monotonic() < deadline, 'tcp status socket'
             time.sleep(0.1)
+
+
+def test_status_socket_tcp(unitd):
+    port = free_port()
+
+    unitd('--status', f'127.0.0.1:{port}')
+    wait_port(port)
 
     resp = req('get', '/status', '127.0.0.1', sock_type='ipv4', port=port)
     assert resp['status'] == 200, 'tcp GET /status'
@@ -585,3 +599,140 @@ def test_status_socket_timeout(unitd):
         ), f'closed after {elapsed:.1f} s'
 
         assert not closed_by_peer(control), 'control connection still open'
+
+
+def parse_metrics(text):
+    """A strict reading of the text format 0.0.4 as unitd writes it."""
+    assert text.endswith('\n'), 'final line feed'
+    assert '\r' not in text, 'no carriage return'
+
+    samples = {}
+    types = {}
+    current = None
+
+    for line in text[:-1].split('\n'):
+        if line.startswith('# HELP '):
+            current = line.split(' ')[2]
+            assert current not in types, 'one group per metric'
+            continue
+
+        if line.startswith('# TYPE '):
+            _, _, name, kind = line.split(' ')
+            assert name == current, 'TYPE after HELP'
+            assert kind in ('counter', 'gauge'), 'type'
+            assert (kind == 'counter') == name.endswith('_total'), 'suffix'
+            types[name] = kind
+            continue
+
+        match = re.fullmatch(
+            r'(\w+)(\{(?:\w+="(?:[^"\\]|\\["\\n])*",?)+\})? (\d+)', line
+        )
+        assert match, f'sample {line!r}'
+        assert match[1] == current, 'sample in its group'
+
+        key = match[1] + (match[2] or '')
+        assert key not in samples, 'one sample per series'
+        samples[key] = int(match[3])
+
+    return samples
+
+
+def test_status_socket_metrics(unitd):
+    unit = status_unit(unitd)
+
+    port = free_port()
+    name = 'a"b\\c\nd \u0436'
+    conf = {
+        'listeners': {f'127.0.0.1:{port}': {'pass': 'routes'}},
+        'routes': [{'action': {'return': 204}}],
+        'applications': {
+            app: {
+                'type': 'external',
+                'executable': '/bin/true',
+                'processes': {'max': 1, 'spare': 0},
+            }
+            for app in ('plain', name)
+        },
+        'access_log': f'{unit.dir}/access.log',
+    }
+
+    resp = req('put', '/config', unit.control, body=json.dumps(conf))
+    assert resp['status'] == 200, resp['body']
+
+    for _ in range(3):
+        resp = req('get', '/', '127.0.0.1', sock_type='ipv4', port=port)
+        assert resp['status'] == 204, 'request'
+
+    for addr in (unit.status, unit.control):
+        for url in ('/metrics', '/metrics/'):
+            resp = req('get', url, addr)
+            assert resp['status'] == 200, url
+            assert (
+                resp['headers']['Content-Type']
+                == 'text/plain; version=0.0.4; charset=utf-8'
+            ), 'content type'
+
+        samples = parse_metrics(resp['body'])
+
+        assert samples['unit_requests_total'] == 3, 'requests'
+        assert samples['unit_connections_accepted_total'] == 3, 'accepted'
+        assert samples['unit_access_log_lost_records_total'] == 0, 'lost'
+        assert not [k for k in samples if 'telemetry' in k], 'no telemetry'
+
+        for label in ('plain', 'a\\"b\\\\c\\nd \u0436'):
+            key = f'unit_application_processes_running{{application="{label}"}}'
+            assert samples[key] == 0, key
+
+        assert [k for k in samples if k.startswith('unit_build_info{')]
+        assert unit.dir not in resp['body'], 'no file names'
+
+    resp = req('delete', '/config/access_log', unit.control)
+    assert resp['status'] == 200, 'delete access_log'
+
+    resp = req('get', '/metrics', unit.status)
+    assert 'access_log' not in resp['body'], 'no access log'
+
+
+def test_status_socket_no_file_names(unitd):
+    unit = status_unit(unitd)
+
+    path = f'{unit.dir}/access.log'
+
+    resp = req(
+        'put', '/config/access_log', unit.control, body=json.dumps(path)
+    )
+    assert resp['status'] == 200, resp['body']
+
+    full = json.loads(req('get', '/status', unit.control)['body'])
+    public = json.loads(req('get', '/status', unit.status)['body'])
+
+    assert full['access_log'] == {'lost': 0, 'path': path}, 'control'
+    assert public['access_log'] == {'lost': 0}, 'status'
+
+    resp = req('get', '/status/access_log/path', unit.status)
+    assert resp['status'] == 404, 'no path'
+
+    # Everything else is the same.
+
+    del full['access_log']['path']
+
+    for module in full['modules'].values():
+        for item in module if isinstance(module, list) else [module]:
+            del item['lib']
+
+    assert public == full, 'the rest of the status'
+
+
+@pytest.mark.parametrize(
+    'address, warned', [('127.0.0.1', False), ('*', True)]
+)
+def test_status_socket_tcp_warning(unitd, address, warned):
+    port = free_port()
+    unit = unitd('--status', f'{address}:{port}')
+    wait_port(port)
+
+    resp = req('get', '/status', '127.0.0.1', sock_type='ipv4', port=port)
+    assert resp['status'] == 200, 'GET /status over TCP'
+
+    log = Path(unit.log).read_text(encoding='utf-8', errors='replace')
+    assert ('has no access control and no TLS' in log) == warned, 'warning'

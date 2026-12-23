@@ -78,6 +78,7 @@ typedef struct {
 typedef struct {
     nxt_uint_t        status;
     nxt_conf_value_t  *conf;
+    nxt_buf_t         *text;       /* A "text/plain" body, not "conf". */
 
     u_char            *title;
     nxt_str_t         detail;
@@ -112,6 +113,7 @@ static nxt_int_t nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp,
 
 static nxt_listen_socket_t *nxt_controller_socket(nxt_task_t *task,
     nxt_runtime_t *rt, nxt_sockaddr_t *sa);
+static nxt_bool_t nxt_controller_sockaddr_is_local(nxt_sockaddr_t *sa);
 static void nxt_controller_listen(nxt_task_t *task);
 static void nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data);
 static void nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data);
@@ -146,6 +148,8 @@ static void nxt_controller_process_status(nxt_task_t *task,
     nxt_controller_request_t *req);
 static void nxt_controller_status_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static void nxt_controller_metrics_response(nxt_task_t *task,
+    nxt_controller_request_t *req);
 static void nxt_controller_status_response(nxt_task_t *task,
     nxt_controller_request_t *req, nxt_str_t *path);
 #if (NXT_TLS)
@@ -223,7 +227,9 @@ static nxt_controller_cert_store_t  *nxt_controller_cert_stored;
 static nxt_bool_t              nxt_controller_script_storing;
 static nxt_bool_t              nxt_controller_script_deleting;
 #endif
+/* Both are set only while nxt_controller_status_handler() runs. */
 static nxt_conf_value_t        *nxt_controller_status;
+static nxt_status_report_t     *nxt_controller_status_report;
 /* The open connections of the status socket. */
 static nxt_uint_t              nxt_controller_status_conns;
 
@@ -809,6 +815,27 @@ fail:
 }
 
 
+/* A UNIX-domain or a loopback address: other hosts cannot connect to it. */
+
+static nxt_bool_t
+nxt_controller_sockaddr_is_local(nxt_sockaddr_t *sa)
+{
+    switch (sa->u.sockaddr.sa_family) {
+
+    case AF_INET:
+        return ((ntohl(sa->u.sockaddr_in.sin_addr.s_addr) >> 24) == 127);
+
+#if (NXT_INET6)
+    case AF_INET6:
+        return IN6_IS_ADDR_LOOPBACK(&sa->u.sockaddr_in6.sin6_addr);
+#endif
+
+    default:
+        return 1;
+    }
+}
+
+
 static void
 nxt_controller_listen(nxt_task_t *task)
 {
@@ -828,6 +855,16 @@ nxt_controller_listen(nxt_task_t *task)
         && nxt_slow_path(nxt_listen_event(task, rt->status_socket) == NULL))
     {
         nxt_abort();
+    }
+
+    if (rt->status_listen != NULL
+        && !nxt_controller_sockaddr_is_local(rt->status_listen))
+    {
+        nxt_log(task, NXT_LOG_WARN, "the status socket \"%*s\" has no access "
+                "control and no TLS: every host that can connect to it can "
+                "read the status",
+                (size_t) rt->status_listen->length,
+                nxt_sockaddr_start(rt->status_listen));
     }
 
     nxt_controller_listening = 1;
@@ -851,8 +888,8 @@ nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt)
 
 
 /*
- * The status socket serves only "GET /status" and its subpaths.  It
- * skips the peer credential check, so its file permissions (or, for an
+ * The status socket serves only "GET /metrics", "GET /status" and its
+ * subpaths.  It skips the peer credential check, so its file permissions (or, for an
  * IP address, network reachability) are the only access control.
  */
 
@@ -1318,7 +1355,7 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
                     r->length, preread);
 
     /*
-     * GET /status needs no body, so the status socket never reads one.
+     * Its requests need no body, so the status socket never reads one.
      * A peer that is not trusted to change the configuration cannot make
      * the controller allocate a buffer of its chosen size.
      */
@@ -1695,6 +1732,21 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         return;
     }
 
+    if (nxt_str_eq(&path, "/metrics", 8)) {
+
+        if (!nxt_str_eq(&req->parser.method, "GET", 3)) {
+            goto invalid_method;
+        }
+
+        if (nxt_controller_status == NULL) {
+            nxt_controller_process_status(task, req);
+            return;
+        }
+
+        nxt_controller_metrics_response(task, req);
+        return;
+    }
+
 #if (NXT_TLS)
 
     if (nxt_str_start(&path, "/certificates", 13)
@@ -1847,8 +1899,10 @@ nxt_controller_status_only_allowed(nxt_task_t *task,
         resp.status = 405;
         resp.title = (u_char *) "Invalid method.";
 
-    } else if (nxt_str_start(&path, "/status", 7)
-               && (path.length == 7 || path.start[7] == '/'))
+    } else if ((nxt_str_start(&path, "/status", 7)
+                && (path.length == 7 || path.start[7] == '/'))
+               || (nxt_str_start(&path, "/metrics", 8)
+                   && (path.length == 8 || path.start[8] == '/')))
     {
         return 1;
 
@@ -2301,8 +2355,11 @@ nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     req = data;
 
     if (msg->port_msg.type == NXT_PORT_MSG_RPC_READY) {
-        status = nxt_status_get((nxt_status_report_t *) msg->buf->mem.pos,
-                                req->conn->mem_pool);
+        nxt_controller_status_report =
+                                (nxt_status_report_t *) msg->buf->mem.pos;
+
+        status = nxt_status_get(nxt_controller_status_report,
+                                req->conn->mem_pool, 1);
     } else {
         status = NULL;
     }
@@ -2324,6 +2381,31 @@ nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_controller_flush_requests(task);
 
     nxt_controller_status = NULL;
+    nxt_controller_status_report = NULL;
+}
+
+
+static void
+nxt_controller_metrics_response(nxt_task_t *task,
+    nxt_controller_request_t *req)
+{
+    nxt_controller_response_t  resp;
+
+    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
+
+    resp.text = nxt_status_metrics(nxt_controller_status_report,
+                                   req->conn->mem_pool);
+
+    if (nxt_slow_path(resp.text == NULL)) {
+        resp.status = 500;
+        resp.title = (u_char *) "Memory allocation failed.";
+        resp.offset = -1;
+
+    } else {
+        resp.status = 200;
+    }
+
+    nxt_controller_response(task, req, &resp);
 }
 
 
@@ -2334,9 +2416,27 @@ nxt_controller_status_response(nxt_task_t *task, nxt_controller_request_t *req,
     nxt_conf_value_t           *status;
     nxt_controller_response_t  resp;
 
-    status = nxt_conf_get_path(nxt_controller_status, path);
-
     nxt_memzero(&resp, sizeof(nxt_controller_response_t));
+
+    status = nxt_controller_status;
+
+    if (req->status_only) {
+        /* No file names for a peer whose credentials are not checked. */
+
+        status = nxt_status_get(nxt_controller_status_report,
+                                req->conn->mem_pool, 0);
+
+        if (nxt_slow_path(status == NULL)) {
+            resp.status = 500;
+            resp.title = (u_char *) "Memory allocation failed.";
+            resp.offset = -1;
+
+            nxt_controller_response(task, req, &resp);
+            return;
+        }
+    }
+
+    status = nxt_conf_get_path(status, path);
 
     if (status == NULL) {
         resp.status = 404;
@@ -3644,7 +3744,7 @@ nxt_controller_response(nxt_task_t *task, nxt_controller_request_t *req,
     nxt_controller_response_t *resp)
 {
     size_t                  size;
-    nxt_str_t               status_line, str;
+    nxt_str_t               status_line, content_type, str;
     nxt_buf_t               *b, *body;
     nxt_conn_t              *c;
     nxt_uint_t              n;
@@ -3699,6 +3799,14 @@ nxt_controller_response(nxt_task_t *task, nxt_controller_request_t *req,
 
     c = req->conn;
     value = resp->conf;
+    body = resp->text;
+
+    if (body != NULL) {
+        nxt_str_set(&content_type, "text/plain; version=0.0.4; charset=utf-8");
+        goto headers;
+    }
+
+    nxt_str_set(&content_type, "application/json");
 
     if (value == NULL) {
         nxt_uint_t  loc_n, loc_i, have_offset, have_pointer;
@@ -3802,10 +3910,12 @@ nxt_controller_response(nxt_task_t *task, nxt_controller_request_t *req,
 
     body->mem.free = nxt_cpymem(body->mem.free, "\r\n", 2);
 
+headers:
+
     size = nxt_length("HTTP/1.1 " "\r\n") + status_line.length
            + nxt_length("Server: " NXT_SERVER "\r\n")
            + nxt_length("Date: Wed, 31 Dec 1986 16:40:00 GMT\r\n")
-           + nxt_length("Content-Type: application/json\r\n")
+           + nxt_length("Content-Type: " "\r\n") + content_type.length
            + nxt_length("Content-Length: " "\r\n") + NXT_SIZE_T_LEN
            + nxt_length("Connection: close\r\n")
            + nxt_length("\r\n");
@@ -3834,7 +3944,13 @@ nxt_controller_response(nxt_task_t *task, nxt_controller_request_t *req,
                                          b->mem.free);
 
     nxt_str_set(&str, "\r\n"
-                      "Content-Type: application/json\r\n"
+                      "Content-Type: ");
+
+    b->mem.free = nxt_cpymem(b->mem.free, str.start, str.length);
+    b->mem.free = nxt_cpymem(b->mem.free, content_type.start,
+                             content_type.length);
+
+    nxt_str_set(&str, "\r\n"
                       "Content-Length: ");
 
     b->mem.free = nxt_cpymem(b->mem.free, str.start, str.length);

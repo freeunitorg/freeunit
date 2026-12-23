@@ -116,7 +116,11 @@ Opens a second, read-only control API socket in IPv4, IPv6,
 or UNIX-domain format.
 It serves only
 .Ql GET /status
-and its subpaths; other methods get 405 and other paths get 404.
+and its subpaths, without the file names that the control API shows there,
+and
+.Ql GET /metrics ,
+the same numbers in the Prometheus text format; other methods get 405 and
+other paths get 404.
 It is not opened by default.
 .It Fl Fl status-mode Ar mode
 Sets the permission of the UNIX-domain status socket; the default is 0600.
@@ -131,6 +135,7 @@ ID, such as an application's, can read
 through it.
 Its socket permissions (or network reachability) are the only access
 control.
+A warning is logged for an IP address that is not a loopback one.
 For this reason it cannot be an abstract UNIX-domain socket
 .Pq Ql unix:@name ,
 which has no file permissions.
