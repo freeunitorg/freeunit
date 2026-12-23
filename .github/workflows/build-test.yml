@@ -1123,7 +1123,9 @@ jobs:
           sudo apt install -y python3-pytest
 
       - name: Run ${{ steps.metadata.outputs.module }} tests
-        timeout-minutes: 12
+        # The longest legs, Python, need a little over 12 minutes (12:10 was
+        # measured on a slow runner).  The rest is room for new tests.
+        timeout-minutes: 20
         # GitHub runners are UTC, where localtime() and gmtime() agree, so a
         # UTC-only run cannot tell a correct HTTP-date from one rendered in
         # local time and labelled "GMT" (see test_static_last_modified_is_gmt,
