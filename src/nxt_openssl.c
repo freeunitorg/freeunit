@@ -160,6 +160,12 @@ const nxt_tls_lib_t  nxt_openssl_lib = {
     .server_free = nxt_openssl_server_free,
 
     .conn_init = nxt_openssl_conn_init,
+
+    .cert_mem = nxt_openssl_cert_mem,
+    .cert_fd = nxt_openssl_cert_fd,
+    .cert_destroy = nxt_openssl_cert_destroy,
+    .cert_digest = nxt_openssl_cert_digest,
+    .cert_details = nxt_openssl_cert_details,
 };
 
 

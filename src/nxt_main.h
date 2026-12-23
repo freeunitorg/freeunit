@@ -109,6 +109,7 @@ typedef struct nxt_buf_s                nxt_buf_t;
 #include <nxt_recvbuf.h>
 
 typedef struct nxt_conn_s               nxt_conn_t;
+typedef struct nxt_cert_s               nxt_cert_t;
 #include <nxt_sendbuf.h>
 
 #include <nxt_log_moderation.h>

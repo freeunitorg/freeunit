@@ -25,6 +25,9 @@
 
 #define NXT_TLS_BUFFER_SIZE       4096
 
+/* The size of a SHA-256 digest, as cert_digest() of a backend returns it. */
+#define NXT_CERT_DIGEST_LENGTH    32
+
 
 typedef struct nxt_tls_conf_s         nxt_tls_conf_t;
 typedef struct nxt_tls_bundle_conf_s  nxt_tls_bundle_conf_t;
@@ -44,6 +47,19 @@ typedef struct {
 
     void                          (*conn_init)(nxt_task_t *task,
                                       nxt_tls_conf_t *conf, nxt_conn_t *c);
+
+    /*
+     * A stored bundle, a chain and a key, in PEM.  cert_mem() and cert_fd()
+     * return NULL for one that cannot be used, and log the reason.
+     */
+    nxt_cert_t                    *(*cert_mem)(nxt_task_t *task,
+                                      nxt_buf_mem_t *mbuf);
+    nxt_cert_t                    *(*cert_fd)(nxt_task_t *task, nxt_fd_t fd);
+    void                          (*cert_destroy)(nxt_cert_t *cert);
+    nxt_int_t                     (*cert_digest)(nxt_cert_t *cert,
+                                      u_char *digest);
+    nxt_conf_value_t              *(*cert_details)(nxt_mp_t *mp,
+                                      nxt_cert_t *cert);
 } nxt_tls_lib_t;
 
 
@@ -98,6 +114,13 @@ extern const nxt_tls_lib_t        nxt_openssl_lib;
 void nxt_cdecl nxt_openssl_log_error(nxt_task_t *task, nxt_uint_t level,
     const char *fmt, ...);
 u_char *nxt_openssl_copy_error(u_char *p, u_char *end);
+
+/* The certificate entries of nxt_openssl_lib, in nxt_openssl_cert.c. */
+nxt_cert_t *nxt_openssl_cert_mem(nxt_task_t *task, nxt_buf_mem_t *mbuf);
+nxt_cert_t *nxt_openssl_cert_fd(nxt_task_t *task, nxt_fd_t fd);
+void nxt_openssl_cert_destroy(nxt_cert_t *cert);
+nxt_int_t nxt_openssl_cert_digest(nxt_cert_t *cert, u_char *digest);
+nxt_conf_value_t *nxt_openssl_cert_details(nxt_mp_t *mp, nxt_cert_t *cert);
 
 #if (NXT_TESTS)
 /*

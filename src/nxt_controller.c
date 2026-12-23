@@ -377,6 +377,9 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     nxt_conf_value_t       *conf;
     nxt_conf_validation_t  vldt;
     nxt_controller_init_t  *init;
+#if (NXT_TLS)
+    nxt_runtime_t          *rt;
+#endif
 
     ret = nxt_http_fields_hash(&nxt_controller_fields_hash,
                                nxt_controller_request_fields,
@@ -391,6 +394,13 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     init = &data->controller;
 
 #if (NXT_TLS)
+    /*
+     * The controller only reads certificates, so it does not call
+     * library_init().  Without a backend it runs on: no bundle is read.
+     */
+    rt = task->thread->runtime;
+    rt->tls = nxt_service_get(rt->services, "SSL/TLS", "OpenSSL");
+
     if (init->certs != NULL) {
         nxt_cert_info_init(task, init->certs);
         nxt_cert_store_release(init->certs);
