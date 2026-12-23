@@ -122,7 +122,7 @@ NXT_LIB_UNIT_TEST_STATIC="libunit-tests.a"
 NXT_LIB_TLS_DEPS="src/nxt_tls.h"
 NXT_LIB_TLS_SRCS="src/nxt_cert.c"
 NXT_LIB_OPENSSL_SRCS="src/nxt_openssl.c src/nxt_openssl_cert.c"
-NXT_LIB_TLS_MODULE_SRCS="src/nxt_tls_module.c"
+NXT_LIB_TLS_MODULE_SRCS="src/nxt_core_module.c src/nxt_tls_module.c"
 
 NXT_LIB_PCRE_SRCS="src/nxt_pcre.c"
 NXT_LIB_PCRE2_SRCS="src/nxt_pcre2.c"
