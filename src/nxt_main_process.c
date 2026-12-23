@@ -1323,12 +1323,13 @@ nxt_main_process_name_child(nxt_task_t *task, nxt_process_t *pprocess,
 static void
 nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    nxt_buf_t      *buf;
-    nxt_pid_t      pid, ppid;
-    nxt_bool_t     taken, replied;
-    nxt_port_t     *port;
-    nxt_runtime_t  *rt;
-    nxt_process_t  *pprocess, *process;
+    nxt_buf_t              *buf;
+    nxt_pid_t              pid, ppid;
+    nxt_bool_t             taken, replied;
+    nxt_port_t             *port;
+    nxt_runtime_t          *rt;
+    nxt_process_t          *pprocess, *process;
+    nxt_port_msg_whoami_t  whoami;
 
     nxt_assert(msg->port_msg.reply_port == 0);
 
@@ -1337,13 +1338,14 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     pprocess = NULL;
 
     if (nxt_slow_path(msg->buf == NULL
-        || nxt_buf_used_size(msg->buf) != sizeof(nxt_pid_t)))
+        || nxt_buf_used_size(msg->buf) != sizeof(whoami)))
     {
         nxt_alert(task, "whoami: buffer is NULL or unexpected size");
         goto fail;
     }
 
-    nxt_memcpy(&ppid, msg->buf->mem.pos, sizeof(nxt_pid_t));
+    nxt_memcpy(&whoami, msg->buf->mem.pos, sizeof(whoami));
+    ppid = whoami.ppid;
 
     rt = task->thread->runtime;
 
@@ -1449,6 +1451,8 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         nxt_assert(port->process->link.next == NULL);
 
         nxt_queue_insert_tail(&pprocess->children, &port->process->link);
+
+        port->process->own_stderr = (whoami.own_stderr != 0);
 
 #if (NXT_USE_CMSG_PID)
         nxt_main_process_name_child(task, pprocess, port->process,
