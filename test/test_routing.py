@@ -2531,3 +2531,22 @@ def test_route_return_101_websocket_handshake():
 
     # The fixture fails the test if the router process was restarted.
     assert client.get()['status'] == 101, 'router lost after the frame'
+
+
+def test_routes_match_regex_no_subject(require):
+    # Without "?" or Host the subject is NULL, which PCRE1, and PCRE2 before
+    # 10.40, refuse.
+    require({'modules': {'regex': True}})
+
+    def check(match, status, **kwargs):
+        route_match(match)
+        assert client.get(**kwargs)['status'] == status, match
+
+    check({"query": "~^$"}, 200)
+    check({"query": "~foo"}, 404)
+    check({"query": "!~foo"}, 200)
+
+    no_host = {'http_10': True, 'headers': {'Connection': 'close'}}
+
+    check({"host": "~^$"}, 200, **no_host)
+    check({"host": "!~foo"}, 200, **no_host)
