@@ -52,9 +52,19 @@
 #define NXT_UNIT_REQ_SOCKET    2    /* On the socket until the last one. */
 #define NXT_UNIT_REQ_FAILED    3    /* The drain failed; nothing more goes. */
 
-/* nxt_unit_req_queue_drain(): yields, then sleeps of 100 us, up to 1 s. */
+/*
+ * nxt_unit_req_queue_drain(): yields, then sleeps of 100 us, then of 1 ms.
+ * A CPU quota or a large reconfiguration can stop the router for more than
+ * a second, and that must not end a request.  The C tests wait the whole
+ * timeout, so they use a short one.
+ */
 #define NXT_UNIT_DRAIN_YIELDS   100
+#define NXT_UNIT_DRAIN_SLEEPS   1000
+#if (NXT_TESTS)
 #define NXT_UNIT_DRAIN_TIMEOUT  1000    /* Milliseconds. */
+#else
+#define NXT_UNIT_DRAIN_TIMEOUT  10000
+#endif
 
 /*
  * Wire-protocol QUIT mode selector.  The canonical enum lives in
@@ -8952,7 +8962,8 @@ nxt_unit_req_queue_drain(nxt_unit_request_info_t *req)
         }
 
         ts.tv_sec = 0;
-        ts.tv_nsec = 100000;
+        ts.tv_nsec = (i < NXT_UNIT_DRAIN_YIELDS + NXT_UNIT_DRAIN_SLEEPS)
+                     ? 100000 : 1000000;
 
         (void) nanosleep(&ts, NULL);
     }
