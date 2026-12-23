@@ -497,6 +497,42 @@ def test_perl_application_threads():
     assert len(socks) == len(threads), 'threads differs'
 
 
+def test_perl_application_threads_stack():
+    # musl gives a thread 128K of stack, and nested sort() blocks crashed the
+    # process in a worker thread.  Every thread has to serve them.
+
+    client.load('threads')
+
+    assert 'success' in client.conf(
+        '4', 'applications/threads/threads'
+    ), 'configure 4 threads'
+
+    socks = [
+        client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '2',
+                'X-Depth': '1000',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+        for _ in range(4)
+    ]
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
+
+
 def test_perl_script_cstring_nul():
     # perl "script" is consumed as a NUL-terminated C-string path; an
     # embedded NUL (survives JSON parsing) or an empty value must be
