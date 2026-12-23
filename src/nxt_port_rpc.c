@@ -438,6 +438,14 @@ nxt_port_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     last = msg->port_msg.last;
     type = msg->port_msg.type;
 
+    /*
+     * The request goes on after a REQ_HEADERS_ACK, and it uses the data of
+     * the registration.  So this message never ends the registration.
+     */
+    if (type == _NXT_PORT_MSG_REQ_HEADERS_ACK) {
+        last = 0;
+    }
+
     nxt_port_rpc_lhq_stream(&lhq, &stream);
     lhq.pool = port->mem_pool;
 
