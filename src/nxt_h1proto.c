@@ -3844,6 +3844,35 @@ nxt_h1p_peer_header_read_done(nxt_task_t *task, void *obj, void *data)
             break;
         }
 
+        /*
+         * With "Content-Length: 0" the response is complete here too.  A
+         * zero h1p->remainder means "read until the upstream closes", so
+         * without this the bytes after the header would go to the client as
+         * the response to its next request.
+         */
+        if (!h1p->chunked && r->resp.content_length_n == 0) {
+            if (nxt_slow_path(nxt_buf_mem_used_size(&b->mem) != 0)) {
+                nxt_log(task, NXT_LOG_WARN,
+                        "upstream sent %uz body bytes past Content-Length "
+                        "(remainder 0)", nxt_buf_mem_used_size(&b->mem));
+
+                r->inconsistent = 1;
+            }
+
+            if (nxt_slow_path(nxt_http_proxy_buf_mem_hold(task, r, b)
+                              != NXT_OK))
+            {
+                peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
+                break;
+            }
+
+            peer->body = nxt_http_buf_last(r);
+            peer->closed = 1;
+
+            r->state->ready_handler(task, r, peer);
+            return;
+        }
+
         if (h1p->chunked) {
             h1p->chunked_parse.mem_pool = c->mem_pool;
 
