@@ -373,6 +373,8 @@ static void nxt_router_req_headers_ack_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, nxt_request_rpc_data_t *req_rpc_data);
 static void nxt_router_listen_socket_release(nxt_task_t *task,
     nxt_socket_conf_t *skcf);
+static void nxt_router_listen_socket_unlink(nxt_task_t *task,
+    nxt_sockaddr_t *sa);
 
 static nxt_router_start_timer_t *nxt_router_start_timer_create(nxt_task_t *task,
     nxt_app_t *app, nxt_port_t *port, nxt_port_t *dport, nxt_buf_t *b);
@@ -3011,6 +3013,7 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
 
         if (s != -1) {
             nxt_socket_close(task, s);
+            nxt_router_listen_socket_unlink(task, skcf->listen->sockaddr);
         }
 
         nxt_free(skcf->listen);
@@ -4867,6 +4870,7 @@ nxt_router_listen_socket_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 fail:
 
     nxt_socket_close(task, s);
+    nxt_router_listen_socket_unlink(task, rpc->socket_conf->listen->sockaddr);
 
     nxt_router_conf_error(task, rpc->temp_conf);
 }
@@ -6449,13 +6453,6 @@ nxt_router_listen_socket_close_finish(nxt_task_t *task,
 static void
 nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
 {
-#if (NXT_HAVE_UNIX_DOMAIN)
-    size_t                 size;
-    nxt_buf_t              *b;
-    nxt_port_t             *main_port;
-    nxt_runtime_t          *rt;
-    nxt_sockaddr_t         *sa;
-#endif
     nxt_listen_socket_t    *ls;
     nxt_thread_spinlock_t  *lock;
 
@@ -6479,22 +6476,37 @@ nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
 
     nxt_socket_close(task, ls->socket);
 
+    nxt_router_listen_socket_unlink(task, ls->sockaddr);
+
+    nxt_free(ls);
+}
+
+
+/* Asks main to remove the file of a Unix domain listener. */
+
+static void
+nxt_router_listen_socket_unlink(nxt_task_t *task, nxt_sockaddr_t *sa)
+{
 #if (NXT_HAVE_UNIX_DOMAIN)
-    sa = ls->sockaddr;
+    size_t         size;
+    nxt_buf_t      *b;
+    nxt_port_t     *main_port;
+    nxt_runtime_t  *rt;
+
     if (sa->u.sockaddr.sa_family != AF_UNIX
         || sa->u.sockaddr_un.sun_path[0] == '\0')
     {
-        goto out_free_ls;
+        return;
     }
 
-    size = nxt_sockaddr_size(ls->sockaddr);
+    size = nxt_sockaddr_size(sa);
 
     b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, size, 0);
     if (b == NULL) {
-        goto out_free_ls;
+        return;
     }
 
-    b->mem.free = nxt_cpymem(b->mem.free, ls->sockaddr, size);
+    b->mem.free = nxt_cpymem(b->mem.free, sa, size);
 
     rt = task->thread->runtime;
     main_port = rt->port_by_type[NXT_PROCESS_MAIN];
@@ -6508,10 +6520,7 @@ nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            b->completion_handler, task, b, b->parent);
     }
-
-out_free_ls:
 #endif
-    nxt_free(ls);
 }
 
 

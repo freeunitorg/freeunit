@@ -2045,6 +2045,16 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
 
                 nxt_process_close_ports(task, process);
 
+#if (NXT_HAVE_UNIX_DOMAIN)
+                if (init.type == NXT_PROCESS_ROUTER) {
+                    /*
+                     * The dead router cannot ask for the removal of its
+                     * socket files, and the new one binds the same paths.
+                     */
+                    nxt_runtime_listen_sockets_unlink(task->thread->runtime);
+                }
+#endif
+
                 if (init.restart) {
                     if (init.type == NXT_PROCESS_CONTROLLER
                         && nxt_main_store.pid != 0)
@@ -2316,6 +2326,7 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
             ls->end = nxt_sprintf(ls->start, ls->end,
                                   "chmod(\\\"%s\\\") failed %E",
                                   filename, nxt_errno);
+            (void) unlink(filename);
             goto fail;
         }
 
