@@ -403,11 +403,10 @@ nxt_http_proxy_buf_mem_cleanup(nxt_task_t *task, void *obj, void *data)
  * Keep an upstream read buffer alive for the rest of the request without
  * holding the request pool hostage.
  *
- * A buffer that is relayed downstream needs none of this: its completion
- * handler frees it and drops the retain.  One that is *not* relayed does --
- * an upstream header block with no body bytes behind it, and the header of a
- * response that RFC 9112 Sect. 6.3 gives no body at all.  Two things then have
- * to hold at once:
+ * A buffer that holds only body bytes needs none of this: its completion
+ * handler frees it and drops the retain.  The buffer with the upstream header
+ * block does, with or without body bytes behind the header.  Two things then
+ * have to hold at once:
  *
  *   - It must outlive the response.  peer->fields point their name/value into
  *     this buffer (nxt_http_parse_fields) and nxt_http_proxy_header_read()
