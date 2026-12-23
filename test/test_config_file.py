@@ -233,3 +233,16 @@ def test_config_file_invalid_exits(unitd, require, conf, alert, modules):
     assert re.search(rf'\[alert\].+{alert}', unitd.read_log()), (
         unitd.read_log()
     )
+
+
+def test_config_file_invalid_utf8_position(unitd):
+    # A byte that is not valid UTF-8 comes before the syntax error.
+    Path(unitd.config).write_bytes(b'{\n"a": "caf\xe9" "b": 1}')
+
+    start(unitd, None)
+
+    assert unitd.process.wait(timeout=30) == 1, 'exit status'
+    assert re.search(
+        r'\[alert\].+is not valid JSON at line 2, column 13:',
+        unitd.read_log(),
+    ), unitd.read_log()
