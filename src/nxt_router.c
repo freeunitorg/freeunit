@@ -6680,8 +6680,15 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
 /*
  * Decodes the nxt_unit_response_t that an application put into "b".  The
  * buffer is shared memory the application can still write, so every value
- * is read once, through volatile, into a local and checked before use: the
- * field count against the buffer, each sptr with nxt_unit_sptr_in_buf().
+ * is read once and checked before use: the field count against the buffer,
+ * each sptr with nxt_unit_sptr_in_buf().
+ *
+ * r->resp fields are read until the access log is written, long after "b" is
+ * completed and the application has reused its memory.  So the header part is
+ * copied to r->mem_pool first, and the fields point into the copy.  libunit
+ * puts the piggybacked content after the last field, so the header part ends
+ * there; the sptr offsets are relative and stay valid in the copy.
+ *
  * It is a separate function so that a test and the fuzz target
  * (fuzzing/nxt_router_app_response_fuzz.c) can call it with a bare request.
  */
@@ -6690,7 +6697,7 @@ static nxt_int_t
 nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *b)
 {
-    size_t                b_size, count;
+    size_t                b_size, size, count;
     u_char                *p;
     uint32_t              piggyback_length;
     nxt_int_t             ret;
@@ -6708,9 +6715,34 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
     }
 
     resp = (void *) b->mem.pos;
-    count = *(volatile uint32_t *) &resp->fields_count;
+    size = b_size;
+    p = NULL;
 
-    if (nxt_slow_path(count > (b_size - sizeof(nxt_unit_response_t))
+    piggyback_length = *(volatile uint32_t *) &resp->piggyback_content_length;
+
+    if (piggyback_length != 0) {
+        p = nxt_unit_sptr_in_buf(&resp->piggyback_content, piggyback_length,
+                                 b->mem.pos, b_size);
+        if (nxt_slow_path(p == NULL
+                          || p < b->mem.pos + sizeof(nxt_unit_response_t)))
+        {
+            nxt_alert(task, "response piggyback content out of bounds");
+            return NXT_ERROR;
+        }
+
+        size = p - b->mem.pos;
+    }
+
+    resp = nxt_mp_alloc(r->mem_pool, size);
+    if (nxt_slow_path(resp == NULL)) {
+        return NXT_ERROR;
+    }
+
+    nxt_memcpy(resp, b->mem.pos, size);
+
+    count = resp->fields_count;
+
+    if (nxt_slow_path(count > (size - sizeof(nxt_unit_response_t))
                               / sizeof(nxt_unit_field_t)))
     {
         nxt_alert(task, "response buffer too small for fields count: %uz",
@@ -6719,7 +6751,7 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
     }
 
     for (f = resp->fields; f < resp->fields + count; f++) {
-        uf = *(volatile nxt_unit_field_t *) f;
+        uf = *f;
 
         if (uf.skip) {
             continue;
@@ -6738,9 +6770,9 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
         field->name_length = uf.name_length;
         field->value_length = uf.value_length;
         field->name = nxt_unit_sptr_in_buf(&f->name, uf.name_length,
-                                           b->mem.pos, b_size);
+                                           resp, size);
         field->value = nxt_unit_sptr_in_buf(&f->value, uf.value_length,
-                                            b->mem.pos, b_size);
+                                            resp, size);
 
         if (nxt_slow_path(field->name == NULL || field->value == NULL)) {
             nxt_alert(task, "response field sptr out of bounds");
@@ -6768,18 +6800,9 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
         }
     }
 
-    r->status = *(volatile uint16_t *) &resp->status;
+    r->status = resp->status;
 
-    piggyback_length = *(volatile uint32_t *) &resp->piggyback_content_length;
-
-    if (piggyback_length != 0) {
-        p = nxt_unit_sptr_in_buf(&resp->piggyback_content, piggyback_length,
-                                 b->mem.pos, b_size);
-        if (nxt_slow_path(p == NULL)) {
-            nxt_alert(task, "response piggyback content out of bounds");
-            return NXT_ERROR;
-        }
-
+    if (p != NULL) {
         b->mem.pos = p;
         b->mem.free = p + piggyback_length;
 
@@ -7138,11 +7161,9 @@ fail:
      * owned by r->last again, and completing it here would close the request
      * before the error response has been sent.
      *
-     * This runs after the error response has been built on purpose.  Fields
-     * already added to r->resp point straight into the application's shared
-     * memory chunk, and completing these buffers hands that chunk back to
-     * the application; releasing it any earlier would make the response
-     * depend on nxt_http_request_error() having reset the field store first.
+     * Completing these buffers hands their memory back to the application.
+     * Nothing refers to it: nxt_router_response_header_parse() copied the
+     * fields in r->resp.
      */
     while (owned_b != NULL && owned_b != last_b) {
         b = owned_b->next;
