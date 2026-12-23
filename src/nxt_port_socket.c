@@ -2037,7 +2037,17 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
                  */
                 nxt_port_close_fds(msg.fd);
 
-                goto fail;
+                /*
+                 * Only this message is wrong, not the port: drop it and read
+                 * on, as nxt_port_queue_read_handler() does.
+                 */
+                nxt_port_buf_free(port, b);
+
+                if (port->socket.read_ready) {
+                    continue;
+                }
+
+                return;
             }
 
             msg.buf = b;
@@ -2070,6 +2080,8 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
 
             return;
         }
+
+        nxt_port_buf_free(port, b);
 
 fail:
         /* n == 0 || error  */
