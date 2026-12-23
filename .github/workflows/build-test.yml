@@ -1399,10 +1399,19 @@ jobs:
       - name: Run C tests
         run: sudo ./build/tests
 
+      # The router and the controller load the module as an unprivileged
+      # user, which cannot enter /home/runner (mode 750) without this.
+      - name: Let unprivileged unitd processes reach the build
+        run: sudo chmod -R +x /home/runner
+
+      # --port as in the test legs.  The last line fails the step if the
+      # module or Python was not found and the tests were skipped.
       - name: Run the TLS tests
         run: |
-          sudo python3 -m pytest --print-log \
-            test/test_tls*.py test/test_reconfigure_tls.py
+          set -o pipefail
+          sudo /usr/bin/pytest-3 --print-log --port 18080 \
+            test/test_tls*.py test/test_reconfigure_tls.py 2>&1 | tee tls.log
+          grep -F 'test_tls_module_processes PASSED' tls.log
 
   # Compile-only leg with 32-bit size_t and pointers and a 64-bit off_t, the
   # widths of i386, armv7 and armhf.  A type-width -Werror (#582, #579) folds

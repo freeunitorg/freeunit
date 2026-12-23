@@ -264,7 +264,9 @@ def check_without_tls(unit, alert):
 
 
 def test_tls_module_missing(unit):
-    check_without_tls(unit, r'no TLS module: no file matches ".+\*\.tls\.so"')
+    check_without_tls(
+        unit, r'no TLS module: no accessible file matches ".+\*\.tls\.so"'
+    )
 
 
 def test_tls_module_two_files(unit):

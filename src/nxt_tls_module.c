@@ -64,7 +64,7 @@ nxt_tls_module_load(nxt_task_t *task)
 
     if (ret != 0) {
         nxt_alert(task, "no TLS module: %s \"%FN\"",
-                  (ret == GLOB_NOMATCH) ? "no file matches"
+                  (ret == GLOB_NOMATCH) ? "no accessible file matches"
                                         : "cannot search for",
                   pattern.start);
         return NULL;
