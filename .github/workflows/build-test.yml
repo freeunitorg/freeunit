@@ -1244,7 +1244,8 @@ jobs:
       # shutdown event, test_tls_certificate_update_restart restarts it to
       # check that a replaced bundle survives, and test_state_store.py runs
       # unitd on its own state directory and stops it while a store runs.
-      # test_python_isolation_no_setuid.py starts unitd as another user.
+      # test_python_isolation_no_setuid.py and
+      # test_python_unprivileged_user.py start unitd as another user.
       # test_njs_modules.py stores njs modules and starts unitd again to
       # check what it loads from the state directory.
       # test_python_isolation_rootfs_mount_ns_refused_stored starts unitd on a
@@ -1272,6 +1273,7 @@ jobs:
             /usr/bin/pytest-3 --print-log --restart --port 18080 \
             test/test_asgi_lifespan.py \
             test/test_python_isolation_no_setuid.py \
+            test/test_python_unprivileged_user.py \
             test/test_njs_modules.py \
             test/test_quit_race.py \
             test/test_state_store.py \
