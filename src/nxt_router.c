@@ -102,6 +102,7 @@ typedef struct {
     nxt_app_joint_t           *app_joint;
     nxt_router_start_timer_t  *start_timer;
     uint32_t                  generation;
+    nxt_pid_t                 peer;   /* START_PROCESS was sent to it. */
     uint8_t                   proto;  /* 1 bit */
     /*
      * Not a start attempt at all any more: the registration was put back on
@@ -403,7 +404,7 @@ static void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count, nxt_bool_t unaccounted);
 static void nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
     nxt_port_recv_msg_t *msg, nxt_app_joint_t *app_joint, uint32_t generation,
-    nxt_bool_t proto);
+    nxt_pid_t peer, nxt_bool_t proto);
 static void nxt_router_app_unaccounted_release(nxt_task_t *task,
     nxt_app_t *app);
 
@@ -834,6 +835,7 @@ nxt_router_start_app_process_handler(nxt_task_t *task, nxt_port_t *port,
 
     app_joint_rpc->app_joint = app->joint;
     app_joint_rpc->generation = app->generation;
+    app_joint_rpc->peer = dport->pid;
     app_joint_rpc->proto = (b != NULL);
     app_joint_rpc->start_timer = st;
 
@@ -7909,6 +7911,7 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
         nxt_router_app_start_expired(task, app, msg, app_joint,
                                      app_joint_rpc->generation,
+                                     app_joint_rpc->peer,
                                      app_joint_rpc->proto);
 
         return;
@@ -8098,6 +8101,10 @@ nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app, uint32_t count,
  *     into an RPC error) -- and nxt_router_app_port_error() gives the slot
  *     back.
  *
+ * If the prototype of a silent worker dies first, nobody can report the
+ * worker, so the death of the prototype gives the slot back: the reaper has
+ * the prototype as its peer.  The silent worker can outlive it uncounted.
+ *
  * Neither is guaranteed: a process wedged forever is exactly the case this
  * exists for, and it holds its slot for as long as it lives.  That is the
  * intended trade.  A configuration reload that replaces the nxt_app_t is the
@@ -8107,7 +8114,7 @@ nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app, uint32_t count,
 static void
 nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
     nxt_port_recv_msg_t *msg, nxt_app_joint_t *app_joint, uint32_t generation,
-    nxt_bool_t proto)
+    nxt_pid_t peer, nxt_bool_t proto)
 {
     uint32_t             stream;
     nxt_app_joint_rpc_t  *reaper;
@@ -8155,6 +8162,15 @@ nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
      */
 
     reaper->proto = proto;
+
+    /*
+     * Only the prototype can report the death of a silent worker.  If the
+     * prototype dies first, its own death must give the slot back.
+     */
+
+    reaper->peer = peer;
+
+    nxt_port_rpc_ex_set_peer(task, msg->port, reaper, peer);
 
     nxt_debug(task, "app '%V' stream #%uD kept to account for the process an "
                     "expired start left behind", &app->name, stream);
