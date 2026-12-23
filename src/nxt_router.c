@@ -9530,7 +9530,12 @@ nxt_router_app_normal_quit(nxt_task_t *task, nxt_app_t *app,
  *     idle_start);
  *   - already after NXT_ROUTER_IDLE_REQ_WAIT ms while requests wait, also if
  *     the process still works: it takes no more requests, and a WebSocket
- *     can keep it for hours.
+ *     can keep it for hours;
+ *   - at once while requests wait, if the process has no work and has read
+ *     the QUIT: it takes no request any more and only has to exit, which
+ *     can take long.  The timer looks every NXT_ROUTER_IDLE_WAIT_RETRY ms
+ *     for that while a process without work keeps its slot, which is at
+ *     most NXT_ROUTER_IDLE_QUIT_WAIT ms.
  *
  * Then a process that has no work gets a QUIT with no parameter.  A request
  * that the router gave up on (detached_router) is no work here: it may never
@@ -9552,7 +9557,7 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
     nxt_msec_t threshold, nxt_bool_t *freed, nxt_port_t **quit_port)
 {
     int                wait;
-    nxt_bool_t         requests_wait, expired;
+    nxt_bool_t         requests_wait, nowork, expired;
     nxt_port_t         *port;
     nxt_msec_t         next, now;
     nxt_atomic_uint_t  state;
@@ -9570,11 +9575,15 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
             continue;
         }
 
-        next = threshold + NXT_ROUTER_IDLE_QUIT_LOOK;
+        if (next == 0) {
+            next = threshold + NXT_ROUTER_IDLE_QUIT_LOOK;
+        }
 
-        expired = port->active_requests == 0
-                  && port->active_websockets == 0
-                  && port->detached_app == 0
+        nowork = port->active_requests == 0
+                 && port->active_websockets == 0
+                 && port->detached_app == 0;
+
+        expired = nowork
                   && port->idle_start + NXT_ROUTER_IDLE_QUIT_WAIT <= threshold;
 
         if (state >= NXT_PORT_QUIT_SLOT_FREE) {
@@ -9615,6 +9624,22 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
             if (!nxt_router_app_quit_read(port)) {
                 port->idle_start = task->thread->engine->timers.now;
             }
+
+        } else if (requests_wait
+                   && nowork
+                   && port->detached == 0
+                   && nxt_router_app_quit_read(port))
+        {
+            nxt_log(task, NXT_LOG_INFO, "app '%V' process %PI has not exited "
+                    "yet after an idle QUIT, and requests wait; its slot is "
+                    "given back", &app->name, port->pid);
+
+            nxt_router_app_quit_slot_free(app, port);
+            *freed = 1;
+
+        } else if (nowork && port->detached == 0) {
+            /* A request that comes while the process exits must not wait. */
+            next = threshold + NXT_ROUTER_IDLE_WAIT_RETRY;
         }
 
     } nxt_queue_loop;
