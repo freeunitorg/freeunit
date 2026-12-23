@@ -424,6 +424,99 @@ def certificate(unit):
     return Path(crt).read_text() + Path(key).read_text()
 
 
+def test_tls_module_truncated_no_sections(unit):
+    """The segments alone show that a file is cut short."""
+    if option.system != 'Linux':
+        pytest.skip('requires ELF')
+
+    unit.real_module()
+    module = next(Path(unit.modules).glob('*.tls.so'))
+    data = bytearray(module.read_bytes())
+
+    if data[4] != 2 or data[5] != 1:
+        pytest.skip('requires a 64-bit little-endian ELF')
+
+    # e_shoff, e_shnum and e_shstrndx
+    data[0x28:0x30] = bytes(8)
+    data[0x3C:0x40] = bytes(4)
+
+    phoff = int.from_bytes(data[0x20:0x28], 'little')
+    phnum = int.from_bytes(data[0x38:0x3A], 'little')
+    end = 0
+
+    for i in range(phnum):
+        ph = data[phoff + i * 56 : phoff + (i + 1) * 56]
+
+        if int.from_bytes(ph[:4], 'little') == 1:
+            offset = int.from_bytes(ph[8:16], 'little')
+            end = max(end, offset + int.from_bytes(ph[32:40], 'little'))
+
+    module.write_bytes(data[: end // 2])
+
+    check_without_tls(unit, r'failed to load TLS module .+ is cut short')
+
+
+def test_tls_module_router_without(unit):
+    """A router that lost its module does not report success for "tls"."""
+    if option.system != 'Linux':
+        pytest.skip('requires /proc')
+
+    unit.real_module()
+    unit.start()
+
+    resp = unit.request('put', '/certificates/default', certificate(unit))
+    assert 'success' in resp, resp
+    assert 'success' in unit.conf(with_tls()), 'TLS configuration'
+
+    for module in Path(unit.modules).glob('*.tls.so'):
+        module.unlink()
+
+    router = next(
+        pid for pid, title in unit.processes().items() if 'router' in title
+    )
+    os.kill(router, signal.SIGKILL)
+
+    for _ in range(100):
+        if 'the listener is not opened' in unit.text():
+            break
+
+        time.sleep(0.1)
+
+    assert 'the listener is not opened' in unit.text(), unit.text()
+
+    for _ in range(50):
+        try:
+            assert HTTP1().get(port=8081)['status'] == 200, 'plain listener'
+            break
+        except ConnectionRefusedError:
+            time.sleep(0.1)
+
+    conf = with_tls()
+    conf['settings'] = {}
+
+    resp = unit.conf(conf)
+    assert 'error' in resp, resp
+    assert unit.request('get', '/config') == with_tls(), 'kept'
+
+
+def test_tls_module_stored_empty_tls(unit):
+    """A stored "tls" without a certificate is not served in clear text."""
+    conf = with_tls()
+    conf['listeners'][f'*:{port_map.port(8082)}']['tls'] = {}
+    Path(f'{unit.dir}/state/conf.json').write_text(
+        json.dumps(conf), encoding='utf-8'
+    )
+
+    unit.start()
+
+    assert HTTP1().get(port=8081)['status'] == 200, 'plain listener works'
+
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(('127.0.0.1', port_map.port(8082)))
+
+    assert 'certificates' not in unit.request('get', '/'), 'not read'
+
+
 def test_tls_module_stored_configuration(unit):
     unit.real_module()
     unit.start()

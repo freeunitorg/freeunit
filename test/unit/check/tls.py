@@ -10,6 +10,7 @@ def check_openssl(output_version, modules_dir):
         return False
 
     if re.search('--tls-module', output_version):
-        return any(Path(modules_dir).glob('*.tls.so'))
+        # unitd loads none of several modules.
+        return len(list(Path(modules_dir).glob('*.tls.so'))) == 1
 
     return re.search('--openssl', output_version)

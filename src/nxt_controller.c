@@ -1627,7 +1627,10 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
 
         count = 2;
 #if (NXT_TLS)
-        count++;
+        /* Without a TLS module the stored bundles were not read. */
+        if (task->thread->runtime->tls != NULL) {
+            count++;
+        }
 #endif
 #if (NXT_HAVE_NJS)
         count++;
@@ -1641,12 +1644,14 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         i = 0;
 
 #if (NXT_TLS)
-        certs = nxt_cert_info_get_all(c->mem_pool);
-        if (nxt_slow_path(certs == NULL)) {
-            goto alloc_fail;
-        }
+        if (task->thread->runtime->tls != NULL) {
+            certs = nxt_cert_info_get_all(c->mem_pool);
+            if (nxt_slow_path(certs == NULL)) {
+                goto alloc_fail;
+            }
 
-        nxt_conf_set_member(value, &certificates, certs, i++);
+            nxt_conf_set_member(value, &certificates, certs, i++);
+        }
 #endif
 
 #if (NXT_HAVE_NJS)

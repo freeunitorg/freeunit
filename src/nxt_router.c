@@ -3490,6 +3490,9 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_tls_init_t              *tls_init;
     nxt_conf_value_t            *certificate;
 #endif
+#if (NXT_HAVE_TLS_MODULE)
+    nxt_bool_t                  first;
+#endif
 #if (NXT_HAVE_NJS)
     nxt_conf_value_t            *js_module;
 #endif
@@ -3518,6 +3521,10 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     static const nxt_str_t  routes_path = nxt_string("/routes");
     static const nxt_str_t  access_log_path = nxt_string("/access_log");
 #if (NXT_TLS)
+#if (NXT_HAVE_TLS_MODULE)
+    static nxt_bool_t       started;
+    static const nxt_str_t  tls_path = nxt_string("/tls");
+#endif
     static const nxt_str_t  certificate_path = nxt_string("/tls/certificate");
     static const nxt_str_t  conf_commands_path =
                                 nxt_string("/tls/conf_commands");
@@ -3554,6 +3561,11 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
         nxt_alert(task, "configuration parsing error");
         return NXT_ERROR;
     }
+
+#if (NXT_HAVE_TLS_MODULE)
+    first = !started;
+    started = 1;
+#endif
 
     rtcf = tmcf->router_conf;
     mp = rtcf->mem_pool;
@@ -3896,11 +3908,22 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
              * The controller refuses "tls" without a TLS module, but not in
              * a stored configuration.  Such a listener is not opened: it
              * must not answer without TLS, and it must not stop the others.
+             *
+             * This holds for the first configuration of the process only.
+             * The controller loads the module on its own, so it can have one
+             * when a router that started later has none.  It must not report
+             * success for a listener that is not open.
              */
             if (nxt_slow_path(task->thread->runtime->tls == NULL
-                              && nxt_conf_get_path(listener, &certificate_path)
+                              && nxt_conf_get_path(listener, &tls_path)
                                  != NULL))
             {
+                if (!first) {
+                    nxt_alert(task, "listener \"%V\" has \"tls\", but the "
+                              "TLS module is not loaded", &name);
+                    goto fail;
+                }
+
                 nxt_alert(task, "listener \"%V\" has \"tls\", but the TLS "
                           "module is not loaded: the listener is not opened",
                           &name);

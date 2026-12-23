@@ -103,7 +103,8 @@ the peers that it accepts.
                 unit-jsc-common unit-jsc11 unit-jsc17 unit-jsc18
                 unit-jsc19 unit-jsc20 unit-jsc21
                 unit-wasm
-                unit-tls-openssl1 unit-tls-openssl3"
+                unit-tls-openssl1 unit-tls-openssl3
+                unit-tls-openssl4"
          ver="1.38.0" rev="1"
          date="2026-11-09" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">

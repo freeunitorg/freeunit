@@ -146,18 +146,21 @@ fail:
 /*
  * dlopen() maps the file and does not compare its size with the segments, so
  * a file that was cut short raises SIGBUS there, and main would start the
- * process again and again.  A linker puts the section headers at the end of
- * the file: if they are inside it, the file is not cut.  Anything else that
- * is wrong with the file is left to dlopen().
+ * process again and again.  The file must hold every segment that is mapped,
+ * and the section headers, which a linker puts at the end: they show a cut
+ * that is behind the segments.  Anything else that is wrong with the file is
+ * left to dlopen().
  */
 static nxt_int_t
 nxt_tls_module_complete(nxt_task_t *task, const char *name)
 {
     ssize_t          n;
     uint64_t         end;
+    nxt_uint_t       i;
     nxt_int_t        ret;
     nxt_file_t       file;
     ElfW(Ehdr)       eh;
+    ElfW(Phdr)       ph;
     nxt_file_info_t  fi;
 
     nxt_memzero(&file, sizeof(nxt_file_t));
@@ -174,17 +177,33 @@ nxt_tls_module_complete(nxt_task_t *task, const char *name)
     n = nxt_file_read(&file, (u_char *) &eh, sizeof(eh), 0);
     ret = nxt_file_info(&file, &fi);
 
-    nxt_file_close(task, &file);
-
     if (nxt_slow_path(n < 0 || ret != NXT_OK)) {
+        nxt_file_close(task, &file);
         return NXT_ERROR;
     }
 
-    if (n != sizeof(eh) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) {
+    if (n != sizeof(eh) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0
+        || eh.e_phentsize != sizeof(ph))
+    {
+        nxt_file_close(task, &file);
         return NXT_OK;
     }
 
     end = (uint64_t) eh.e_shoff + (uint64_t) eh.e_shnum * eh.e_shentsize;
+
+    for (i = 0; i < eh.e_phnum; i++) {
+        n = nxt_file_read(&file, (u_char *) &ph, sizeof(ph),
+                          eh.e_phoff + i * sizeof(ph));
+        if (n != sizeof(ph)) {
+            break;
+        }
+
+        if (ph.p_type == PT_LOAD) {
+            end = nxt_max(end, (uint64_t) ph.p_offset + ph.p_filesz);
+        }
+    }
+
+    nxt_file_close(task, &file);
 
     if (nxt_slow_path(end > (uint64_t) nxt_file_size(&fi))) {
         nxt_alert(task, "failed to load TLS module \"%s\": the file is cut "
