@@ -53,6 +53,24 @@ nxt_tls_module_load(nxt_task_t *task)
     dir.start = (u_char *) rt->modules;
     dir.length = nxt_strlen(rt->modules) - nxt_length("*.unit.so");
 
+    if (rt->tls_module != NULL) {
+        /* --tls-module NAME: this file and no other. */
+        if (nxt_slow_path(nxt_file_name_create(rt->mem_pool, &pattern,
+                                               "%V%s.tls.so%Z", &dir,
+                                               rt->tls_module)
+                          != NXT_OK))
+        {
+            return NULL;
+        }
+
+        lib = nxt_tls_module_open(task, (char *) pattern.start);
+        if (lib == NULL) {
+            return NULL;
+        }
+
+        goto add;
+    }
+
     if (nxt_slow_path(nxt_file_name_create(rt->mem_pool, &pattern,
                                            "%V*.tls.so%Z", &dir)
                       != NXT_OK))
@@ -74,7 +92,8 @@ nxt_tls_module_load(nxt_task_t *task)
 
     if (glb.gl_pathc > 1) {
         nxt_alert(task, "no TLS module is loaded: more than one file "
-                  "matches \"%FN\": \"%s\" and \"%s\"", pattern.start,
+                  "matches \"%FN\": \"%s\" and \"%s\"; choose one with "
+                  "--tls-module NAME", pattern.start,
                   glb.gl_pathv[0], glb.gl_pathv[1]);
 
     } else {
@@ -86,6 +105,8 @@ nxt_tls_module_load(nxt_task_t *task)
     if (lib == NULL) {
         return NULL;
     }
+
+add:
 
     service.type = "SSL/TLS";
     service.name = "OpenSSL";
@@ -170,6 +191,8 @@ nxt_tls_module_complete(nxt_task_t *task, const char *name)
 
     ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
     if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_alert(task, "failed to load TLS module \"%s\": open() failed %E",
+                  name, file.error);
         return NXT_ERROR;
     }
 
