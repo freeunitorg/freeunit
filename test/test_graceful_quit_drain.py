@@ -16,11 +16,13 @@ A request that waits for a process gets 503.  SIGTERM stays the fast exit.
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 
 import pytest
 
+from conftest import unit_instance
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
 
@@ -29,6 +31,7 @@ prerequisites = {'modules': {'python': 'any'}}
 client = ApplicationPython()
 
 DELAY = 3
+START = 1.5
 TIMEOUT = 30
 
 
@@ -209,6 +212,67 @@ def test_sigquit_answers_waiting_request(unit_pid, skip_alert):
     waiting.close()
     assert resp.startswith(b'HTTP/1.1 503'), resp
     assert time.monotonic() - start < DELAY + 2, 'answered late'
+
+
+def test_sigquit_while_process_starts(unit_pid, skip_alert, temp_dir):
+    """
+    SIGQUIT comes while the processes that waiting requests need are starting.
+
+    The prototype and main write the QUIT to the bare socket of such a process.
+    If the process read a message of the router first, it took the QUIT for
+    the shared memory segment that the router sent next.  It then waited for
+    the segment for ever, and unitd did not exit.  Four processes, because one
+    of them often reads the QUIT first.
+    """
+    app_dir = f'{temp_dir}/slow_start'
+    os.mkdir(app_dir)
+
+    with open(f'{app_dir}/wsgi.py', 'w', encoding='utf-8') as f:
+        f.write(
+            'import time\n'
+            f'time.sleep({START})\n'
+            'def application(environ, start_response):\n'
+            "    start_response('200', [('Content-Length', '7')])\n"
+            "    return [b'started']\n"
+        )
+
+    assert 'success' in client.conf(
+        {
+            'listeners': {'*:8080': {'pass': 'applications/slow_start'}},
+            'applications': {
+                'slow_start': {
+                    'type': client.get_application_type(),
+                    'path': app_dir,
+                    'working_directory': app_dir,
+                    'module': 'wsgi',
+                    'processes': {'max': 4, 'spare': 0, 'idle_timeout': 20},
+                }
+            },
+        }
+    )
+
+    socks = [_connect() for _ in range(4)]
+
+    for sock in socks:
+        _send(sock, 'waiting', close=True)
+
+    time.sleep(START / 3)
+
+    os.kill(unit_pid, signal.SIGQUIT)
+
+    # A process serves its request, or reads the QUIT first and exits.
+    for sock in socks:
+        resp = _recv_until_eof(sock)
+        sock.close()
+
+        assert resp.startswith((b'HTTP/1.1 200', b'HTTP/1.1 503')), resp
+
+    # Main exits after its last child.
+    try:
+        assert unit_instance['process'].wait(10) == 0, 'exit code'
+
+    except subprocess.TimeoutExpired:
+        pytest.fail('unitd still runs after a graceful quit')
 
 
 def test_sigterm_cuts_drain_short(unit_pid, skip_alert):

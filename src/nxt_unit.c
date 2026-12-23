@@ -9462,24 +9462,29 @@ retry:
         return NXT_UNIT_AGAIN;
     }
 
-    if (port_impl->from_socket > 0) {
-        port_impl->from_socket--;
-
-        return NXT_UNIT_OK;
-    }
-
     /*
-     * A QUIT with no READ_SOCKET mark ahead of it was not sent through
-     * the queue, and no mark comes for it later.  The prototype writes a
-     * QUIT to the bare socket of a worker whose queue it has not mapped
-     * yet.  That worker has not sent PROCESS_READY.  A suspended QUIT
-     * keeps the worker alive until SIGTERM.  A QUIT needs no order with
-     * the queued messages, so act on it now.
+     * A QUIT on the socket never has a READ_SOCKET mark: a sender that has
+     * the queue puts the QUIT into the queue.  The prototype and main write
+     * it to the bare socket of a worker whose queue they have not mapped
+     * yet.  That worker has not sent PROCESS_READY.  A suspended QUIT would
+     * wait for a mark that never comes.  A QUIT needs no order with the
+     * queued messages, so act on it now.
+     *
+     * A mark that has been read already belongs to a later message on the
+     * socket, so keep it.  If the QUIT takes it, that later message is
+     * suspended for good.  It can be the MMAP that a request waits for, and
+     * a graceful quit waits for the request.
      */
     if (nxt_unit_is_socket_quit(rbuf)) {
         nxt_unit_debug(ctx, "port{%d,%d} recv %d quit",
                        (int) port->id.pid, (int) port->id.id,
                        (int) rbuf->size);
+
+        return NXT_UNIT_OK;
+    }
+
+    if (port_impl->from_socket > 0) {
+        port_impl->from_socket--;
 
         return NXT_UNIT_OK;
     }
