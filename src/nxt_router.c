@@ -3036,7 +3036,7 @@ nxt_router_conf_error_tls(nxt_task_t *task, nxt_queue_t *sockets)
          * SSL_CTX_free(NULL) does nothing.
          */
         if (skcf->tls != NULL && skcf->tls->bundle != NULL) {
-            task->thread->runtime->tls->server_free(task, skcf->tls);
+            skcf->tls->lib->server_free(task, skcf->tls);
         }
     }
 }
@@ -6549,7 +6549,7 @@ nxt_router_conf_release(nxt_task_t *task, nxt_socket_conf_joint_t *joint)
 
 #if (NXT_TLS)
     if (skcf != NULL && skcf->tls != NULL) {
-        task->thread->runtime->tls->server_free(task, skcf->tls);
+        skcf->tls->lib->server_free(task, skcf->tls);
     }
 #endif
 
