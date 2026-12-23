@@ -1,5 +1,6 @@
-// wasi:keyvalue has no expiry.  This interface adds it, for the backends
-// that can drop a value by itself: "scope": "host" and "scope": "redis".
+// What wasi:keyvalue does not have: expiry, and the steps a lock needs.
+// Linked for the stores that all workers share: "scope": "host" and
+// "scope": "redis".  Without "ttl-ms" a value has no expiry.
 package unit:keyvalue@0.1.0;
 
 interface expirable {
@@ -8,4 +9,21 @@ interface expirable {
   /// Like bucket.set(), but the key is gone `ttl-ms` milliseconds later.
   set-with-ttl: func(bucket: borrow<bucket>, key: string, value: list<u8>,
                      ttl-ms: u64) -> result<_, error>;
+
+  /// Set the key only if it does not exist.  `true` if it was set.
+  set-if-absent: func(bucket: borrow<bucket>, key: string, value: list<u8>,
+                      ttl-ms: option<u64>) -> result<bool, error>;
+
+  /// Set the key only if its value is `expected`.  `true` if it was set.
+  compare-and-set: func(bucket: borrow<bucket>, key: string,
+                        expected: list<u8>, value: list<u8>,
+                        ttl-ms: option<u64>) -> result<bool, error>;
+
+  /// Delete the key only if its value is `expected`.  `true` if it was.
+  compare-and-delete: func(bucket: borrow<bucket>, key: string,
+                           expected: list<u8>) -> result<bool, error>;
+
+  /// Delete every key of the bucket.  Not one step: a key that is written
+  /// during the call can stay.
+  delete-all: func(bucket: borrow<bucket>) -> result<_, error>;
 }

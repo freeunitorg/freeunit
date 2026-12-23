@@ -160,6 +160,45 @@ impl KvBackend for RedisStore {
         self.call(&[b"DEL", key.as_bytes()]).map(drop)
     }
 
+    fn set_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8]>,
+        value: &[u8],
+        ttl_ms: Option<u64>,
+    ) -> Result<bool, KvError> {
+        // A script runs as one step.  "PX 0" is an error in Redis, and a
+        // value that expires at once is the same as none.
+        let ttl = ttl_ms.map(|t| t.max(1).to_string());
+        let ttl = ttl.as_deref().unwrap_or("").as_bytes();
+        let k = key.as_bytes();
+        let set: &[u8] = b"local t = ARGV[2] ~= '' \
+            local ok; if t then ok = redis.call('SET', KEYS[1], ARGV[1], \
+            'PX', ARGV[2]) else ok = redis.call('SET', KEYS[1], ARGV[1]) end";
+        let mut script = match expected {
+            None => b"if redis.call('EXISTS', KEYS[1]) == 1 then return 0 \
+                      end "
+                .to_vec(),
+            Some(_) => b"if redis.call('GET', KEYS[1]) ~= ARGV[3] then \
+                         return 0 end "
+                .to_vec(),
+        };
+        script.extend_from_slice(set);
+        script.extend_from_slice(b" return 1");
+        let expected = expected.unwrap_or(b"");
+        let reply =
+            self.call(&[b"EVAL", &script, b"1", k, value, ttl, expected])?;
+        Ok(matches!(reply, Reply::Simple(v) if v == b"1"))
+    }
+
+    fn delete_if(&self, key: &str, expected: &[u8]) -> Result<bool, KvError> {
+        let script: &[u8] = b"if redis.call('GET', KEYS[1]) ~= ARGV[1] then \
+            return 0 end return redis.call('DEL', KEYS[1])";
+        let reply =
+            self.call(&[b"EVAL", script, b"1", key.as_bytes(), expected])?;
+        Ok(matches!(reply, Reply::Simple(v) if v == b"1"))
+    }
+
     fn list_keys(
         &self,
         cursor: u64,

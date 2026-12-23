@@ -596,6 +596,31 @@ impl KvBackend for HostStore {
         Ok((keys, next))
     }
 
+    fn set_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8]>,
+        value: &[u8],
+        ttl_ms: Option<u64>,
+    ) -> Result<bool, KvError> {
+        let mut g = self.lock()?;
+        if g.get(key).as_ref().map(|(v, _)| v.as_slice()) != expected {
+            return Ok(false);
+        }
+        let expires = ttl_ms.map_or(0, |t| now_ms().saturating_add(t));
+        g.set(key, value, expires)?;
+        Ok(true)
+    }
+
+    fn delete_if(&self, key: &str, expected: &[u8]) -> Result<bool, KvError> {
+        let mut g = self.lock()?;
+        if g.get(key).as_ref().map(|(v, _)| v.as_slice()) != Some(expected) {
+            return Ok(false);
+        }
+        g.delete(key);
+        Ok(true)
+    }
+
     fn increment(&self, key: &str, delta: u64) -> Result<u64, KvError> {
         let mut g = self.lock()?;
         // A counter with an expiry keeps it: that is a rate limit.
@@ -772,6 +797,24 @@ mod tests {
         assert!(s.set_with_ttl("c", b"1", 60_000).is_ok());
         assert!(matches!(s.increment("c", 1), Ok(2)));
         assert!(s.lock().ok().unwrap().get("c").unwrap().1 != 0);
+    }
+
+    #[test]
+    fn set_if_and_delete_if_are_a_lock() {
+        let s = HostStore::create(64 * 1024).unwrap();
+        assert!(matches!(s.set_if("l", None, b"me", Some(200)), Ok(true)));
+        assert!(matches!(s.set_if("l", None, b"you", None), Ok(false)));
+        assert!(matches!(s.delete_if("l", b"you"), Ok(false)));
+        assert!(matches!(
+            s.set_if("l", Some(b"me"), b"me", Some(200)),
+            Ok(true)
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // An expired lock is free, and its old owner does not hold it.
+        assert!(matches!(s.delete_if("l", b"me"), Ok(false)));
+        assert!(matches!(s.set_if("l", None, b"you", None), Ok(true)));
+        assert!(matches!(s.delete_if("l", b"you"), Ok(true)));
+        assert!(matches!(s.get("l"), Ok(None)));
     }
 
     #[test]

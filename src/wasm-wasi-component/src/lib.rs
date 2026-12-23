@@ -396,6 +396,7 @@ impl GlobalState {
                     |s: &mut StoreState| keyvalue::KvView {
                         store: s.kv.as_deref(),
                         table: &mut s.table,
+                        named_buckets: s.named_buckets,
                     },
                     atomics,
                 )
@@ -486,6 +487,11 @@ impl GlobalState {
             http: WasiHttpCtx::new(),
             hooks: DenyOutboundHttp,
             kv: self.kv.clone(),
+            named_buckets: self
+                .global_config
+                .keyvalue
+                .as_ref()
+                .is_some_and(|c| c.scope != keyvalue::Scope::Process),
         };
         let mut store = Store::new(&self.engine, data);
 
@@ -1072,6 +1078,7 @@ struct StoreState {
     table: ResourceTable,
     hooks: DenyOutboundHttp,
     kv: Option<Arc<dyn keyvalue::KvBackend>>,
+    named_buckets: bool,
 }
 
 /// Guest-initiated outbound HTTP is deliberately not supported.

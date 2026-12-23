@@ -90,6 +90,25 @@ pub trait KvBackend: Send + Sync {
         Err(KvError::Other("this store has no expiry".into()))
     }
 
+    /// Set the key if its value is `expected`, `None` for no value.  One
+    /// step.  `true` if it was set.
+    fn set_if(
+        &self,
+        _key: &str,
+        _expected: Option<&[u8]>,
+        _value: &[u8],
+        _ttl_ms: Option<u64>,
+    ) -> Result<bool, KvError> {
+        Err(KvError::Other("this store has no compare-and-set".into()))
+    }
+
+    /// Delete the key if its value is `expected`.  One step.
+    fn delete_if(&self, _key: &str, _expected: &[u8]) -> Result<bool, KvError> {
+        Err(KvError::Other(
+            "this store has no compare-and-delete".into(),
+        ))
+    }
+
     fn exists(&self, key: &str) -> Result<bool, KvError> {
         Ok(self.get(key)?.is_some())
     }
@@ -241,9 +260,14 @@ impl KvBackend for ProcessStore {
     }
 }
 
-/// The resource behind a guest's `bucket` handle.  There is one bucket, so
-/// it holds nothing; the data stays in the backend.
-pub struct KvBucket;
+/// The resource behind a guest's `bucket` handle: what goes before each key
+/// in the backend.  The data stays in the backend.
+pub struct KvBucket {
+    prefix: String,
+}
+
+/// The longest bucket name.
+const MAX_BUCKET_NAME: usize = 128;
 
 #[doc(hidden)]
 pub enum KvError {
@@ -262,6 +286,9 @@ impl From<ResourceTableError> for KvError {
 pub struct KvView<'a> {
     pub store: Option<&'a dyn KvBackend>,
     pub table: &'a mut ResourceTable,
+    /// A shared store has any number of buckets; the store of one process
+    /// has only "default".
+    pub named_buckets: bool,
 }
 
 impl KvView<'_> {
@@ -269,13 +296,14 @@ impl KvView<'_> {
         self.store.ok_or(KvError::AccessDenied)
     }
 
-    /// Check that the handle is one of ours, then return the backend.
+    /// Check that the handle is one of ours, then return the backend and
+    /// the bucket's key prefix.
     fn bucket(
         &self,
         bucket: &Resource<KvBucket>,
-    ) -> Result<&dyn KvBackend, KvError> {
-        self.table.get(bucket)?;
-        self.store()
+    ) -> Result<(&dyn KvBackend, &str), KvError> {
+        let b = self.table.get(bucket)?;
+        Ok((self.store()?, &b.prefix))
     }
 }
 
@@ -285,10 +313,21 @@ impl keyvalue::store::Host for KvView<'_> {
         identifier: String,
     ) -> Result<Resource<KvBucket>, KvError> {
         self.store()?;
-        if !identifier.is_empty() && identifier != "default" {
+        let name = match identifier.as_str() {
+            "" => "default",
+            n => n,
+        };
+        let prefix = if self.named_buckets {
+            if name.len() > MAX_BUCKET_NAME || name.contains('\0') {
+                return Err(KvError::NoSuchStore);
+            }
+            format!("{name}\0")
+        } else if name == "default" {
+            String::new()
+        } else {
             return Err(KvError::NoSuchStore);
-        }
-        Ok(self.table.push(KvBucket)?)
+        };
+        Ok(self.table.push(KvBucket { prefix })?)
     }
 
     fn convert_error(
@@ -309,7 +348,8 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         key: String,
     ) -> Result<Option<Vec<u8>>, KvError> {
-        self.bucket(&bucket)?.get(&key)
+        let (store, p) = self.bucket(&bucket)?;
+        store.get(&format!("{p}{key}"))
     }
 
     fn set(
@@ -318,7 +358,8 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         key: String,
         value: Vec<u8>,
     ) -> Result<(), KvError> {
-        self.bucket(&bucket)?.set(&key, &value)
+        let (store, p) = self.bucket(&bucket)?;
+        store.set(&format!("{p}{key}"), &value)
     }
 
     fn delete(
@@ -326,7 +367,8 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         key: String,
     ) -> Result<(), KvError> {
-        self.bucket(&bucket)?.delete(&key)
+        let (store, p) = self.bucket(&bucket)?;
+        store.delete(&format!("{p}{key}"))
     }
 
     fn exists(
@@ -334,7 +376,8 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         key: String,
     ) -> Result<bool, KvError> {
-        self.bucket(&bucket)?.exists(&key)
+        let (store, p) = self.bucket(&bucket)?;
+        store.exists(&format!("{p}{key}"))
     }
 
     fn list_keys(
@@ -342,8 +385,11 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         bucket: Resource<KvBucket>,
         cursor: Option<u64>,
     ) -> Result<keyvalue::store::KeyResponse, KvError> {
-        let (keys, cursor) =
-            self.bucket(&bucket)?.list_keys(cursor.unwrap_or(0))?;
+        let (store, p) = self.bucket(&bucket)?;
+        // A page of the store can have no key of this bucket.
+        let (mut keys, cursor) = store.list_keys(cursor.unwrap_or(0))?;
+        keys.retain(|k| k.starts_with(p));
+        keys.iter_mut().for_each(|k| drop(k.drain(..p.len())));
         Ok(keyvalue::store::KeyResponse { keys, cursor })
     }
 
@@ -359,10 +405,10 @@ impl keyvalue::batch::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
         keys: Vec<String>,
     ) -> Result<Vec<Option<(String, Vec<u8>)>>, KvError> {
-        let store = self.bucket(&bucket)?;
+        let (store, p) = self.bucket(&bucket)?;
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
-            out.push(store.get(&k)?.map(|v| (k, v)));
+            out.push(store.get(&format!("{p}{k}"))?.map(|v| (k, v)));
         }
         Ok(out)
     }
@@ -374,9 +420,9 @@ impl keyvalue::batch::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
         key_values: Vec<(String, Vec<u8>)>,
     ) -> Result<(), KvError> {
-        let store = self.bucket(&bucket)?;
+        let (store, p) = self.bucket(&bucket)?;
         for (k, v) in key_values {
-            store.set(&k, &v)?;
+            store.set(&format!("{p}{k}"), &v)?;
         }
         Ok(())
     }
@@ -386,9 +432,9 @@ impl keyvalue::batch::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
         keys: Vec<String>,
     ) -> Result<(), KvError> {
-        let store = self.bucket(&bucket)?;
+        let (store, p) = self.bucket(&bucket)?;
         for k in keys {
-            store.delete(&k)?;
+            store.delete(&format!("{p}{k}"))?;
         }
         Ok(())
     }
@@ -401,7 +447,8 @@ impl keyvalue::atomics::Host for KvView<'_> {
         key: String,
         delta: u64,
     ) -> Result<u64, KvError> {
-        self.bucket(&bucket)?.increment(&key, delta)
+        let (store, p) = self.bucket(&bucket)?;
+        store.increment(&format!("{p}{key}"), delta)
     }
 }
 
@@ -413,7 +460,57 @@ impl expirable::Host for KvView<'_> {
         value: Vec<u8>,
         ttl_ms: u64,
     ) -> Result<(), KvError> {
-        self.bucket(&bucket)?.set_with_ttl(&key, &value, ttl_ms)
+        let (store, p) = self.bucket(&bucket)?;
+        store.set_with_ttl(&format!("{p}{key}"), &value, ttl_ms)
+    }
+
+    fn set_if_absent(
+        &mut self,
+        bucket: Resource<KvBucket>,
+        key: String,
+        value: Vec<u8>,
+        ttl_ms: Option<u64>,
+    ) -> Result<bool, KvError> {
+        let (store, p) = self.bucket(&bucket)?;
+        store.set_if(&format!("{p}{key}"), None, &value, ttl_ms)
+    }
+
+    fn compare_and_set(
+        &mut self,
+        bucket: Resource<KvBucket>,
+        key: String,
+        expected: Vec<u8>,
+        value: Vec<u8>,
+        ttl_ms: Option<u64>,
+    ) -> Result<bool, KvError> {
+        let (store, p) = self.bucket(&bucket)?;
+        store.set_if(&format!("{p}{key}"), Some(&expected), &value, ttl_ms)
+    }
+
+    fn compare_and_delete(
+        &mut self,
+        bucket: Resource<KvBucket>,
+        key: String,
+        expected: Vec<u8>,
+    ) -> Result<bool, KvError> {
+        let (store, p) = self.bucket(&bucket)?;
+        store.delete_if(&format!("{p}{key}"), &expected)
+    }
+
+    fn delete_all(
+        &mut self,
+        bucket: Resource<KvBucket>,
+    ) -> Result<(), KvError> {
+        let (store, p) = self.bucket(&bucket)?;
+        let mut cursor = Some(0);
+        while let Some(c) = cursor {
+            let (keys, next) = store.list_keys(c)?;
+            for k in keys.iter().filter(|k| k.starts_with(p)) {
+                store.delete(k)?;
+            }
+            cursor = next;
+        }
+        Ok(())
     }
 }
 
@@ -452,6 +549,7 @@ mod tests {
         let mut kv = KvView {
             store: Some(store),
             table,
+            named_buckets: false,
         };
         let Ok(b) = kv.open(String::new()) else {
             panic!("open")
