@@ -1619,6 +1619,57 @@ nxt_unit_msg_test_split_body_fd_case(void *data)
 
 
 /*
+ * A request whose body starts in preread_content ("ab") and ends in a
+ * REQ_BODY message that has its payload ("cd") in the message itself.  The
+ * router sends a body part like this when the part is too small for a
+ * record of shared memory: the last bytes of a body that is larger than a
+ * segment.  The part was not read, so the body was never complete and the
+ * request handler did not run.
+ */
+static int
+nxt_unit_msg_test_plain_body_case(void *data)
+{
+    int             rc;
+    u_char          buf[sizeof(nxt_port_msg_t) + 2];
+    nxt_port_msg_t  msg;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_SPLIT_BODY;
+
+    rc = nxt_unit_msg_test_send_request(2, nxt_unit_msg_test_edit_more_body);
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0) {
+        return 2;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = nxt_unit_msg_test_stream;
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.reply_port = nxt_unit_msg_test_reply_port;
+    msg.type = _NXT_PORT_MSG_REQ_BODY;
+    msg.last = 0;
+
+    memcpy(buf, &msg, sizeof(msg));
+    memcpy(buf + sizeof(msg), "cd", 2);
+
+    rc = nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, buf, sizeof(buf),
+                                   -1);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        printf("unit msg test: plain body rc %d, handler %d, ok %d\n",
+               rc, nxt_unit_msg_test_handler_calls,
+               nxt_unit_msg_test_handler_ok);
+        fflush(stdout);
+
+        return 3;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
  * When read() on content_fd fails (e.g. EBADF on a write-only pipe end)
  * after preread bytes ("ab") have already been copied from content_buf,
  * nxt_unit_request_read() must return the 2 preread bytes rather than -1.
@@ -4814,6 +4865,10 @@ main(void)
     nxt_unit_msg_test_in_child("a request body split across content_buf and "
                                "content_fd is read without overflow",
                                nxt_unit_msg_test_split_body_fd_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a body part in a plain message is read",
+                               nxt_unit_msg_test_plain_body_case, NULL,
                                NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a content_fd read error after preread bytes "

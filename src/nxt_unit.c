@@ -2103,6 +2103,43 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
         return NXT_UNIT_OK;
     }
 
+    /*
+     * The router sends a body part of a few bytes in the message itself
+     * and not through shared memory.  The read buffer of the message does
+     * not live as long as the request, so the part is copied.
+     */
+    if (recv_msg->mmap == 0 && recv_msg->size > 0) {
+        b = nxt_unit_mmap_buf_get(ctx);
+        if (nxt_slow_path(b == NULL)) {
+            nxt_unit_req_alert(req, "failed to allocate buf for a body part");
+
+            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+
+            return NXT_UNIT_ERROR;
+        }
+
+        b->free_ptr = nxt_unit_malloc(ctx, recv_msg->size);
+        if (nxt_slow_path(b->free_ptr == NULL)) {
+            nxt_unit_req_alert(req, "failed to allocate memory for a body "
+                               "part");
+
+            nxt_unit_mmap_buf_release(b);
+
+            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+
+            return NXT_UNIT_ERROR;
+        }
+
+        memcpy(b->free_ptr, recv_msg->start, recv_msg->size);
+
+        b->plain_ptr = b->free_ptr;
+        b->buf.start = b->free_ptr;
+        b->buf.free = b->buf.start;
+        b->buf.end = b->buf.start + recv_msg->size;
+
+        nxt_unit_mmap_buf_insert(&recv_msg->incoming_buf, b);
+    }
+
     l = req->content_buf->end - req->content_buf->free;
 
     for (b = recv_msg->incoming_buf; b != NULL; b = b->next) {
