@@ -109,6 +109,67 @@ The callable gets no arguments and its return value is ignored.  It reads
 the request from the superglobals and `php://input`, and answers with
 `echo`, `header()` and `http_response_code()`, as a classic script does.
 
+## Other entry scripts
+
+A worker application serves one script.  Give the other entry scripts of a
+site, such as Drupal's `update.php`, `core/install.php` and
+`core/rebuild.php`, a second application without `"worker"`, and choose the
+application in the routes:
+
+```json
+{
+    "routes": [
+        {
+            "match": {
+                "uri": ["/update.php", "/update.php/*", "/core/install.php",
+                        "/core/rebuild.php"]
+            },
+            "action": {"pass": "applications/direct"}
+        },
+        {
+            "match": {"uri": ["*.php", "*.php/*", "!/index.php",
+                              "!/index.php/*"]},
+            "action": {"return": 404}
+        },
+        {
+            "match": {"uri": ["!/index.php", "!/index.php/*"]},
+            "action": {
+                "share": "/www/site/web$uri",
+                "fallback": {"pass": "applications/site"}
+            }
+        },
+        {
+            "action": {"pass": "applications/site"}
+        }
+    ],
+
+    "applications": {
+        "site": {
+            "type": "php",
+            "root": "/www/site",
+            "script": "worker.php",
+            "worker": true
+        },
+
+        "direct": {
+            "type": "php",
+            "root": "/www/site/web",
+            "processes": {"max": 1, "spare": 0, "idle_timeout": 20}
+        }
+    }
+}
+```
+
+The second rule matters: without it, `"share"` sends the source of every
+other PHP file, `settings.php` with the database password included.  A real
+site also refuses its other private files (`*.module`, `*.yml`, `/vendor/*`
+and so on).
+
+The two applications share the database and the session cookie, but not the
+memory.  After `update.php`, a module installation or a cache rebuild that
+another process ran, restart the worker application (see "The life of a
+process"): its processes keep the old service container.
+
 ## Functions
 
 All five functions exist only with PHP 8.1 or later; with an older PHP
