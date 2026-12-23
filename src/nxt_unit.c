@@ -4100,6 +4100,17 @@ nxt_unit_response_write_cb(nxt_unit_request_info_t *req,
             buf->free += n;
         }
 
+        if (buf->free == buf->start) {
+            /*
+             * The end was not known before this read: the data end where the
+             * previous buffer does.  A shared memory buffer has no room for
+             * a plain message header.
+             */
+            nxt_unit_free_outgoing_buf(&mmap_buf);
+
+            continue;
+        }
+
         rc = nxt_unit_mmap_buf_send(req, &mmap_buf, 0);
         if (nxt_slow_path(rc != NXT_UNIT_OK)) {
             nxt_unit_req_error(req, "Failed to send content");
