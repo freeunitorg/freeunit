@@ -36,6 +36,19 @@
 #endif
 
 
+/*
+ * OpenSSL 4.1 deprecates ASN1_STRING_length(), and the replacement does not
+ * exist before 4.1.  The strings here come from a parsed certificate, so the
+ * length fits in an int.
+ */
+
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+#define nxt_openssl_string_length(s)  ((int) ASN1_STRING_get_length(s))
+#else
+#define nxt_openssl_string_length(s)  ASN1_STRING_length(s)
+#endif
+
+
 struct nxt_cert_s {
     EVP_PKEY          *key;
     nxt_uint_t        count;
@@ -743,7 +756,7 @@ nxt_openssl_cert_name_text(NXT_X509_CONST X509_NAME *x509_name, int nid,
 
     data = X509_NAME_ENTRY_get_data(entry);
 
-    len = ASN1_STRING_length(data);
+    len = nxt_openssl_string_length(data);
     if (nxt_slow_path(len < 0)) {
         return NXT_DECLINED;
     }
@@ -790,7 +803,7 @@ nxt_openssl_cert_alt_names_details(nxt_mp_t *mp,
             continue;
         }
 
-        str.length = ASN1_STRING_length(name->d.dNSName);
+        str.length = nxt_openssl_string_length(name->d.dNSName);
         str.start = (u_char *) ASN1_STRING_get0_data(name->d.dNSName);
 
         ret = nxt_conf_set_element_string_dup(array, mp, i++, &str);
