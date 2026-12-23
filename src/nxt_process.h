@@ -160,6 +160,13 @@ struct nxt_process_s {
      */
     nxt_pid_t                parent_ns_pid;
 
+    /*
+     * The stderr of this worker is the "stderr" file of its application, not
+     * the main log.  nxt_app_set_logs() sets it in the worker when it has
+     * opened the file, and main gets it with WHOAMI.
+     */
+    nxt_bool_t               own_stderr;
+
     const char               *name;
     nxt_port_t               *parent_port;
 

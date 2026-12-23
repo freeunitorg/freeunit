@@ -1207,7 +1207,9 @@ nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
 
     nxt_runtime_process_each(rt, process) {
 
-        if (nxt_pid == process->pid) {
+        /* A new main log must not replace the file of an application. */
+
+        if (nxt_pid == process->pid || process->own_stderr) {
             continue;
         }
 
