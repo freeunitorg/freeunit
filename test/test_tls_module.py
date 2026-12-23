@@ -9,12 +9,9 @@ with the real module need build/lib/unit/modules/*.tls.so, from
 import json
 import os
 import re
-import shlex
-import shutil
 import signal
 import socket
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -22,9 +19,9 @@ import pytest
 
 from unit import port as port_map
 from unit.applications.tls import ApplicationTLS
+from unit.core_module import Unit
 from unit.http import HTTP1
 from unit.option import option
-from unit.utils import public_dir
 
 NOT_LOADED = 'TLS module is not loaded'
 
@@ -44,177 +41,15 @@ def tls_module_build():
         pytest.skip('unitd is not configured with --tls-module')
 
 
-def makefile_var(name):
-    """The words of one variable of build/Makefile."""
-    text = Path(f'{option.current_dir}/build/Makefile').read_text(
-        encoding='utf-8'
-    )
-    match = re.search(rf'^{name}[ \t]*=(.*)$', text, re.M)
-
-    assert match is not None, f'{name} in build/Makefile'
-
-    return shlex.split(match.group(1).replace('$(EXTRA_CFLAGS)', ''))
-
-
-class Unit:
-    """A unitd with a modules directory of its own."""
-
-    def __init__(self):
-        self.dir = tempfile.mkdtemp(prefix='unit-test-tls-module-')
-
-        self.modules = f'{self.dir}/modules'
-        self.log = f'{self.dir}/unit.log'
-        self.control = f'{self.dir}/control.unit.sock'
-        self.process = None
-
-        for name in (self.modules, f'{self.dir}/state'):
-            Path(name).mkdir()
-
-        public_dir(self.dir)
-
-    def cc(self, source, name='bad.tls.so'):
-        """Build a module from C source with the flags of the build."""
-        path = f'{self.dir}/{name}.c'
-        Path(path).write_text(source, encoding='utf-8')
-
-        flags = [f for f in makefile_var('CFLAGS') if f != '-Werror']
-        result = subprocess.run(
-            [
-                *makefile_var('CC'),
-                *flags,
-                *makefile_var('NXT_INCS'),
-                '-shared',
-                '-fPIC',
-                '-o',
-                f'{self.modules}/{name}',
-                path,
-            ],
-            check=False,
-            capture_output=True,
-            # The include paths of the build are relative to the source tree.
-            cwd=option.current_dir,
-        )
-
-        assert result.returncode == 0, result.stderr.decode()
-
-        public_dir(self.dir)
-
-    def real_module(self):
-        built = Path(f'{option.current_dir}/build/lib/unit/modules')
-        modules = sorted(built.glob('*.tls.so'))
-
-        if not modules:
-            pytest.skip('no TLS module is built')
-
-        shutil.copy(modules[0], self.modules)
-
-        for module in built.glob('python*.unit.so'):
-            shutil.copy(module, self.modules)
-
-        public_dir(self.dir)
-
-    def start(self, *options):
-        args = [
-            f'{option.current_dir}/build/sbin/unitd',
-            '--no-daemon',
-            '--modulesdir',
-            self.modules,
-            '--statedir',
-            f'{self.dir}/state',
-            '--pid',
-            f'{self.dir}/unit.pid',
-            '--log',
-            self.log,
-            '--control',
-            f'unix:{self.control}',
-            '--tmpdir',
-            self.dir,
-            *options,
-        ]
-
-        if option.user:
-            args.extend(['--user', option.user])
-
-        self.process = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-
-        # The controller listens after the router applied the stored
-        # configuration, or refused it.
-        for _ in range(150):
-            if Path(self.control).exists():
-                return
-
-            time.sleep(0.1)
-
-        pytest.fail(f'unitd did not start:\n{self.text()}')
-
-    def stop(self):
-        if self.process is None:
-            return
-
-        self.process.send_signal(signal.SIGTERM)
-
-        try:
-            self.process.wait(timeout=30)
-
-        finally:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-            self.process = None
-
-    def remove(self):
-        self.stop()
-        shutil.rmtree(self.dir, ignore_errors=True)
-
-    def request(self, method, url, body=''):
-        kwargs = {'url': url, 'sock_type': 'unix', 'addr': self.control}
-
-        if method == 'put':
-            kwargs['body'] = body
-
-        return json.loads(getattr(HTTP1(), method)(**kwargs)['body'])
-
-    def conf(self, conf):
-        return self.request('put', '/config', json.dumps(conf))
-
-    def text(self):
-        if not Path(self.log).exists():
-            return ''
-
-        return Path(self.log).read_text(encoding='utf-8', errors='ignore')
-
-    def processes(self):
-        """The processes of this unitd: {pid: title}."""
-        found = {}
-
-        for stat in Path('/proc').glob('[0-9]*/stat'):
-            try:
-                fields = stat.read_text().rsplit(')', 1)[1].split()
-
-                if int(fields[2]) != self.process.pid:
-                    continue
-
-                cmdline = stat.with_name('cmdline').read_bytes()
-
-            except OSError:
-                continue
-
-            title = cmdline.rstrip(b'\0').decode(errors='replace')
-            found[int(stat.parent.name)] = title
-
-        return found
+def real_module(unit):
+    unit.copy('*.tls.so', 1)
+    unit.copy('python*.unit.so')
 
 
 @pytest.fixture()
 def unit():
     instance = Unit()
+    instance.copy_http1()
 
     yield instance
 
@@ -280,7 +115,7 @@ def test_tls_module_two_files(unit):
 
 def test_tls_module_option(unit):
     """--tls-module loads the named file and leaves the others alone."""
-    unit.real_module()
+    real_module(unit)
     module = next(Path(unit.modules).glob('*.tls.so'))
     Path(f'{unit.modules}/other.tls.so').write_text('x', encoding='utf-8')
 
@@ -296,7 +131,7 @@ def test_tls_module_option(unit):
 
 
 def test_tls_module_option_missing(unit):
-    unit.real_module()
+    real_module(unit)
 
     check_without_tls(
         unit,
@@ -332,7 +167,7 @@ def test_tls_module_truncated(unit, percent):
     if option.system != 'Linux':
         pytest.skip('requires ELF')
 
-    unit.real_module()
+    real_module(unit)
 
     module = next(Path(unit.modules).glob('*.tls.so'))
     size = module.stat().st_size * percent // 100
@@ -345,6 +180,7 @@ def test_tls_module_truncated(unit, percent):
 
 def test_tls_module_undefined_symbol(unit):
     unit.cc(
+        'bad.tls.so',
         'extern void no_such_function(void);\n'
         'void (*nxt_tls_module)(void) = no_such_function;\n'
     )
@@ -353,7 +189,7 @@ def test_tls_module_undefined_symbol(unit):
 
 
 def test_tls_module_no_table(unit):
-    unit.cc('int  other_symbol = 1;\n')
+    unit.cc('bad.tls.so', 'int  other_symbol = 1;\n')
 
     check_without_tls(unit, r'bad\.tls\.so": no "nxt_tls_module" symbol')
 
@@ -361,6 +197,7 @@ def test_tls_module_no_table(unit):
 def test_tls_module_wrong_version(unit):
     # A table of another version can end right after "version".
     unit.cc(
+        'bad.tls.so',
         '__attribute__((visibility("default")))\n'
         'const unsigned int  nxt_tls_module = 1000;\n'
     )
@@ -387,6 +224,7 @@ def test_tls_module_wrong_version(unit):
 )
 def test_tls_module_wrong_compat(unit, source, reason):
     unit.cc(
+        'bad.tls.so',
         '#include <nxt_main.h>\n'
         f'{source}'
         'NXT_EXPORT const nxt_tls_lib_t  nxt_tls_module = {\n'
@@ -429,7 +267,7 @@ def test_tls_module_truncated_no_sections(unit):
     if option.system != 'Linux':
         pytest.skip('requires ELF')
 
-    unit.real_module()
+    real_module(unit)
     module = next(Path(unit.modules).glob('*.tls.so'))
     data = bytearray(module.read_bytes())
 
@@ -461,7 +299,7 @@ def test_tls_module_router_without(unit):
     if option.system != 'Linux':
         pytest.skip('requires /proc')
 
-    unit.real_module()
+    real_module(unit)
     unit.start()
 
     resp = unit.request('put', '/certificates/default', certificate(unit))
@@ -504,7 +342,7 @@ def test_tls_module_controller_restart(unit):
     if option.system != 'Linux':
         pytest.skip('requires /proc')
 
-    unit.real_module()
+    real_module(unit)
     unit.start()
 
     resp = unit.request('put', '/certificates/default', certificate(unit))
@@ -559,7 +397,7 @@ def test_tls_module_stored_empty_tls(unit):
 
 
 def test_tls_module_stored_configuration(unit):
-    unit.real_module()
+    real_module(unit)
     unit.start()
 
     resp = unit.request('put', '/certificates/default', certificate(unit))
@@ -602,7 +440,7 @@ def test_tls_module_processes(unit):
     if option.system != 'Linux':
         pytest.skip('requires /proc/PID/maps')
 
-    unit.real_module()
+    real_module(unit)
 
     if not list(Path(unit.modules).glob('python*.unit.so')):
         pytest.skip('requires a Python module')

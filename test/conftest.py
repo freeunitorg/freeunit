@@ -19,6 +19,7 @@ import pytest
 
 from unit.check.check_prerequisites import check_prerequisites
 from unit.check.discover_available import discover_available
+from unit.check.http1 import check_http1
 from unit.http import HTTP1
 from unit.log import Log
 from unit.log import print_log_on_assert
@@ -668,6 +669,8 @@ def unit_run(state_dir=None):
 
     if not Path(unitd).is_file():
         sys.exit('Could not find unit')
+
+    check_http1(unitd, modulesdir)
 
     temporary_dir = tempfile.mkdtemp(prefix='unit-test-')
     option.temp_dir = temporary_dir
