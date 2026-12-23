@@ -346,6 +346,16 @@ free_port:
 }
 
 
+static void
+nxt_process_listen_socket_close(nxt_task_t *task, nxt_listen_socket_t *ls)
+{
+    if (ls != NULL && ls->socket != -1) {
+        nxt_socket_close(task, ls->socket);
+        ls->socket = -1;
+    }
+}
+
+
 static nxt_int_t
 nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 {
@@ -375,16 +385,13 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
     rt = task->thread->runtime;
 
     /*
-     * main creates the control listen socket before it forks.  Only the
-     * controller accepts connections on it.  Close it in every other
-     * child.  main keeps it for a restart of the controller.
+     * main creates the control and the status listen sockets before it
+     * forks.  Only the controller accepts connections on them.  Close them
+     * in every other child.  main keeps them for a restart of the controller.
      */
-    if (ptype != NXT_PROCESS_CONTROLLER
-        && rt->controller_socket != NULL
-        && rt->controller_socket->socket != -1)
-    {
-        nxt_socket_close(task, rt->controller_socket->socket);
-        rt->controller_socket->socket = -1;
+    if (ptype != NXT_PROCESS_CONTROLLER) {
+        nxt_process_listen_socket_close(task, rt->controller_socket);
+        nxt_process_listen_socket_close(task, rt->status_socket);
     }
 
     /*

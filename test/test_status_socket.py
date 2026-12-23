@@ -684,3 +684,56 @@ def test_status_socket_tcp_warning(unitd, address, warned):
     assert (
         'has no access control and no TLS' in unit.read_log()
     ) == warned, 'warning'
+
+
+@pytest.mark.skipif(option.system != 'Linux', reason='/proc is Linux only')
+def test_status_socket_fd(unitd):
+    """Only main and the controller hold the listening sockets."""
+
+    def titles(ppid):
+        found = {}
+
+        for entry in Path('/proc').iterdir():
+            try:
+                fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+                title = (entry / 'cmdline').read_bytes().decode()
+            except (OSError, IndexError):
+                continue
+
+            if int(fields[1]) == ppid:
+                found[title.split('\0')[0].strip()] = entry
+
+        return found
+
+    def held(proc, inode):
+        for fd in (proc / 'fd').iterdir():
+            try:
+                if os.readlink(fd) == f'socket:[{inode}]':
+                    return True
+            except OSError:
+                pass
+
+        return False
+
+    unit = status_unit(unitd)
+    assert req('get', '/status', unit.status)['status'] == 200, 'serves'
+
+    main = unit.process.pid
+    procs = titles(main)
+    assert {'unit: controller', 'unit: router'} <= procs.keys(), 'processes'
+
+    rows = Path(f'/proc/{main}/net/unix').read_text().splitlines()[1:]
+
+    for path in (unit.control, unit.status):
+        # The socket is bound to "<path>.tmp" and then renamed.  The flag
+        # is SO_ACCEPTCON: the socket listens.
+        inodes = [
+            row.split()[6]
+            for row in rows
+            if row.endswith((f' {path}', f' {path}.tmp'))
+            and int(row.split()[3], 16) & 0x10000
+        ]
+        assert len(inodes) == 1, f'listening socket {path}'
+
+        assert held(procs['unit: controller'], inodes[0]), 'controller'
+        assert not held(procs['unit: router'], inodes[0]), f'router: {path}'
