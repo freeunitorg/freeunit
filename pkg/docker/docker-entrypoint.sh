@@ -11,10 +11,12 @@ SLEEPSEC=1
 NL='
 '
 
-# Prints the files in /docker-entrypoint.d/ that match $1, in name order.
+# Prints the files in /docker-entrypoint.d/ that match $1, in the order of
+# the directory, as 1.37.3 did: in name order, another .json file could stay
+# after an update of the image.  Name order comes with 1.38.
 list_files()
 {
-    /usr/bin/find /docker-entrypoint.d/ -type f -name "$1" | /usr/bin/sort
+    /usr/bin/find /docker-entrypoint.d/ -type f -name "$1"
 }
 
 curl_put()
@@ -73,9 +75,7 @@ if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
 
             echo "$0: Looking for configuration snippets in /docker-entrypoint.d/..."
             # Each .json file replaces the whole /config, so with several of
-            # them only the last one stays.  Apply them in name order, so the
-            # file that stays does not depend on the order of the directory,
-            # and say which one it is.
+            # them only the last one stays.  Say which one it is.
             NCONFIGS=0
             for f in $(list_files "*.json"); do
                 NCONFIGS=$((NCONFIGS + 1))
