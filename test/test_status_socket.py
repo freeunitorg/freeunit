@@ -393,7 +393,7 @@ def test_status_socket_tcp(unitd):
 
 def test_status_socket_same_as_control(unitd):
     """The status socket may not take over the control socket."""
-    unit = unitd('--status', 'unix:{dir}/control.unit.sock')
+    unit = unitd('--status', 'unix:{dir}/control.unit.sock', wait=False)
 
     unit.process.wait(timeout=10)
     assert unit.process.returncode != 0, 'unitd refused to start'
@@ -406,6 +406,21 @@ def test_status_socket_removed_on_exit(unitd):
 
     assert not Path(unit.status).exists(), 'status socket removed'
     assert not Path(unit.control).exists(), 'control socket removed'
+
+
+def test_status_socket_failed_start(unitd):
+    """A start that fails on the status socket leaves no socket file."""
+    unit = unitd(
+        '--status',
+        'unix:{dir}/status.unit.sock',
+        '--status-user',
+        'no-such-user-of-unit',
+        wait=False,
+    )
+
+    assert unit.process.wait(timeout=10) != 0, 'refused'
+    assert not Path(unit.status).exists(), 'status socket file'
+    assert not Path(unit.control).exists(), 'control socket file'
 
 
 def test_status_socket_abstract(unitd):

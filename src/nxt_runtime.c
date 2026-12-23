@@ -27,6 +27,9 @@ static void nxt_runtime_initial_start(nxt_task_t *task, nxt_uint_t status);
 static void nxt_runtime_close_idle_connections(nxt_event_engine_t *engine);
 static void nxt_runtime_stop_all_processes(nxt_task_t *task, nxt_runtime_t *rt);
 static void nxt_runtime_exit(nxt_task_t *task, void *obj, void *data);
+#if (NXT_HAVE_UNIX_DOMAIN)
+static void nxt_runtime_socket_unlink(nxt_sockaddr_t *sa);
+#endif
 static nxt_int_t nxt_runtime_event_engine_change(nxt_task_t *task,
     nxt_runtime_t *rt);
 static nxt_int_t nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt);
@@ -716,29 +719,10 @@ nxt_runtime_exit(nxt_task_t *task, void *obj, void *data)
         }
 
 #if (NXT_HAVE_UNIX_DOMAIN)
-        {
-            nxt_sockaddr_t   *sa;
-            nxt_file_name_t  *name;
+        nxt_runtime_socket_unlink(rt->controller_listen);
 
-            sa = rt->controller_listen;
-
-            /* An abstract socket has no file to remove. */
-
-            if (sa->u.sockaddr.sa_family == AF_UNIX
-                && sa->u.sockaddr_un.sun_path[0] != '\0')
-            {
-                name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-                (void) nxt_file_delete(name);
-            }
-
-            /* nxt_runtime_conf_init() refuses an abstract status socket. */
-
-            sa = rt->status_listen;
-
-            if (sa != NULL && sa->u.sockaddr.sa_family == AF_UNIX) {
-                name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-                (void) nxt_file_delete(name);
-            }
+        if (rt->status_listen != NULL) {
+            nxt_runtime_socket_unlink(rt->status_listen);
         }
 
         nxt_runtime_listen_sockets_unlink(rt);
@@ -1073,7 +1057,7 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
 
     /*
      * The status address is checked before any socket is made, so that a
-     * refused one leaves no control socket file behind.
+     * refused one replaces no control socket file.
      */
 
     if (rt->status_addr != NULL) {
@@ -1122,6 +1106,9 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
         rt->status_socket = nxt_runtime_controller_socket(task, rt,
                                                           rt->status_listen);
         if (rt->status_socket == NULL) {
+#if (NXT_HAVE_UNIX_DOMAIN)
+            nxt_runtime_socket_unlink(rt->controller_listen);
+#endif
             return NXT_ERROR;
         }
     }
@@ -1534,26 +1521,31 @@ void
 nxt_runtime_listen_sockets_unlink(nxt_runtime_t *rt)
 {
     size_t               i;
-    nxt_sockaddr_t       *sa;
-    nxt_file_name_t      *name;
     nxt_listen_socket_t  *ls;
 
     ls = rt->listen_sockets->elts;
 
     for (i = 0; i < rt->listen_sockets->nelts; i++) {
-        sa = ls[i].sockaddr;
-
-        if (sa->u.sockaddr.sa_family != AF_UNIX
-            || sa->u.sockaddr_un.sun_path[0] == '\0')
-        {
-            continue;
-        }
-
-        name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-        (void) nxt_file_delete(name);
+        nxt_runtime_socket_unlink(ls[i].sockaddr);
     }
 
     rt->listen_sockets->nelts = 0;
+}
+
+
+static void
+nxt_runtime_socket_unlink(nxt_sockaddr_t *sa)
+{
+    nxt_file_name_t  *name;
+
+    /* An abstract socket has no file to remove. */
+
+    if (sa->u.sockaddr.sa_family == AF_UNIX
+        && sa->u.sockaddr_un.sun_path[0] != '\0')
+    {
+        name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
+        (void) nxt_file_delete(name);
+    }
 }
 
 #endif

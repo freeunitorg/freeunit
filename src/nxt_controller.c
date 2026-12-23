@@ -1170,8 +1170,7 @@ nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data)
 
     nxt_debug(task, "controller conn init fd:%d", c->socket.fd);
 
-    status_only = (rt->status_socket != NULL
-                   && c->listen->listen == rt->status_socket);
+    status_only = (c->listen->listen == rt->status_socket);
 
     if (status_only) {
         if (nxt_controller_status_conns >= NXT_CONTROLLER_STATUS_CONNS) {
