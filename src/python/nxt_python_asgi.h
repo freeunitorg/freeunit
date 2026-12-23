@@ -35,6 +35,7 @@ typedef struct {
     PyObject         *loop_remove_reader;
     PyObject         *quit_future;
     PyObject         *quit_future_set_result;
+    PyObject         *tasks;
     PyObject         **target_lifespans;
 } nxt_py_asgi_ctx_data_t;
 
@@ -48,6 +49,7 @@ PyObject *nxt_py_asgi_set_result_soon(nxt_unit_request_info_t *req,
     nxt_py_asgi_ctx_data_t *ctx_data, PyObject *future, PyObject *result);
 PyObject *nxt_py_asgi_new_msg(nxt_unit_request_info_t *req, PyObject *type);
 int nxt_py_asgi_future_done(PyObject *future);
+void nxt_py_asgi_task_done(nxt_py_asgi_ctx_data_t *ctx_data, PyObject *task);
 PyObject *nxt_py_asgi_new_scope(nxt_unit_request_info_t *req, PyObject *type,
     PyObject *spec_version);
 
