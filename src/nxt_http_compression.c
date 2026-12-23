@@ -45,6 +45,12 @@ enum nxt_http_comp_scheme_e {
 };
 #define NXT_NR_COMPRESSORS  NXT_HTTP_COMP_SCHEME_UNKNOWN
 
+/*
+ * Not an index of the enabled array.  A scheme value cannot say this: the
+ * array can be longer than the list of schemes.
+ */
+#define NXT_HTTP_COMP_NOT_ENABLED  ((nxt_uint_t) -1)
+
 struct nxt_http_comp_type_s {
     nxt_str_t                         token;
     nxt_http_comp_scheme_t            scheme;
@@ -697,7 +703,7 @@ nxt_http_comp_compressor_lookup_enabled(const nxt_http_comp_conf_t *conf,
     /* With compression off, there is no enabled array to search. */
 
     if (conf == NULL) {
-        return NXT_HTTP_COMP_SCHEME_UNKNOWN;
+        return NXT_HTTP_COMP_NOT_ENABLED;
     }
 
     /*
@@ -713,7 +719,7 @@ nxt_http_comp_compressor_lookup_enabled(const nxt_http_comp_conf_t *conf,
         }
     }
 
-    return NXT_HTTP_COMP_SCHEME_UNKNOWN;
+    return NXT_HTTP_COMP_NOT_ENABLED;
 }
 
 /*
@@ -1090,7 +1096,7 @@ nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
 
         } else {
             ecidx = nxt_http_comp_compressor_lookup_enabled(conf, &enc);
-            if (ecidx == NXT_HTTP_COMP_SCHEME_UNKNOWN) {
+            if (ecidx == NXT_HTTP_COMP_NOT_ENABLED) {
                 continue;
             }
 
