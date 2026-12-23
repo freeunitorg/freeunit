@@ -1471,7 +1471,7 @@ nxt_http_static_preconditions(nxt_http_request_t *r, nxt_str_t *etag,
      * Request headers land in r->inline_fields and only spill into the
      * r->fields list, so a list-only walk silently sees nothing on an
      * ordinary request.  Use the iterator that covers both
-     * (src/nxt_http_parse.h).
+     * (src/nxt_http_fields.h).
      */
 
     for (f = nxt_http_fields_first(&iter, r->inline_fields,

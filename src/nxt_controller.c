@@ -14,6 +14,7 @@
 #include <nxt_cert.h>
 #include <nxt_script.h>
 #include <nxt_checked.h>
+#include <nxt_http_parse.h>
 
 
 typedef struct {
