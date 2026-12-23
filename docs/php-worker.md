@@ -172,7 +172,7 @@ process"): its processes keep the old service container.
 
 ## Functions
 
-All five functions exist only with PHP 8.1 or later; with an older PHP
+All these functions exist only with PHP 8.1 or later; with an older PHP
 `function_exists('unit_handle_request')` is false.
 
 ### `unit_handle_request(callable $handler): bool`
@@ -234,6 +234,27 @@ The headers queued with `header()` so far, as `name => value`.  A name that
 occurs twice keeps the last value.  It returns `false` when no request
 context exists (for example in an `opcache.preload` script).  It works in
 classic mode too.
+
+### `unit_reset_statics(array $prefixes, array $keep = []): int`
+
+Puts `static $x` variables back to the value in their declaration, and
+returns the number of functions that it reset.  PHP code cannot do that
+itself: reflection reads these variables but does not write them.  Classic
+mode does it at the end of every request, so an application written for
+classic mode may keep request data in them.
+
+It resets all functions, except those whose lower-case names are keys of
+`$keep`, and the methods of the classes whose names begin with one of
+`$prefixes` (case does not matter; `""` selects all classes).  Static
+properties, closures and property hooks are not touched; set static
+properties with `ReflectionProperty::setValue()`.  Call it between two
+requests:
+
+```php
+while (unit_handle_request($handler)) {
+    unit_reset_statics(['App\\', 'Drupal\\']);
+}
+```
 
 ## What Unit resets between requests
 

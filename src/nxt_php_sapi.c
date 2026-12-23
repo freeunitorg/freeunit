@@ -279,6 +279,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_unit_request_headers, 0, 0,
                                         IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_unit_reset_statics, 0, 1,
+                                        IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, prefixes, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, keep, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_unit_response_headers, 0, 0,
                                         MAY_BE_ARRAY|MAY_BE_BOOL)
 ZEND_END_ARG_INFO()
@@ -287,6 +293,7 @@ ZEND_FUNCTION(unit_handle_request);
 ZEND_FUNCTION(unit_is_worker);
 ZEND_FUNCTION(unit_request_headers);
 ZEND_FUNCTION(unit_response_headers);
+ZEND_FUNCTION(unit_reset_statics);
 
 #endif
 
@@ -300,6 +307,7 @@ static const zend_function_entry  nxt_php_ext_functions[] = {
     ZEND_FE(unit_is_worker, arginfo_unit_is_worker)
     ZEND_FE(unit_request_headers, arginfo_unit_request_headers)
     ZEND_FE(unit_response_headers, arginfo_unit_response_headers)
+    ZEND_FE(unit_reset_statics, arginfo_unit_reset_statics)
 #endif
     ZEND_FE_END
 };
@@ -4168,6 +4176,121 @@ PHP_FUNCTION(unit_response_headers)
                                    (llist_apply_with_arg_func_t)
                                    nxt_php_worker_add_response_header,
                                    return_value);
+}
+
+
+/* Drops the live static variables of one function, and counts it. */
+static zend_long
+nxt_php_worker_reset_function(zend_function *f)
+{
+    HashTable  *vars;
+
+    if (f->type != ZEND_USER_FUNCTION
+        || f->op_array.static_variables == NULL
+        || !ZEND_MAP_PTR(f->op_array.static_variables_ptr))
+    {
+        return 0;
+    }
+
+    vars = ZEND_MAP_PTR_GET(f->op_array.static_variables_ptr);
+
+    if (vars == NULL) {
+        return 0;
+    }
+
+    /* First the pointer: a destructor may call the function again. */
+    ZEND_MAP_PTR_SET(f->op_array.static_variables_ptr, NULL);
+    zend_array_destroy(vars);
+
+    return 1;
+}
+
+
+static nxt_bool_t
+nxt_php_worker_class_matches(zend_string *name, HashTable *prefixes)
+{
+    zval  *prefix;
+
+    ZEND_HASH_FOREACH_VAL(prefixes, prefix) {
+        if (Z_TYPE_P(prefix) == IS_STRING
+            && ZSTR_LEN(name) >= Z_STRLEN_P(prefix)
+            && zend_binary_strcasecmp(ZSTR_VAL(name), Z_STRLEN_P(prefix),
+                                      Z_STRVAL_P(prefix), Z_STRLEN_P(prefix))
+               == 0)
+        {
+            return 1;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return 0;
+}
+
+
+/*
+ * Resets "static $x" variables, which PHP code cannot reach, as
+ * shutdown_executor() does at the end of a classic request: the next call
+ * of the function starts from the declared value.
+ *
+ * The tables are walked by index and read again in each step, because a
+ * destructor can run any code: it can load a class, and the tables grow.
+ */
+PHP_FUNCTION(unit_reset_statics)
+{
+    Bucket            *b;
+    uint32_t          i, j;
+    zend_long         n;
+    HashTable         *prefixes, *keep;
+    zend_class_entry  *ce;
+
+    keep = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_ARRAY_HT(prefixes)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(keep)
+    ZEND_PARSE_PARAMETERS_END();
+
+    n = 0;
+
+    for (i = 0; i < EG(function_table)->nNumUsed; i++) {
+        b = &EG(function_table)->arData[i];
+
+        if (Z_TYPE(b->val) != IS_PTR || b->key == NULL
+            || (keep != NULL && zend_hash_exists(keep, b->key)))
+        {
+            continue;
+        }
+
+        n += nxt_php_worker_reset_function(Z_PTR(b->val));
+    }
+
+    for (i = 0; i < EG(class_table)->nNumUsed; i++) {
+        b = &EG(class_table)->arData[i];
+
+        /* Not IS_PTR: a class_alias(), the class has its own entry. */
+        if (Z_TYPE(b->val) != IS_PTR) {
+            continue;
+        }
+
+        ce = Z_PTR(b->val);
+
+        if (ce->type != ZEND_USER_CLASS
+            || !(ce->ce_flags & ZEND_HAS_STATIC_IN_METHODS)
+            || !nxt_php_worker_class_matches(ce->name, prefixes))
+        {
+            continue;
+        }
+
+        for (j = 0; j < ce->function_table.nNumUsed; j++) {
+            b = &ce->function_table.arData[j];
+
+            if (Z_TYPE(b->val) == IS_PTR) {
+                n += nxt_php_worker_reset_function(Z_PTR(b->val));
+            }
+        }
+    }
+
+    RETURN_LONG(n);
 }
 
 

@@ -32,6 +32,66 @@ function tmp_fds(): ?int
     return $n;
 }
 
+function static_counter(): int
+{
+    static $n = 0;
+
+    return ++$n;
+}
+
+function static_kept(): int
+{
+    static $n = 0;
+
+    return ++$n;
+}
+
+class StaticMethods
+{
+    public static function count(): int
+    {
+        static $n = 0;
+
+        return ++$n;
+    }
+}
+
+class StaticChild extends StaticMethods
+{
+}
+
+class OtherStatic
+{
+    public static function count(): int
+    {
+        static $n = 0;
+
+        return ++$n;
+    }
+}
+
+class StaticDestructor
+{
+    // Calls the function whose static variable holds this object.
+    public function __destruct()
+    {
+        static_object(false);
+    }
+}
+
+function static_object(bool $create): bool
+{
+    static $object = null;
+
+    $found = $object !== null;
+
+    if ($create) {
+        $object = new StaticDestructor();
+    }
+
+    return $found;
+}
+
 $count = 0;
 $prev_tmp = null;
 $held = null;
@@ -132,6 +192,25 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
 
         echo ini_get('max_execution_time');
         break;
+
+    case 'statics':
+        if (isset($_GET['reset'])) {
+            $reset = unit_reset_statics(
+                ['staticm', 'StaticC'],
+                ['static_kept' => 1]
+            );
+        }
+
+        echo json_encode([
+            'reset' => $reset ?? null,
+            'function' => static_counter(),
+            'kept' => static_kept(),
+            'method' => StaticMethods::count(),
+            'child' => StaticChild::count(),
+            'other' => OtherStatic::count(),
+            'object' => static_object(true),
+        ]);
+        return;
 
     case 'savehandler':
         if (isset($_GET['set'])) {

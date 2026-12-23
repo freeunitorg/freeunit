@@ -95,8 +95,10 @@ response is completed, the process exits, and the router starts a new
 process when the application needs one.  An uncaught exception is reported
 as PHP reports it, and the script keeps running.  The new functions are
 unit_handle_request(), unit_is_worker(), unit_finish_request(),
-unit_request_headers() and unit_response_headers().  With PHP 8.4 or later, a worker leaves its loop
-when OPcache waits for a restart.  Worker mode needs
+unit_request_headers(), unit_response_headers() and unit_reset_statics(),
+which puts the static variables of functions back to their declared values.
+With PHP 8.4 or later, a worker leaves its loop when OPcache waits for a
+restart.  Worker mode needs
 PHP 8.1 or later.  An application can have one worker target; requests for
 its other targets get a 500 response.  See docs/php-worker.md and
 https://github.com/freeunitorg/freeunit/issues/596.

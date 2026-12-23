@@ -721,6 +721,36 @@ def test_php_worker_api_in_classic_mode(wait_for_record):
     assert wait_for_record(r'classic: finish true') is not None
 
 
+def test_php_worker_reset_statics():
+    _load()
+
+    def statics(reset=''):
+        resp = client.get(url=f'/?do=statics{reset}')
+        assert resp['status'] == 200, resp
+        return json.loads(resp['body'])
+
+    first = statics()
+    names = ('function', 'kept', 'method', 'other')
+    assert [first[n] for n in names] == [1, 1, 1, 1], 'first'
+    assert first['object'] is False, 'first object'
+
+    second = statics()
+    assert [second[n] for n in names] == [2, 2, second['method'], 2], 'stay'
+    assert second['method'] > 1, 'method stays'
+    assert second['object'] is True, 'object stays'
+
+    third = statics('&reset=1')
+    assert third['reset'] >= 3, 'number of functions'
+    assert third['function'] == 1, 'function reset'
+    assert third['method'] == 1, 'method reset'
+    assert third['child'] == first['child'], 'inherited method reset'
+    assert third['kept'] == 3, 'function in the keep list'
+    assert third['other'] == 3, 'class without the prefix'
+    assert third['object'] is False, 'object reset'
+
+    assert statics()['function'] == 2, 'counts again'
+
+
 def test_php_worker_nested_call():
     _load()
 
