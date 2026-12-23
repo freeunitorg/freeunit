@@ -89,6 +89,25 @@ $handler = static function () use (&$count, &$gap_throw): void {
         ]);
         break;
 
+    case 'opcache':
+        // null: no OPcache, or its restart cannot be asked for here.
+        $status = function_exists('opcache_get_status')
+                  ? @opcache_get_status(false) : false;
+
+        if ($status !== false && isset($_GET['reset'])) {
+            opcache_reset();
+        }
+
+        echo json_encode([
+            'pid' => getmypid(),
+            'php' => PHP_VERSION_ID,
+            'enabled' => $status['opcache_enabled'] ?? null,
+            'pending' => $status['restart_pending'] ?? null,
+            'restarts' => $status['opcache_statistics']['manual_restarts']
+                          ?? null,
+        ]);
+        return;
+
     case 'exception':
         echo 'before;';
         throw new RuntimeException('boom');

@@ -309,14 +309,28 @@ curl -X GET --unix-socket /path/to/control.unit.sock \
     http://localhost/control/applications/<name>/restart
 ```
 
-Do not call `opcache_reset()` in a worker, and give OPcache enough memory.
-OPcache can restart only when no PHP request uses it, and a worker is one PHP
-request until its process ends.  So after a reset, or when OPcache is full
-and wastes more than `opcache.max_wasted_percentage`, OPcache stores no new
-script.  A process that starts then runs without OPcache, or, after
-`opcache.force_restart_timeout` (180 seconds), kills the other processes of
-the application with SIGKILL, also in the middle of a request.  The restart
-of the application above gives it a new, empty OPcache.
+OPcache can restart (after `opcache_reset()`, or when it is full and wastes
+more than `opcache.max_wasted_percentage`) only when no PHP request uses it,
+and a worker is one PHP request until its process ends.  So, with PHP 8.4 or
+later, each worker leaves its loop after its next request when a restart is
+waiting: `unit_handle_request()` returns `false` and a new process follows.
+An idle worker still holds the cache until it gets a request.  Until the last
+worker has left, new processes run without OPcache and serve one request each.
+
+PHP 8.3 and older do not tell Unit about the restart.  There do not call
+`opcache_reset()` in a worker, and give OPcache enough memory: after a reset
+OPcache stores no new script, a process that starts runs without OPcache,
+or, after `opcache.force_restart_timeout` (180 seconds), kills the other
+processes of the application with SIGKILL, also in the middle of a request.
+The restart of the application above gives it a new, empty OPcache.
+
+OPcache compares the timestamps of files with the time of the PHP request,
+and that is the start of the process.  With the default settings a worker
+does not see a changed file that it includes again, and it does not cache a
+file that is younger than the process.  Set
+`opcache.file_update_protection=0`, and in development also
+`opcache.revalidate_freq=0`.  A class or a function that is loaded cannot be
+replaced in any case, by OPcache or by JIT: the process has to end.
 
 Memory: Unit frees what the module allocates for a request.  Reference
 cycles that the application creates are freed only by PHP's cycle

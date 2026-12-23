@@ -121,6 +121,8 @@ typedef struct {
     uint8_t                  bailout;       /* a zend_try caught a bailout */
     uint8_t                  alerted;       /* L4 was logged */
     uint8_t                  reports;       /* exceptions reported in a row */
+
+    uint32_t                 restarts;      /* nxt_php_opcache_restarts seen */
 } nxt_php_worker_t;
 
 
@@ -304,6 +306,22 @@ static const zend_function_entry  nxt_php_ext_functions[] = {
 
 #if (NXT_PHP_WORKER)
 static nxt_php_worker_t  nxt_php_worker;
+
+#if (PHP_VERSION_ID >= 80400)
+#define NXT_PHP_OPCACHE_RESTART  1
+
+/*
+ * OPcache restarts its cache only when no process is inside a PHP request,
+ * and a worker never leaves its request.  So the restarts that OPcache asked
+ * for are counted in memory that the processes of the application share, and
+ * each worker leaves its script after it has seen a new one.
+ */
+static uint32_t  *nxt_php_opcache_restarts;
+static void      (*nxt_php_opcache_hook)(int reason);
+
+static void nxt_php_opcache_restart_hook(int reason);
+static nxt_bool_t nxt_php_opcache_restart_pending(void);
+#endif
 #endif
 
 zend_auto_global  *nxt_php_server_ag;
@@ -623,6 +641,19 @@ nxt_php_setup(nxt_task_t *task, nxt_process_t *process,
             }
         }
     }
+
+#if (NXT_PHP_OPCACHE_RESTART)
+    nxt_php_opcache_restarts = mmap(NULL, sizeof(uint32_t),
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_ANON, -1, 0);
+    if (nxt_slow_path(nxt_php_opcache_restarts == MAP_FAILED)) {
+        nxt_php_opcache_restarts = NULL;
+
+    } else {
+        nxt_php_opcache_hook = zend_accel_schedule_restart_hook;
+        zend_accel_schedule_restart_hook = nxt_php_opcache_restart_hook;
+    }
+#endif
 
     if (nxt_slow_path(nxt_php_startup(&nxt_php_sapi_module) == FAILURE)) {
         nxt_alert(task, "failed to initialize SAPI module and extension");
@@ -3901,6 +3932,16 @@ PHP_FUNCTION(unit_handle_request)
 
     w->called = 1;
 
+#if (NXT_PHP_OPCACHE_RESTART)
+    /* After a request, never before the first one: no fork loop. */
+    if (w->handled && w->parked == NULL && nxt_php_opcache_restarts != NULL
+        && w->restarts != __atomic_load_n(nxt_php_opcache_restarts,
+                                          __ATOMIC_RELAXED))
+    {
+        w->ended = 1;
+    }
+#endif
+
     /*
      * A shutdown function or a destructor after the script ended, by a
      * fatal error, exit() or the end of its loop.  libunit is not entered
@@ -4130,6 +4171,53 @@ PHP_FUNCTION(unit_response_headers)
 }
 
 
+#if (NXT_PHP_OPCACHE_RESTART)
+
+static void
+nxt_php_opcache_restart_hook(int reason)
+{
+    __atomic_add_fetch(nxt_php_opcache_restarts, 1, __ATOMIC_RELAXED);
+
+    if (nxt_php_opcache_hook != NULL) {
+        nxt_php_opcache_hook(reason);
+    }
+}
+
+
+static nxt_bool_t
+nxt_php_opcache_restart_pending(void)
+{
+    zval           param, retval, *value;
+    nxt_bool_t     pending;
+    zend_function  *fn;
+
+    fn = zend_hash_str_find_ptr(EG(function_table), "opcache_get_status",
+                                nxt_length("opcache_get_status"));
+    if (fn == NULL) {
+        return 0;
+    }
+
+    ZVAL_FALSE(&param);
+    ZVAL_UNDEF(&retval);
+
+    zend_call_known_function(fn, NULL, NULL, &retval, 1, &param, NULL);
+
+    pending = 0;
+
+    if (Z_TYPE(retval) == IS_ARRAY) {
+        value = zend_hash_str_find(Z_ARRVAL(retval), "restart_pending",
+                                   nxt_length("restart_pending"));
+        pending = (value != NULL && Z_TYPE_P(value) == IS_TRUE);
+    }
+
+    zval_ptr_dtor(&retval);
+
+    return pending;
+}
+
+#endif
+
+
 /*
  * Runs the worker script as one PHP request and returns the exit status of
  * the process.
@@ -4180,6 +4268,21 @@ nxt_php_worker_run(void)
 
         return 1;
     }
+
+#if (NXT_PHP_OPCACHE_RESTART)
+    if (nxt_php_opcache_restarts != NULL) {
+        w->restarts = __atomic_load_n(nxt_php_opcache_restarts,
+                                      __ATOMIC_RELAXED);
+
+        /*
+         * Another worker still holds the cache, so this process runs without
+         * OPcache.  It serves one request and leaves too.
+         */
+        if (nxt_php_opcache_restart_pending()) {
+            w->restarts--;
+        }
+    }
+#endif
 
     /*
      * Once: classic mode sets the directory on every request, a worker

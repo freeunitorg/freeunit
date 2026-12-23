@@ -798,3 +798,30 @@ def test_php_worker_concurrent_start():
 
     pids = {_header(resp, 'X-Pid') for resp in results}
     assert len(pids) == 1, 'one worker'
+
+
+def test_php_worker_opcache_restart(wait_for_record):
+    """OPcache restarts only when no process is inside a PHP request."""
+
+    _load(options={'admin': {'opcache.enable': '1'}})
+
+    _, first = _json('/?do=opcache')
+
+    if not first['enabled']:
+        pytest.skip('requires OPcache')
+
+    if first['php'] < 80400:
+        pytest.skip('requires PHP 8.4 or later')
+
+    _, reset = _json('/?do=opcache&reset=1')
+    assert reset['pid'] == first['pid'], 'the request itself is served'
+
+    assert _exited(wait_for_record, first['pid'], 0), 'the worker leaves'
+
+    _, second = _json('/?do=opcache')
+    assert second['pid'] != first['pid'], 'new process'
+    assert second['pending'] is False, 'the restart is done'
+    assert second['restarts'] == first['restarts'] + 1, 'one restart'
+
+    _, third = _json('/?do=opcache')
+    assert third['pid'] == second['pid'], 'the new process stays'
