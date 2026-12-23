@@ -1,0 +1,167 @@
+"""The control socket ("--control") and the status socket ("--status") as
+sockets: what both have in common.
+
+main makes both with nxt_runtime_controller_socket() before it starts the
+other processes, and the controller serves both.  The address forms, the
+mode and the owner of the socket file, its removal and the descriptors are
+the same for both, so each test here runs for both.
+
+What they serve is not the same.  The control socket serves the whole API
+to the peers that it trusts, the status socket "GET /status" and
+"GET /metrics" to every peer that can connect: see test_status_socket.py,
+and test_control_socket_*.py for what only the control socket does.
+"""
+
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from unit.option import option
+from unit.unitd import TIMEOUT, free_port, nobody, nogroup, req, unitd
+
+KINDS = ['control', 'status']
+
+# The answers of each socket to GET /status, GET /config and PUT /config.
+API = {'control': [200, 200, 200], 'status': [200, 404, 405]}
+
+
+def api(addr):
+    return [
+        req(method, url, addr, body)['status']
+        for method, url, body in (
+            ('get', '/status', b''),
+            ('get', '/config', b''),
+            ('put', '/config', '{}'),
+        )
+    ]
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_socket_tcp(unitd, kind):
+    """Either socket can be a TCP address and serves its own API there."""
+    addr = ('127.0.0.1', free_port())
+
+    unitd(**{kind: addr})
+
+    assert api(addr) == API[kind], 'API'
+
+
+@pytest.mark.parametrize(
+    'args, control, status',
+    [
+        ((), 0o600, 0o600),
+        (('--control-mode', '0660'), 0o660, 0o600),
+        (('--status-mode', '0660'), 0o600, 0o660),
+    ],
+    ids=['default', *KINDS],
+)
+def test_socket_mode(unitd, args, control, status):
+    unit = unitd(*args, status=True)
+
+    assert stat.S_IMODE(os.stat(unit.control).st_mode) == control, 'control'
+    assert stat.S_IMODE(os.stat(unit.status).st_mode) == status, 'status'
+
+
+@pytest.mark.parametrize('kind, other', [KINDS, KINDS[::-1]], ids=KINDS)
+def test_socket_user_group(unitd, is_su, kind, other):
+    """The owner options of one socket do not change the other one."""
+    if not is_su:
+        pytest.skip('requires root')
+
+    user, group = nobody(), nogroup()
+
+    unit = unitd(
+        f'--{kind}-user',
+        user.pw_name,
+        f'--{kind}-group',
+        group.gr_name,
+        status=True,
+    )
+
+    st = os.stat(getattr(unit, kind))
+    assert st.st_uid == user.pw_uid, f'{kind} user'
+    assert st.st_gid == group.gr_gid, f'{kind} group'
+
+    st = os.stat(getattr(unit, other))
+    assert st.st_uid == 0, f'{other} user is not affected'
+    assert st.st_gid == 0, f'{other} group is not affected'
+
+
+def test_sockets_removed_on_exit(unitd):
+    unit = unitd(status=True)
+
+    assert unit.stop() == 0, 'exit status'
+
+    assert not Path(unit.status).exists(), 'status socket removed'
+    assert not Path(unit.control).exists(), 'control socket removed'
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_socket_failed_start(unitd, kind):
+    """A start that fails on either socket leaves no socket file."""
+    unit = unitd(
+        f'--{kind}-user', 'no-such-user-of-unit', status=True, wait=False
+    )
+
+    assert unit.process.wait(timeout=TIMEOUT) != 0, 'refused'
+    assert not Path(unit.status).exists(), 'status socket file'
+    assert not Path(unit.control).exists(), 'control socket file'
+
+
+def children(pid):
+    """The /proc entries of the children of pid, by title."""
+    found = {}
+
+    for entry in Path('/proc').iterdir():
+        try:
+            fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+            title = (entry / 'cmdline').read_bytes().decode()
+        except (OSError, IndexError):
+            continue
+
+        if int(fields[1]) == pid:
+            found[title.split('\0')[0].strip()] = entry
+
+    return found
+
+
+def holds(proc, inode):
+    for fd in (proc / 'fd').iterdir():
+        try:
+            if os.readlink(fd) == f'socket:[{inode}]':
+                return True
+        except OSError:
+            pass
+
+    return False
+
+
+@pytest.mark.skipif(option.system != 'Linux', reason='/proc is Linux only')
+def test_sockets_fd(unitd):
+    """Only main and the controller hold the listening sockets."""
+    unit = unitd(status=True)
+    main = unit.process.pid
+
+    for kind in KINDS:
+        assert api(getattr(unit, kind)) == API[kind], f'{kind} API'
+
+    procs = children(main)
+    assert {'unit: controller', 'unit: router'} <= procs.keys(), 'processes'
+
+    rows = Path(f'/proc/{main}/net/unix').read_text().splitlines()[1:]
+
+    for path in (unit.control, unit.status):
+        # The socket is bound to "<path>.tmp" and then renamed.  The flag
+        # is SO_ACCEPTCON: the socket listens.
+        inodes = [
+            row.split()[6]
+            for row in rows
+            if row.endswith((f' {path}', f' {path}.tmp'))
+            and int(row.split()[3], 16) & 0x10000
+        ]
+        assert len(inodes) == 1, f'listening socket {path}'
+
+        assert holds(procs['unit: controller'], inodes[0]), 'controller'
+        assert not holds(procs['unit: router'], inodes[0]), f'router: {path}'

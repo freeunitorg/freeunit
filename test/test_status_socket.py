@@ -5,6 +5,9 @@ The second socket of the controller serves "GET /status", its subpaths and
 configuration, such as a monitoring agent, can still read /status.  Every
 other method is refused with 405 and every other path with 404, and the
 control socket keeps working as before.
+
+What it has in common with the control socket is in
+test_control_status_sockets.py.
 """
 
 import json
@@ -12,23 +15,13 @@ import os
 import re
 import resource
 import socket
-import stat
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from unit.option import option
-from unit.unitd import (
-    TIMEOUT,
-    free_port,
-    nobody,
-    nogroup,
-    raw,
-    req,
-    unitd,
-)
+from unit.unitd import TIMEOUT, free_port, nobody, raw, req, unitd
 
 # NXT_CONTROLLER_STATUS_CONNS and NXT_CONTROLLER_STATUS_TIMEOUT (seconds).
 STATUS_CONNS = 16
@@ -145,41 +138,6 @@ def test_status_socket_absent_by_default(unitd):
     assert not list(Path(unit.dir).glob('status*')), 'no status files'
 
 
-@pytest.mark.parametrize(
-    'args, mode', [((), 0o600), (('--status-mode', '0660'), 0o660)]
-)
-def test_status_socket_mode(unitd, args, mode):
-    unit = unitd(*args, status=True)
-
-    assert stat.S_IMODE(os.stat(unit.status).st_mode) == mode, 'status mode'
-    assert (
-        stat.S_IMODE(os.stat(unit.control).st_mode) == 0o600
-    ), 'control mode is not affected'
-
-
-def test_status_socket_user_group(unitd):
-    if os.geteuid() != 0:
-        pytest.skip('requires root')
-
-    user, group = nobody(), nogroup()
-
-    unit = unitd(
-        '--status-user',
-        user.pw_name,
-        '--status-group',
-        group.gr_name,
-        status=True,
-    )
-
-    st = os.stat(unit.status)
-    assert st.st_uid == user.pw_uid, 'status user'
-    assert st.st_gid == group.gr_gid, 'status group'
-
-    st = os.stat(unit.control)
-    assert st.st_uid == 0, 'control user is not affected'
-    assert st.st_gid == 0, 'control group is not affected'
-
-
 def test_status_socket_other_user(unitd):
     """A peer with another uid may read /status through the status
     socket.  The control socket still rejects it, even when its file
@@ -211,46 +169,11 @@ def test_status_socket_other_user(unitd):
     assert resp == b'', 'control socket rejects nobody'
 
 
-def test_status_socket_tcp(unitd):
-    addr = ('127.0.0.1', free_port())
-
-    unitd(status=addr)
-
-    resp = req('get', '/status', addr)
-    assert resp['status'] == 200, 'tcp GET /status'
-
-    resp = req('get', '/config', addr)
-    assert resp['status'] == 404, 'tcp GET /config'
-
-    resp = req('put', '/config', addr, body='{}')
-    assert resp['status'] == 405, 'tcp PUT /config'
-
-
 def test_status_socket_same_as_control(unitd):
     """The status socket may not take over the control socket."""
     unit = unitd('--status', 'unix:{dir}/control.unit.sock', wait=False)
 
     assert unit.process.wait(timeout=TIMEOUT) != 0, 'unitd refused to start'
-
-
-def test_status_socket_removed_on_exit(unitd):
-    unit = unitd(status=True)
-
-    assert unit.stop() == 0, 'exit status'
-
-    assert not Path(unit.status).exists(), 'status socket removed'
-    assert not Path(unit.control).exists(), 'control socket removed'
-
-
-def test_status_socket_failed_start(unitd):
-    """A start that fails on the status socket leaves no socket file."""
-    unit = unitd(
-        '--status-user', 'no-such-user-of-unit', status=True, wait=False
-    )
-
-    assert unit.process.wait(timeout=TIMEOUT) != 0, 'refused'
-    assert not Path(unit.status).exists(), 'status socket file'
-    assert not Path(unit.control).exists(), 'control socket file'
 
 
 def test_status_socket_abstract(unitd):
@@ -538,59 +461,6 @@ def test_status_socket_tcp_warning(unitd, address, warned):
     assert (
         'has no access control and no TLS' in unit.read_log()
     ) == warned, 'warning'
-
-
-@pytest.mark.skipif(option.system != 'Linux', reason='/proc is Linux only')
-def test_status_socket_fd(unitd):
-    """Only main and the controller hold the listening sockets."""
-
-    def titles(ppid):
-        found = {}
-
-        for entry in Path('/proc').iterdir():
-            try:
-                fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
-                title = (entry / 'cmdline').read_bytes().decode()
-            except (OSError, IndexError):
-                continue
-
-            if int(fields[1]) == ppid:
-                found[title.split('\0')[0].strip()] = entry
-
-        return found
-
-    def held(proc, inode):
-        for fd in (proc / 'fd').iterdir():
-            try:
-                if os.readlink(fd) == f'socket:[{inode}]':
-                    return True
-            except OSError:
-                pass
-
-        return False
-
-    unit = unitd(status=True)
-    assert req('get', '/status', unit.status)['status'] == 200, 'serves'
-
-    main = unit.process.pid
-    procs = titles(main)
-    assert {'unit: controller', 'unit: router'} <= procs.keys(), 'processes'
-
-    rows = Path(f'/proc/{main}/net/unix').read_text().splitlines()[1:]
-
-    for path in (unit.control, unit.status):
-        # The socket is bound to "<path>.tmp" and then renamed.  The flag
-        # is SO_ACCEPTCON: the socket listens.
-        inodes = [
-            row.split()[6]
-            for row in rows
-            if row.endswith((f' {path}', f' {path}.tmp'))
-            and int(row.split()[3], 16) & 0x10000
-        ]
-        assert len(inodes) == 1, f'listening socket {path}'
-
-        assert held(procs['unit: controller'], inodes[0]), 'controller'
-        assert not held(procs['unit: router'], inodes[0]), f'router: {path}'
 
 
 def test_status_socket_large_report(unitd):
