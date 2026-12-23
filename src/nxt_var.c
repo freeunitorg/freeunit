@@ -155,6 +155,11 @@ nxt_var_ref_get(nxt_tstr_state_t *state, nxt_str_t *name, nxt_mp_t *mp)
         return NULL;
     }
 
+    if (mp != state->pool) {
+        /* A run-time reference has no index, which is the cache key. */
+        ref->cacheable = 0;
+    }
+
 done:
 
     ref->name = nxt_str_dup(mp, NULL, name);
