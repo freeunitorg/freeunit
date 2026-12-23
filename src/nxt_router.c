@@ -253,6 +253,7 @@ static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
 static void nxt_router_conf_end(nxt_task_t *task);
 static void nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj,
     void *data);
+static void nxt_router_socket_confs_detach(nxt_queue_t *sockets);
 static void nxt_router_conf_ready(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf);
 static void nxt_router_conf_send(nxt_task_t *task,
@@ -2876,6 +2877,13 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     nxt_router_apps_hash_use(task, rtcf, 1);
 
+    /*
+     * This must be done before the jobs are posted: until then the listeners
+     * hold their joints, so no other thread releases a conf in these queues.
+     */
+    nxt_router_socket_confs_detach(&keeping_sockets);
+    nxt_router_socket_confs_detach(&deleting_sockets);
+
     nxt_router_engines_post(router, tmcf);
 
     nxt_queue_add(&router->sockets, &updating_sockets);
@@ -2898,6 +2906,27 @@ fail:
     nxt_router_conf_error(task, tmcf);
 
     return;
+}
+
+
+/*
+ * The replaced and deleted socket confs live until their last connection is
+ * closed.  A worker thread then removes the link in nxt_router_conf_release(),
+ * maybe during a later apply.  So the link must not point to the static queue
+ * heads: that apply uses them again.
+ */
+
+static void
+nxt_router_socket_confs_detach(nxt_queue_t *sockets)
+{
+    nxt_queue_link_t  *qlk;
+
+    while (!nxt_queue_is_empty(sockets)) {
+        qlk = nxt_queue_first(sockets);
+
+        nxt_queue_remove(qlk);
+        nxt_queue_self(qlk);
+    }
 }
 
 
