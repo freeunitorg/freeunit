@@ -27,7 +27,22 @@ typedef struct {
     nxt_controller_conf_t     conf;
     nxt_conn_t                *conn;
     nxt_queue_link_t          link;
+    nxt_bool_t                status_only;
 } nxt_controller_request_t;
+
+
+/*
+ * The status socket checks no peer credentials, so whoever its permissions
+ * admit can connect, and such a peer is not trusted with the configuration.
+ * Its connections are bounded, so that it cannot hold enough of them to use
+ * up the descriptors or the connections of the controller and lock root out
+ * of the control socket: at most NXT_CONTROLLER_STATUS_CONNS are open at a
+ * time, and the next one is closed as soon as it is accepted.  A status
+ * connection has NXT_CONTROLLER_STATUS_TIMEOUT to send its request, and as
+ * long again for each write of the response.
+ */
+#define NXT_CONTROLLER_STATUS_CONNS    16
+#define NXT_CONTROLLER_STATUS_TIMEOUT  (5 * 1000)
 
 
 #if (NXT_TLS)
@@ -95,6 +110,9 @@ static void nxt_controller_flush_requests(nxt_task_t *task);
 static nxt_int_t nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp,
     nxt_conf_value_t *conf, nxt_port_rpc_handler_t handler, void *data);
 
+static nxt_listen_socket_t *nxt_controller_socket(nxt_task_t *task,
+    nxt_runtime_t *rt, nxt_sockaddr_t *sa);
+static void nxt_controller_listen(nxt_task_t *task);
 static void nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data);
 static void nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data);
 static nxt_msec_t nxt_controller_conn_timeout_value(nxt_conn_t *c,
@@ -117,6 +135,8 @@ static nxt_int_t nxt_controller_request_content_length(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
 
 static void nxt_controller_process_request(nxt_task_t *task,
+    nxt_controller_request_t *req);
+static nxt_bool_t nxt_controller_status_only_allowed(nxt_task_t *task,
     nxt_controller_request_t *req);
 static void nxt_controller_process_config(nxt_task_t *task,
     nxt_controller_request_t *req, nxt_str_t *path);
@@ -204,6 +224,8 @@ static nxt_bool_t              nxt_controller_script_storing;
 static nxt_bool_t              nxt_controller_script_deleting;
 #endif
 static nxt_conf_value_t        *nxt_controller_status;
+/* The open connections of the status socket. */
+static nxt_uint_t              nxt_controller_status_conns;
 
 
 static const nxt_event_conn_state_t  nxt_controller_conn_read_state;
@@ -535,7 +557,6 @@ static void
 nxt_controller_send_current_conf(nxt_task_t *task)
 {
     nxt_int_t         rc;
-    nxt_runtime_t     *rt;
     nxt_conf_value_t  *conf;
 
     conf = nxt_controller_conf.root;
@@ -561,13 +582,7 @@ nxt_controller_send_current_conf(nxt_task_t *task)
         nxt_abort();
     }
 
-    rt = task->thread->runtime;
-
-    if (nxt_slow_path(nxt_listen_event(task, rt->controller_socket) == NULL)) {
-        nxt_abort();
-    }
-
-    nxt_controller_listening = 1;
+    nxt_controller_listen(task);
 
     nxt_controller_flush_requests(task);
 }
@@ -665,7 +680,6 @@ static void
 nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
 {
-    nxt_runtime_t                *rt;
 #if (NXT_TLS)
     nxt_controller_cert_store_t  *store;
 #endif
@@ -682,17 +696,7 @@ nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         }
     }
 
-    if (nxt_controller_listening == 0) {
-        rt = task->thread->runtime;
-
-        if (nxt_slow_path(nxt_listen_event(task, rt->controller_socket)
-                          == NULL))
-        {
-            nxt_abort();
-        }
-
-        nxt_controller_listening = 1;
-    }
+    nxt_controller_listen(task);
 
 #if (NXT_TLS)
     store = nxt_controller_cert_stored;
@@ -805,17 +809,81 @@ fail:
 }
 
 
+static void
+nxt_controller_listen(nxt_task_t *task)
+{
+    nxt_runtime_t  *rt;
+
+    if (nxt_controller_listening) {
+        return;
+    }
+
+    rt = task->thread->runtime;
+
+    if (nxt_slow_path(nxt_listen_event(task, rt->controller_socket) == NULL)) {
+        nxt_abort();
+    }
+
+    if (rt->status_socket != NULL
+        && nxt_slow_path(nxt_listen_event(task, rt->status_socket) == NULL))
+    {
+        nxt_abort();
+    }
+
+    nxt_controller_listening = 1;
+}
+
+
 nxt_int_t
 nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt)
 {
     nxt_listen_socket_t  *ls;
 
-    ls = nxt_mp_alloc(rt->mem_pool, sizeof(nxt_listen_socket_t));
+    ls = nxt_controller_socket(task, rt, rt->controller_listen);
     if (ls == NULL) {
         return NXT_ERROR;
     }
 
-    ls->sockaddr = rt->controller_listen;
+    rt->controller_socket = ls;
+
+    return NXT_OK;
+}
+
+
+/*
+ * The status socket serves only "GET /status" and its subpaths.  It
+ * skips the peer credential check, so its file permissions (or, for an
+ * IP address, network reachability) are the only access control.
+ */
+
+nxt_int_t
+nxt_runtime_status_socket(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    nxt_listen_socket_t  *ls;
+
+    ls = nxt_controller_socket(task, rt, rt->status_listen);
+    if (ls == NULL) {
+        return NXT_ERROR;
+    }
+
+    rt->status_socket = ls;
+
+    return NXT_OK;
+}
+
+
+static nxt_listen_socket_t *
+nxt_controller_socket(nxt_task_t *task, nxt_runtime_t *rt, nxt_sockaddr_t *sa)
+{
+    nxt_int_t            ret;
+    nxt_listen_socket_t  *ls;
+
+    ls = nxt_mp_alloc(rt->mem_pool, sizeof(nxt_listen_socket_t));
+    if (ls == NULL) {
+        return NULL;
+    }
+
+    ls->sockaddr = sa;
 
     nxt_listen_socket_remote_size(ls);
 
@@ -846,7 +914,9 @@ nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt)
          * make nor file permissions: every local process in the network
          * namespace can connect to it.  nxt_controller_check_peer_cred()
          * is then the only access control, so the socket is refused where
-         * the platform cannot tell who the peer is.
+         * the platform cannot tell who the peer is.  Only the control
+         * socket gets here with an abstract address: the status socket
+         * has no peer check, and nxt_runtime_conf_init() refuses one.
          */
 
         if (path[0] != '\0') {
@@ -859,30 +929,35 @@ nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt)
                       "credentials to tell who connects to it, and this "
                       "platform has none: use a socket file");
 
-            return NXT_ERROR;
+            return NULL;
         }
 #endif
 
         /*
-         * Resolve --control-user / --control-group once.  The same ids
-         * are used to chown the socket and to check the peer credentials.
+         * Resolve the owner of each socket once.  For the control socket,
+         * the same ids are used to chown the socket and to check the peer
+         * credentials.  The status socket has no peer check.
          */
-        if (nxt_file_owner_ids(rt->control_user, rt->control_group,
-                               &rt->control_uid, &rt->control_gid)
-            != NXT_OK)
-        {
-            return NXT_ERROR;
+        if (sa == rt->status_listen) {
+            ret = nxt_file_owner_ids(rt->status_user, rt->status_group,
+                                     &rt->status_uid, &rt->status_gid);
+
+        } else {
+            ret = nxt_file_owner_ids(rt->control_user, rt->control_group,
+                                     &rt->control_uid, &rt->control_gid);
+        }
+
+        if (ret != NXT_OK) {
+            return NULL;
         }
     }
 #endif
 
     if (nxt_listen_socket_create(task, rt->mem_pool, ls) != NXT_OK) {
-        return NXT_ERROR;
+        return NULL;
     }
 
-    rt->controller_socket = ls;
-
-    return NXT_OK;
+    return ls;
 }
 
 
@@ -1075,19 +1150,44 @@ nxt_controller_check_peer_cred(nxt_task_t *task, nxt_conn_t *c)
 }
 
 
+static nxt_log_moderation_t  nxt_controller_status_conns_log = {
+    NXT_LOG_WARN, 1, "status socket connections closed over the limit",
+    NXT_LOG_MODERATION
+};
+
+
 static void
 nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data)
 {
     nxt_buf_t                 *b;
+    nxt_bool_t                status_only;
     nxt_conn_t                *c;
+    nxt_runtime_t             *rt;
     nxt_event_engine_t        *engine;
     nxt_controller_request_t  *r;
 
     c = obj;
+    rt = task->thread->runtime;
 
     nxt_debug(task, "controller conn init fd:%d", c->socket.fd);
 
-    if (nxt_slow_path(nxt_controller_check_peer_cred(task, c) != NXT_OK)) {
+    status_only = (rt->status_socket != NULL
+                   && c->listen->listen == rt->status_socket);
+
+    if (status_only) {
+        if (nxt_controller_status_conns >= NXT_CONTROLLER_STATUS_CONNS) {
+            nxt_log_moderate(&nxt_controller_status_conns_log, NXT_LOG_WARN,
+                             task->log, "the status socket serves at most "
+                             "%d connections at a time; a new one is closed",
+                             NXT_CONTROLLER_STATUS_CONNS);
+
+            nxt_controller_conn_close(task, c, NULL);
+            return;
+        }
+
+    } else if (nxt_slow_path(nxt_controller_check_peer_cred(task, c)
+                             != NXT_OK))
+    {
         nxt_controller_conn_close(task, c, NULL);
         return;
     }
@@ -1099,6 +1199,18 @@ nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data)
     }
 
     r->conn = c;
+
+    /*
+     * From here on every close passes through nxt_controller_conn_free(),
+     * which finds the request in c->socket.data and gives a status
+     * connection back.
+     */
+    c->socket.data = r;
+
+    if (status_only) {
+        r->status_only = 1;
+        nxt_controller_status_conns++;
+    }
 
     if (nxt_slow_path(nxt_http_parse_request_init(&r->parser, c->mem_pool)
                       != NXT_OK))
@@ -1116,7 +1228,6 @@ nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data)
     }
 
     c->read = b;
-    c->socket.data = r;
     c->socket.read_ready = 1;
     c->read_state = &nxt_controller_conn_read_state;
 
@@ -1206,7 +1317,12 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
                     "body length: %uz, preread: %uz",
                     r->length, preread);
 
-    if (preread >= r->length) {
+    /*
+     * GET /status needs no body, so the status socket never reads one.
+     * A peer that is not trusted to change the configuration cannot make
+     * the controller allocate a buffer of its chosen size.
+     */
+    if (preread >= r->length || r->status_only) {
         /*
          * nxt_controller_conn_read_state is not autoreset, so the read
          * timer armed by a read that found nothing is still running.  Its
@@ -1241,6 +1357,16 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
 static nxt_msec_t
 nxt_controller_conn_timeout_value(nxt_conn_t *c, uintptr_t data)
 {
+    nxt_controller_request_t  *r;
+
+    r = c->socket.data;
+
+    /* See NXT_CONTROLLER_STATUS_TIMEOUT. */
+
+    if (r != NULL && r->status_only) {
+        return nxt_min((nxt_msec_t) data, NXT_CONTROLLER_STATUS_TIMEOUT);
+    }
+
     return (nxt_msec_t) data;
 }
 
@@ -1427,11 +1553,22 @@ nxt_controller_conn_close(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_controller_conn_free(nxt_task_t *task, void *obj, void *data)
 {
-    nxt_conn_t  *c;
+    nxt_conn_t                *c;
+    nxt_controller_request_t  *r;
 
     c = obj;
 
     nxt_debug(task, "controller conn free");
+
+    /*
+     * c->socket.data is NULL until nxt_controller_conn_init() has made the
+     * request, so a connection closed before that was never counted.
+     */
+    r = c->socket.data;
+
+    if (r != NULL && r->status_only) {
+        nxt_controller_status_conns--;
+    }
 
     /*
      * By the time this runs the conn has already been untracked: every path
@@ -1503,6 +1640,12 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
 
     static const nxt_str_t config = nxt_string("config");
     static const nxt_str_t status = nxt_string("status");
+
+    if (req->status_only
+        && !nxt_controller_status_only_allowed(task, req))
+    {
+        return;
+    }
 
     c = req->conn;
     path = req->parser.path;
@@ -1686,6 +1829,39 @@ alloc_fail:
 
     nxt_controller_response(task, req, &resp);
     return;
+}
+
+
+static nxt_bool_t
+nxt_controller_status_only_allowed(nxt_task_t *task,
+    nxt_controller_request_t *req)
+{
+    nxt_str_t                  path;
+    nxt_controller_response_t  resp;
+
+    path = req->parser.path;
+
+    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
+
+    if (!nxt_str_eq(&req->parser.method, "GET", 3)) {
+        resp.status = 405;
+        resp.title = (u_char *) "Invalid method.";
+
+    } else if (nxt_str_start(&path, "/status", 7)
+               && (path.length == 7 || path.start[7] == '/'))
+    {
+        return 1;
+
+    } else {
+        resp.status = 404;
+        resp.title = (u_char *) "Value doesn't exist.";
+    }
+
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+
+    return 0;
 }
 
 

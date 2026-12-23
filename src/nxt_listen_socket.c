@@ -129,21 +129,37 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     /*
      * An abstract socket has no file: there is nothing to chmod, to chown
      * or to unlink.  The peer credential check in the controller is all
-     * that guards it, see nxt_runtime_controller_socket().
+     * that guards it, see nxt_controller_socket().  Only the control
+     * socket can be abstract: nxt_runtime_conf_init() refuses an abstract
+     * address for the status socket, which has no peer check.
      */
 
     if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
+        mode_t         mode;
+        nxt_uid_t      uid;
+        nxt_gid_t      gid;
         nxt_runtime_t  *rt = thr->runtime;
 
+        if (ls->sockaddr == rt->status_listen) {
+            mode = rt->status_mode;
+            uid = rt->status_uid;
+            gid = rt->status_gid;
+
+        } else {
+            mode = rt->control_mode;
+            uid = rt->control_uid;
+            gid = rt->control_gid;
+        }
+
         name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-        access = rt->control_mode > 0 ? rt->control_mode : 0600;
+        access = mode > 0 ? mode : 0600;
 
         if (nxt_file_set_access(name, access) != NXT_OK) {
             goto listen_fail;
         }
 
-        /* The ids were resolved once, in nxt_runtime_controller_socket(). */
-        if (nxt_file_chown(name, rt->control_uid, rt->control_gid) != NXT_OK) {
+        /* The ids were resolved once, in nxt_controller_socket(). */
+        if (nxt_file_chown(name, uid, gid) != NXT_OK) {
             goto listen_fail;
         }
     }
