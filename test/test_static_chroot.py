@@ -52,6 +52,31 @@ def test_static_chroot(temp_dir):
     assert client.get(url='/file')['status'] == 403, 'chroot 403'
 
 
+def test_static_chroot_const_share_index(temp_dir):
+    Path(f'{temp_dir}/assets/dir/index.html').write_text(
+        'dir index', encoding='utf-8'
+    )
+
+    assert 'success' in update_action(
+        f'{temp_dir}/assets/', f'{temp_dir}/assets/dir/'
+    )
+    resp = client.get()
+    assert resp['status'] == 200, 'const share, index'
+    assert resp['body'] == 'dir index', 'const share, index body'
+
+    assert 'success' in update_action(
+        f'{temp_dir}/assets/', f'{temp_dir}/assets/'
+    )
+    resp = client.get()
+    assert resp['status'] == 200, 'share is chroot, index'
+    assert resp['body'] == '0123456789', 'share is chroot, index body'
+
+    assert 'success' in update_action(
+        f'{temp_dir}/assets/dir', f'{temp_dir}/assets/'
+    )
+    assert client.get()['status'] == 403, 'index outside chroot'
+
+
 def test_share_chroot_array(temp_dir):
     assert 'success' in update_action(
         f'{temp_dir}/assets/dir', ["/blah", f'{temp_dir}/assets$uri']
