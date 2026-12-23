@@ -74,8 +74,10 @@ static nxt_int_t nxt_isolation_set_new_privs(nxt_task_t *task,
     nxt_conf_value_t *isolation, nxt_process_t *process);
 #endif
 
-static nxt_bool_t nxt_isolation_is_own_user(nxt_str_t *user);
-static nxt_bool_t nxt_isolation_is_own_group(nxt_str_t *group);
+static nxt_bool_t nxt_isolation_is_own_user(nxt_process_t *process,
+    nxt_str_t *user);
+static nxt_bool_t nxt_isolation_is_own_group(nxt_process_t *process,
+    nxt_str_t *group);
 
 
 nxt_int_t
@@ -127,7 +129,7 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 
         if (!nxt_str_eq(&app_conf->user, (u_char *) rt->user_cred.user,
                         nxt_strlen(rt->user_cred.user))
-            && !nxt_isolation_is_own_user(&app_conf->user))
+            && !nxt_isolation_is_own_user(process, &app_conf->user))
         {
             nxt_alert(task, "cannot set user \"%V\" for app \"%V\": "
                       "missing capabilities", &app_conf->user, &app_conf->name);
@@ -138,7 +140,7 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
         if (app_conf->group.length > 0
             && !nxt_str_eq(&app_conf->group, (u_char *) rt->group,
                            nxt_strlen(rt->group))
-            && !nxt_isolation_is_own_group(&app_conf->group))
+            && !nxt_isolation_is_own_group(process, &app_conf->group))
         {
             nxt_alert(task, "cannot set group \"%V\" for app \"%V\": "
                             "missing capabilities", &app_conf->group,
@@ -188,27 +190,42 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 }
 
 
+/*
+ * Two names can have the same uid or gid, so the name is looked up and the
+ * number is compared.
+ */
+
 static nxt_bool_t
-nxt_isolation_is_own_user(nxt_str_t *user)
+nxt_isolation_is_own_user(nxt_process_t *process, nxt_str_t *user)
 {
+    char           *name;
     struct passwd  *pwd;
 
-    pwd = getpwuid(nxt_euid);
+    name = nxt_str_cstrz(process->mem_pool, user);
+    if (nxt_slow_path(name == NULL)) {
+        return 0;
+    }
 
-    return (pwd != NULL
-            && nxt_str_eq(user, pwd->pw_name, nxt_strlen(pwd->pw_name)));
+    pwd = getpwnam(name);
+
+    return (pwd != NULL && pwd->pw_uid == nxt_euid);
 }
 
 
 static nxt_bool_t
-nxt_isolation_is_own_group(nxt_str_t *group)
+nxt_isolation_is_own_group(nxt_process_t *process, nxt_str_t *group)
 {
+    char          *name;
     struct group  *grp;
 
-    grp = getgrgid(nxt_egid);
+    name = nxt_str_cstrz(process->mem_pool, group);
+    if (nxt_slow_path(name == NULL)) {
+        return 0;
+    }
 
-    return (grp != NULL
-            && nxt_str_eq(group, grp->gr_name, nxt_strlen(grp->gr_name)));
+    grp = getgrnam(name);
+
+    return (grp != NULL && grp->gr_gid == nxt_egid);
 }
 
 
