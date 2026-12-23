@@ -397,6 +397,15 @@ nxt_port_recv_msg_close_fds(nxt_port_recv_msg_t *msg)
 #define NXT_PORT_MAX_FD_MSGS  128
 
 
+/*
+ * The id of an application's shared port: the one whose queue every worker of
+ * the application reads, as opposed to a single worker's own port.  A request
+ * message still sitting in that queue can be retracted; one sent to a worker
+ * port cannot.
+ */
+#define NXT_SHARED_PORT_ID  0xFFFFu
+
+
 typedef struct nxt_app_s  nxt_app_t;
 
 struct nxt_port_s {
