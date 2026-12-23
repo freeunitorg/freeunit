@@ -137,6 +137,19 @@ else
     NXT_NODE_INSTALL=install
 fi
 
+# npm 6 and older need the option to run the install script as root.  It has
+# no effect since npm 7, and npm 12 refuses it.
+case "${NXT_NPM_VERSION}" in
+    [1-6].*)  NXT_NPM_GLOBAL="-g --unsafe-perm"  ;;
+    *)        NXT_NPM_GLOBAL="-g"                ;;
+esac
+
+# npm 12 does not run the install script of a package that the project has not
+# approved, and still succeeds.  The option that approves one, --allow-scripts,
+# is refused for a local install, so build what npm has left out.
+NXT_NODE_BUILD_SKIPPED="(test -f build/Release/unit-http.node \
+                        || ${NXT_NODE_GYP} configure build)"
+
 cat << END >> $NXT_MAKEFILE
 
 .PHONY: ${NXT_NODE}
@@ -186,7 +199,8 @@ ${NXT_NODE_TARBALL_G}: ${NXT_NODE}-copy-g
 install: ${NXT_NODE}-$NXT_NODE_INSTALL
 
 ${NXT_NODE}-install: ${NXT_NODE_TARBALL_G} libunit-install
-	${NXT_NPM} install -g --unsafe-perm ${PWD}/${NXT_NODE_TARBALL_G}
+	${NXT_NPM} install ${NXT_NPM_GLOBAL} ${PWD}/${NXT_NODE_TARBALL_G}
+	cd "\$\$(${NXT_NPM} root -g)/unit-http" && ${NXT_NODE_BUILD_SKIPPED}
 
 ${NXT_NODE}-uninstall:
 	${NXT_NPM} uninstall -g unit-http
@@ -205,7 +219,8 @@ ${NXT_NODE}-local-install: ${NXT_NODE_TARBALL} ${NXT_NODE}-local-check \
 	${NXT_NODE_EXPORTS} && \\
 	mkdir -p \$(DESTDIR)${NXT_NODE_LOCAL} && \\
 	cd \$(DESTDIR)${NXT_NODE_LOCAL} && \\
-	${NXT_NPM} install ${PWD}/${NXT_NODE_TARBALL}
+	${NXT_NPM} install ${PWD}/${NXT_NODE_TARBALL} && \\
+	cd "\$\$(${NXT_NPM} root)/unit-http" && ${NXT_NODE_BUILD_SKIPPED}
 
 
 ${NXT_NODE}-build: ${NXT_NODE}
