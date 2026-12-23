@@ -56,6 +56,7 @@ BuildRequires: clang
 BuildRequires: llvm
 
 Provides: unit-r%{version}
+Provides: freeunit-r%{version}
 
 %description
 FreeUnit is a community-maintained LTS fork of NGINX Unit — a runtime and
