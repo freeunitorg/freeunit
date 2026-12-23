@@ -3274,12 +3274,19 @@ static const nxt_conn_state_t  nxt_h1p_peer_connect_state
 static void
 nxt_h1p_peer_connected(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_conn_t          *c;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
+    c = obj;
     peer = data;
 
     nxt_debug(task, "h1p peer connected");
+
+    /* A timer handler of the same event loop pass closed the peer. */
+    if (nxt_slow_path(c->closing)) {
+        return;
+    }
 
     r = peer->request;
     r->state->ready_handler(task, r, peer);
@@ -3289,12 +3296,19 @@ nxt_h1p_peer_connected(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_h1p_peer_refused(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_conn_t          *c;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
+    c = obj;
     peer = data;
 
     nxt_debug(task, "h1p peer refused");
+
+    /* A timer handler of the same event loop pass closed the peer. */
+    if (nxt_slow_path(c->closing)) {
+        return;
+    }
 
     //peer->status = NXT_HTTP_SERVICE_UNAVAILABLE;
     peer->status = NXT_HTTP_BAD_GATEWAY;
@@ -3548,6 +3562,11 @@ nxt_h1p_peer_header_sent(nxt_task_t *task, void *obj, void *data)
 
     nxt_debug(task, "h1p peer header sent");
 
+    /* A timer handler of the same event loop pass closed the peer. */
+    if (nxt_slow_path(c->closing)) {
+        return;
+    }
+
     engine = task->thread->engine;
 
     c->write = nxt_sendbuf_completion(task, &engine->fast_work_queue, c->write);
@@ -3673,6 +3692,14 @@ nxt_h1p_peer_header_read_done(nxt_task_t *task, void *obj, void *data)
     peer = data;
 
     nxt_debug(task, "h1p peer header read done");
+
+    /*
+     * A timer handler of the same event loop pass closed the peer.
+     * nxt_h1p_peer_free() frees c->read.
+     */
+    if (nxt_slow_path(c->closing)) {
+        return;
+    }
 
     b = c->read;
 
@@ -4245,12 +4272,19 @@ nxt_h1p_peer_closed(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_h1p_peer_error(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_conn_t          *c;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
+    c = obj;
     peer = data;
 
     nxt_debug(task, "h1p peer error");
+
+    /* A timer handler of the same event loop pass closed the peer. */
+    if (nxt_slow_path(c->closing)) {
+        return;
+    }
 
     peer->status = NXT_HTTP_BAD_GATEWAY;
 
