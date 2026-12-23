@@ -116,6 +116,35 @@ def test_njs_variables_cacheable(temp_dir):
     check_rewrite('/str', '${vars.uri}')
 
 
+def test_njs_variables_client():
+    """Each name read from "vars" gives its own value."""
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {
+                    "action": {
+                        "return": 302,
+                        "location": "`/${vars.arg_a}-${vars.header_x_b}"
+                        "-${vars.cookie_c}-${vars.arg_a}`",
+                    }
+                }
+            ],
+        }
+    )
+
+    resp = client.get(
+        url='/?a=one',
+        headers={
+            'Host': 'localhost',
+            'X-B': 'two',
+            'Cookie': 'c=three',
+            'Connection': 'close',
+        },
+    )
+    assert resp['headers']['Location'] == '/one-two-three-one'
+
+
 def test_njs_variables_cacheable_access_log(findall, temp_dir):
     assert 'success' in client.conf({"return": 200}, 'routes/0/action')
 
