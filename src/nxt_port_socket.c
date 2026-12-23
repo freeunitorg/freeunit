@@ -17,10 +17,23 @@
  * next such message takes its place.  dropped_after counts the datagrams
  * refused after it; their markers come after its marker.  A negative
  * port->from_socket counts the markers of messages that are done with.
+ *
+ * The fields after it are for the marker of a sender that is gone, see
+ * nxt_port_queue_peer_gone().  They are touched on port->engine only.
  */
 typedef struct {
     nxt_port_recv_msg_t  msg;
     nxt_int_t            dropped_after;
+
+    nxt_timer_t          mark_timer;
+    nxt_port_t           *port;
+    /* A sender is gone and can have left a marker with no datagram. */
+    uint8_t              gone;  /* 1 bit */
+    /* The number of senders that are gone, and that number at timer start. */
+    uint32_t             gone_seq;
+    uint32_t             timer_seq;
+    /* The skipped markers whose datagram can still come. */
+    uint32_t             skipped;
 } nxt_port_suspended_msg_t;
 
 
@@ -50,6 +63,8 @@ static nxt_int_t nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
 static nxt_port_send_msg_t *nxt_port_msg_alloc(const nxt_port_send_msg_t *m);
 static nxt_int_t nxt_port_msg_dup_fds(nxt_port_send_msg_t *msg);
 static void nxt_port_drop_ahead(nxt_port_t *port);
+static void nxt_port_mark_wait(nxt_task_t *task, nxt_port_t *port);
+static void nxt_port_mark_timeout(nxt_task_t *task, void *obj, void *data);
 static nxt_int_t nxt_port_write_msgs(nxt_task_t *task, void *obj,
     void *data, nxt_bool_t *send_failed);
 static void nxt_port_write_handler(nxt_task_t *task, void *obj, void *data);
@@ -2137,6 +2152,166 @@ nxt_port_drop_ahead(nxt_port_t *port)
 }
 
 
+/*
+ * A process that writes to this port is gone.
+ *
+ * A sender puts a READ_SOCKET marker into the queue and then sends the
+ * datagram.  The reader takes nothing from the queue while it waits for
+ * that datagram, so that a queue message that the sender sent later is not
+ * read before it.  A process that was killed between the two steps left a
+ * marker with no datagram.  The reader then took the datagram of the next
+ * marker for this one, and from then on it was one datagram behind: every
+ * queue message of the port waited for the datagram of a later message,
+ * from any process, and the last message of a quiet port was never read.
+ *
+ * A marker has no sender, so the reader cannot tell the marker of the
+ * process that is gone from the marker of a process that is between the
+ * two steps now.  But a reader that is not behind gets the datagram at
+ * once, and then it leaves with an empty queue and no marker that waits.
+ * A reader that is behind never does.  So from this call on, a reader that
+ * waits at a marker each time it leaves for NXT_PORT_MARK_TIMEOUT is
+ * behind, and it skips one marker.  The first time it leaves with no
+ * marker that waits, all the markers that the process put into the queue
+ * are done with, and nothing more is skipped.
+ *
+ * A process that is not gone can be so slow that its marker is skipped
+ * here.  Its datagram then comes with no marker to wait for.  ->skipped
+ * counts such markers: a datagram that is read ahead of its marker while
+ * the queue is empty is the late datagram of one of them, because a sender
+ * has its marker in the queue before it sends, and it is handled at once.
+ *
+ * The call also reads the port.  A process that was killed after it put a
+ * message into an empty queue sent no wake-up for it, and the senders after
+ * it send none, because the queue is not empty.
+ *
+ * The timer is not stopped when the reader is not behind: it holds a
+ * reference to the port and runs to its end, as port->retry_timer does, and
+ * the handler tests the state again.  If the engine is freed first,
+ * nxt_port_mark_timer_cancel() drops that reference.
+ */
+
+void
+nxt_port_queue_peer_gone(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_port_suspended_msg_t  *st;
+
+    if (port->queue == NULL || port->pair[0] == -1
+        || port->socket.read_handler != nxt_port_queue_read_handler)
+    {
+        return;
+    }
+
+    st = port->socket_msg;
+
+    if (st == NULL) {
+        st = nxt_mp_zalloc(port->mem_pool, sizeof(nxt_port_suspended_msg_t));
+
+        port->socket_msg = st;
+    }
+
+    if (nxt_fast_path(st != NULL)) {
+        st->gone = 1;
+        st->gone_seq++;
+    }
+
+    nxt_port_queue_read_handler(task, &port->socket, NULL);
+}
+
+
+/* The reader leaves and waits at a marker: bounds that if a sender is gone. */
+
+static void
+nxt_port_mark_wait(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_event_engine_t        *engine;
+    nxt_port_suspended_msg_t  *st;
+
+    st = port->socket_msg;
+
+    if (st == NULL || !st->gone || st->mark_timer.enabled) {
+        return;
+    }
+
+    engine = task->thread->engine;
+
+    st->port = port;
+    st->timer_seq = st->gone_seq;
+
+    st->mark_timer.work_queue = &engine->fast_work_queue;
+    st->mark_timer.handler = nxt_port_mark_timeout;
+    st->mark_timer.task = &engine->task;
+    st->mark_timer.log = engine->task.log;
+
+    nxt_port_inc_use(port);
+
+    nxt_timer_add(engine, &st->mark_timer, NXT_PORT_MARK_TIMEOUT);
+}
+
+
+static void
+nxt_port_mark_timeout(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_port_t                *port;
+    nxt_port_suspended_msg_t  *st;
+
+    st = nxt_timer_data(obj, nxt_port_suspended_msg_t, mark_timer);
+    port = st->port;
+
+    /*
+     * A closed port has nothing to read.  A set read_ready means that a
+     * datagram came and the read handler is about to run.  ->gone is still
+     * set: the reader waited at a marker each time it left.  That holds for
+     * the whole time only if no other sender was gone since the timer
+     * started.
+     */
+
+    if (port->pair[0] != -1 && port->queue != NULL
+        && st->gone && port->from_socket > 0 && !port->socket.read_ready)
+    {
+        if (st->gone_seq == st->timer_seq) {
+            port->from_socket--;
+            st->skipped++;
+
+            nxt_log(task, NXT_LOG_WARN, "port{%d,%d} %d: a READ_SOCKET "
+                    "marker waited for its message for %d ms after a "
+                    "process was gone, one marker is skipped",
+                    (int) port->pid, (int) port->id, port->socket.fd,
+                    NXT_PORT_MARK_TIMEOUT);
+
+            nxt_port_queue_read_handler(task, &port->socket, NULL);
+
+        } else {
+            /* The whole time starts again. */
+            nxt_port_mark_wait(task, port);
+        }
+    }
+
+    /* Last: nxt_port_mark_wait() takes its own reference. */
+
+    nxt_port_use(task, port, -1);
+}
+
+
+/*
+ * The engine of the port is gone and its timers do not run any more: drops
+ * the reference that a set marker timer holds.
+ */
+
+void
+nxt_port_mark_timer_cancel(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_port_suspended_msg_t  *st;
+
+    st = port->socket_msg;
+
+    if (st != NULL && st->mark_timer.enabled) {
+        st->mark_timer.enabled = 0;
+
+        nxt_port_use(task, port, -1);
+    }
+}
+
+
 static void
 nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
 {
@@ -2179,11 +2354,34 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         if (port->from_socket <= 0) {
             n = nxt_port_queue_recv(queue, qmsg);
 
+            smsg = port->socket_msg;
+
+            if (n < 0 && smsg != NULL && smsg->size != 0
+                && ((nxt_port_suspended_msg_t *) smsg)->skipped != 0)
+            {
+                /*
+                 * The queue is empty, so this message has no marker there:
+                 * it is the late datagram of a marker that was skipped, see
+                 * nxt_port_queue_peer_gone().  Handle it as if its marker
+                 * had come.
+                 */
+                ((nxt_port_suspended_msg_t *) smsg)->skipped--;
+
+                port->from_socket++;
+
+                continue;
+            }
+
             if (n < 0 && !port->socket.read_ready) {
                 nxt_atomic_fetch_add(&queue->nitems, -1);
 
                 n = nxt_port_queue_recv(queue, qmsg);
                 if (n < 0) {
+                    if (smsg != NULL && smsg->size == 0) {
+                        /* Not behind: see nxt_port_queue_peer_gone(). */
+                        ((nxt_port_suspended_msg_t *) smsg)->gone = 0;
+                    }
+
                     return;
                 }
 
@@ -2242,6 +2440,9 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         }
 
         if (n < 0 && !port->socket.read_ready) {
+            /* The datagram of a marker has not come. */
+            nxt_port_mark_wait(task, port);
+
             nxt_atomic_fetch_add(&queue->nitems, -1);
             return;
         }
