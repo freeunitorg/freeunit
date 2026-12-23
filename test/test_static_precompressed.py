@@ -302,6 +302,8 @@ def test_static_precompressed_range():
     # A tag of another coding, and a date, do not join a range to the copy.
     check(request(accept='gzip', Range='bytes=3-7', If_Range=etag), 'gzip')
     check(request(accept='br', Range='bytes=3-7', If_Range=date), 'br')
+    # The date can be the one of a sibling, so the original gets no range.
+    check(request(Range='bytes=3-7', If_Range=date), None)
 
     resp = request(accept='br', Range=f'bytes={len(BR)}-')
     assert resp['status'] == 416, 'unsatisfiable'

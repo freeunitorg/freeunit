@@ -1057,7 +1057,9 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
          * original, so a date that is not older than it is not older than
          * the original either, and a 304 keeps a copy with the right
          * content.  If-Range below does not get this exception: a range
-         * must not be joined to the bytes of another coding.
+         * must not be joined to the bytes of another coding.  With this
+         * option, the original and its siblings can have the same date, so
+         * a date in If-Range never gives a range, also for the original.
          */
 
         pcond = nxt_http_static_preconditions(r, &etag, etag_weak,
@@ -1130,7 +1132,8 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
 
         rstatus = nxt_http_static_range(r, &etag, etag_weak,
                                         nxt_file_mtime(&fi),
-                                        coding == NULL && date_ok,
+                                        coding == NULL && date_ok
+                                        && conf->nprecompressed == 0,
                                         nxt_file_size(&fi), &range_start,
                                         &range_end);
 
