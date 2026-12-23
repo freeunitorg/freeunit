@@ -2070,6 +2070,16 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
                     continue;
                 }
 
+                if (init.type == NXT_PROCESS_CONTROLLER
+                    && rt->config_file != NULL
+                    && WIFEXITED(status)
+                    && WEXITSTATUS(status) == NXT_CONTROLLER_EXIT_CONFIG)
+                {
+                    nxt_main_start_exit(task);
+                    nxt_runtime_quit(task, 1);
+                    continue;
+                }
+
 #if (NXT_HAVE_UNIX_DOMAIN)
                 if (init.type == NXT_PROCESS_ROUTER) {
                     /*
