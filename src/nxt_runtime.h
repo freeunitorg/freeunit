@@ -150,8 +150,8 @@ NXT_EXPORT nxt_port_t *nxt_runtime_port_find(nxt_runtime_t *rt, nxt_pid_t pid,
 
 
 /* STUB */
-nxt_int_t nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt);
-nxt_int_t nxt_runtime_status_socket(nxt_task_t *task, nxt_runtime_t *rt);
+nxt_listen_socket_t *nxt_runtime_controller_socket(nxt_task_t *task,
+    nxt_runtime_t *rt, nxt_sockaddr_t *sa);
 nxt_bool_t nxt_controller_peer_allowed(nxt_uid_t uid, nxt_gid_t gid,
     const nxt_gid_t *groups, nxt_uint_t ngroups, nxt_uid_t euid,
     nxt_uid_t ctl_uid, nxt_gid_t ctl_gid);

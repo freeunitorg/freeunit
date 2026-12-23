@@ -1,11 +1,10 @@
 """The read-only status socket ("--status").
 
 The second control socket serves "GET /status", its subpaths and
-"GET /metrics" only.  It
-exists so that a process which must not change the configuration, such as
-a web application worker, can still read /status.  Every other method is
-refused with 405 and every other path with 404, and the control socket
-keeps working as before.
+"GET /metrics" only.  It exists so that a process which must not change the
+configuration, such as a monitoring agent, can still read /status.  Every
+other method is refused with 405 and every other path with 404, and the
+control socket keeps working as before.
 
 conftest's shared unitd has no way to take extra options, so these tests
 start a unitd of their own.  In an extra option, "{dir}" stands for the
@@ -30,7 +29,7 @@ import pytest
 
 from unit.control import Control
 from unit.option import option
-from unit.utils import public_dir, waitforfiles
+from unit.utils import public_dir, waitforfiles, waitforsocket
 
 client = Control()
 
@@ -99,10 +98,8 @@ class Unitd:
         if wait:
             assert waitforfiles(self.control), 'unitd did not start'
 
-    def alerts(self):
-        log = Path(self.log).read_text(encoding='utf-8', errors='replace')
-
-        return [line for line in log.splitlines() if '[alert]' in line]
+    def read_log(self):
+        return Path(self.log).read_text(encoding='utf-8', errors='replace')
 
     def stop(self):
         if self.process.poll() is None:
@@ -143,24 +140,10 @@ def unitd():
         instance.cleanup()
 
 
-def req(method, url, addr, body=None, headers=None, sock_type='unix',
-        port=None):
-    args = {
-        'url': url,
-        'sock_type': sock_type,
-        'addr': addr,
-    }
-
-    if port is not None:
-        args['port'] = port
-
-    if body is not None:
-        args['body'] = body
-
-    if headers is not None:
-        args['headers'] = headers
-
-    return getattr(client, method)(**args)
+def req(method, url, addr, body=b''):
+    return getattr(client, method)(
+        url=url, sock_type='unix', addr=addr, body=body
+    )
 
 
 def status_unit(unitd, *extra, **kwargs):
@@ -204,20 +187,20 @@ def test_status_socket_refuses_the_rest(unitd):
     for method, url, body, code in [
         ('put', '/config', conf, 405),
         ('post', '/config/routes', '{}', 405),
-        ('delete', '/config', None, 405),
-        ('delete', '/status', None, 405),
+        ('delete', '/config', b'', 405),
+        ('delete', '/status', b'', 405),
         ('put', '/status', '{}', 405),
-        ('get', '/config', None, 404),
-        ('get', '/', None, 404),
-        ('get', '/certificates', None, 404),
-        ('get', '/js_modules', None, 404),
-        ('get', '/control/applications/x/restart', None, 404),
-        ('get', '/statusx', None, 404),
+        ('get', '/config', b'', 404),
+        ('get', '/', b'', 404),
+        ('get', '/certificates', b'', 404),
+        ('get', '/js_modules', b'', 404),
+        ('get', '/control/applications/x/restart', b'', 404),
+        ('get', '/statusx', b'', 404),
         ('put', '/metrics', '{}', 405),
-        ('get', '/metrics/x', None, 404),
-        ('get', '/metricsx', None, 404),
-        ('get', '/status/../config', None, 404),
-        ('get', '/%63onfig', None, 404),
+        ('get', '/metrics/x', b'', 404),
+        ('get', '/metricsx', b'', 404),
+        ('get', '/status/../config', b'', 404),
+        ('get', '/%63onfig', b'', 404),
     ]:
         resp = req(method, url, unit.status, body=body)
         assert resp['status'] == code, f'{method.upper()} {url}'
@@ -233,27 +216,32 @@ def test_status_socket_refuses_the_rest(unitd):
     }, 'config unchanged'
 
 
+def raw(path, request):
+    """Send a request to the unix socket path, with a deadline: a controller
+    that cannot accept the connection must fail the test, not hang it."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall(request)
+
+        data = b''
+
+        while chunk := sock.recv(4096):
+            data += chunk
+
+        return data
+
+
 def test_status_socket_no_body_read(unitd):
     """A PUT with a huge Content-Length is refused at once: the status
     socket never reads a request body."""
     unit = status_unit(unitd)
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(5)
-    sock.connect(unit.status)
-    sock.sendall(
+    data = raw(
+        unit.status,
         b'PUT /config HTTP/1.1\r\nHost: localhost\r\n'
-        b'Content-Length: 1000000000\r\n\r\n{'
+        b'Content-Length: 1000000000\r\n\r\n{',
     )
-
-    data = b''
-    while True:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-
-    sock.close()
 
     assert data.startswith(b'HTTP/1.1 405 '), 'refused without the body'
 
@@ -293,24 +281,16 @@ def test_status_socket_absent_by_default(unitd):
     assert not list(Path(unit.dir).glob('status*')), 'no status files'
 
 
-def test_status_socket_mode(unitd):
-    unit = status_unit(unitd)
+@pytest.mark.parametrize(
+    'args, mode', [((), 0o600), (('--status-mode', '0660'), 0o660)]
+)
+def test_status_socket_mode(unitd, args, mode):
+    unit = status_unit(unitd, *args)
 
-    mode = stat.S_IMODE(os.stat(unit.status).st_mode)
-    assert mode == 0o600, 'default mode'
-
-    mode = stat.S_IMODE(os.stat(unit.control).st_mode)
-    assert mode == 0o600, 'control default mode'
-
-    unit.cleanup()
-
-    unit = status_unit(unitd, '--status-mode', '0660')
-
-    mode = stat.S_IMODE(os.stat(unit.status).st_mode)
-    assert mode == 0o660, 'status mode'
-
-    mode = stat.S_IMODE(os.stat(unit.control).st_mode)
-    assert mode == 0o600, 'control mode is not affected'
+    assert stat.S_IMODE(os.stat(unit.status).st_mode) == mode, 'status mode'
+    assert (
+        stat.S_IMODE(os.stat(unit.control).st_mode) == 0o600
+    ), 'control mode is not affected'
 
 
 def test_status_socket_user_group(unitd):
@@ -395,34 +375,19 @@ def free_port():
         return s.getsockname()[1]
 
 
-def wait_port(port):
-    deadline = time.monotonic() + 5
-
-    while True:
-        try:
-            socket.create_connection(('127.0.0.1', port), timeout=1).close()
-            return
-
-        except OSError:
-            assert time.monotonic() < deadline, 'tcp status socket'
-            time.sleep(0.1)
-
-
 def test_status_socket_tcp(unitd):
     port = free_port()
 
     unitd('--status', f'127.0.0.1:{port}')
-    wait_port(port)
+    waitforsocket(port)
 
-    resp = req('get', '/status', '127.0.0.1', sock_type='ipv4', port=port)
+    resp = client.get(url='/status', port=port)
     assert resp['status'] == 200, 'tcp GET /status'
 
-    resp = req('get', '/config', '127.0.0.1', sock_type='ipv4', port=port)
+    resp = client.get(url='/config', port=port)
     assert resp['status'] == 404, 'tcp GET /config'
 
-    resp = req(
-        'put', '/config', '127.0.0.1', sock_type='ipv4', port=port, body='{}'
-    )
+    resp = client.put(url='/config', port=port, body='{}')
     assert resp['status'] == 405, 'tcp PUT /config'
 
 
@@ -457,7 +422,7 @@ def test_status_socket_abstract(unitd):
 
     assert unit.process.wait(timeout=10) == 1, 'exit status'
 
-    alerts = unit.alerts()
+    alerts = [s for s in unit.read_log().splitlines() if '[alert]' in s]
 
     assert len(alerts) == 1, 'one alert'
     assert 'cannot be an abstract UNIX socket' in alerts[0], 'reason'
@@ -468,25 +433,6 @@ def test_status_socket_abstract(unitd):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         with pytest.raises(ConnectionRefusedError):
             sock.connect(f'\0{name}')
-
-
-def raw_get(path, url):
-    """GET url on the unix socket path, with a deadline: a controller that
-    cannot accept the connection must fail the test, not hang it."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(5)
-        sock.connect(path)
-        sock.sendall(
-            f'GET {url} HTTP/1.1\r\nHost: localhost\r\n'
-            'Connection: close\r\n\r\n'.encode()
-        )
-
-        data = b''
-
-        while chunk := sock.recv(4096):
-            data += chunk
-
-        return data
 
 
 def closed_by_peer(sock):
@@ -528,7 +474,9 @@ def test_status_socket_connection_limit(unitd):
                 # Closed over the limit before the byte got there.
                 pass
 
-        resp = raw_get(unit.control, '/config')
+        resp = raw(
+            unit.control, b'GET /config HTTP/1.1\r\nHost: localhost\r\n\r\n'
+        )
         assert resp.startswith(b'HTTP/1.1 200 '), 'control socket answers'
 
         # The status socket closed all but STATUS_CONNS of them.
@@ -548,10 +496,9 @@ def test_status_socket_connection_limit(unitd):
 
         assert len(still_open) == STATUS_CONNS, 'connections held'
 
-        log = Path(unit.log).read_text(encoding='utf-8', errors='replace')
         assert (
             f'the status socket serves at most {STATUS_CONNS} connections'
-            in log
+            in unit.read_log()
         ), 'limit logged'
 
         # The ones it serves are closed when they do not send a request.
@@ -566,7 +513,7 @@ def test_status_socket_connection_limit(unitd):
         for sock in held:
             sock.close()
 
-    resp = raw_get(unit.status, '/status')
+    resp = raw(unit.status, b'GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n')
     assert resp.startswith(b'HTTP/1.1 200 '), 'status socket serves again'
 
 
@@ -660,7 +607,7 @@ def test_status_socket_metrics(unitd):
     assert resp['status'] == 200, resp['body']
 
     for _ in range(3):
-        resp = req('get', '/', '127.0.0.1', sock_type='ipv4', port=port)
+        resp = client.get(url='/', port=port)
         assert resp['status'] == 204, 'request'
 
     for addr in (unit.status, unit.control):
@@ -729,10 +676,11 @@ def test_status_socket_no_file_names(unitd):
 def test_status_socket_tcp_warning(unitd, address, warned):
     port = free_port()
     unit = unitd('--status', f'{address}:{port}')
-    wait_port(port)
+    waitforsocket(port)
 
-    resp = req('get', '/status', '127.0.0.1', sock_type='ipv4', port=port)
+    resp = client.get(url='/status', port=port)
     assert resp['status'] == 200, 'GET /status over TCP'
 
-    log = Path(unit.log).read_text(encoding='utf-8', errors='replace')
-    assert ('has no access control and no TLS' in log) == warned, 'warning'
+    assert (
+        'has no access control and no TLS' in unit.read_log()
+    ) == warned, 'warning'

@@ -573,8 +573,8 @@ nxt_status_metrics(nxt_status_report_t *report, nxt_mp_t *mp)
 
         for (i = 0; i < report->apps_count; i++) {
             p = nxt_sprintf(p, end, NXT_STATUS_APP, am->name, &apps[i],
-                            *(uint32_t *) nxt_pointer_to(&report->apps[i],
-                                                         am->offset));
+                            nxt_value_at(uint32_t, &report->apps[i],
+                                         am->offset));
         }
     }
 

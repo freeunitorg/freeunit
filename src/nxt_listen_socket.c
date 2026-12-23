@@ -129,7 +129,7 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     /*
      * An abstract socket has no file: there is nothing to chmod, to chown
      * or to unlink.  The peer credential check in the controller is all
-     * that guards it, see nxt_controller_socket().  Only the control
+     * that guards it, see nxt_runtime_controller_socket().  Only the control
      * socket can be abstract: nxt_runtime_conf_init() refuses an abstract
      * address for the status socket, which has no peer check.
      */
@@ -158,7 +158,7 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
             goto listen_fail;
         }
 
-        /* The ids were resolved once, in nxt_controller_socket(). */
+        /* The ids were resolved once, in nxt_runtime_controller_socket(). */
         if (nxt_file_chown(name, uid, gid) != NXT_OK) {
             goto listen_fail;
         }

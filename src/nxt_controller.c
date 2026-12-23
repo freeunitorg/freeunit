@@ -111,8 +111,6 @@ static void nxt_controller_flush_requests(nxt_task_t *task);
 static nxt_int_t nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp,
     nxt_conf_value_t *conf, nxt_port_rpc_handler_t handler, void *data);
 
-static nxt_listen_socket_t *nxt_controller_socket(nxt_task_t *task,
-    nxt_runtime_t *rt, nxt_sockaddr_t *sa);
 static nxt_bool_t nxt_controller_sockaddr_is_local(nxt_sockaddr_t *sa);
 static void nxt_controller_listen(nxt_task_t *task);
 static void nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data);
@@ -138,8 +136,6 @@ static nxt_int_t nxt_controller_request_content_length(void *ctx,
 
 static void nxt_controller_process_request(nxt_task_t *task,
     nxt_controller_request_t *req);
-static nxt_bool_t nxt_controller_status_only_allowed(nxt_task_t *task,
-    nxt_controller_request_t *req);
 static void nxt_controller_process_config(nxt_task_t *task,
     nxt_controller_request_t *req, nxt_str_t *path);
 static nxt_bool_t nxt_controller_store_in_flight(void);
@@ -148,8 +144,6 @@ static void nxt_controller_process_status(nxt_task_t *task,
     nxt_controller_request_t *req);
 static void nxt_controller_status_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
-static void nxt_controller_metrics_response(nxt_task_t *task,
-    nxt_controller_request_t *req);
 static void nxt_controller_status_response(nxt_task_t *task,
     nxt_controller_request_t *req, nxt_str_t *path);
 #if (NXT_TLS)
@@ -227,8 +221,7 @@ static nxt_controller_cert_store_t  *nxt_controller_cert_stored;
 static nxt_bool_t              nxt_controller_script_storing;
 static nxt_bool_t              nxt_controller_script_deleting;
 #endif
-/* Both are set only while nxt_controller_status_handler() runs. */
-static nxt_conf_value_t        *nxt_controller_status;
+/* It is set only while nxt_controller_status_handler() runs. */
 static nxt_status_report_t     *nxt_controller_status_report;
 /* The open connections of the status socket. */
 static nxt_uint_t              nxt_controller_status_conns;
@@ -851,66 +844,35 @@ nxt_controller_listen(nxt_task_t *task)
         nxt_abort();
     }
 
-    if (rt->status_socket != NULL
-        && nxt_slow_path(nxt_listen_event(task, rt->status_socket) == NULL))
-    {
+    nxt_controller_listening = 1;
+
+    if (rt->status_socket == NULL) {
+        return;
+    }
+
+    if (nxt_slow_path(nxt_listen_event(task, rt->status_socket) == NULL)) {
         nxt_abort();
     }
 
-    if (rt->status_listen != NULL
-        && !nxt_controller_sockaddr_is_local(rt->status_listen))
-    {
+    if (!nxt_controller_sockaddr_is_local(rt->status_listen)) {
         nxt_log(task, NXT_LOG_WARN, "the status socket \"%*s\" has no access "
                 "control and no TLS: every host that can connect to it can "
                 "read the status",
                 (size_t) rt->status_listen->length,
                 nxt_sockaddr_start(rt->status_listen));
     }
-
-    nxt_controller_listening = 1;
-}
-
-
-nxt_int_t
-nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt)
-{
-    nxt_listen_socket_t  *ls;
-
-    ls = nxt_controller_socket(task, rt, rt->controller_listen);
-    if (ls == NULL) {
-        return NXT_ERROR;
-    }
-
-    rt->controller_socket = ls;
-
-    return NXT_OK;
 }
 
 
 /*
- * The status socket serves only "GET /metrics", "GET /status" and its
- * subpaths.  It skips the peer credential check, so its file permissions (or, for an
- * IP address, network reachability) are the only access control.
+ * Makes the control socket or the status socket.  The status socket skips
+ * the peer credential check, so its file permissions (or, for an IP address,
+ * network reachability) are the only access control.
  */
 
-nxt_int_t
-nxt_runtime_status_socket(nxt_task_t *task, nxt_runtime_t *rt)
-{
-    nxt_listen_socket_t  *ls;
-
-    ls = nxt_controller_socket(task, rt, rt->status_listen);
-    if (ls == NULL) {
-        return NXT_ERROR;
-    }
-
-    rt->status_socket = ls;
-
-    return NXT_OK;
-}
-
-
-static nxt_listen_socket_t *
-nxt_controller_socket(nxt_task_t *task, nxt_runtime_t *rt, nxt_sockaddr_t *sa)
+nxt_listen_socket_t *
+nxt_runtime_controller_socket(nxt_task_t *task, nxt_runtime_t *rt,
+    nxt_sockaddr_t *sa)
 {
     nxt_int_t            ret;
     nxt_listen_socket_t  *ls;
@@ -1658,7 +1620,7 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
     uint32_t                   i, count;
     nxt_str_t                  path;
     nxt_conn_t                 *c;
-    nxt_conf_value_t           *value;
+    nxt_conf_value_t           *value, *stat;
     nxt_controller_response_t  resp;
 #if (NXT_TLS)
     nxt_conf_value_t           *certs;
@@ -1678,12 +1640,6 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
     static const nxt_str_t config = nxt_string("config");
     static const nxt_str_t status = nxt_string("status");
 
-    if (req->status_only
-        && !nxt_controller_status_only_allowed(task, req))
-    {
-        return;
-    }
-
     c = req->conn;
     path = req->parser.path;
 
@@ -1691,22 +1647,11 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         path.length--;
     }
 
-    if (nxt_str_start(&path, "/config", 7)
-        && (path.length == 7 || path.start[7] == '/'))
-    {
-        if (path.length == 7) {
-            path.length = 1;
-
-        } else {
-            path.length -= 7;
-            path.start += 7;
-        }
-
-        nxt_controller_process_config(task, req, &path);
-        return;
-    }
-
     nxt_memzero(&resp, sizeof(nxt_controller_response_t));
+
+    if (req->status_only && !nxt_str_eq(&req->parser.method, "GET", 3)) {
+        goto invalid_method;
+    }
 
     if (nxt_str_start(&path, "/status", 7)
         && (path.length == 7 || path.start[7] == '/'))
@@ -1715,7 +1660,7 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
             goto invalid_method;
         }
 
-        if (nxt_controller_status == NULL) {
+        if (nxt_controller_status_report == NULL) {
             nxt_controller_process_status(task, req);
             return;
         }
@@ -1738,12 +1683,41 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
             goto invalid_method;
         }
 
-        if (nxt_controller_status == NULL) {
+        if (nxt_controller_status_report == NULL) {
             nxt_controller_process_status(task, req);
             return;
         }
 
-        nxt_controller_metrics_response(task, req);
+        resp.text = nxt_status_metrics(nxt_controller_status_report,
+                                       c->mem_pool);
+        if (nxt_slow_path(resp.text == NULL)) {
+            goto alloc_fail;
+        }
+
+        resp.status = 200;
+
+        nxt_controller_response(task, req, &resp);
+        return;
+    }
+
+    /* The status socket serves nothing else. */
+
+    if (req->status_only) {
+        goto not_found;
+    }
+
+    if (nxt_str_start(&path, "/config", 7)
+        && (path.length == 7 || path.start[7] == '/'))
+    {
+        if (path.length == 7) {
+            path.length = 1;
+
+        } else {
+            path.length -= 7;
+            path.start += 7;
+        }
+
+        nxt_controller_process_config(task, req, &path);
         return;
     }
 
@@ -1809,7 +1783,7 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
             return;
         }
 
-        if (nxt_controller_status == NULL) {
+        if (nxt_controller_status_report == NULL) {
             nxt_controller_process_status(task, req);
             return;
         }
@@ -1847,8 +1821,13 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         nxt_conf_set_member(value, &scripts_str, scripts, i++);
 #endif
 
+        stat = nxt_status_get(nxt_controller_status_report, c->mem_pool, 1);
+        if (nxt_slow_path(stat == NULL)) {
+            goto alloc_fail;
+        }
+
         nxt_conf_set_member(value, &config, nxt_controller_conf.root, i++);
-        nxt_conf_set_member(value, &status, nxt_controller_status, i);
+        nxt_conf_set_member(value, &status, stat, i);
 
         resp.status = 200;
         resp.conf = value;
@@ -1856,6 +1835,8 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         nxt_controller_response(task, req, &resp);
         return;
     }
+
+not_found:
 
     resp.status = 404;
     resp.title = (u_char *) "Value doesn't exist.";
@@ -1881,41 +1862,6 @@ alloc_fail:
 
     nxt_controller_response(task, req, &resp);
     return;
-}
-
-
-static nxt_bool_t
-nxt_controller_status_only_allowed(nxt_task_t *task,
-    nxt_controller_request_t *req)
-{
-    nxt_str_t                  path;
-    nxt_controller_response_t  resp;
-
-    path = req->parser.path;
-
-    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
-
-    if (!nxt_str_eq(&req->parser.method, "GET", 3)) {
-        resp.status = 405;
-        resp.title = (u_char *) "Invalid method.";
-
-    } else if ((nxt_str_start(&path, "/status", 7)
-                && (path.length == 7 || path.start[7] == '/'))
-               || (nxt_str_start(&path, "/metrics", 8)
-                   && (path.length == 8 || path.start[8] == '/')))
-    {
-        return 1;
-
-    } else {
-        resp.status = 404;
-        resp.title = (u_char *) "Value doesn't exist.";
-    }
-
-    resp.offset = -1;
-
-    nxt_controller_response(task, req, &resp);
-
-    return 0;
 }
 
 
@@ -2346,7 +2292,6 @@ static void
 nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
 {
-    nxt_conf_value_t           *status;
     nxt_controller_request_t   *req;
     nxt_controller_response_t  resp;
 
@@ -2358,13 +2303,7 @@ nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         nxt_controller_status_report =
                                 (nxt_status_report_t *) msg->buf->mem.pos;
 
-        status = nxt_status_get(nxt_controller_status_report,
-                                req->conn->mem_pool, 1);
     } else {
-        status = NULL;
-    }
-
-    if (status == NULL) {
         nxt_queue_remove(&req->link);
 
         nxt_memzero(&resp, sizeof(nxt_controller_response_t));
@@ -2376,36 +2315,9 @@ nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         nxt_controller_response(task, req, &resp);
     }
 
-    nxt_controller_status = status;
-
     nxt_controller_flush_requests(task);
 
-    nxt_controller_status = NULL;
     nxt_controller_status_report = NULL;
-}
-
-
-static void
-nxt_controller_metrics_response(nxt_task_t *task,
-    nxt_controller_request_t *req)
-{
-    nxt_controller_response_t  resp;
-
-    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
-
-    resp.text = nxt_status_metrics(nxt_controller_status_report,
-                                   req->conn->mem_pool);
-
-    if (nxt_slow_path(resp.text == NULL)) {
-        resp.status = 500;
-        resp.title = (u_char *) "Memory allocation failed.";
-        resp.offset = -1;
-
-    } else {
-        resp.status = 200;
-    }
-
-    nxt_controller_response(task, req, &resp);
 }
 
 
@@ -2418,22 +2330,17 @@ nxt_controller_status_response(nxt_task_t *task, nxt_controller_request_t *req,
 
     nxt_memzero(&resp, sizeof(nxt_controller_response_t));
 
-    status = nxt_controller_status;
+    /* No file names for a peer whose credentials are not checked. */
 
-    if (req->status_only) {
-        /* No file names for a peer whose credentials are not checked. */
+    status = nxt_status_get(nxt_controller_status_report, req->conn->mem_pool,
+                            !req->status_only);
+    if (nxt_slow_path(status == NULL)) {
+        resp.status = 500;
+        resp.title = (u_char *) "Memory allocation failed.";
+        resp.offset = -1;
 
-        status = nxt_status_get(nxt_controller_status_report,
-                                req->conn->mem_pool, 0);
-
-        if (nxt_slow_path(status == NULL)) {
-            resp.status = 500;
-            resp.title = (u_char *) "Memory allocation failed.";
-            resp.offset = -1;
-
-            nxt_controller_response(task, req, &resp);
-            return;
-        }
+        nxt_controller_response(task, req, &resp);
+        return;
     }
 
     status = nxt_conf_get_path(status, path);
@@ -3943,19 +3850,11 @@ headers:
     b->mem.free = nxt_thread_time_string(task->thread, &date_cache,
                                          b->mem.free);
 
-    nxt_str_set(&str, "\r\n"
-                      "Content-Type: ");
-
-    b->mem.free = nxt_cpymem(b->mem.free, str.start, str.length);
-    b->mem.free = nxt_cpymem(b->mem.free, content_type.start,
-                             content_type.length);
-
-    nxt_str_set(&str, "\r\n"
-                      "Content-Length: ");
-
-    b->mem.free = nxt_cpymem(b->mem.free, str.start, str.length);
-
-    b->mem.free = nxt_sprintf(b->mem.free, b->mem.end, "%uz",
+    b->mem.free = nxt_sprintf(b->mem.free, b->mem.end,
+                              "\r\n"
+                              "Content-Type: %V\r\n"
+                              "Content-Length: %uz",
+                              &content_type,
                               nxt_buf_mem_used_size(&body->mem));
 
     nxt_str_set(&str, "\r\n"
