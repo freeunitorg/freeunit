@@ -2473,8 +2473,19 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     nxt_memzero(report, sizeof(nxt_status_report_t));
 
-    nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0) {
+    /*
+     * The totals must not fall when "listen_threads" goes down.  An engine
+     * leaves nxt_router->engines at once, but it still serves its last
+     * connections, so count the engines that have a thread, and those that
+     * have ended from their saved totals.
+     */
+    report->accepted_conns = nxt_router->retired_conns;
+    report->closed_conns = nxt_router->retired_conns;
+    report->requests = nxt_router->retired_requests;
 
+    nxt_queue_each(engine, &task->thread->runtime->engines,
+                   nxt_event_engine_t, link)
+    {
         report->accepted_conns += nxt_atomic_load(&engine->accepted_conns_cnt);
         report->idle_conns += nxt_atomic_load(&engine->idle_conns_cnt);
         report->closed_conns += nxt_atomic_load(&engine->closed_conns_cnt);
@@ -6691,6 +6702,10 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
     engine = link->engine;
 
     nxt_queue_remove(&engine->link);
+
+    /* No connection outlives its engine, so all accepted ones are closed. */
+    nxt_router->retired_conns += nxt_atomic_load(&engine->accepted_conns_cnt);
+    nxt_router->retired_requests += nxt_atomic_load(&engine->requests_cnt);
 
     port = engine->port;
 

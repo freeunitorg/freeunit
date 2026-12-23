@@ -122,6 +122,13 @@ with some hundreds of applications, or with very long names of applications,
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+the numbers of requests and connections in "GET /status" fell when the
+"listen_threads" option was decreased.
+</para>
+</change>
+
 </changes>
 
 

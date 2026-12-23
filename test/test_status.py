@@ -200,6 +200,39 @@ def test_status_connections_keepalive_cycle():
     check_connections(1, 0, 0, 1)
 
 
+def test_status_listen_threads_decrease():
+    # The totals of the threads that end must stay in the status.
+    assert 'success' in client.conf(
+        {
+            "settings": {"listen_threads": 4},
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [{"action": {"return": 200}}],
+        },
+    )
+
+    Status.init()
+
+    # Connections that are open together spread over the threads.
+    for _ in range(5):
+        socks = [client.get(no_recv=True) for _ in range(40)]
+
+        for sock in socks:
+            assert b'200 OK' in client.recvall(sock), 'response'
+            sock.close()
+
+    check_connections(200, 0, 0, 200)
+
+    assert 'success' in client.conf('1', '/config/settings/listen_threads')
+
+    # The threads end after the answer: the totals must hold all the time.
+    for _ in range(10):
+        assert Status.get('/requests/total') == 200, 'requests'
+        assert Status.get('/connections/accepted') == 200, 'accepted'
+        time.sleep(0.1)
+
+    check_connections(200, 0, 0, 200)
+
+
 def test_status_applications():
     def check_applications(expert):
         apps = list(client.conf_get('/status/applications').keys()).sort()
