@@ -189,13 +189,18 @@ Between two requests Unit resets only this:
 - the request body and its `php://input` stream;
 - the URL rewriter state of `output_add_rewrite_var()` and
   `session.use_trans_sid`;
-- the request state of the `session` and `filter` extensions.
+- the request state of the `session` and `filter` extensions, and the
+  `session.save_handler` setting, which `session_set_save_handler()` changes;
+- `max_execution_time`, which `set_time_limit()` changes;
+- the stat cache of `file_exists()`, `filemtime()` and similar functions.
 
 Nothing else is reset.  This stays from one request to the next:
 
 - static and global variables, class static properties and every object
   the script keeps;
-- `ini_set()` and `set_time_limit()` changes;
+- `ini_set()` changes.  Symfony's `Response::prepare()` empties
+  `default_mimetype` for each 204 and 304 response, so a later response that
+  sets no `Content-Type` gets none;
 - the working directory (`chdir()`), `setlocale()`, `umask()`, `putenv()`,
   `date_default_timezone_set()`;
 - `error_get_last()` and `memory_get_peak_usage()`;
@@ -242,6 +247,15 @@ application:
 curl -X GET --unix-socket /path/to/control.unit.sock \
     http://localhost/control/applications/<name>/restart
 ```
+
+Do not call `opcache_reset()` in a worker, and give OPcache enough memory.
+OPcache can restart only when no PHP request uses it, and a worker is one PHP
+request until its process ends.  So after a reset, or when OPcache is full
+and wastes more than `opcache.max_wasted_percentage`, OPcache stores no new
+script.  A process that starts then runs without OPcache, or, after
+`opcache.force_restart_timeout` (180 seconds), kills the other processes of
+the application with SIGKILL, also in the middle of a request.  The restart
+of the application above gives it a new, empty OPcache.
 
 Memory: Unit frees what the module allocates for a request.  Reference
 cycles that the application creates are freed only by PHP's cycle
@@ -314,8 +328,8 @@ application.
 - With a non-thread-safe PHP on Linux the timer counts CPU time of the
   process, so `sleep()` and waiting for I/O do not count.  With a
   thread-safe PHP on Linux it counts wall-clock time.
-- `set_time_limit()` changes the value for every later request of the
-  process, not only for the current one.
+- `set_time_limit()` in the handler applies to the current request.  In the
+  code outside of a request it changes the value for every later request.
 - A timeout is a fatal error: the script and the process end (see
   "Errors").
 - `"limits": {"timeout"}` is the router's limit.  When it runs out the

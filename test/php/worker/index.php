@@ -119,6 +119,31 @@ $handler = static function () use (&$count, &$prev_tmp, &$held, $boot): void {
         echo '<form action="/f"></form>';
         break;
 
+    case 'stat':
+        // The answer of the last stat() must not outlive the request.
+        echo json_encode([file_exists($_GET['file']),
+                          @filesize($_GET['file'])]);
+        break;
+
+    case 'limit':
+        if (isset($_GET['n'])) {
+            set_time_limit((int) $_GET['n']);
+        }
+
+        echo ini_get('max_execution_time');
+        break;
+
+    case 'savehandler':
+        if (isset($_GET['set'])) {
+            session_set_save_handler(new SessionHandler(), false);
+        }
+
+        session_start();
+        $_SESSION['n'] = ($_SESSION['n'] ?? 0) + 1;
+
+        echo ini_get('session.save_handler'), ' ', $_SESSION['n'];
+        break;
+
     case 'form':
         echo '<form action="/f"></form>';
         break;

@@ -11,6 +11,7 @@
 #include "ext/standard/php_standard.h"
 #if (PHP_VERSION_ID >= 80100)
 #include "ext/spl/spl_exceptions.h"
+#include "ext/standard/php_filestat.h"
 #include "ext/standard/php_fopen_wrappers.h"
 #include "Zend/zend_exceptions.h"
 #include "Zend/zend_smart_str.h"
@@ -77,6 +78,10 @@ typedef struct {
 
 #if (NXT_PHP_WORKER)
 
+/* The number of settings in nxt_php_worker_ini[]. */
+#define NXT_PHP_WORKER_INI      2
+
+
 /*
  * The state of a process that runs a worker target.  The members that a
  * zend_catch sets, or that are read after a zend_try, are here in static
@@ -92,6 +97,9 @@ typedef struct {
     zend_fcall_info_cache    fcc;
 
     zval                     error_handler; /* set_error_handler() */
+
+    /* Before the request; NULL: not known. */
+    zend_string              *ini[NXT_PHP_WORKER_INI];
 
     nxt_unit_request_info_t  *parked;       /* FIFO of overflow requests */
     nxt_unit_request_info_t  **parked_tail;
@@ -232,6 +240,8 @@ static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
 static nxt_unit_request_info_t *nxt_php_worker_unpark(void);
 static zend_long nxt_php_worker_max_execution_time(void);
+static void nxt_php_worker_ini_save(void);
+static void nxt_php_worker_ini_restore(nxt_bool_t restore);
 static void nxt_php_worker_add_response_header(sapi_header_struct *h,
     zval *return_value);
 #endif
@@ -2869,6 +2879,22 @@ static const char  *nxt_php_worker_modules[] = { "filter", "session" };
 
 
 /*
+ * The settings that PHP functions change for one request, and that a worker
+ * puts back after it.  set_time_limit() changes "max_execution_time": one
+ * long task would raise or remove the limit of every later request.
+ * session_set_save_handler() sets "session.save_handler" to "user", and the
+ * RSHUTDOWN of the session extension drops the handler: without the old
+ * value, session_start() of a later request that has no handler of its own
+ * would throw.  Other ini_set() changes stay: a framework makes them once
+ * for each process, often while it serves the first request.
+ */
+static const nxt_str_t  nxt_php_worker_ini[NXT_PHP_WORKER_INI] = {
+    nxt_string("max_execution_time"),
+    nxt_string("session.save_handler"),
+};
+
+
+/*
  * libunit calls this when it takes the context offline: a QUIT from the
  * router (a reconfiguration, the idle timer, "limits.requests"), or an
  * error.  nxt_unit_run_once() then returns without a request.  libunit's
@@ -3294,6 +3320,13 @@ nxt_php_worker_deactivate(void)
 
     nxt_php_worker_report_exception();
 
+    /*
+     * As the RSHUTDOWN of the standard extension: the result of the last
+     * stat() would stay for the next request, after another process has
+     * changed or removed the file.
+     */
+    php_clear_stat_cache(0, NULL, 0);
+
     nxt_php_worker_url_scanner_reset(&BG(url_adapt_session_ex));
     nxt_php_worker_url_scanner_reset(&BG(url_adapt_output_ex));
 
@@ -3399,6 +3432,60 @@ nxt_php_worker_max_execution_time(void)
                               nxt_length("max_execution_time"));
 
     return (value != NULL) ? ZEND_STRTOL(ZSTR_VAL(value), NULL, 10) : 0;
+}
+
+
+static void
+nxt_php_worker_ini_save(void)
+{
+    nxt_uint_t   i;
+    zend_string  *value;
+
+    for (i = 0; i < NXT_PHP_WORKER_INI; i++) {
+        value = nxt_php_ini_value((char *) nxt_php_worker_ini[i].start,
+                                  nxt_php_worker_ini[i].length);
+
+        nxt_php_worker.ini[i] = (value != NULL) ? zend_string_copy(value)
+                                                : NULL;
+    }
+}
+
+
+/*
+ * Runs after the RSHUTDOWN of the session extension, which still uses the
+ * save handler.  With the "deactivate" stage PHP does not test whether the
+ * headers were sent.  No PHP code runs here.  Without "restore" the values
+ * are only released: the script ends with the settings of its last request.
+ */
+static void
+nxt_php_worker_ini_restore(nxt_bool_t restore)
+{
+    nxt_uint_t   i;
+    zend_string  *name, *value, *old;
+
+    for (i = 0; i < NXT_PHP_WORKER_INI; i++) {
+        old = nxt_php_worker.ini[i];
+        nxt_php_worker.ini[i] = NULL;
+
+        if (old == NULL) {
+            continue;
+        }
+
+        value = nxt_php_ini_value((char *) nxt_php_worker_ini[i].start,
+                                  nxt_php_worker_ini[i].length);
+
+        if (restore && value != NULL && !zend_string_equals(value, old)) {
+            name = zend_string_init((char *) nxt_php_worker_ini[i].start,
+                                    nxt_php_worker_ini[i].length, 0);
+
+            (void) zend_alter_ini_entry(name, old, PHP_INI_USER,
+                                        PHP_INI_STAGE_DEACTIVATE);
+
+            zend_string_release(name);
+        }
+
+        zend_string_release(old);
+    }
 }
 
 
@@ -3681,6 +3768,8 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
         exit(1);
     }
 
+    nxt_php_worker_ini_save();
+
     ZVAL_UNDEF(&retval);
 
     w->fci.retval = &retval;
@@ -3708,11 +3797,13 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
          * completes the response after php_request_shutdown(), as
          * nxt_php_execute() does.
          */
+        nxt_php_worker_ini_restore(0);
         return;
     }
 
     /* request -> idle. */
     nxt_php_worker_deactivate();
+    nxt_php_worker_ini_restore(1);
 
     /* NULL after unit_finish_request(). */
     if (ctx->req != NULL) {

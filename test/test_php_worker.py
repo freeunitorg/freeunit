@@ -578,6 +578,64 @@ def test_php_worker_session_isolation(temp_dir):
     assert data['session_set'] is False, '$_SESSION reset'
 
 
+def test_php_worker_session_handler_dropped(temp_dir):
+    """A save handler of one request does not break the next one.
+
+    session_set_save_handler() sets "session.save_handler" to "user" and the
+    handler ends with its request.  A request without a handler of its own
+    must get the configured one again, as in classic mode.
+    """
+
+    _load(options=_admin(**{'session.save_path': temp_dir}))
+
+    if client.get(url='/?do=session')['body'] == 'no session':
+        pytest.skip('session extension is not loaded')
+
+    for _ in range(2):
+        resp = client.get(url='/?do=savehandler&set=1')
+        assert resp['body'] == 'user 1', 'a handler of the script'
+
+        resp = client.get(url='/?do=savehandler')
+        assert resp['status'] == 200, 'no handler'
+        assert resp['body'] == 'files 1', 'the configured handler'
+
+
+def test_php_worker_time_limit_reset():
+    _load()
+
+    limit = client.get(url='/?do=limit')['body']
+    assert limit != '77'
+
+    for _ in range(2):
+        assert client.get(url='/?do=limit&n=77')['body'] == '77'
+
+        resp = client.get(url='/?do=limit')
+        assert resp['body'] == limit, 'the limit of the next request'
+
+
+def test_php_worker_stat_cache_reset(temp_dir):
+    """PHP keeps the result of the last stat(); it ends with its request."""
+
+    _load()
+
+    path = f'{temp_dir}/stat'
+    url = f'/?do=stat&file={path}'
+
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('1234')
+
+    assert client.get(url=url)['body'] == '[true,4]'
+
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write('56')
+
+    assert client.get(url=url)['body'] == '[true,6]', 'the size changed'
+
+    os.remove(path)
+
+    assert client.get(url=url)['body'] == '[false,false]', 'no file'
+
+
 def test_php_worker_session_sid(temp_dir):
     # session.use_only_cookies=0 defines SID with the session id.  PHP 8.4
     # and later deprecate both.
