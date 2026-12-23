@@ -7383,8 +7383,12 @@ nxt_router_app_port_send_mmaps(nxt_task_t *task, nxt_app_t *app,
         res = nxt_port_socket_write(task, port, NXT_PORT_MSG_MMAP, fds[i],
                                     0, 0, NULL);
         if (nxt_slow_path(res != NXT_OK)) {
-            nxt_alert(task, "app '%V': failed to send mmap #%uD to %PI",
-                      &app->name, i, port->pid);
+            /*
+             * Not an alert: the process can be gone already.  A live one
+             * asks for the segment with GET_MMAP.
+             */
+            nxt_log(task, NXT_LOG_INFO, "app '%V': failed to send mmap #%uD "
+                    "to %PI", &app->name, i, port->pid);
             break;
         }
     }
