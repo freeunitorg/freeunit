@@ -79,6 +79,9 @@ cat << END
   --fuzz=ENGINE        enable fuzz testing
 
 
+  openssl OPTIONS      configure OpenSSL TLS module (needs --tls-module)
+                       run "./configure openssl --help" to see available options
+
   python OPTIONS       configure Python module
                        run "./configure python --help" to see available options
 

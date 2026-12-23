@@ -158,7 +158,16 @@ const nxt_tls_lib_t *nxt_tls_module_load(nxt_task_t *task);
 
 
 #if (NXT_HAVE_OPENSSL)
+#if (NXT_HAVE_TLS_MODULE)
+/*
+ * NXT_HAVE_OPENSSL with NXT_HAVE_TLS_MODULE is the build of the module.
+ * The loader finds its table by this name.
+ */
+#define nxt_openssl_lib  nxt_tls_module
+NXT_EXPORT extern const nxt_tls_lib_t  nxt_openssl_lib;
+#else
 extern const nxt_tls_lib_t        nxt_openssl_lib;
+#endif
 
 void nxt_cdecl nxt_openssl_log_error(nxt_task_t *task, nxt_uint_t level,
     const char *fmt, ...);
