@@ -85,6 +85,18 @@ nxt_http_conn_tls_start(nxt_task_t *task, nxt_conn_t *c)
 
 
 /*
+ * The choice of the protocol for a connection.  There is only HTTP/1 now;
+ * the result of ALPN belongs here.
+ */
+
+nxt_inline nxt_http_protocol_t
+nxt_http_conn_protocol(nxt_conn_t *c)
+{
+    return NXT_HTTP_PROTO_H1;
+}
+
+
+/*
  * The protocol starts without a wait for the first byte, so a listener
  * without TLS has no read before the first read of the protocol.
  */
@@ -92,7 +104,7 @@ nxt_http_conn_tls_start(nxt_task_t *task, nxt_conn_t *c)
 static void
 nxt_http_conn_start(nxt_task_t *task, nxt_conn_t *c)
 {
-    nxt_http_proto[NXT_HTTP_PROTO_H1].conn_start(task, c);
+    nxt_http_proto[nxt_http_conn_protocol(c)].conn_start(task, c);
 }
 
 
@@ -358,7 +370,7 @@ nxt_http_conn_idle_close(nxt_task_t *task, void *obj, void *data)
 {
     nxt_debug(task, "http conn idle close");
 
-    nxt_http_proto[NXT_HTTP_PROTO_H1].conn_idle_close(task, obj);
+    nxt_http_proto[nxt_http_conn_protocol(obj)].conn_idle_close(task, obj);
 }
 
 
@@ -375,7 +387,7 @@ nxt_http_conn_idle_timeout(nxt_task_t *task, void *obj, void *data)
     c = nxt_read_timer_conn(timer);
     c->block_read = 1;
 
-    nxt_http_proto[NXT_HTTP_PROTO_H1].conn_idle_close(task, c);
+    nxt_http_proto[nxt_http_conn_protocol(c)].conn_idle_close(task, c);
 }
 
 #endif

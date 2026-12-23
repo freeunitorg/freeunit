@@ -2462,9 +2462,25 @@ nxt_conf_vldt_listener(nxt_conf_validation_t *vldt, nxt_str_t *name,
     nxt_int_t       ret;
     nxt_str_t       str;
     nxt_sockaddr_t  *sa;
+#if (NXT_HAVE_HTTP1_MODULE)
+    nxt_thread_t    *thread;
+#endif
 
     static const nxt_str_t  pass_str = nxt_string("pass");
     static const nxt_str_t  app_str = nxt_string("application");
+
+#if (NXT_HAVE_HTTP1_MODULE)
+    /*
+     * A stored configuration passes: the router does not open the listener
+     * and logs why.
+     */
+    thread = nxt_thread();
+
+    if (nxt_slow_path(thread->runtime->http1_missing && !vldt->restored)) {
+        return nxt_conf_vldt_error(vldt, "The HTTP/1 module is not loaded, "
+                                   "so \"listeners\" cannot be used.");
+    }
+#endif
 
     if (nxt_slow_path(nxt_str_dup(vldt->pool, &str, name) == NULL)) {
         return NXT_ERROR;

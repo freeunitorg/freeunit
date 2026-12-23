@@ -98,9 +98,24 @@ nxt_http_proto_table_t  nxt_http_proto[3];
 nxt_int_t
 nxt_http_init(nxt_task_t *task)
 {
-    nxt_int_t                   ret;
     const nxt_http_proto_lib_t  *lib;
+#if !(NXT_HAVE_HTTP1_MODULE)
+    nxt_int_t                   ret;
+#endif
 
+#if (NXT_HAVE_HTTP1_MODULE)
+    /* Without a module the router runs on and opens no listener. */
+    lib = nxt_http_module_load(task);
+
+    if (lib == NULL || lib->init(task) != NXT_OK) {
+        if (lib != NULL) {
+            nxt_alert(task, "the HTTP/1 module failed to initialize");
+        }
+
+        task->thread->runtime->http1_missing = 1;
+        return nxt_http_response_hash_init(task);
+    }
+#else
     lib = &nxt_h1p_lib;
 
     ret = lib->init(task);
@@ -108,8 +123,9 @@ nxt_http_init(nxt_task_t *task)
     if (ret != NXT_OK) {
         return ret;
     }
+#endif
 
-    nxt_http_proto[NXT_HTTP_PROTO_H1] = lib->table;
+    nxt_http_proto[lib->protocol] = lib->table;
 
     return nxt_http_response_hash_init(task);
 }

@@ -594,6 +594,11 @@ nxt_controller_router_ready_handler(nxt_task_t *task,
 
     nxt_controller_router_ready = 1;
 
+#if (NXT_HAVE_HTTP1_MODULE)
+    /* See nxt_router_greet_controller(). */
+    rt->http1_missing = (nxt_buf_mem_used_size(&msg->buf->mem) != 0);
+#endif
+
     if (router_port != NULL) {
         nxt_controller_send_current_conf(task);
     }

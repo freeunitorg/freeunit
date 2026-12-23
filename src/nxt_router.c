@@ -710,8 +710,27 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
 static void
 nxt_router_greet_controller(nxt_task_t *task, nxt_port_t *controller_port)
 {
+    nxt_buf_t  *b;
+
+    b = NULL;
+
+#if (NXT_HAVE_HTTP1_MODULE)
+    /*
+     * A body says that there is no HTTP/1 module: the controller must
+     * refuse "listeners".  If the allocation fails, the controller accepts
+     * them, and nxt_router_conf_create() does not open them.
+     */
+    if (nxt_slow_path(task->thread->runtime->http1_missing)) {
+        b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, 1, 0);
+
+        if (nxt_fast_path(b != NULL)) {
+            *b->mem.free++ = 1;
+        }
+    }
+#endif
+
     nxt_port_socket_write(task, controller_port, NXT_PORT_MSG_PROCESS_READY,
-                          -1, 0, 0, NULL);
+                          -1, 0, 0, b);
 }
 
 
@@ -3901,6 +3920,26 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             if (listener == NULL) {
                 break;
             }
+
+#if (NXT_HAVE_HTTP1_MODULE)
+            /*
+             * The controller refuses a change with listeners, because this
+             * process tells it that the module is missing.  A change that was
+             * accepted before that is refused here.  A restored configuration
+             * is kept, and its listeners are not opened.
+             */
+            if (nxt_slow_path(task->thread->runtime->http1_missing)) {
+                if (!tmcf->restored) {
+                    nxt_alert(task, "the HTTP/1 module is not loaded: the "
+                              "listener \"%V\" cannot be opened", &name);
+                    goto fail;
+                }
+
+                nxt_alert(task, "the HTTP/1 module is not loaded: the "
+                          "listener \"%V\" is not opened", &name);
+                continue;
+            }
+#endif
 
 #if (NXT_HAVE_TLS_MODULE)
             /*

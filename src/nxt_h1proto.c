@@ -142,10 +142,15 @@ static const nxt_conn_state_t  nxt_h1p_peer_read_state;
 static const nxt_conn_state_t  nxt_h1p_peer_close_state;
 
 
+static const uint32_t  nxt_h1p_compat[] = NXT_HTTP_PROTO_LIB_COMPAT;
+
+
 const nxt_http_proto_lib_t  nxt_h1p_lib = {
     .version = NXT_HTTP_PROTO_LIB_VERSION,
-    .name = "http1",
+    .compat_length = sizeof(nxt_h1p_compat),
+    .compat = nxt_h1p_compat,
 
+    .protocol = NXT_HTTP_PROTO_H1,
     .init = nxt_h1p_init,
 
     .table = {

@@ -413,7 +413,9 @@ struct nxt_http_action_s {
 typedef struct {
     /*
      * The connection preface is over.  c->read is NULL or an empty buffer
-     * for the first read, and the protocol sets c->read_state.
+     * for the first read.  The protocol sets c->read_state and queues its
+     * read before it returns: a step of the preface that was limited by the
+     * read timer arms the timer again after this call.
      */
     void (*conn_start)(nxt_task_t *task, nxt_conn_t *c);
     /*
@@ -455,12 +457,83 @@ typedef struct {
 /* Change the version when nxt_http_proto_lib_t or the table changes. */
 #define NXT_HTTP_PROTO_LIB_VERSION  1
 
+/*
+ * The initializer of a uint32_t array that must be equal in a backend and
+ * in the core: the release, the debug build, the configuration options that
+ * change a type, and the sizes of the types that both of them access.
+ * Include nxt_router.h and nxt_upstream.h before the use.
+ */
+#define NXT_HTTP_PROTO_LIB_COMPAT                                             \
+    {                                                                         \
+        NXT_VERNUM,                                                           \
+        NXT_DEBUG,                                                            \
+        NXT_HTTP_PROTO_LIB_OPTIONS,                                           \
+        sizeof(nxt_http_proto_lib_t),                                         \
+        sizeof(nxt_http_proto_table_t),                                       \
+        sizeof(nxt_http_request_t),                                           \
+        sizeof(nxt_http_request_state_t),                                     \
+        sizeof(nxt_http_response_t),                                          \
+        sizeof(nxt_http_peer_t),                                              \
+        sizeof(nxt_http_field_t),                                             \
+        sizeof(nxt_http_field_proc_t),                                        \
+        sizeof(nxt_upstream_server_t),                                        \
+        sizeof(nxt_socket_conf_t),                                            \
+        sizeof(nxt_socket_conf_joint_t),                                      \
+        sizeof(nxt_router_conf_t),                                            \
+        sizeof(nxt_conn_t),                                                   \
+        sizeof(nxt_conn_io_t),                                                \
+        sizeof(nxt_conn_state_t),                                             \
+        sizeof(nxt_listen_event_t),                                           \
+        sizeof(nxt_sockaddr_t),                                               \
+        sizeof(nxt_buf_t),                                                    \
+        sizeof(nxt_buf_mem_t),                                                \
+        sizeof(nxt_list_t),                                                   \
+        sizeof(nxt_lvlhsh_proto_t),                                           \
+        sizeof(nxt_lvlhsh_query_t),                                           \
+        sizeof(nxt_event_engine_t),                                           \
+        sizeof(nxt_timer_t),                                                  \
+        sizeof(nxt_task_t),                                                   \
+        sizeof(nxt_work_queue_t),                                             \
+        sizeof(nxt_thread_t),                                                 \
+        sizeof(nxt_runtime_t),                                                \
+        sizeof(nxt_log_t),                                                    \
+        sizeof(nxt_time_string_t),                                            \
+        NXT_HTTP_PROTO_LIB_OTEL_SIZE,                                         \
+    }
+
+#define NXT_HTTP_PROTO_LIB_OPTIONS                                            \
+    (NXT_HTTP_PROTO_LIB_TLS                                                   \
+     | NXT_HTTP_PROTO_LIB_OTEL                                                \
+     | NXT_HTTP_PROTO_LIB_OPENAT2)
+
+#if (NXT_TLS)
+#define NXT_HTTP_PROTO_LIB_TLS      1
+#else
+#define NXT_HTTP_PROTO_LIB_TLS      0
+#endif
+
+#if (NXT_HAVE_OTEL)
+#define NXT_HTTP_PROTO_LIB_OTEL     2
+#define NXT_HTTP_PROTO_LIB_OTEL_SIZE  sizeof(nxt_otel_state_t)
+#else
+#define NXT_HTTP_PROTO_LIB_OTEL     0
+#define NXT_HTTP_PROTO_LIB_OTEL_SIZE  0
+#endif
+
+#if (NXT_HAVE_OPENAT2)
+#define NXT_HTTP_PROTO_LIB_OPENAT2  4
+#else
+#define NXT_HTTP_PROTO_LIB_OPENAT2  0
+#endif
+
+
+/* It starts with nxt_core_module_head_t. */
 typedef struct {
     uint32_t                    version;  /* Must stay the first member. */
     uint32_t                    compat_length;  /* In bytes. */
     const uint32_t              *compat;
-    const char                  *name;
 
+    nxt_http_protocol_t         protocol;
     nxt_int_t                   (*init)(nxt_task_t *task);
 
     nxt_http_proto_table_t      table;
@@ -670,8 +743,22 @@ extern nxt_lvlhsh_t                        nxt_response_fields_hash;
 /* Indexed by nxt_http_protocol_t.  nxt_http_init() fills it. */
 extern nxt_http_proto_table_t  nxt_http_proto[];
 
+#if (NXT_HTTP1_MODULE_BUILD)
+/* The loader finds the table of the module by this name. */
+#define nxt_h1p_lib  nxt_http_proto_module
+NXT_EXPORT extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+#else
 /* The HTTP/1 backend, in nxt_h1proto.c. */
 extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+#endif
+
+#if (NXT_HAVE_HTTP1_MODULE)
+/*
+ * Loads the HTTP/1 backend from a module file in the modules directory.
+ * Returns NULL, with an alert that says why, if there is no usable one.
+ */
+const nxt_http_proto_lib_t *nxt_http_module_load(nxt_task_t *task);
+#endif
 
 int nxt_http_cond_value(nxt_task_t *task, nxt_http_request_t *r,
     nxt_tstr_cond_t *cond);
