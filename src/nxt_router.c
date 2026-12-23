@@ -2596,11 +2596,20 @@ nxt_router_app_process_remove_pid(nxt_task_t *task, nxt_port_t *port,
 static void
 nxt_router_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
+    nxt_runtime_t       *rt;
     nxt_event_engine_t  *engine;
 
     nxt_port_remove_pid_handler(task, msg);
 
-    nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0)
+    rt = task->thread->runtime;
+
+    /*
+     * Not nxt_router->engines: a "listen_threads" decrease removes an engine
+     * from that queue at once, but its thread still serves the requests that
+     * it has.  rt->engines has the engine until its thread has ended.  The
+     * main engine is there too, without a port.
+     */
+    nxt_queue_each(engine, &rt->engines, nxt_event_engine_t, link)
     {
         if (nxt_fast_path(engine->port != NULL)) {
             nxt_port_post(task, engine->port, nxt_router_app_process_remove_pid,
@@ -6703,6 +6712,9 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
 
     port->engine = task->thread->engine;
     nxt_mp_thread_adopt(port->mem_pool);
+
+    /* Works posted while the thread was ending hold the port. */
+    nxt_port_post_cancel(task, engine);
 
     /*
      * The worker thread is gone, so nothing reads port->pair[0] any more:
