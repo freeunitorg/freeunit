@@ -575,25 +575,30 @@ nxt_controller_config_file_start(nxt_task_t *task, nxt_str_t *json)
         ret = nxt_conf_validate(&vldt);
     }
 
-    nxt_mp_destroy(vldt.pool);
-
     if (ret == NXT_OK) {
+        nxt_mp_destroy(vldt.pool);
+
         nxt_controller_conf.root = conf;
         nxt_controller_conf.pool = mp;
 
         return NXT_OK;
     }
 
-    nxt_mp_destroy(mp);
-
     if (ret == NXT_DECLINED) {
+        /* vldt.pointer and vldt.error live in vldt.pool: log before freeing. */
         nxt_alert(task, "the configuration file \"%s\" is invalid at \"%V\": "
                   "%V", rt->config_file, &vldt.pointer, &vldt.error);
+
+        nxt_mp_destroy(vldt.pool);
+        nxt_mp_destroy(mp);
 
         nxt_controller_conf_rejected = 1;
 
         return NXT_OK;
     }
+
+    nxt_mp_destroy(vldt.pool);
+    nxt_mp_destroy(mp);
 
     return NXT_ERROR;
 }
@@ -714,6 +719,13 @@ nxt_controller_send_current_conf(nxt_task_t *task)
         }
 
         nxt_controller_conf_release();
+
+        /* A --config file that cannot be sent is not replaced by a default. */
+
+        if (task->thread->runtime->config_file != NULL) {
+            nxt_process_quit(task, NXT_CONTROLLER_EXIT_CONFIG);
+            return;
+        }
 
         if (nxt_slow_path(nxt_controller_conf_default() != NXT_OK)) {
             nxt_abort();
