@@ -353,7 +353,13 @@ nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
     do {
         next = b->next;
 
-        nxt_http_proxy_buf_mem_free(task, r, b);
+        if (b->retain == 0) {
+            nxt_http_proxy_buf_mem_free(task, r, b);
+
+        } else {
+            /* See nxt_http_proxy_buf_mem_hold(): the pool frees "b". */
+            nxt_mp_release(r->mem_pool);
+        }
 
         b = next;
     } while (b != NULL);

@@ -3825,26 +3825,30 @@ nxt_h1p_peer_header_read_done(nxt_task_t *task, void *obj, void *data)
         }
 
         if (nxt_buf_mem_used_size(&b->mem) != 0) {
-            if (h1p->chunked) {
-                /*
-                 * r->resp fields ($response_header_*) point into the header
-                 * buffer "b".  Hold "b" until r->mem_pool is destroyed after
-                 * access logging so neither a framing-only tail ("0\r\n\r\n")
-                 * nor early slice completion recycles "b" while r->resp still
-                 * references it.
-                 */
-                if (nxt_slow_path(nxt_http_proxy_buf_mem_hold(task, r, b)
-                                  != NXT_OK))
-                {
-                    peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
-                    break;
-                }
+            /*
+             * r->resp fields ($response_header_*) point into the header
+             * buffer "b".  Hold "b" until r->mem_pool is destroyed after
+             * access logging, so that neither a framing-only tail
+             * ("0\r\n\r\n") nor an early completion of the first body bytes
+             * recycles "b" while r->resp still references it.
+             */
+            if (nxt_slow_path(nxt_http_proxy_buf_mem_hold(task, r, b)
+                              != NXT_OK))
+            {
+                peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
+                break;
+            }
 
-                /*
-                 * retain = 1 keeps the parser from queueing b's completion;
-                 * the pool cleanup owns the buffer now.
-                 */
-                b->retain = 1;
+            /*
+             * The pool cleanup owns the buffer now.  retain = 1 keeps the
+             * chunk parser from queueing b's completion, and tells the
+             * completion of a relayed "b" not to free it.
+             */
+            b->retain = 1;
+
+            if (!h1p->chunked) {
+                /* The completion of "b" drops this reference. */
+                nxt_mp_retain(r->mem_pool);
             }
 
             nxt_h1p_peer_body_process(task, peer, b);
