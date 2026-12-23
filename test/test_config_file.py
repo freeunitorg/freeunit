@@ -27,7 +27,7 @@ def unitd():
 
     yield instance
 
-    instance.stop()
+    instance.remove()
 
 
 def start(unitd, conf, control=True):

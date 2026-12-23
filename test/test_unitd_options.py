@@ -15,7 +15,7 @@ def unitd():
 
     yield instance
 
-    instance.stop()
+    instance.remove()
 
 
 def test_unitd_pid_none(unitd):

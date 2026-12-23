@@ -1,161 +1,42 @@
 """The read-only status socket ("--status").
 
-The second control socket serves "GET /status", its subpaths and
+The second socket of the controller serves "GET /status", its subpaths and
 "GET /metrics" only.  It exists so that a process which must not change the
 configuration, such as a monitoring agent, can still read /status.  Every
 other method is refused with 405 and every other path with 404, and the
 control socket keeps working as before.
-
-conftest's shared unitd has no way to take extra options, so these tests
-start a unitd of their own.  In an extra option, "{dir}" stands for the
-temporary directory of that unitd.
 """
 
 import json
 import os
 import re
 import resource
-import shutil
-import signal
 import socket
 import stat
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import pytest
 
-from unit.control import Control
 from unit.option import option
-from unit.utils import public_dir, waitforfiles, waitforsocket
-
-client = Control()
-
+from unit.unitd import (
+    TIMEOUT,
+    free_port,
+    nobody,
+    nogroup,
+    raw,
+    req,
+    unitd,
+)
 
 # NXT_CONTROLLER_STATUS_CONNS and NXT_CONTROLLER_STATUS_TIMEOUT (seconds).
 STATUS_CONNS = 16
 STATUS_TIMEOUT = 5
 
 
-class Unitd:
-    def __init__(self, *extra, wait=True, nofile=None):
-        self.unitd = f'{option.current_dir}/build/sbin/unitd'
-
-        if not Path(self.unitd).is_file():
-            pytest.skip('could not find unitd')
-
-        self.dir = tempfile.mkdtemp(prefix='unit-test-status-')
-        public_dir(self.dir)
-
-        Path(f'{self.dir}/state').mkdir()
-
-        self.control = f'{self.dir}/control.unit.sock'
-        self.status = f'{self.dir}/status.unit.sock'
-        self.log = f'{self.dir}/unit.log'
-
-        env = os.environ.copy()
-        pythonhome = env.pop('UNIT_PYTHONHOME', None)
-        if pythonhome:
-            env['PYTHONHOME'] = pythonhome
-
-        self.log_file = open(self.log, 'w', encoding='utf-8')
-
-        preexec_fn = None
-
-        if nofile is not None:
-            # The soft and the hard limit: unitd raises its soft limit to
-            # the hard one.
-            def preexec_fn():
-                resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
-
-        self.process = subprocess.Popen(
-            [
-                self.unitd,
-                '--no-daemon',
-                '--modulesdir',
-                f'{option.current_dir}/build/lib/unit/modules',
-                '--statedir',
-                f'{self.dir}/state',
-                '--pid',
-                f'{self.dir}/unit.pid',
-                '--log',
-                self.log,
-                '--control',
-                f'unix:{self.control}',
-                '--tmpdir',
-                self.dir,
-                *[a.replace('{dir}', self.dir) for a in extra],
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=self.log_file,
-            start_new_session=True,
-            env=env,
-            preexec_fn=preexec_fn,
-        )
-
-        if wait:
-            assert waitforfiles(self.control), 'unitd did not start'
-
-    def read_log(self):
-        return Path(self.log).read_text(encoding='utf-8', errors='replace')
-
-    def stop(self):
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGQUIT)
-
-            try:
-                self.process.wait(timeout=10)
-
-            except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait(timeout=10)
-
-        self.log_file.close()
-
-    def cleanup(self):
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait(timeout=10)
-
-        if not self.log_file.closed:
-            self.log_file.close()
-
-        shutil.rmtree(self.dir, ignore_errors=True)
-
-
-@pytest.fixture
-def unitd():
-    started = []
-
-    def factory(*extra, **kwargs):
-        instance = Unitd(*extra, **kwargs)
-        started.append(instance)
-        return instance
-
-    yield factory
-
-    for instance in started:
-        instance.cleanup()
-
-
-def req(method, url, addr, body=b''):
-    return getattr(client, method)(
-        url=url, sock_type='unix', addr=addr, body=body
-    )
-
-
-def status_unit(unitd, *extra, **kwargs):
-    unit = unitd('--status', 'unix:{dir}/status.unit.sock', *extra, **kwargs)
-
-    assert waitforfiles(unit.status), 'no status socket'
-
-    return unit
-
-
 def test_status_socket_get_status(unitd):
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     resp = req('get', '/status', unit.status)
     assert resp['status'] == 200, 'GET /status'
@@ -180,7 +61,7 @@ def test_status_socket_get_status(unitd):
 
 
 def test_status_socket_refuses_the_rest(unitd):
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     conf = '{"listeners":{},"routes":[],"applications":{}}'
 
@@ -216,26 +97,10 @@ def test_status_socket_refuses_the_rest(unitd):
     }, 'config unchanged'
 
 
-def raw(path, request):
-    """Send a request to the unix socket path, with a deadline: a controller
-    that cannot accept the connection must fail the test, not hang it."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(5)
-        sock.connect(path)
-        sock.sendall(request)
-
-        data = b''
-
-        while chunk := sock.recv(4096):
-            data += chunk
-
-        return data
-
-
 def test_status_socket_no_body_read(unitd):
     """A PUT with a huge Content-Length is refused at once: the status
     socket never reads a request body."""
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     data = raw(
         unit.status,
@@ -247,7 +112,7 @@ def test_status_socket_no_body_read(unitd):
 
 
 def test_status_socket_control_unchanged(unitd):
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     conf = {
         'listeners': {},
@@ -277,7 +142,6 @@ def test_status_socket_absent_by_default(unitd):
     resp = req('get', '/status', unit.control)
     assert resp['status'] == 200, 'control GET /status'
 
-    assert not Path(unit.status).exists(), 'no status socket'
     assert not list(Path(unit.dir).glob('status*')), 'no status files'
 
 
@@ -285,7 +149,7 @@ def test_status_socket_absent_by_default(unitd):
     'args, mode', [((), 0o600), (('--status-mode', '0660'), 0o660)]
 )
 def test_status_socket_mode(unitd, args, mode):
-    unit = status_unit(unitd, *args)
+    unit = unitd(*args, status=True)
 
     assert stat.S_IMODE(os.stat(unit.status).st_mode) == mode, 'status mode'
     assert (
@@ -297,48 +161,23 @@ def test_status_socket_user_group(unitd):
     if os.geteuid() != 0:
         pytest.skip('requires root')
 
-    unit = status_unit(
-        unitd, '--status-user', 'nobody', '--status-group', 'nogroup'
+    user, group = nobody(), nogroup()
+
+    unit = unitd(
+        '--status-user',
+        user.pw_name,
+        '--status-group',
+        group.gr_name,
+        status=True,
     )
 
-    import grp
-    import pwd
-
     st = os.stat(unit.status)
-    assert st.st_uid == pwd.getpwnam('nobody').pw_uid, 'status user'
-    assert st.st_gid == grp.getgrnam('nogroup').gr_gid, 'status group'
+    assert st.st_uid == user.pw_uid, 'status user'
+    assert st.st_gid == group.gr_gid, 'status group'
 
     st = os.stat(unit.control)
     assert st.st_uid == 0, 'control user is not affected'
     assert st.st_gid == 0, 'control group is not affected'
-
-
-def as_nobody(path, request):
-    """Send a request from uid "nobody" and return the raw response."""
-    script = (
-        'import socket, sys\n'
-        's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n'
-        's.settimeout(5)\n'
-        's.connect(sys.argv[1])\n'
-        's.sendall(sys.argv[2].encode())\n'
-        'd = b""\n'
-        'while True:\n'
-        '    c = s.recv(4096)\n'
-        '    if not c:\n'
-        '        break\n'
-        '    d += c\n'
-        'sys.stdout.write(d.decode(errors="replace"))\n'
-    )
-
-    out = subprocess.run(
-        [sys.executable, '-c', script, path, request],
-        user='nobody',
-        capture_output=True,
-        timeout=10,
-        check=False,
-    )
-
-    return out.stdout.decode()
 
 
 def test_status_socket_other_user(unitd):
@@ -348,46 +187,42 @@ def test_status_socket_other_user(unitd):
     if os.geteuid() != 0:
         pytest.skip('requires root')
 
-    unit = status_unit(unitd, '--status-mode', '0666')
+    user = nobody()
+    peer = (user.pw_uid, user.pw_gid, [])
+
+    unit = unitd('--status-mode', '0666', status=True)
 
     os.chmod(unit.control, 0o666)
 
-    get = 'GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'
+    get = b'GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n'
 
-    resp = as_nobody(unit.status, get)
-    assert resp.startswith('HTTP/1.1 200 '), 'nobody reads status'
+    resp = raw(unit.status, get, peer)
+    assert resp.startswith(b'HTTP/1.1 200 '), 'nobody reads status'
 
     put = (
-        'PUT /config/routes HTTP/1.1\r\nHost: localhost\r\n'
-        'Connection: close\r\nContent-Length: 2\r\n\r\n[]'
+        b'PUT /config/routes HTTP/1.1\r\nHost: localhost\r\n'
+        b'Content-Length: 2\r\n\r\n[]'
     )
 
-    resp = as_nobody(unit.status, put)
-    assert resp.startswith('HTTP/1.1 405 '), 'nobody cannot PUT'
+    resp = raw(unit.status, put, peer)
+    assert resp.startswith(b'HTTP/1.1 405 '), 'nobody cannot PUT'
 
-    resp = as_nobody(unit.control, get)
-    assert resp == '', 'control socket rejects nobody'
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
+    resp = raw(unit.control, get, peer)
+    assert resp == b'', 'control socket rejects nobody'
 
 
 def test_status_socket_tcp(unitd):
-    port = free_port()
+    addr = ('127.0.0.1', free_port())
 
-    unitd('--status', f'127.0.0.1:{port}')
-    waitforsocket(port)
+    unitd(status=addr)
 
-    resp = client.get(url='/status', port=port)
+    resp = req('get', '/status', addr)
     assert resp['status'] == 200, 'tcp GET /status'
 
-    resp = client.get(url='/config', port=port)
+    resp = req('get', '/config', addr)
     assert resp['status'] == 404, 'tcp GET /config'
 
-    resp = client.put(url='/config', port=port, body='{}')
+    resp = req('put', '/config', addr, body='{}')
     assert resp['status'] == 405, 'tcp PUT /config'
 
 
@@ -395,14 +230,13 @@ def test_status_socket_same_as_control(unitd):
     """The status socket may not take over the control socket."""
     unit = unitd('--status', 'unix:{dir}/control.unit.sock', wait=False)
 
-    unit.process.wait(timeout=10)
-    assert unit.process.returncode != 0, 'unitd refused to start'
+    assert unit.process.wait(timeout=TIMEOUT) != 0, 'unitd refused to start'
 
 
 def test_status_socket_removed_on_exit(unitd):
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
-    unit.stop()
+    assert unit.stop() == 0, 'exit status'
 
     assert not Path(unit.status).exists(), 'status socket removed'
     assert not Path(unit.control).exists(), 'control socket removed'
@@ -411,14 +245,10 @@ def test_status_socket_removed_on_exit(unitd):
 def test_status_socket_failed_start(unitd):
     """A start that fails on the status socket leaves no socket file."""
     unit = unitd(
-        '--status',
-        'unix:{dir}/status.unit.sock',
-        '--status-user',
-        'no-such-user-of-unit',
-        wait=False,
+        '--status-user', 'no-such-user-of-unit', status=True, wait=False
     )
 
-    assert unit.process.wait(timeout=10) != 0, 'refused'
+    assert unit.process.wait(timeout=TIMEOUT) != 0, 'refused'
     assert not Path(unit.status).exists(), 'status socket file'
     assert not Path(unit.control).exists(), 'control socket file'
 
@@ -435,9 +265,9 @@ def test_status_socket_abstract(unitd):
 
     unit = unitd('--status', f'unix:@{name}', wait=False)
 
-    assert unit.process.wait(timeout=10) == 1, 'exit status'
+    assert unit.process.wait(timeout=TIMEOUT) == 1, 'exit status'
 
-    alerts = [s for s in unit.read_log().splitlines() if '[alert]' in s]
+    alerts = unit.alerts()
 
     assert len(alerts) == 1, 'one alert'
     assert 'cannot be an abstract UNIX socket' in alerts[0], 'reason'
@@ -470,7 +300,14 @@ def test_status_socket_connection_limit(unitd):
     control socket.  unitd runs with 128 descriptors, and the peer opens
     200 status connections, each with one byte of a request, so that none
     of them is idle and reclaimed."""
-    unit = status_unit(unitd, nofile=128)
+
+
+    # The soft and the hard limit: unitd raises its soft limit to the hard
+    # one.
+    def nofile():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+
+    unit = unitd(status=True, preexec_fn=nofile)
 
     held = []
 
@@ -528,7 +365,9 @@ def test_status_socket_connection_limit(unitd):
         for sock in held:
             sock.close()
 
-    resp = raw(unit.status, b'GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n')
+    resp = raw(
+        unit.status, b'GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n'
+    )
     assert resp.startswith(b'HTTP/1.1 200 '), 'status socket serves again'
 
 
@@ -536,7 +375,7 @@ def test_status_socket_timeout(unitd):
     """A status connection that does not send its whole request is closed
     after STATUS_TIMEOUT.  A control connection keeps the 300 seconds it
     always had."""
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     partial = b'GET /status HTTP/1.1\r\nHost: localhost\r\n'
 
@@ -600,7 +439,7 @@ def parse_metrics(text):
 
 
 def test_status_socket_metrics(unitd):
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     port = free_port()
     name = 'a"b\\c\nd \u0436'
@@ -622,7 +461,7 @@ def test_status_socket_metrics(unitd):
     assert resp['status'] == 200, resp['body']
 
     for _ in range(3):
-        resp = client.get(url='/', port=port)
+        resp = req('get', '/', ('127.0.0.1', port))
         assert resp['status'] == 204, 'request'
 
     for addr in (unit.status, unit.control):
@@ -656,7 +495,7 @@ def test_status_socket_metrics(unitd):
 
 
 def test_status_socket_no_file_names(unitd):
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     path = f'{unit.dir}/access.log'
 
@@ -691,9 +530,9 @@ def test_status_socket_no_file_names(unitd):
 def test_status_socket_tcp_warning(unitd, address, warned):
     port = free_port()
     unit = unitd('--status', f'{address}:{port}')
-    waitforsocket(port)
+    unit.wait(('127.0.0.1', port))
 
-    resp = client.get(url='/status', port=port)
+    resp = req('get', '/status', ('127.0.0.1', port))
     assert resp['status'] == 200, 'GET /status over TCP'
 
     assert (
@@ -730,7 +569,7 @@ def test_status_socket_fd(unitd):
 
         return False
 
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
     assert req('get', '/status', unit.status)['status'] == 200, 'serves'
 
     main = unit.process.pid
@@ -756,7 +595,7 @@ def test_status_socket_fd(unitd):
 
 def test_status_socket_large_report(unitd):
     """A report of more than 16 KB comes to the controller in parts."""
-    unit = status_unit(unitd)
+    unit = unitd(status=True)
 
     # The names are the end of the report.
     names = [f'{i:03}' + 'x' * 200 for i in range(120)]
