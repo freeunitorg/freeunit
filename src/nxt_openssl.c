@@ -152,7 +152,15 @@ static void nxt_cdecl nxt_openssl_conn_error(nxt_task_t *task,
 static nxt_uint_t nxt_openssl_log_error_level(nxt_err_t err);
 
 
+static const uint32_t  nxt_openssl_compat[] = NXT_TLS_LIB_COMPAT;
+
+
 const nxt_tls_lib_t  nxt_openssl_lib = {
+    .version = NXT_TLS_LIB_VERSION,
+    .compat_length = sizeof(nxt_openssl_compat),
+    .compat = nxt_openssl_compat,
+    .name = "OpenSSL",
+
     .library_init = nxt_openssl_library_init,
     .library_free = nxt_openssl_library_free,
 

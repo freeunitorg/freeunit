@@ -35,7 +35,46 @@ typedef struct nxt_tls_init_s         nxt_tls_init_t;
 typedef struct nxt_tls_ticket_s       nxt_tls_ticket_t;
 typedef struct nxt_tls_tickets_s      nxt_tls_tickets_t;
 
+/*
+ * A backend can be built apart from the core.  Change the version when
+ * the table changes.
+ */
+#define NXT_TLS_LIB_VERSION       2
+
+/*
+ * The initializer of a uint32_t array that must be equal in a backend and
+ * in the core: the release, the debug build, and the sizes of the types
+ * that both of them access.  Include nxt_main.h before the use.
+ */
+#define NXT_TLS_LIB_COMPAT                                                    \
+    {                                                                         \
+        NXT_VERNUM,                                                           \
+        NXT_DEBUG,                                                            \
+        sizeof(nxt_conn_t),                                                   \
+        sizeof(nxt_conn_io_t),                                                \
+        sizeof(nxt_tls_conf_t),                                               \
+        sizeof(nxt_tls_bundle_conf_t),                                        \
+        sizeof(nxt_tls_init_t),                                               \
+        sizeof(nxt_tls_lib_t),                                                \
+        sizeof(nxt_task_t),                                                   \
+        sizeof(nxt_buf_t),                                                    \
+        sizeof(nxt_event_engine_t),                                           \
+        sizeof(nxt_thread_t),                                                 \
+        sizeof(nxt_log_t),                                                    \
+        sizeof(nxt_conn_state_t),                                             \
+        sizeof(nxt_sendbuf_t),                                                \
+        sizeof(nxt_buf_mem_t),                                                \
+        sizeof(nxt_lvlhsh_query_t),                                           \
+        sizeof(nxt_lvlhsh_proto_t),                                           \
+    }
+
+
 typedef struct {
+    uint32_t                      version;  /* Must stay the first member. */
+    uint32_t                      compat_length;  /* In bytes. */
+    const uint32_t                *compat;
+    const char                    *name;
+
     nxt_int_t                     (*library_init)(nxt_task_t *task);
     void                          (*library_free)(nxt_task_t *task);
 
