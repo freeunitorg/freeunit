@@ -431,9 +431,11 @@ nxt_runtime_initial_start(nxt_task_t *task, nxt_uint_t status)
         }
     }
 
-    ret = nxt_runtime_pid_file_create(task, rt);
-    if (ret != NXT_OK) {
-        goto fail;
+    if (rt->pid_file != NULL) {
+        ret = nxt_runtime_pid_file_create(task, rt);
+        if (ret != NXT_OK) {
+            goto fail;
+        }
     }
 
     if (nxt_runtime_event_engine_change(task, rt) != NXT_OK) {
@@ -719,7 +721,9 @@ nxt_runtime_exit(nxt_task_t *task, void *obj, void *data)
         }
 
 #if (NXT_HAVE_UNIX_DOMAIN)
-        nxt_runtime_socket_unlink(rt->controller_listen);
+        if (rt->controller_listen != NULL) {
+            nxt_runtime_socket_unlink(rt->controller_listen);
+        }
 
         if (rt->status_listen != NULL) {
             nxt_runtime_socket_unlink(rt->status_listen);
@@ -944,12 +948,14 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
 
     rt->engine = interface->name;
 
-    ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z", rt->pid);
-    if (nxt_slow_path(ret != NXT_OK)) {
-        return NXT_ERROR;
-    }
+    if (rt->pid != NULL) {
+        ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z", rt->pid);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return NXT_ERROR;
+        }
 
-    rt->pid_file = file_name.start;
+        rt->pid_file = file_name.start;
+    }
 
     ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z", rt->log);
     if (nxt_slow_path(ret != NXT_OK)) {
@@ -1011,6 +1017,19 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
 
     rt->conf_tmp = (char *) file_name.start;
 
+    /*
+     * With "--config" nothing is read from or written to the state
+     * directory, so it is not created and may be read-only or absent.
+     */
+
+    if (rt->config_file != NULL) {
+        if (nxt_controller_config_load(task, rt) != NXT_OK) {
+            return NXT_ERROR;
+        }
+
+        goto state_done;
+    }
+
     ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%scerts/%Z",
                                rt->state, slash);
     if (nxt_slow_path(ret != NXT_OK)) {
@@ -1043,17 +1062,23 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
                   "mkdir(%s) failed %E", file_name.start, nxt_errno);
     }
 
-    control.length = nxt_strlen(rt->control);
-    control.start = (u_char *) rt->control;
+state_done:
 
-    sa = nxt_sockaddr_parse(rt->mem_pool, &control);
-    if (nxt_slow_path(sa == NULL)) {
-        return NXT_ERROR;
+    /* "--control none" turns off the control socket, not the status one. */
+
+    if (rt->control != NULL) {
+        control.length = nxt_strlen(rt->control);
+        control.start = (u_char *) rt->control;
+
+        sa = nxt_sockaddr_parse(rt->mem_pool, &control);
+        if (nxt_slow_path(sa == NULL)) {
+            return NXT_ERROR;
+        }
+
+        sa->type = SOCK_STREAM;
+
+        rt->controller_listen = sa;
     }
-
-    sa->type = SOCK_STREAM;
-
-    rt->controller_listen = sa;
 
     /*
      * The status address is checked before any socket is made, so that a
@@ -1078,10 +1103,6 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
         if (sa->u.sockaddr.sa_family == AF_UNIX
             && sa->u.sockaddr_un.sun_path[0] == '\0')
         {
-            /*
-             * The parse has put the NUL of the abstract name over the "@"
-             * in rt->status_addr: the text of the address is in "sa".
-             */
             nxt_alert(task, "the status socket \"%*s\" cannot be an abstract "
                       "UNIX socket: such a socket has no file permissions, "
                       "and the status socket checks no peer credentials",
@@ -1096,10 +1117,12 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
         rt->status_listen = sa;
     }
 
-    rt->controller_socket = nxt_runtime_controller_socket(task, rt,
+    if (rt->controller_listen != NULL) {
+        rt->controller_socket = nxt_runtime_controller_socket(task, rt,
                                                        rt->controller_listen);
-    if (rt->controller_socket == NULL) {
-        return NXT_ERROR;
+        if (rt->controller_socket == NULL) {
+            return NXT_ERROR;
+        }
     }
 
     if (rt->status_listen != NULL) {
@@ -1107,7 +1130,9 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
                                                           rt->status_listen);
         if (rt->status_socket == NULL) {
 #if (NXT_HAVE_UNIX_DOMAIN)
-            nxt_runtime_socket_unlink(rt->controller_listen);
+            if (rt->controller_listen != NULL) {
+                nxt_runtime_socket_unlink(rt->controller_listen);
+            }
 #endif
             return NXT_ERROR;
         }
@@ -1130,6 +1155,8 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
     static const char  no_control[] =
                        "option \"--control\" requires socket address\n";
+    static const char  no_config[] =
+                       "option \"--config\" requires filename\n";
     static const char  no_control_mode[] =
                         "option \"--control-mode\" requires a mode\n";
     static const char  no_control_user[] =
@@ -1171,6 +1198,7 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
         "\n"
         "  --control ADDRESS    set address of control API socket\n"
         "                       default: \"" NXT_CONTROL_SOCK "\"\n"
+        "                       \"none\" disables the control API\n"
         "\n"
         "  --control-mode MODE  set mode of the control API socket\n"
         "                       default: 0600\n"
@@ -1191,7 +1219,11 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
         "\n"
         "  --status-group GROUP  set the group of the status socket\n"
         "\n"
-        "  --pid FILE           set pid filename\n"
+        "  --config FILE        load the configuration from FILE; unitd\n"
+        "                       exits if it does not run, and the control\n"
+        "                       API is read-only\n"
+        "\n"
+        "  --pid FILE           set pid filename; \"none\" writes no pid file\n"
         "                       default: \"" NXT_PID "\"\n"
         "\n"
         "  --log FILE           set log filename\n"
@@ -1234,7 +1266,20 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
             p = *argv++;
 
-            rt->control = p;
+            rt->control = (nxt_strcmp(p, "none") == 0) ? NULL : p;
+
+            continue;
+        }
+
+        if (nxt_strcmp(p, "--config") == 0) {
+            if (*argv == NULL) {
+                write(STDERR_FILENO, no_config, nxt_length(no_config));
+                return NXT_ERROR;
+            }
+
+            p = *argv++;
+
+            rt->config_file = p;
 
             continue;
         }
@@ -1370,7 +1415,7 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
             p = *argv++;
 
-            rt->pid = p;
+            rt->pid = (nxt_strcmp(p, "none") == 0) ? NULL : p;
 
             continue;
         }

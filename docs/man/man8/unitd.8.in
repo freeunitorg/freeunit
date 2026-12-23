@@ -38,6 +38,7 @@
 .Op Fl Fl status-mode Ar mode
 .Op Fl Fl status-user Ar user
 .Op Fl Fl status-group Ar group
+.Op Fl Fl config Ar file
 .Op Fl Fl group Ar name
 .Op Fl Fl user Ar name
 .Op Fl Fl log Ar file
@@ -67,6 +68,8 @@ Runs Unit in non-daemon mode.
 .It Fl Fl control Ar socket
 Overrides the control API's socket address in IPv4, IPv6,
 or UNIX-domain format.
+.Cm none
+disables the control API.
 .It Fl Fl control-mode Ar mode
 Sets the permission of the UNIX-domain control socket.
 .It Fl Fl control-user Ar user
@@ -142,6 +145,17 @@ which has no file permissions.
 So that its peers cannot use up the connections of the control API, the
 status socket serves at most 16 connections at a time and closes a new one
 over that number, and a client has 5 seconds to send its request.
+.It Fl Fl config Ar file
+Loads the configuration from
+.Ar file
+instead of the state directory, which is then neither read nor written.
+A file that cannot be read, is not JSON, does not validate, or cannot be
+applied ends the daemon with exit status 1; with
+.Fl Fl no-daemon
+the status reaches the caller in all of these cases.
+The control API only answers GET requests; a change needs an edited file
+and a restart.
+Certificates and JavaScript modules are not loaded in this mode.
 .It Fl Fl group Ar name , Fl Fl user Ar name
 Override group name and user name used to run Unit's non-privileged processes.
 .It Fl Fl log Ar file
@@ -152,6 +166,8 @@ Overrides the directory path for Unit's language modules
 .Pc files .
 .It Fl Fl pid Ar file
 Overrides the pathname for the PID file of Unit's main process.
+.Cm none
+writes no PID file.
 .It Fl Fl statedir Ar directory
 Overrides the directory path for Unit's state storage.
 .El
