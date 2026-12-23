@@ -210,3 +210,25 @@ def test_sockets_fd(unitd, require, state):
         for title, proc in procs.items():
             keeps = title.startswith(('unit: main', 'unit: controller'))
             assert holds(proc, inodes[0]) == keeps, f'{title}: {path}'
+
+
+@pytest.mark.parametrize('config', [False, True], ids=['state', 'config'])
+def test_status_socket_without_control(unitd, tmp_path, config):
+    """The status socket needs no control socket: "--control none" opens
+    only the first one, also when a file has the configuration."""
+    addr = ('127.0.0.1', free_port())
+    args = ()
+
+    if config:
+        path = tmp_path / 'config.json'
+        path.write_text('{"listeners": {}}', encoding='utf-8')
+        args = ('--config', str(path))
+
+    unit = unitd(*args, control='none', pid='none', status=addr)
+
+    assert api(addr) == API['status'], 'API'
+    assert req('get', '/metrics', addr)['status'] == 200, 'metrics'
+    assert not Path(unit.control).exists(), 'no control socket'
+
+    assert unit.stop() == 0, 'exit status'
+    assert unit.alerts() == [], 'no alerts'
