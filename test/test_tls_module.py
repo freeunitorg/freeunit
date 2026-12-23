@@ -114,7 +114,7 @@ class Unit:
 
         public_dir(self.dir)
 
-    def start(self):
+    def start(self, *options):
         args = [
             f'{option.current_dir}/build/sbin/unitd',
             '--no-daemon',
@@ -130,6 +130,7 @@ class Unit:
             f'unix:{self.control}',
             '--tmpdir',
             self.dir,
+            *options,
         ]
 
         if option.user:
@@ -238,9 +239,9 @@ def with_tls():
     return conf
 
 
-def check_without_tls(unit, alert):
+def check_without_tls(unit, alert, *options):
     """unitd serves plain HTTP, refuses TLS and says why in the log."""
-    unit.start()
+    unit.start(*options)
 
     assert 'success' in unit.conf(plain()), 'plain configuration'
     assert HTTP1().get(port=8081)['status'] == 200, 'plain request'
@@ -277,6 +278,47 @@ def test_tls_module_two_files(unit):
         unit,
         r'more than one file matches .+a\.tls\.so" and ".+b\.tls\.so',
     )
+
+
+def test_tls_module_option(unit):
+    """--tls-module loads the named file and leaves the others alone."""
+    unit.real_module()
+    module = next(Path(unit.modules).glob('*.tls.so'))
+    Path(f'{unit.modules}/other.tls.so').write_text('x', encoding='utf-8')
+
+    unit.start('--tls-module', module.name[: -len('.tls.so')])
+
+    resp = unit.request('put', '/certificates/default', certificate(unit))
+    assert 'success' in resp, resp
+    assert 'success' in unit.conf(with_tls()), 'TLS configuration'
+
+    log = unit.text()
+    assert re.search(rf'TLS module ".+/{module.name}" loaded', log), log
+    assert 'other.tls.so' not in log, log
+
+
+def test_tls_module_option_missing(unit):
+    unit.real_module()
+
+    check_without_tls(
+        unit,
+        r'failed to load TLS module ".+/none\.tls\.so": open\(\) failed',
+        '--tls-module',
+        'none',
+    )
+
+
+@pytest.mark.parametrize('name', ['', '../openssl'])
+def test_tls_module_option_invalid(unit, name):
+    result = subprocess.run(
+        [f'{option.current_dir}/build/sbin/unitd', '--tls-module', name],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 1, 'exit status'
+    assert b'"--tls-module" requires a module name' in result.stderr
 
 
 def test_tls_module_not_a_library(unit):
