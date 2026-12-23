@@ -74,6 +74,9 @@ static nxt_int_t nxt_isolation_set_new_privs(nxt_task_t *task,
     nxt_conf_value_t *isolation, nxt_process_t *process);
 #endif
 
+static nxt_bool_t nxt_isolation_is_own_user(nxt_str_t *user);
+static nxt_bool_t nxt_isolation_is_own_group(nxt_str_t *group);
+
 
 nxt_int_t
 nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
@@ -114,8 +117,17 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
         }
 
     } else {
+        /*
+         * Without CAP_SETUID and CAP_SETGID the application runs as the
+         * user of unitd.  That is the user unitd runs as, which is not
+         * the default "user" (the --user option or the build default)
+         * when unitd is started as another user, for example as the
+         * runAsUser of a Kubernetes pod.  Naming either one is accepted.
+         */
+
         if (!nxt_str_eq(&app_conf->user, (u_char *) rt->user_cred.user,
-                        nxt_strlen(rt->user_cred.user)))
+                        nxt_strlen(rt->user_cred.user))
+            && !nxt_isolation_is_own_user(&app_conf->user))
         {
             nxt_alert(task, "cannot set user \"%V\" for app \"%V\": "
                       "missing capabilities", &app_conf->user, &app_conf->name);
@@ -125,7 +137,8 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 
         if (app_conf->group.length > 0
             && !nxt_str_eq(&app_conf->group, (u_char *) rt->group,
-                           nxt_strlen(rt->group)))
+                           nxt_strlen(rt->group))
+            && !nxt_isolation_is_own_group(&app_conf->group))
         {
             nxt_alert(task, "cannot set group \"%V\" for app \"%V\": "
                             "missing capabilities", &app_conf->group,
@@ -172,6 +185,30 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 #endif
 
     return NXT_OK;
+}
+
+
+static nxt_bool_t
+nxt_isolation_is_own_user(nxt_str_t *user)
+{
+    struct passwd  *pwd;
+
+    pwd = getpwuid(nxt_euid);
+
+    return (pwd != NULL
+            && nxt_str_eq(user, pwd->pw_name, nxt_strlen(pwd->pw_name)));
+}
+
+
+static nxt_bool_t
+nxt_isolation_is_own_group(nxt_str_t *group)
+{
+    struct group  *grp;
+
+    grp = getgrgid(nxt_egid);
+
+    return (grp != NULL
+            && nxt_str_eq(group, grp->gr_name, nxt_strlen(grp->gr_name)));
 }
 
 
