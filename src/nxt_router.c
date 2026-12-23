@@ -6907,9 +6907,12 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
          * needs no reply, but the last message is the worker saying it is
          * done: this is where the port it was running on may rejoin the idle
          * economy.  A message that is not the last one proves nothing yet;
-         * the response can still be streaming.
+         * the response can still be streaming.  The same is true for an
+         * acknowledgement, whatever its "last" flag says.
          */
-        if (msg->port_msg.last != 0) {
+        if (msg->port_msg.last != 0
+            && msg->port_msg.type != _NXT_PORT_MSG_REQ_HEADERS_ACK)
+        {
             nxt_router_app_abandoned_settle(task, req_rpc_data);
         }
 
