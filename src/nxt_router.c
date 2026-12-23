@@ -1981,6 +1981,11 @@ nxt_router_new_port_check(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return "not a new port of the sender";
     }
 
+    /* nxt_port_close() takes a port without a descriptor for a closed one. */
+    if (nxt_slow_path(msg->fd[0] == -1)) {
+        return "new port without a descriptor";
+    }
+
     return NULL;
 }
 
