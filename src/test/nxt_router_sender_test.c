@@ -605,6 +605,15 @@ nxt_router_sender_test_run(nxt_thread_t *thr, nxt_task_t *task,
         }
     }
 
+    /* A GET_MMAP with no buffer passes the check; its body must return. */
+
+    nxt_router_sender_test_msg(&m, _NXT_PORT_MSG_GET_MMAP,
+                               NXT_ROUTER_SENDER_TEST_WORKER,
+                               NXT_ROUTER_SENDER_TEST_WORKER);
+    m.msg.buf = NULL;
+
+    nxt_router_sender_test_dispatch(task, &m.msg);
+
     return NXT_OK;
 }
 
