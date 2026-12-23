@@ -19,6 +19,13 @@ typedef enum {
 } nxt_socket_error_t;
 
 
+/* The message NXT_PORT_MSG_CONF_STORE from the controller to main. */
+typedef struct {
+    size_t      size;   /* Of the configuration in the shared memory. */
+    nxt_bool_t  keep;   /* conf.json was refused at start: keep a copy. */
+} nxt_main_conf_store_msg_t;
+
+
 nxt_int_t nxt_main_process_start(nxt_thread_t *thr, nxt_task_t *task,
     nxt_runtime_t *runtime);
 nxt_bool_t nxt_main_process_exit_waits(nxt_runtime_t *rt);

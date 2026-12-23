@@ -83,6 +83,11 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        as, when that was not the default user. It accepted the default user
        instead. It now accepts both.
 
+    *) Bugfix: a stored configuration that could not be applied at start was
+       lost: unitd ran an empty one, and the next change of any part
+       replaced conf.json. The refused file is now kept beside it as
+       conf.json.rejected, and the log names it.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

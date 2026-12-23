@@ -125,6 +125,14 @@ both.
 </para>
 </change>
 
+
+<change type="bugfix">
+<para>
+a stored configuration that could not be applied at start was lost: unitd ran
+an empty one, and the next change of any part replaced conf.json.  The refused
+file is now kept beside it as conf.json.rejected, and the log names it.
+</para>
+</change>
 </changes>
 
 

@@ -547,8 +547,8 @@ def test_state_store_version_invalid(requires_restart, skip_alert, version):
 
 @pytest.mark.parametrize('reason', ['json', 'invalid', 'version', 'bind'])
 def test_state_store_refused_logged(requires_restart, skip_alert, reason):
-    """The log says that unitd runs an empty configuration, and that a change
-    replaces the refused file."""
+    """The log says that unitd runs an empty configuration, and that the
+    refused file is kept before a change replaces it."""
 
     if reason == 'bind':
         try:
@@ -579,7 +579,10 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
         '"routes": []}',
     }[reason]
 
-    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was not applied'
+    kept = (
+        r'\[warn\] \S+ ".+conf\.json" is kept as ".+conf\.json\.rejected" '
+        r'before a change replaces it'
+    )
 
     try:
         conf_json.write_text(content)
@@ -591,17 +594,17 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
 
         assert Log.wait_for_record(
             r'\[warn\].+unitd runs with an empty configuration, because the '
-            r'stored one was not applied, .+ replaces ".+conf\.json", so '
-            r'correct the cause'
+            r'stored one was not applied, .+; ".+conf\.json" is .+ kept as '
+            r'".+conf\.json\.rejected"'
         ), 'the log says what runs'
         assert conf_json.read_text() == content, 'the start keeps the file'
-        assert not Log.findall(replaced), 'nothing replaced yet'
+        assert not Log.findall(kept), 'nothing kept yet'
 
         assert 'success' in client.conf('[]', 'routes'), 'change'
-        assert Log.wait_for_record(replaced), 'the log says so'
+        assert Log.wait_for_record(kept), 'the log says so'
 
         assert 'success' in client.conf('[]', 'routes'), 'second change'
-        assert len(Log.findall(replaced)) == 1, 'said once'
+        assert len(Log.findall(kept)) == 1, 'said once'
 
     finally:
         unit_stop()
@@ -690,10 +693,108 @@ def test_state_store_refused_not_stored(requires_restart, skip_alert):
 
             assert Log.wait_for_record(
                 r'\[warn\].+unitd runs with an empty configuration, because '
-                r'the last one, which was not stored, was refused'
+                r'the last one, which was not stored, was not applied'
             ), 'the log says what was refused'
 
-        assert not Log.findall(r'correct the cause'), 'conf.json is not named'
+        assert not Log.findall(r'the stored one'), 'conf.json is not blamed'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+REJECTED_CONF = {
+    "listeners": {
+        "*:8080": {"pass": "routes"},
+        "*:8081": {
+            "pass": "routes",
+            "tls": {
+                "certificate": "default",
+                "conf_commands": {"NoSuchCommand": "1"},
+            },
+        },
+    },
+    "routes": [{"action": {"return": 204}}],
+}
+
+
+@pytest.mark.parametrize('reason', ['corrupted', 'invalid', 'router'])
+def test_state_store_rejected_kept(
+    requires_restart, require, skip_alert, reason
+):
+    """The first store after a refused start keeps the refused file.
+
+    unitd runs an empty configuration then, so a PUT of one section stores
+    a file without the listeners and applications of the refused one."""
+
+    if reason == 'router':
+        require({'modules': {'openssl': 'any'}})
+
+    skip_alert(
+        r'failed to restore previous configuration',
+        r'the previous configuration is invalid',
+        r'failed to apply previous configuration',
+        r'failed to apply new conf',
+        r'SSL_CONF_cmd',
+        r'unlink\(".+conf\.json\.tmp"\) failed',
+        r'failed to store current configuration',
+        r'state store child \d+ failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    rejected = statedir / 'conf.json.rejected'
+
+    try:
+        if reason == 'router':
+            # A bundle is needed to get as far as the commands.
+            unit_run(state_dir=str(statedir))
+            client_tls.certificate()
+            unit_stop()
+
+            content = json.dumps(port_map.expected(REJECTED_CONF))
+
+        elif reason == 'invalid':
+            content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+
+        else:
+            content = '{"listeners": {"*:8080": {"pass": "rou'
+
+        conf_json.write_text(content)
+        conf_json.chmod(0o640)
+        rejected.write_text('an older copy')
+
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('listeners') == {}, 'nothing restored'
+        assert conf_json.read_text() == content, 'the start keeps the file'
+        assert rejected.read_text() == 'an older copy', 'no copy yet'
+
+        # A store that fails must not use up the copy.
+        (statedir / 'conf.json.tmp').mkdir()
+        assert 'error' in client.conf('[]', 'routes'), 'failed store'
+        assert conf_json.read_text() == content, 'the file is still there'
+        (statedir / 'conf.json.tmp').rmdir()
+
+        assert 'success' in client.conf('[]', 'routes'), 'first store'
+
+        assert rejected.read_text() == content, 'copy'
+        assert rejected.stat().st_mode & 0o777 == 0o640, 'mode of the copy'
+        assert json.loads(conf_json.read_text())['listeners'] == {}, 'stored'
+        assert Log.wait_for_record(
+            r'\[warn\].+conf\.json" is kept as ".+conf\.json\.rejected"'
+        ), 'the log names the copy'
+
+        assert 'success' in client.conf(SMALL_CONF), 'second store'
+        assert rejected.read_text() == content, 'the copy stays'
+
+        unit_stop()
+        unit_run(state_dir=str(statedir))
+
+        assert 'success' in client.conf({}, 'settings'), 'store after a restart'
+        assert rejected.read_text() == content, 'a good start keeps no copy'
 
     finally:
         unit_stop()

@@ -43,6 +43,7 @@ typedef struct {
     nxt_pid_t             pid;        /* The running store child, or 0. */
     nxt_bool_t            version;    /* It also stores the version file. */
     nxt_bool_t            killed;     /* Main sent it SIGKILL. */
+    nxt_bool_t            keep;       /* Keep conf.json before a store. */
     nxt_main_store_job_t  *job;       /* Its job, or NULL for conf.json. */
     u_char                *pending;   /* The next conf.json store, or NULL. */
     size_t                pending_size;
@@ -109,6 +110,7 @@ static void nxt_main_store_close_fds(void);
 #if (NXT_LINUX)
 static nxt_int_t nxt_main_store_close_proc_fds(void);
 #endif
+static nxt_int_t nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt);
 static nxt_int_t nxt_main_store_files(nxt_task_t *task, u_char *p,
     size_t size, nxt_bool_t version);
 static void nxt_main_start_exit(nxt_task_t *task);
@@ -2864,11 +2866,12 @@ nxt_app_lang_compare(const void *v1, const void *v2)
 static void
 nxt_main_port_conf_store_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    void           *p;
-    size_t         size;
-    uint32_t       stream;
-    nxt_port_t     *ctl_port;
-    nxt_runtime_t  *rt;
+    void                       *p;
+    size_t                     size;
+    uint32_t                   stream;
+    nxt_port_t                 *ctl_port;
+    nxt_runtime_t              *rt;
+    nxt_main_conf_store_msg_t  store;
 
     rt = task->thread->runtime;
 
@@ -2906,13 +2909,14 @@ nxt_main_port_conf_store_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto error;
     }
 
-    if (nxt_buf_mem_used_size(&msg->buf->mem) != sizeof(size_t)) {
+    if (nxt_buf_mem_used_size(&msg->buf->mem) != sizeof(store)) {
         nxt_alert(task, "conf_store_handler: unexpected buffer size (%d)",
                   (int) nxt_buf_mem_used_size(&msg->buf->mem));
         goto error;
     }
 
-    nxt_memcpy(&size, msg->buf->mem.pos, sizeof(size_t));
+    nxt_memcpy(&store, msg->buf->mem.pos, sizeof(store));
+    size = store.size;
 
     p = nxt_mem_mmap(NULL, size, PROT_READ, MAP_SHARED, msg->fd[0], 0);
 
@@ -2936,6 +2940,8 @@ nxt_main_port_conf_store_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_main_store.reply_pid = ctl_port->pid;
     nxt_main_store.reply_port = ctl_port->id;
     nxt_main_store.stream = stream;
+
+    nxt_main_store.keep = store.keep;
 
     /* The scheduler owns the mapping from here on. */
     nxt_main_store_schedule(task, p, size);
@@ -3311,8 +3317,12 @@ nxt_main_store_start(nxt_task_t *task, u_char *p, size_t size)
         /* Do not lose the store: do it in main, as before the child. */
         ret = nxt_main_store_files(task, p, size, version);
 
-        if (ret == NXT_OK && version) {
-            nxt_conf_ver = NXT_VERNUM;
+        if (ret == NXT_OK) {
+            nxt_main_store.keep = 0;
+
+            if (version) {
+                nxt_conf_ver = NXT_VERNUM;
+            }
         }
 
         nxt_mem_munmap(p, size);
@@ -3595,6 +3605,17 @@ nxt_main_store_files(nxt_task_t *task, u_char *p, size_t size,
 
     rt = task->thread->runtime;
 
+    /*
+     * First, so that a copy that cannot be made leaves no version file: with
+     * one, the next start takes a foreign conf.json for a file of unitd.
+     */
+    if (nxt_main_store.keep) {
+        ret = nxt_main_store_keep(task, rt);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            goto fail;
+        }
+    }
+
     if (version) {
         n = nxt_sprintf(ver, ver + NXT_INT_T_LEN, "%d", NXT_VERNUM) - ver;
 
@@ -3615,6 +3636,52 @@ fail:
     nxt_alert(task, "failed to store current configuration");
 
     return NXT_ERROR;
+}
+
+
+/*
+ * Keep conf.json as "conf.json.rejected" before a store replaces it.  unitd
+ * could not apply this file at start and runs an empty configuration, so the
+ * store holds none of its listeners and applications.
+ *
+ * A hard link needs no space and keeps the mode and the owner, and conf.json
+ * is there all the time.  rename() then replaces an older copy.  On a file
+ * system without hard links conf.json itself is renamed: until the store
+ * ends there is no conf.json, and the file that was there is one that unitd
+ * cannot apply.
+ */
+static nxt_int_t
+nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    const char  *from;
+
+    if (nxt_slow_path(unlink(rt->conf_tmp) != 0 && nxt_errno != NXT_ENOENT)) {
+        nxt_alert(task, "unlink(\"%s\") failed %E", rt->conf_tmp, nxt_errno);
+        return NXT_ERROR;
+    }
+
+    from = rt->conf_tmp;
+
+    if (link(rt->conf, rt->conf_tmp) != 0) {
+        if (nxt_errno == NXT_ENOENT) {
+            /* An operator has moved the file away. */
+            return NXT_OK;
+        }
+
+        from = rt->conf;
+    }
+
+    if (nxt_slow_path(nxt_file_rename((nxt_file_name_t *) from,
+                                      (nxt_file_name_t *) rt->conf_rejected)
+                      != NXT_OK))
+    {
+        return NXT_ERROR;
+    }
+
+    nxt_log(task, NXT_LOG_WARN, "\"%s\" is kept as \"%s\" before a "
+            "change replaces it", rt->conf, rt->conf_rejected);
+
+    return NXT_OK;
 }
 
 
@@ -3666,6 +3733,8 @@ nxt_main_store_exited(nxt_task_t *task, nxt_pid_t pid, int status)
         nxt_main_store_job_done(task, job, ok ? NXT_OK : NXT_ERROR);
 
     } else if (ok) {
+        nxt_main_store.keep = 0;
+
         if (nxt_main_store.version) {
             nxt_conf_ver = NXT_VERNUM;
         }
