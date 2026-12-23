@@ -36,6 +36,15 @@ bytes.
 </para>
 </change>
 
+<change type="change">
+<para>
+unitctl moved to its own repository, https://github.com/freeunitorg/unitctl,
+with its history.  It is released there with its own version, and a FreeUnit
+release no longer makes a "unitctl/X.Y.Z" release.  The 1.37 branch still
+releases unitctl 1.37.x from this repository.
+</para>
+</change>
+
 <change type="feature">
 <para>
 the source tarball and the Debian packages attached to a release have a build

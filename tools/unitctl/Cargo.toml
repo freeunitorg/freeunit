@@ -1,8 +1,0 @@
-[workspace]
-resolver = "2"
-
-members = [
-    "unit-openapi",
-    "unit-client-rs",
-    "unitctl"
-]
