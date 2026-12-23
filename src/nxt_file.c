@@ -328,19 +328,6 @@ nxt_file_delete(nxt_file_name_t *name)
 }
 
 
-nxt_int_t
-nxt_file_set_access(nxt_file_name_t *name, nxt_file_access_t access)
-{
-    if (nxt_fast_path(chmod((char *) name, access) == 0)) {
-        return NXT_OK;
-    }
-
-    nxt_thread_log_alert("chmod(\"%FN\") failed %E", name, nxt_errno);
-
-    return NXT_ERROR;
-}
-
-
 /*
  * Resolves the user and group names with the reentrant calls.  An id stays
  * -1 when its name is NULL.  The buffer grows on ERANGE, up to 1M.
@@ -435,22 +422,107 @@ nxt_file_owner_ids(const char *owner, const char *group, uid_t *uid,
 }
 
 
+/*
+ * Sets the mode and the owner of a socket file that bind() has just made.
+ * An id of -1 stays unchanged.
+ *
+ * The caller gives the mode to bind() with umask(), so usually only the owner
+ * is set here.  But a default ACL of the directory can take permissions away
+ * from the mode.
+ *
+ * Nothing here follows a symbolic link, and only a socket that this process
+ * owns and that has no other name is changed.  The descriptor names one file
+ * from the check to the change.
+ */
+
 nxt_int_t
-nxt_file_chown(nxt_file_name_t *name, uid_t uid, gid_t gid)
+nxt_file_socket_access(nxt_file_name_t *name, nxt_file_access_t access,
+    uid_t uid, gid_t gid)
 {
-    if (uid == (uid_t) -1 && gid == (gid_t) -1) {
-        return NXT_OK;
+    nxt_bool_t   chown_file;
+
+#if defined(O_PATH) && defined(AT_EMPTY_PATH)
+    int          fd;
+    char         path[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
+    nxt_int_t    ret;
+    nxt_bool_t   chmod_file;
+    struct stat  st;
+
+    fd = open((char *) name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (nxt_slow_path(fd == -1)) {
+        nxt_thread_log_alert("open(\"%FN\") failed %E", name, nxt_errno);
+        return NXT_ERROR;
     }
 
-    if (nxt_fast_path(chown((const char *) name, uid, gid) == 0)) {
-        return NXT_OK;
+    ret = NXT_ERROR;
+
+    if (nxt_slow_path(fstat(fd, &st) != 0)) {
+        nxt_thread_log_alert("fstat(\"%FN\") failed %E", name, nxt_errno);
+        goto done;
     }
 
-    nxt_thread_log_alert("chown(\"%FN\", %l, %l) failed %E", name,
-                         uid != (uid_t) -1 ? (long) uid : -1,
-                         gid != (gid_t) -1 ? (long) gid : -1, nxt_errno);
+    chmod_file = ((st.st_mode & 0777) != access);
 
-    return NXT_ERROR;
+    /* A file system can map the owner, so the file may have it already. */
+    chown_file = ((uid != (uid_t) -1 && uid != st.st_uid)
+                  || (gid != (gid_t) -1 && gid != st.st_gid));
+
+    if (nxt_slow_path(!S_ISSOCK(st.st_mode)
+                      || ((chmod_file || chown_file)
+                          && (st.st_uid != geteuid() || st.st_nlink != 1))))
+    {
+        nxt_thread_log_alert("\"%FN\" is not the socket that was created",
+                             name);
+        goto done;
+    }
+
+    if (chmod_file) {
+        (void) nxt_sprintf((u_char *) path, (u_char *) path + sizeof(path),
+                           "/proc/self/fd/%d%Z", fd);
+
+        /*
+         * fchmodat() with AT_EMPTY_PATH needs Linux 6.6, and chmod() needs
+         * a mounted /proc.  Without both the mode stays as bind() made it,
+         * and it never has more permissions than "access".
+         */
+        if (fchmodat(fd, "", access, AT_EMPTY_PATH) != 0
+            && nxt_slow_path(chmod(path, access) != 0))
+        {
+            nxt_thread_log_alert("chmod(\"%FN\") failed %E", name, nxt_errno);
+        }
+    }
+
+    if (chown_file
+        && nxt_slow_path(fchownat(fd, "", uid, gid, AT_EMPTY_PATH) != 0))
+    {
+        nxt_thread_log_alert("chown(\"%FN\", %l, %l) failed %E", name,
+                             uid != (uid_t) -1 ? (long) uid : -1,
+                             gid != (gid_t) -1 ? (long) gid : -1, nxt_errno);
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    (void) close(fd);
+
+    return ret;
+
+#else
+
+    chown_file = (uid != (uid_t) -1 || gid != (gid_t) -1);
+
+    if (chown_file && nxt_slow_path(lchown((char *) name, uid, gid) != 0)) {
+        nxt_thread_log_alert("lchown(\"%FN\", %l, %l) failed %E", name,
+                             uid != (uid_t) -1 ? (long) uid : -1,
+                             gid != (gid_t) -1 ? (long) gid : -1, nxt_errno);
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
+
+#endif
 }
 
 
