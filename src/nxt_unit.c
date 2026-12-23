@@ -223,6 +223,8 @@ static nxt_unit_port_t *nxt_unit_add_port(nxt_unit_ctx_t *ctx,
     nxt_unit_port_t *port, void *queue);
 static void nxt_unit_process_awaiting_req(nxt_unit_ctx_t *ctx,
     nxt_queue_t *awaiting_req);
+static void nxt_unit_ctx_unpark_req(nxt_unit_impl_t *lib,
+    nxt_unit_ctx_impl_t *ctx_impl);
 static void nxt_unit_process_port_refused(nxt_unit_ctx_t *ctx,
     nxt_unit_recv_msg_t *recv_msg);
 static void nxt_unit_remove_port(nxt_unit_impl_t *lib, nxt_unit_ctx_t *ctx,
@@ -410,6 +412,9 @@ struct nxt_unit_request_info_impl_s {
     uint8_t                  websocket;
     uint8_t                  in_hash;
 
+    /* In the awaiting_req list of a port.  lib->mutex protects it. */
+    uint8_t                  port_wait;
+
     /* NXT_UNIT_REQ_*, and the queue position of its last queue message. */
     uint8_t                  queue_state;
     nxt_nncq_atomic_t        queue_pos;
@@ -567,6 +572,8 @@ struct nxt_unit_mmaps_s {
     pthread_mutex_t          mutex;
     uint32_t                 size;
     uint32_t                 cap;
+    /* Of "size": the segments that nxt_unit_new_mmap() could not remove. */
+    uint32_t                 dead;
     nxt_atomic_t             allocated_chunks;
     nxt_unit_mmap_t          *elts;
 };
@@ -2180,6 +2187,7 @@ nxt_unit_request_check_response_port(nxt_unit_request_info_t *req,
 
         nxt_queue_insert_tail(&port_impl->awaiting_req,
                               &req_impl->port_wait_link);
+        req_impl->port_wait = 1;
 
         pthread_mutex_unlock(&lib->mutex);
 
@@ -2243,6 +2251,7 @@ nxt_unit_request_check_response_port(nxt_unit_request_info_t *req,
     req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
 
     nxt_queue_insert_tail(&port_impl->awaiting_req, &req_impl->port_wait_link);
+    req_impl->port_wait = 1;
 
     port_impl->use_count = 2;
     port_impl->ready = 0;
@@ -2264,6 +2273,7 @@ nxt_unit_request_check_response_port(nxt_unit_request_info_t *req,
          * never asked for.  The request holds the other reference.
          */
         nxt_queue_remove(&req_impl->port_wait_link);
+        req_impl->port_wait = 0;
 
         (void) nxt_unit_port_hash_find(&lib->ports, port_id, 1);
 
@@ -2628,11 +2638,26 @@ nxt_unit_request_info_get(nxt_unit_ctx_t *ctx)
         req_impl = nxt_container_of(lnk, nxt_unit_request_info_impl_t, link);
     }
 
+    /* Before the request is in active_req: nxt_unit_ctx_unpark_req(). */
+    req_impl->port_wait = 0;
+
     nxt_queue_insert_tail(&ctx_impl->active_req, &req_impl->link);
 
     pthread_mutex_unlock(&ctx_impl->mutex);
 
-    req_impl->req.data = lib->request_data_size ? req_impl->extra_data : NULL;
+    req_impl->req.data = NULL;
+
+    /*
+     * nxt_unit_quit() calls close_handler() also for a request which still
+     * waits for its body, and request_handler() has not seen that one.  The
+     * zeros let the module tell it from a request it has set up; the memory
+     * is not initialized, or holds the data of an earlier request.
+     */
+    if (lib->request_data_size != 0) {
+        req_impl->req.data = req_impl->extra_data;
+
+        memset(req_impl->extra_data, 0, lib->request_data_size);
+    }
 
     return req_impl;
 }
@@ -3306,6 +3331,14 @@ nxt_unit_response_send(nxt_unit_request_info_t *req)
 
     if (req->request->websocket_handshake && req->response->status == 101) {
         nxt_unit_response_upgrade(req);
+
+    } else {
+        /*
+         * The application can replace the response after the upgrade, with an
+         * error page for example.  The router does not switch the protocol
+         * then, so there will be no frames and no close.
+         */
+        req_impl->websocket = 0;
     }
 
     nxt_unit_req_debug(req, "send: %"PRIu32" fields, %d bytes",
@@ -4955,6 +4988,44 @@ nxt_unit_test_parked_rbufs(nxt_unit_ctx_t *ctx)
 }
 
 
+/* Non-zero when a request is in the awaiting_req list of the port. */
+
+int
+nxt_unit_test_port_awaited(nxt_unit_ctx_t *ctx, pid_t pid, uint16_t id)
+{
+    int                   awaited;
+    nxt_unit_impl_t       *lib;
+    nxt_unit_port_t       *port;
+    nxt_unit_port_id_t    port_id;
+    nxt_unit_port_impl_t  *port_impl;
+
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+
+    nxt_unit_port_id_init(&port_id, pid, id);
+
+    awaited = 0;
+
+    pthread_mutex_lock(&lib->mutex);
+
+    port = nxt_unit_port_hash_find(&lib->ports, &port_id, 0);
+
+    if (port != NULL) {
+        port_impl = nxt_container_of(port, nxt_unit_port_impl_t, port);
+
+        /* Only the head is read: a request in the list can be freed. */
+        awaited = !nxt_queue_is_empty(&port_impl->awaiting_req);
+    }
+
+    pthread_mutex_unlock(&lib->mutex);
+
+    if (port != NULL) {
+        nxt_unit_port_release(port);
+    }
+
+    return awaited;
+}
+
+
 uint64_t
 nxt_unit_test_detached_now(void)
 {
@@ -5264,7 +5335,7 @@ nxt_unit_mmap_get(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_chunk_id_t *c, int *n, int min_n, int probe)
 {
     int                     res, nchunks, i;
-    uint32_t                outgoing_size;
+    uint32_t                outgoing_size, live;
     nxt_unit_mmap_t         *mm, *mm_end;
     nxt_unit_impl_t         *lib;
     nxt_port_mmap_header_t  *hdr;
@@ -5338,7 +5409,12 @@ retry:
         }
     }
 
-    if (outgoing_size >= lib->shm_mmap_limit) {
+    live = outgoing_size - lib->outgoing.dead;
+
+    /* The router refuses a segment id from NXT_PORT_MMAP_MAX_SEGMENTS on. */
+    if (live >= lib->shm_mmap_limit
+        || outgoing_size >= NXT_PORT_MMAP_MAX_SEGMENTS)
+    {
         /* Cannot allocate more shared memory. */
         nxt_atomic_store(&lib->shm, NXT_UNIT_SHM_FULL);
 
@@ -5354,7 +5430,7 @@ retry:
 
         if (nxt_slow_path(nxt_atomic_load(&lib->outgoing.allocated_chunks)
                           + min_n
-                          >= lib->shm_mmap_limit * PORT_MMAP_CHUNK_COUNT))
+                          >= live * PORT_MMAP_CHUNK_COUNT))
         {
             /* Memory allocated by application, but not send to router. */
             return NULL;
@@ -5695,7 +5771,8 @@ nxt_unit_new_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, int n)
      * only while the mutex is held and only if the entry is still the last
      * one.  Otherwise it stays as a segment with no free chunk, which nothing
      * allocates from, until nxt_unit_mmaps_destroy(): removing it with
-     * "size--" dropped the other thread's entry instead.
+     * "size--" dropped the other thread's entry instead.  It does not count
+     * against the "shm" limit.
      */
     if (hdr->id == lib->outgoing.size - 1) {
         munmap(mem, PORT_MMAP_SIZE);
@@ -5704,6 +5781,8 @@ nxt_unit_new_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, int n)
 
     } else {
         memset(hdr->free_map, 0, sizeof(hdr->free_map));
+
+        lib->outgoing.dead++;
     }
 
     goto fail;
@@ -6229,6 +6308,7 @@ nxt_unit_mmaps_init(nxt_unit_mmaps_t *mmaps)
 {
     mmaps->size = 0;
     mmaps->cap = 0;
+    mmaps->dead = 0;
     mmaps->elts = NULL;
     mmaps->allocated_chunks = 0;
 
@@ -7737,6 +7817,8 @@ nxt_unit_ctx_free(nxt_unit_ctx_impl_t *ctx_impl)
 
     lib = nxt_container_of(ctx_impl->ctx.unit, nxt_unit_impl_t, unit);
 
+    nxt_unit_ctx_unpark_req(lib, ctx_impl);
+
     nxt_queue_each(req_impl, &ctx_impl->active_req,
                    nxt_unit_request_info_impl_t, link)
     {
@@ -8153,7 +8235,6 @@ static nxt_unit_port_t *
 nxt_unit_add_port(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *queue)
 {
     int                   rc, ready;
-    nxt_queue_t           awaiting_req;
     nxt_unit_impl_t       *lib;
     nxt_unit_port_t       *old_port;
     nxt_unit_process_t    *process;
@@ -8198,8 +8279,6 @@ nxt_unit_add_port(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *queue)
 
         *port = *old_port;
 
-        nxt_queue_init(&awaiting_req);
-
         old_port_impl = nxt_container_of(old_port, nxt_unit_port_impl_t, port);
 
         if (old_port_impl->queue == NULL) {
@@ -8215,10 +8294,7 @@ nxt_unit_add_port(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *queue)
         if (lib->callbacks.add_port == NULL && ready) {
             old_port_impl->ready = ready;
 
-            if (!nxt_queue_is_empty(&old_port_impl->awaiting_req)) {
-                nxt_queue_add(&awaiting_req, &old_port_impl->awaiting_req);
-                nxt_queue_init(&old_port_impl->awaiting_req);
-            }
+            nxt_unit_process_awaiting_req(ctx, &old_port_impl->awaiting_req);
         }
 
         pthread_mutex_unlock(&lib->mutex);
@@ -8238,17 +8314,12 @@ nxt_unit_add_port(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *queue)
 
             old_port_impl->ready = ready;
 
-            if (!nxt_queue_is_empty(&old_port_impl->awaiting_req)) {
-                nxt_queue_add(&awaiting_req, &old_port_impl->awaiting_req);
-                nxt_queue_init(&old_port_impl->awaiting_req);
-            }
+            nxt_unit_process_awaiting_req(ctx, &old_port_impl->awaiting_req);
 
             pthread_mutex_unlock(&lib->mutex);
 
             nxt_unit_port_release(old_port);
         }
-
-        nxt_unit_process_awaiting_req(ctx, &awaiting_req);
 
         return old_port;
     }
@@ -8333,20 +8404,13 @@ unlock:
 
         lib->callbacks.add_port(ctx, &new_port->port);
 
-        nxt_queue_init(&awaiting_req);
-
         pthread_mutex_lock(&lib->mutex);
 
         new_port->ready = 1;
 
-        if (!nxt_queue_is_empty(&new_port->awaiting_req)) {
-            nxt_queue_add(&awaiting_req, &new_port->awaiting_req);
-            nxt_queue_init(&new_port->awaiting_req);
-        }
+        nxt_unit_process_awaiting_req(ctx, &new_port->awaiting_req);
 
         pthread_mutex_unlock(&lib->mutex);
-
-        nxt_unit_process_awaiting_req(ctx, &awaiting_req);
 
         nxt_unit_port_release(&new_port->port);
     }
@@ -8354,6 +8418,13 @@ unlock:
     return (new_port == NULL) ? NULL : &new_port->port;
 }
 
+
+/*
+ * Gives the requests that wait for a port back to their contexts.  The
+ * caller holds lib->mutex.  A context that quits or is freed takes its
+ * requests off the list with the mutex held (nxt_unit_ctx_unpark_req()).
+ * So each request here and its context are valid until the unlock.
+ */
 
 static void
 nxt_unit_process_awaiting_req(nxt_unit_ctx_t *ctx, nxt_queue_t *awaiting_req)
@@ -8365,6 +8436,7 @@ nxt_unit_process_awaiting_req(nxt_unit_ctx_t *ctx, nxt_queue_t *awaiting_req)
                    nxt_unit_request_info_impl_t, port_wait_link)
     {
         nxt_queue_remove(&req_impl->port_wait_link);
+        req_impl->port_wait = 0;
 
         ctx_impl = nxt_container_of(req_impl->req.ctx, nxt_unit_ctx_impl_t,
                                     ctx);
@@ -8385,6 +8457,37 @@ nxt_unit_process_awaiting_req(nxt_unit_ctx_t *ctx, nxt_queue_t *awaiting_req)
 
 
 /*
+ * Takes the requests of a context off the lists of the ports that they
+ * wait for.  The caller ends these requests, or frees them with the context.
+ * A request that stayed on a list was used when its port came.
+ */
+
+static void
+nxt_unit_ctx_unpark_req(nxt_unit_impl_t *lib, nxt_unit_ctx_impl_t *ctx_impl)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    pthread_mutex_lock(&lib->mutex);
+    pthread_mutex_lock(&ctx_impl->mutex);
+
+    nxt_queue_each(req_impl, &ctx_impl->active_req,
+                   nxt_unit_request_info_impl_t, link)
+    {
+        if (req_impl->port_wait) {
+            nxt_queue_remove(&req_impl->port_wait_link);
+            req_impl->port_wait = 0;
+
+            nxt_atomic_fetch_add(&ctx_impl->wait_items, -1);
+        }
+
+    } nxt_queue_loop;
+
+    pthread_mutex_unlock(&ctx_impl->mutex);
+    pthread_mutex_unlock(&lib->mutex);
+}
+
+
+/*
  * The router refused a GET_PORT (nxt_router_get_port_refuse()): the port
  * is gone.  The port that nxt_unit_request_check_response_port() added has
  * no descriptor and never gets one.  Remove it, so a later request asks
@@ -8398,7 +8501,6 @@ static void
 nxt_unit_process_port_refused(nxt_unit_ctx_t *ctx,
     nxt_unit_recv_msg_t *recv_msg)
 {
-    nxt_queue_t              awaiting_req;
     nxt_unit_impl_t          *lib;
     nxt_unit_port_t          *port;
     nxt_unit_port_id_t       port_id;
@@ -8410,8 +8512,6 @@ nxt_unit_process_port_refused(nxt_unit_ctx_t *ctx,
     memcpy(&refused, recv_msg->start, sizeof(refused));
 
     nxt_unit_port_id_init(&port_id, refused.pid, refused.id);
-
-    nxt_queue_init(&awaiting_req);
 
     pthread_mutex_lock(&lib->mutex);
 
@@ -8440,15 +8540,12 @@ nxt_unit_process_port_refused(nxt_unit_ctx_t *ctx,
 
     nxt_queue_remove(&port_impl->link);
 
-    nxt_queue_add(&awaiting_req, &port_impl->awaiting_req);
-    nxt_queue_init(&port_impl->awaiting_req);
+    nxt_unit_process_awaiting_req(ctx, &port_impl->awaiting_req);
 
     pthread_mutex_unlock(&lib->mutex);
 
     nxt_unit_warn(ctx, "port{%d,%d} refused by the router, its requests "
                   "are dropped", (int) port_id.pid, (int) port_id.id);
-
-    nxt_unit_process_awaiting_req(ctx, &awaiting_req);
 
     /* The reference of the lookup above, then the one of the hash. */
     nxt_unit_port_release(port);
@@ -8619,6 +8716,8 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
         if (cb->quit != NULL) {
             cb->quit(ctx);
         }
+
+        nxt_unit_ctx_unpark_req(lib, ctx_impl);
 
         nxt_queue_each(req_impl, &ctx_impl->active_req,
                        nxt_unit_request_info_impl_t, link)

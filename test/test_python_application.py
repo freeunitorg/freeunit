@@ -460,6 +460,27 @@ def test_python_application_start_response_exit():
     assert client.get()['status'] == 500, 'start response exit'
 
 
+def test_python_application_start_response_failed():
+    client.load('start_response_failed')
+
+    # The failed second call must not take the limit of the first one away.
+    resp = client.get()
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Content-Length'] == '3', 'content length'
+    assert resp['body'] == 'abc', 'body limited by content length'
+
+
+@pytest.mark.parametrize('status', ['1000', '65736'])
+def test_python_application_status_too_big(status):
+    client.load('start_response_failed')
+
+    assert client.get(url='/status?999')['status'] == 999, 'biggest status'
+
+    # 65736 is 200 in 16 bits.
+    assert client.get(url=f'/status?{status}')['status'] == 503, 'too big'
+
+
 def test_python_application_header_name_long(wait_for_record):
     client.load('header_name_long')
 
@@ -1093,6 +1114,38 @@ def test_python_application_threads():
         sock.close()
 
     assert len(socks) == len(threads), 'threads differs'
+
+
+def test_python_application_threads_stack():
+    # musl gives a thread 128K of stack, and compiling a nested expression
+    # crashed the process in a worker thread.  Every thread has to serve it.
+
+    client.load('threads', threads=4)
+
+    socks = [
+        client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '1',
+                'X-Depth': '90',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+        for _ in range(4)
+    ]
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
 
 
 def test_python_application_upload_empty_file():

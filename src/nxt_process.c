@@ -446,43 +446,40 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 
 #if (NXT_HAVE_LINUX_NS)
 
+/*
+ * SIGTERM and SIGINT stay blocked during the wait.  The event engine of main
+ * reads them afterwards.  Main has no handler for them here: if they were
+ * unblocked, the signal would kill main and leave its processes behind, or,
+ * when main is PID 1, the kernel would drop it and Unit would not stop.
+ */
 static nxt_int_t
 nxt_process_pipe_timer(nxt_fd_t fd, short event)
 {
-    int                           ret;
-    sigset_t                      mask;
-    struct pollfd                 pfd;
-
-    static const struct timespec  ts = { .tv_sec = 5 };
-
-    /*
-     * Temporarily block the signals we are handling, (except
-     * for SIGINT & SIGTERM) so that ppoll(2) doesn't get
-     * interrupted. After ppoll(2) returns, our old sigmask
-     * will be back in effect and any pending signals will be
-     * delivered.
-     *
-     * This is because while the kernel ppoll syscall updates
-     * the struct timespec with the time remaining if it got
-     * interrupted with EINTR, the glibc wrapper hides this
-     * from us so we have no way of knowing how long to retry
-     * the ppoll(2) for and if we just retry with the same
-     * timeout we could find ourselves in an infinite loop.
-     */
-    pthread_sigmask(SIG_SETMASK, NULL, &mask);
-    sigdelset(&mask, SIGINT);
-    sigdelset(&mask, SIGTERM);
+    int            ret;
+    struct pollfd  pfd;
 
     pfd.fd = fd;
     pfd.events = event;
 
-    ret = ppoll(&pfd, 1, &ts, &mask);
+    ret = poll(&pfd, 1, 5000);
     if (ret <= 0 || (ret == 1 && pfd.revents & POLLERR)) {
         return NXT_ERROR;
     }
 
     return NXT_OK;
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_pipe_timer(nxt_fd_t fd, short event)
+{
+    return nxt_process_pipe_timer(fd, event);
+}
+
+#endif
 
 
 static void
@@ -1065,6 +1062,16 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, port, init->port_handlers);
 
+    /*
+     * A QUIT that came before the WHOAMI reply has started the exit, and the
+     * event loop ends it.  An application does not return to the event loop,
+     * so it must not start.
+     */
+    if (nxt_slow_path(task->thread->engine->shutdown)) {
+        nxt_debug(task, "%s is exiting, not started", process->name);
+        return NXT_OK;
+    }
+
     ret = init->setup(task, process);
     if (nxt_slow_path(ret != NXT_OK)) {
         return NXT_ERROR;
@@ -1099,6 +1106,18 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 
     return ret;
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process)
+{
+    return nxt_process_do_start(task, process);
+}
+
+#endif
 
 
 static nxt_int_t

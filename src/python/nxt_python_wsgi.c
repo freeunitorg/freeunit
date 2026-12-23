@@ -1053,8 +1053,6 @@ nxt_py_start_resp(PyObject *self, PyObject *args)
         }
     }
 
-    pctx->content_length = -1;
-
     string = PyTuple_GET_ITEM(args, 0);
     rc = nxt_python_str_buf(string, &status_str, &status_len, &status_bytes);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
@@ -1071,7 +1069,7 @@ nxt_py_start_resp(PyObject *self, PyObject *args)
     /* status_str points into status_bytes, so release it only here. */
     Py_XDECREF(status_bytes);
 
-    if (nxt_slow_path(status < 0)) {
+    if (nxt_slow_path(status < 0 || status > 999)) {
         return PyErr_Format(PyExc_TypeError, "failed to parse status code");
     }
 
@@ -1086,6 +1084,13 @@ nxt_py_start_resp(PyObject *self, PyObject *args)
         return PyErr_Format(PyExc_RuntimeError,
                             "failed to allocate response object");
     }
+
+    /*
+     * An error in the arguments leaves the previous response and its length.
+     * A failure of nxt_unit_response_init() does not: the previous response
+     * can be gone, and the request ends with 503.
+     */
+    pctx->content_length = -1;
 
     for (i = 0; i < fields_count; i++) {
         tuple = PyList_GET_ITEM(headers, i);

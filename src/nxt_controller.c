@@ -87,6 +87,7 @@ static void nxt_controller_router_ready_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_controller_remove_pid_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static void nxt_controller_conf_release(void);
 static nxt_int_t nxt_controller_conf_default(void);
 static void nxt_controller_conf_init_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
@@ -138,7 +139,8 @@ static void nxt_controller_cert_apply(nxt_task_t *task,
     nxt_controller_cert_store_t *store);
 static void nxt_controller_cert_apply_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
-static nxt_bool_t nxt_controller_cert_in_use(nxt_str_t *name);
+static nxt_bool_t nxt_controller_cert_in_use(nxt_conf_value_t *conf,
+    nxt_str_t *name);
 static void nxt_controller_cert_cleanup(nxt_task_t *task, void *obj,
     void *data);
 #endif
@@ -149,7 +151,8 @@ static void nxt_controller_process_script_save(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_controller_process_script_delete(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
-static nxt_bool_t nxt_controller_script_in_use(nxt_str_t *name);
+static nxt_bool_t nxt_controller_script_in_use(nxt_conf_value_t *conf,
+    nxt_str_t *name);
 static void nxt_controller_script_cleanup(nxt_task_t *task, void *obj,
     void *data);
 #endif
@@ -179,6 +182,13 @@ static nxt_lvlhsh_t            nxt_controller_fields_hash;
 static nxt_uint_t              nxt_controller_listening;
 static nxt_uint_t              nxt_controller_router_ready;
 static nxt_controller_conf_t   nxt_controller_conf;
+/*
+ * The configuration on the disk while it differs from the running one: while
+ * main stores a new one, after a store that failed, and after a start that
+ * could not apply it.  The next start loads it, so the files that it names
+ * must stay.  Its pool is NULL otherwise.
+ */
+static nxt_controller_conf_t   nxt_controller_stored_conf;
 static nxt_queue_t             nxt_controller_waiting_requests;
 static nxt_bool_t              nxt_controller_waiting_init_conf;
 /* The configuration is applied, and main still stores it. */
@@ -554,7 +564,7 @@ nxt_controller_send_current_conf(nxt_task_t *task)
             return;
         }
 
-        nxt_mp_destroy(nxt_controller_conf.pool);
+        nxt_controller_conf_release();
 
         if (nxt_slow_path(nxt_controller_conf_default() != NXT_OK)) {
             nxt_abort();
@@ -620,6 +630,22 @@ nxt_controller_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 }
 
 
+/*
+ * Another configuration replaces the running one.  Keep the running one when
+ * it is the one on the disk, and destroy it otherwise.
+ */
+static void
+nxt_controller_conf_release(void)
+{
+    if (nxt_controller_stored_conf.pool == NULL) {
+        nxt_controller_stored_conf = nxt_controller_conf;
+
+    } else {
+        nxt_mp_destroy(nxt_controller_conf.pool);
+    }
+}
+
+
 static nxt_int_t
 nxt_controller_conf_default(void)
 {
@@ -663,7 +689,7 @@ nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     if (msg->port_msg.type != NXT_PORT_MSG_RPC_READY) {
         nxt_alert(task, "failed to apply previous configuration");
 
-        nxt_mp_destroy(nxt_controller_conf.pool);
+        nxt_controller_conf_release();
 
         if (nxt_slow_path(nxt_controller_conf_default() != NXT_OK)) {
             nxt_abort();
@@ -1327,11 +1353,19 @@ nxt_controller_conn_write(nxt_task_t *task, void *obj, void *data)
 
     nxt_debug(task, "controller conn write");
 
-    b = c->write;
+    /*
+     * The response is a chain: the header buffer, then the body buffer.
+     * nxt_conn_io_write() can send the whole header and only a part of
+     * the body before EAGAIN, so look at every buffer, not only the first.
+     */
 
-    if (b->mem.pos != b->mem.free) {
-        nxt_conn_write(task->thread->engine, c);
-        return;
+    for (b = c->write; b != NULL; b = b->next) {
+
+        if (b->mem.pos != b->mem.free) {
+            c->write = b;
+            nxt_conn_write(task->thread->engine, c);
+            return;
+        }
     }
 
     nxt_debug(task, "controller conn write complete");
@@ -2325,8 +2359,14 @@ nxt_controller_process_cert(nxt_task_t *task,
 
     if (nxt_str_eq(&req->parser.method, "DELETE", 6)) {
 
-        if (nxt_controller_cert_in_use(&name)) {
+        if (nxt_controller_cert_in_use(nxt_controller_conf.root, &name)) {
             goto cert_in_use;
+        }
+
+        if (nxt_controller_cert_in_use(nxt_controller_stored_conf.root,
+                                       &name))
+        {
+            goto cert_in_stored;
         }
 
         if (nxt_cert_info_get(&name) == NULL) {
@@ -2370,7 +2410,7 @@ unchanged:
      */
     resp.status = 200;
 
-    if (nxt_controller_cert_in_use(&name)) {
+    if (nxt_controller_cert_in_use(nxt_controller_conf.root, &name)) {
         resp.title = (u_char *) "Certificate chain updated.";
 
     } else {
@@ -2420,6 +2460,16 @@ cert_in_use:
 
     resp.status = 400;
     resp.title = (u_char *) "Certificate is used in the configuration.";
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+cert_in_stored:
+
+    resp.status = 400;
+    resp.title = (u_char *) "Certificate is used in the stored configuration.";
+    nxt_str_set(&resp.detail, "The running configuration is not stored.");
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);
@@ -2562,7 +2612,7 @@ nxt_controller_cert_apply(nxt_task_t *task, nxt_controller_cert_store_t *store)
 
     /* When no router is ready, the next router loads the new bundle. */
 
-    if (nxt_controller_cert_in_use(&store->name)
+    if (nxt_controller_cert_in_use(nxt_controller_conf.root, &store->name)
         && nxt_controller_router_ready
         && rt->port_by_type[NXT_PROCESS_ROUTER] != NULL)
     {
@@ -2633,7 +2683,7 @@ nxt_controller_cert_apply_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
 
 static nxt_bool_t
-nxt_controller_cert_in_use(nxt_str_t *name)
+nxt_controller_cert_in_use(nxt_conf_value_t *conf, nxt_str_t *name)
 {
     uint32_t          i, n, next;
     nxt_str_t         str;
@@ -2642,7 +2692,11 @@ nxt_controller_cert_in_use(nxt_str_t *name)
     static const nxt_str_t  listeners_path = nxt_string("/listeners");
     static const nxt_str_t  certificate_path = nxt_string("/tls/certificate");
 
-    listeners = nxt_conf_get_path(nxt_controller_conf.root, &listeners_path);
+    if (conf == NULL) {
+        return 0;
+    }
+
+    listeners = nxt_conf_get_path(conf, &listeners_path);
 
     if (listeners != NULL) {
         next = 0;
@@ -2836,8 +2890,14 @@ nxt_controller_process_script(nxt_task_t *task,
 
     if (nxt_str_eq(&req->parser.method, "DELETE", 6)) {
 
-        if (nxt_controller_script_in_use(&name)) {
+        if (nxt_controller_script_in_use(nxt_controller_conf.root, &name)) {
             goto script_in_use;
+        }
+
+        if (nxt_controller_script_in_use(nxt_controller_stored_conf.root,
+                                         &name))
+        {
+            goto script_in_stored;
         }
 
         if (nxt_script_info_get(&name) == NULL) {
@@ -2915,6 +2975,16 @@ script_in_use:
 
     resp.status = 400;
     resp.title = (u_char *) "JS module is used in the configuration.";
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+script_in_stored:
+
+    resp.status = 400;
+    resp.title = (u_char *) "JS module is used in the stored configuration.";
+    nxt_str_set(&resp.detail, "The running configuration is not stored.");
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);
@@ -3021,7 +3091,7 @@ nxt_controller_process_script_delete(nxt_task_t *task,
 
 
 static nxt_bool_t
-nxt_controller_script_in_use(nxt_str_t *name)
+nxt_controller_script_in_use(nxt_conf_value_t *conf, nxt_str_t *name)
 {
     uint32_t          i, n;
     nxt_str_t         str;
@@ -3029,8 +3099,11 @@ nxt_controller_script_in_use(nxt_str_t *name)
 
     static const nxt_str_t  js_module_path = nxt_string("/settings/js_module");
 
-    js_module = nxt_conf_get_path(nxt_controller_conf.root,
-                                    &js_module_path);
+    if (conf == NULL) {
+        return 0;
+    }
+
+    js_module = nxt_conf_get_path(conf, &js_module_path);
 
     if (js_module != NULL) {
 
@@ -3099,7 +3172,7 @@ nxt_controller_conf_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_memzero(&resp, sizeof(nxt_controller_response_t));
 
     if (msg->port_msg.type == NXT_PORT_MSG_RPC_READY) {
-        nxt_mp_destroy(nxt_controller_conf.pool);
+        nxt_controller_conf_release();
 
         nxt_controller_conf = req->conf;
 
@@ -3164,6 +3237,11 @@ nxt_controller_process_conf_store(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         resp.offset = -1;
 
     } else {
+        /* The running configuration is on the disk now. */
+        nxt_mp_destroy(nxt_controller_stored_conf.pool);
+        nxt_controller_stored_conf.root = NULL;
+        nxt_controller_stored_conf.pool = NULL;
+
         resp.status = 200;
         resp.title = (u_char *) "Reconfiguration done.";
     }

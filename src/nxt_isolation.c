@@ -49,6 +49,10 @@ static nxt_int_t nxt_isolation_set_lang_mounts(nxt_task_t *task,
     nxt_process_t *process, nxt_array_t *syspaths);
 static int nxt_cdecl nxt_isolation_mount_compare(const void *v1,
     const void *v2);
+#if (NXT_HAVE_CLONE_NEWNS)
+static nxt_bool_t nxt_isolation_has_mounts(nxt_process_t *process);
+static nxt_err_t nxt_isolation_test_mount_ns(nxt_task_t *task);
+#endif
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
 static void nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
     const u_char *dst, const u_char *rel);
@@ -133,6 +137,7 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 
 #if (NXT_HAVE_ISOLATION_ROOTFS)
     if (process->isolation.rootfs != NULL) {
+        nxt_uid_t  uid;
         nxt_int_t  has_mnt;
 
         ret = nxt_isolation_set_mounts(task, process, &app_conf->type);
@@ -141,12 +146,17 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
         }
 
 #if (NXT_HAVE_CLONE_NEWNS)
-        has_mnt = nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS);
+        has_mnt = nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+                  && !process->isolation.automount_ns;
 #else
         has_mnt = 0;
 #endif
 
-        if (process->user_cred->uid == 0 && !has_mnt) {
+        /* Without CAP_SETUID the application keeps the user of unitd. */
+        uid = (process->user_cred != NULL) ? process->user_cred->uid
+                                           : nxt_euid;
+
+        if (uid == 0 && !has_mnt) {
             nxt_log(task, NXT_LOG_WARN,
                     "setting user \"root\" with \"rootfs\" is unsafe without "
                     "\"mount\" namespace isolation");
@@ -636,6 +646,9 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
     nxt_int_t              ret, cap_chroot;
     nxt_runtime_t          *rt;
     nxt_app_lang_module_t  *lang;
+#if (NXT_HAVE_CLONE_NEWNS)
+    nxt_err_t              err;
+#endif
 
     rt = task->thread->runtime;
     cap_chroot = rt->capabilities.chroot;
@@ -661,8 +674,129 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
 
     process->isolation.cleanup = nxt_isolation_unmount_all;
 
+#if (NXT_HAVE_CLONE_NEWNS)
+    /*
+     * The mounts of a rootfs are always made in a mount namespace of the
+     * prototype, also when the configuration asks for none.  The kernel
+     * removes them when the last process of the application exits.  So the
+     * main process, which is root, never unmounts in a directory that the
+     * application user can write, and a new prototype never mounts over the
+     * mounts of an old one.
+     *
+     * Without "mount" in "namespaces" the root is still changed by chroot().
+     *
+     * The host can refuse the namespace and allow the mounts, for example
+     * with user.max_mnt_namespaces=0 or "RestrictNamespaces=" of systemd.
+     * Up to 1.37.3 the application started there, so the mounts are then
+     * made in the namespace of the main process, as before, with a warning.
+     * This is deprecated: 1.38 is to refuse the start.
+     *
+     * The main process follows no symlink when it unmounts them: the
+     * application user can point one at a mount of the host.  So a mount
+     * behind a symlink of the rootfs, such as "tmp -> var/tmp", stays then.
+     */
+    if (!nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+        && nxt_isolation_has_mounts(process))
+    {
+        err = nxt_isolation_test_mount_ns(task);
+
+        if (nxt_fast_path(err == 0)) {
+            process->isolation.clone.flags |= CLONE_NEWNS;
+            process->isolation.automount_ns = 1;
+
+        } else {
+            nxt_log(task, NXT_LOG_WARN, "the host refuses a mount namespace "
+                    "for %s %E.  Its mounts, such as /tmp, are made on the "
+                    "host, and applications with the same \"rootfs\" share "
+                    "them.  This is deprecated: Unit 1.38 will not start the "
+                    "application.  Allow unshare(CLONE_NEWNS), or turn off "
+                    "\"procfs\", \"tmpfs\" and \"language_deps\" in "
+                    "\"automount\"", process->name, err);
+        }
+    }
+#endif
+
     return NXT_OK;
 }
+
+
+#if (NXT_HAVE_CLONE_NEWNS)
+
+/*
+ * Whether nxt_isolation_prepare_rootfs() has a destination to mount.  Like
+ * that function, it skips a host path that does not exist: an application
+ * without mounts must start without the right to call unshare().
+ */
+
+static nxt_bool_t
+nxt_isolation_has_mounts(nxt_process_t *process)
+{
+    size_t          i, n;
+    struct stat     st;
+    nxt_fs_mount_t  *mnt;
+
+    n = process->isolation.mounts->nelts;
+    mnt = process->isolation.mounts->elts;
+
+    for (i = 0; i < n; i++) {
+        if (mnt[i].deps && !process->isolation.automount.language_deps) {
+            continue;
+        }
+
+        if (mnt[i].type == NXT_FS_BIND
+            && stat((const char *) mnt[i].src, &st) != 0)
+        {
+            continue;
+        }
+
+        return 1;
+    }
+
+    return 0;
+}
+
+
+/*
+ * Try the two calls that a mount namespace for the mounts needs, in a child
+ * process, so that the main process stays where it is.  Returns 0 or the
+ * error.  A seccomp filter can also kill the child.
+ */
+
+static nxt_err_t
+nxt_isolation_test_mount_ns(nxt_task_t *task)
+{
+    int        status;
+    nxt_pid_t  pid, ret;
+
+    pid = fork();
+
+    if (nxt_slow_path(pid == -1)) {
+        nxt_alert(task, "fork() failed %E", nxt_errno);
+        return 0;
+    }
+
+    if (pid == 0) {
+        if (unshare(CLONE_NEWNS) != 0
+            || mount("", "/", "", MS_REC | MS_SLAVE, "") != 0)
+        {
+            _exit(nxt_errno);
+        }
+
+        _exit(0);
+    }
+
+    do {
+        ret = waitpid(pid, &status, 0);
+    } while (ret == -1 && nxt_errno == EINTR);
+
+    if (nxt_slow_path(ret != pid || !WIFEXITED(status))) {
+        return EPERM;
+    }
+
+    return WEXITSTATUS(status);
+}
+
+#endif
 
 
 static nxt_int_t
@@ -807,28 +941,18 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
     size_t                   n, rootfs_len;
     nxt_array_t              *mounts;
     const u_char             *rootfs_path;
-    nxt_runtime_t            *rt;
     nxt_fs_mount_t           *mnt;
     nxt_process_automount_t  *automount;
-
-    rt = task->thread->runtime;
-
-    if (!rt->capabilities.setid) {
-        return;
-    }
 
     nxt_debug(task, "unmount all (%s)", process->name);
 
 #if (NXT_HAVE_CLONE_NEWNS)
     /*
-     * A worker that ran in its own mount namespace had all of its mounts
-     * reaped by the kernel when that namespace died on process exit.
-     * Unmounting the same host paths here is both pointless (the mounts are
-     * not present in the host namespace — this is the EINVAL we used to log)
-     * and unsafe: it races the next worker generation's prototype, which
-     * mounts the identical <rootfs>/proc path (freeunitorg/freeunit#83).
-     * The non-namespaced (chroot) path below still needs the host-side
-     * umount2, so only skip when CLONE_NEWNS was in effect.
+     * The mounts were made in the mount namespace of the prototype, see
+     * nxt_isolation_set_mounts().  The kernel removed them with the last
+     * process in that namespace, and they were never in the namespace of
+     * the main process.  The walk below is for systems without mount
+     * namespaces and for a host that refuses them.
      */
     if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
         return;
@@ -1245,10 +1369,24 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
      * Detach the whole namespace from the host peer group *before* mounting.
      * MS_PRIVATE (not MS_SLAVE) is required: a slave still receives propagation
      * from its former master, so a host umount would propagate back in.
+     *
+     * A namespace that is only for the mounts (automount_ns) is a slave.
+     * The application is in a chroot() and saw, before it had a namespace,
+     * what the host mounted and unmounted later below the rootfs.  As a
+     * slave it still does, when the host mounts are shared.  A slave sends
+     * nothing to the host: no mount below, and no unmount of a copy of a
+     * host directory, reaches the host.
      */
     if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
-        if (nxt_slow_path(mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0)) {
-            nxt_alert(task, "mount(\"/\", MS_REC|MS_PRIVATE) %E", nxt_errno);
+        unsigned long  type;
+
+        type = process->isolation.automount_ns ? MS_SLAVE : MS_PRIVATE;
+
+        if (nxt_slow_path(mount("", "/", "", MS_REC | type, "") != 0)) {
+            nxt_alert(task, "mount(\"/\", MS_REC|%s) %E",
+                      process->isolation.automount_ns ? "MS_SLAVE"
+                                                      : "MS_PRIVATE",
+                      nxt_errno);
             return NXT_ERROR;
         }
     }
@@ -1348,6 +1486,13 @@ undo:
      */
     n = i;
 
+#if (NXT_HAVE_CLONE_NEWNS)
+    /* This process exits now, and the kernel removes its mount namespace. */
+    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
+        n = 0;
+    }
+#endif
+
     for (i = 0; i < n; i++) {
         if (mounted[i]) {
             nxt_isolation_unmount_dst(task, rootfs_fd, mnt[i].dst,
@@ -1374,7 +1519,9 @@ nxt_isolation_change_root(nxt_task_t *task, nxt_process_t *process)
 
     nxt_debug(task, "change root: %s", rootfs);
 
-    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
+    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+        && !process->isolation.automount_ns)
+    {
         ret = nxt_isolation_pivot_root(task, rootfs);
 
     } else {

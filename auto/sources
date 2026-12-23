@@ -186,6 +186,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_http_chunk_parse_test.c \
     src/test/nxt_http_validate_host_test.c \
     src/test/nxt_http_request_body_alloc_test.c \
+    src/test/nxt_http_proxy_send_test.c \
     src/test/nxt_http_comp_select_test.c \
     src/test/nxt_conf_parse_test.c \
     src/test/nxt_port_fail_test.c \
@@ -219,6 +220,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_router_websocket_test.c \
     src/test/nxt_router_idle_quit_test.c \
     src/test/nxt_router_engine_port_test.c \
+    src/test/nxt_router_restart_port_test.c \
     src/test/nxt_router_access_log_test.c \
     src/test/nxt_main_start_process_reply_test.c \
     src/test/nxt_main_file_store_test.c \

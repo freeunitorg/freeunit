@@ -715,13 +715,12 @@ nxt_runtime_exit(nxt_task_t *task, void *obj, void *data)
 
 #if (NXT_HAVE_UNIX_DOMAIN)
         {
-            size_t           i;
             nxt_sockaddr_t   *sa;
             nxt_file_name_t  *name;
 
             sa = rt->controller_listen;
 
-            /* As below: an abstract socket has no file to remove. */
+            /* An abstract socket has no file to remove. */
 
             if (sa->u.sockaddr.sa_family == AF_UNIX
                 && sa->u.sockaddr_un.sun_path[0] != '\0')
@@ -729,23 +728,9 @@ nxt_runtime_exit(nxt_task_t *task, void *obj, void *data)
                 name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
                 (void) nxt_file_delete(name);
             }
-
-            for (i = 0; i < rt->listen_sockets->nelts; i++) {
-                nxt_listen_socket_t  *ls;
-
-                ls = (nxt_listen_socket_t *) rt->listen_sockets->elts + i;
-                sa = ls->sockaddr;
-
-                if (sa->u.sockaddr.sa_family != AF_UNIX
-                    || sa->u.sockaddr_un.sun_path[0] == '\0')
-                {
-                    continue;
-                }
-
-                name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-                (void) nxt_file_delete(name);
-            }
         }
+
+        nxt_runtime_listen_sockets_unlink(rt);
 #endif
     }
 
@@ -1402,6 +1387,39 @@ nxt_runtime_listen_socket_add(nxt_runtime_t *rt, nxt_sockaddr_t *sa)
 
     return ls;
 }
+
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+/* Removes the files of the Unix domain listeners that main has bound. */
+
+void
+nxt_runtime_listen_sockets_unlink(nxt_runtime_t *rt)
+{
+    size_t               i;
+    nxt_sockaddr_t       *sa;
+    nxt_file_name_t      *name;
+    nxt_listen_socket_t  *ls;
+
+    ls = rt->listen_sockets->elts;
+
+    for (i = 0; i < rt->listen_sockets->nelts; i++) {
+        sa = ls[i].sockaddr;
+
+        if (sa->u.sockaddr.sa_family != AF_UNIX
+            || sa->u.sockaddr_un.sun_path[0] == '\0')
+        {
+            continue;
+        }
+
+        name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
+        (void) nxt_file_delete(name);
+    }
+
+    rt->listen_sockets->nelts = 0;
+}
+
+#endif
 
 
 static nxt_int_t

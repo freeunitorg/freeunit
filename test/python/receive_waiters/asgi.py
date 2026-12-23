@@ -1,5 +1,6 @@
 import asyncio
 import sys
+import weakref
 
 
 async def send_after_done(send):
@@ -14,10 +15,8 @@ async def send_after_done(send):
 async def receive_after_done(receive):
     await asyncio.sleep(0.5)
 
-    try:
-        await receive()
-    except RuntimeError as e:
-        print(f'receive after done: {e}', file=sys.stderr, flush=True)
+    msg = await receive()
+    print(f'receive after done: {msg["type"]}', file=sys.stderr, flush=True)
 
 
 async def respond(send, body):
@@ -48,6 +47,24 @@ async def application(scope, receive, send):
 
         types = [(await w)['type'] for w in waiters]
         print(f'waiters: {",".join(types)}', file=sys.stderr, flush=True)
+        return
+
+    if path == '/cancelled':
+        await receive()
+        first = receive()
+
+        refs = []
+        for _ in range(10):
+            waiter = receive()
+            waiter.cancel()
+            refs.append(weakref.ref(waiter))
+
+        del waiter
+        receive()
+
+        left = sum(1 for r in refs if r() is not None)
+        await respond(send, str(left).encode())
+        await first
         return
 
     if path == '/after_done':
