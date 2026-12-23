@@ -646,6 +646,14 @@ typedef struct {
 } nxt_port_msg_get_port_t;
 
 
+typedef struct {
+    nxt_pid_t           ppid;
+
+    /* See nxt_process_t. */
+    uint8_t             own_stderr;  /* 1 bit */
+} nxt_port_msg_whoami_t;
+
+
 /*
  * A libunit that can handle a refused GET_PORT appends this to the
  * request.  An older router reads only nxt_port_msg_get_port_t and ignores

@@ -2138,7 +2138,7 @@ nxt_app_set_environment(nxt_conf_value_t *environment)
 
 
 nxt_int_t
-nxt_app_set_logs(void)
+nxt_app_set_logs(nxt_process_t *worker)
 {
     nxt_int_t              ret;
     nxt_file_t             file;
@@ -2182,8 +2182,10 @@ nxt_app_set_logs(void)
             return NXT_ERROR;
         }
 
-        nxt_file_stderr(&file);
+        ret = nxt_file_stderr(&file);
         nxt_file_close(task, &file);
+
+        worker->own_stderr = (ret == NXT_OK);
     }
 
     return NXT_OK;
