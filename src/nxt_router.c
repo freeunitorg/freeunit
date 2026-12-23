@@ -669,15 +669,8 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
     nxt_log(task, NXT_LOG_INFO, "router started");
 
 #if (NXT_TLS)
-#if (NXT_HAVE_TLS_MODULE)
-    /* Without a module the router runs on and refuses "tls". */
-    rt->tls = nxt_tls_module_load(task);
-#else
-    rt->tls = nxt_service_get(rt->services, "SSL/TLS", "OpenSSL");
-    if (nxt_slow_path(rt->tls == NULL)) {
-        return NXT_ERROR;
-    }
-#endif
+    /* Without a TLS module the router runs on and refuses "tls". */
+    rt->tls = nxt_tls_lib_load(task);
 
     if (rt->tls != NULL) {
         ret = rt->tls->library_init(task);

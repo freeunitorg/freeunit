@@ -41,7 +41,6 @@ typedef struct {
 } nxt_cert_item_t;
 
 
-static const nxt_tls_lib_t *nxt_cert_tls_lib(void);
 static nxt_cert_t *nxt_cert_fd(nxt_task_t *task, nxt_fd_t fd);
 static nxt_int_t nxt_cert_digest(nxt_cert_t *cert, u_char *digest);
 static nxt_cert_info_t *nxt_cert_info_find(nxt_str_t *name);
@@ -56,17 +55,10 @@ static nxt_lvlhsh_t  nxt_cert_info;
 
 /*
  * The TLS backend reads the certificates.  NULL means that this process has
- * no backend: no bundle can be read then.
+ * no backend: no bundle can be read then, so no nxt_cert_t exists either.
  */
-static const nxt_tls_lib_t *
-nxt_cert_tls_lib(void)
-{
-    nxt_thread_t  *thread;
-
-    thread = nxt_thread();
-
-    return thread->runtime->tls;
-}
+#define nxt_cert_tls_lib()                                                    \
+    ((nxt_thread())->runtime->tls)
 
 
 nxt_cert_t *
@@ -94,35 +86,21 @@ nxt_cert_fd(nxt_task_t *task, nxt_fd_t fd)
 void
 nxt_cert_destroy(nxt_cert_t *cert)
 {
-    const nxt_tls_lib_t  *lib;
-
-    lib = nxt_cert_tls_lib();
-
-    if (lib != NULL) {
-        lib->cert_destroy(cert);
-    }
+    nxt_cert_tls_lib()->cert_destroy(cert);
 }
 
 
 static nxt_int_t
 nxt_cert_digest(nxt_cert_t *cert, u_char *digest)
 {
-    const nxt_tls_lib_t  *lib;
-
-    lib = nxt_cert_tls_lib();
-
-    return (lib != NULL) ? lib->cert_digest(cert, digest) : NXT_ERROR;
+    return nxt_cert_tls_lib()->cert_digest(cert, digest);
 }
 
 
 static nxt_conf_value_t *
 nxt_cert_details(nxt_mp_t *mp, nxt_cert_t *cert)
 {
-    const nxt_tls_lib_t  *lib;
-
-    lib = nxt_cert_tls_lib();
-
-    return (lib != NULL) ? lib->cert_details(mp, cert) : NULL;
+    return nxt_cert_tls_lib()->cert_details(mp, cert);
 }
 
 

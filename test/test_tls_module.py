@@ -61,7 +61,6 @@ class Unit:
 
     def __init__(self):
         self.dir = tempfile.mkdtemp(prefix='unit-test-tls-module-')
-        public_dir(self.dir)
 
         self.modules = f'{self.dir}/modules'
         self.log = f'{self.dir}/unit.log'
@@ -261,7 +260,6 @@ def check_without_tls(unit, alert, *options):
     log = unit.text()
     assert re.search(rf'\[alert\].+{alert}', log), log
     assert not re.search(r'exited on signal', log), log
-    assert not re.search(r'service "SSL/TLS', log), log
 
 
 def test_tls_module_missing(unit):
@@ -392,7 +390,7 @@ def test_tls_module_wrong_compat(unit, source, reason):
         '#include <nxt_main.h>\n'
         f'{source}'
         'NXT_EXPORT const nxt_tls_lib_t  nxt_tls_module = {\n'
-        '    NXT_TLS_LIB_VERSION, sizeof(compat), compat, "test",\n'
+        '    NXT_TLS_LIB_VERSION, sizeof(compat), compat,\n'
         '};\n'
     )
 

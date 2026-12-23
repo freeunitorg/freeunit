@@ -32,7 +32,7 @@ static const uint32_t  nxt_tls_module_compat[] = NXT_TLS_LIB_COMPAT;
 
 
 /*
- * Loads the TLS module of the modules directory and adds it to the services.
+ * Loads the TLS module of the modules directory.
  * Returns NULL, with an alert that says why, if there is no usable module:
  * the process runs on without TLS then.
  */
@@ -42,8 +42,8 @@ nxt_tls_module_load(nxt_task_t *task)
     int                  ret;
     glob_t               glb;
     nxt_str_t            dir;
+    const char           *name;
     nxt_runtime_t        *rt;
-    nxt_service_t        service;
     nxt_file_name_str_t  pattern;
     const nxt_tls_lib_t  *lib;
 
@@ -53,29 +53,18 @@ nxt_tls_module_load(nxt_task_t *task)
     dir.start = (u_char *) rt->modules;
     dir.length = nxt_strlen(rt->modules) - nxt_length("*.unit.so");
 
-    if (rt->tls_module != NULL) {
-        /* --tls-module NAME: this file and no other. */
-        if (nxt_slow_path(nxt_file_name_create(rt->mem_pool, &pattern,
-                                               "%V%s.tls.so%Z", &dir,
-                                               rt->tls_module)
-                          != NXT_OK))
-        {
-            return NULL;
-        }
-
-        lib = nxt_tls_module_open(task, (char *) pattern.start);
-        if (lib == NULL) {
-            return NULL;
-        }
-
-        goto add;
-    }
+    name = (rt->tls_module != NULL) ? rt->tls_module : "*";
 
     if (nxt_slow_path(nxt_file_name_create(rt->mem_pool, &pattern,
-                                           "%V*.tls.so%Z", &dir)
+                                           "%V%s.tls.so%Z", &dir, name)
                       != NXT_OK))
     {
         return NULL;
+    }
+
+    if (rt->tls_module != NULL) {
+        /* --tls-module NAME: this file and no other. */
+        return nxt_tls_module_open(task, (char *) pattern.start);
     }
 
     ret = glob((char *) pattern.start, 0, NULL, &glb);
@@ -101,20 +90,6 @@ nxt_tls_module_load(nxt_task_t *task)
     }
 
     globfree(&glb);
-
-    if (lib == NULL) {
-        return NULL;
-    }
-
-add:
-
-    service.type = "SSL/TLS";
-    service.name = "OpenSSL";
-    service.service = lib;
-
-    if (nxt_slow_path(nxt_service_add(rt->services, &service) != NXT_OK)) {
-        return NULL;
-    }
 
     return lib;
 }

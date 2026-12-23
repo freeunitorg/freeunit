@@ -159,7 +159,6 @@ const nxt_tls_lib_t  nxt_openssl_lib = {
     .version = NXT_TLS_LIB_VERSION,
     .compat_length = sizeof(nxt_openssl_compat),
     .compat = nxt_openssl_compat,
-    .name = "OpenSSL",
 
     .library_init = nxt_openssl_library_init,
     .library_free = nxt_openssl_library_free,

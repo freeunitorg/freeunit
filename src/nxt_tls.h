@@ -73,7 +73,6 @@ typedef struct {
     uint32_t                      version;  /* Must stay the first member. */
     uint32_t                      compat_length;  /* In bytes. */
     const uint32_t                *compat;
-    const char                    *name;
 
     nxt_int_t                     (*library_init)(nxt_task_t *task);
     void                          (*library_free)(nxt_task_t *task);
@@ -147,13 +146,20 @@ struct nxt_tls_init_s {
 };
 
 
-#if (NXT_HAVE_TLS_MODULE)
-
 /*
- * Loads the backend from a module file in the modules directory.  Returns
- * NULL if there is none.  The router and the controller call it once.
+ * nxt_tls_lib_load() gives the backend of the process.  The router and the
+ * controller call it once.  With NXT_HAVE_TLS_MODULE it loads the backend
+ * from a module file in the modules directory, and returns NULL if there is
+ * none.
  */
+#if (NXT_HAVE_TLS_MODULE)
 const nxt_tls_lib_t *nxt_tls_module_load(nxt_task_t *task);
+
+#define nxt_tls_lib_load(task)                                                \
+    nxt_tls_module_load(task)
+#else
+#define nxt_tls_lib_load(task)                                                \
+    nxt_service_get((task)->thread->runtime->services, "SSL/TLS", "OpenSSL")
 #endif
 
 

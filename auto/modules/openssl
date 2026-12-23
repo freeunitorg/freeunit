@@ -85,19 +85,28 @@ fi
 . auto/openssl-library
 
 
-# The two paths are separate options, so the headers of one OpenSSL can meet
-# the library of another.  They link, because most names are the same.
+# The major versions have different library names and can be installed side by
+# side, so each one gives a module of its own name.  The two paths are separate
+# options, so the headers of one OpenSSL can meet the library of another; they
+# link, because most names are the same.
 
-nxt_feature="OpenSSL headers and library of one version"
+nxt_feature="OpenSSL major version"
 nxt_feature_name=
-nxt_feature_run=yes
+nxt_feature_run=value
 nxt_feature_incs="$nxt_openssl_incs"
 nxt_feature_libs="$nxt_openssl_libs"
 nxt_feature_test="#include <openssl/crypto.h>
+#include <stdio.h>
 
                   int main(void) {
-                      return (OpenSSL_version_num() >> 20)
-                             != (OPENSSL_VERSION_NUMBER >> 20);
+                      if ((OpenSSL_version_num() >> 20)
+                          != (OPENSSL_VERSION_NUMBER >> 20))
+                      {
+                          return 1;
+                      }
+
+                      printf(\"%lu\", OpenSSL_version_num() >> 28);
+                      return 0;
                   }"
 . auto/feature
 
@@ -108,21 +117,6 @@ if [ $nxt_found = no ]; then
     $echo
     exit 1;
 fi
-
-
-# The major versions have different library names and can be installed side by
-# side, so each one gives a module of its own name.
-
-nxt_feature="OpenSSL major version"
-nxt_feature_run=value
-nxt_feature_test="#include <openssl/crypto.h>
-#include <stdio.h>
-
-                  int main(void) {
-                      printf(\"%lu\", OpenSSL_version_num() >> 28);
-                      return 0;
-                  }"
-. auto/feature
 
 if [ -z "$NXT_OPENSSL_MODULE" ]; then
     NXT_OPENSSL_MODULE=openssl$nxt_feature_value
