@@ -3,6 +3,7 @@
  */
 
 #include <nxt_main.h>
+#include <nxt_http_parse.h>
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
