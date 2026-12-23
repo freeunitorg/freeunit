@@ -40,6 +40,9 @@
  *     for NXT_PORT_MARK_TIMEOUT and no longer;
  *   - a message that a process put into an empty queue before it was
  *     killed, with no wake-up;
+ *   - a message that a process put into the queue before it was killed,
+ *     and did not count: the next message into the empty queue still asks
+ *     for a wake-up;
  *   - the marker of a slow process is skipped, and its datagram comes
  *     late: it is handled at once and the next messages keep their order;
  *   - a marker whose datagram comes in time is not skipped, also when a
@@ -792,6 +795,73 @@ fail:
 
 
 /*
+ * A message that is not counted: process X put a message into the queue
+ * and was killed before it incremented queue->nitems, see
+ * nxt_port_queue_send_pos().  The reader takes the message and counts it
+ * down, so the count is one short from then on.  The next message that
+ * goes into the empty queue must still ask for a wake-up.
+ */
+
+static nxt_int_t
+nxt_port_orphan_mark_test_uncounted(nxt_thread_t *thr)
+{
+    int                          notify;
+    nxt_port_msg_t               pm;
+    nxt_nncq_atomic_t            i;
+    nxt_port_orphan_mark_test_t  t;
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
+
+    /* X: the first half of nxt_port_queue_send_pos(). */
+
+    nxt_memzero(&pm, sizeof(nxt_port_msg_t));
+
+    pm.stream = 1;
+    pm.pid = nxt_pid;
+    pm.type = _NXT_PORT_MSG_DATA;
+    pm.last = 1;
+
+    i = nxt_nncq_dequeue(&t.queue->free_items);
+
+    t.queue->items[i].size = sizeof(nxt_port_msg_t);
+    nxt_memcpy(t.queue->items[i].data, &pm, sizeof(nxt_port_msg_t));
+
+    (void) nxt_nncq_enqueue(&t.queue->queue, i);
+
+    /* The router reads the port: a datagram came, or X is gone. */
+
+    nxt_port_orphan_mark_test_read(&t, 0);
+
+    nxt_port_orphan_mark_test_expect(&t, "R1 ", "the message that was not "
+                                     "counted");
+
+    /* Y: a response into the empty queue.  The router is asleep. */
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_queue(&t, 2, &notify));
+
+    if (notify != 0) {
+        NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_wake(&t));
+
+        nxt_port_orphan_mark_test_read(&t, 1);
+    }
+
+    nxt_port_orphan_mark_test_expect(&t, "R2 ", "STALL: a message that "
+                                     "went into the empty queue sent no "
+                                     "wake-up after a message that was not "
+                                     "counted");
+
+    return nxt_port_orphan_mark_test_close(&t, 0);
+
+fail:
+
+    (void) nxt_port_orphan_mark_test_close(&t, 0);
+
+    return NXT_ERROR;
+}
+
+
+/*
  * A marker of a slow process is skipped: process X is gone, and process Y
  * waits between its marker and its sendmsg() for longer than the time.  The
  * datagram of Y comes late, with no marker to wait for.  It must not wait
@@ -1173,6 +1243,7 @@ nxt_port_orphan_mark_test(nxt_thread_t *thr)
     ret |= nxt_port_orphan_mark_test_two(thr);
     ret |= nxt_port_orphan_mark_test_steady(thr);
     ret |= nxt_port_orphan_mark_test_no_wake(thr);
+    ret |= nxt_port_orphan_mark_test_uncounted(thr);
     ret |= nxt_port_orphan_mark_test_late(thr);
     ret |= nxt_port_orphan_mark_test_in_time(thr);
 #if (NXT_HAVE_UCRED)
