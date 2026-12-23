@@ -34,8 +34,10 @@
  *     parser did not receive yet.
  *
  * The two runs must give the same result.  The complete run is also compared
- * with a small second implementation of the path normalization and of the
- * split into fields, written for this target.  A difference causes an abort.
+ * with a small second implementation, written for this target.  It says which
+ * result the request must give, so that a wrong refusal is found too, and what
+ * the method, version, path and fields of an accepted request are.  A
+ * difference causes an abort.
  *
  * Input layout: byte 0 holds the parser flags, byte 1 seeds the read sizes,
  * the other bytes are the request.
@@ -84,6 +86,17 @@ typedef struct {
 } nxt_parse_fuzz_result_t;
 
 
+/* The parts of the request line, as the second implementation finds them. */
+
+typedef struct {
+    u_char  *method;
+    u_char  *method_end;
+    u_char  *target;
+    u_char  *target_end;
+    u_char  *version;
+} nxt_parse_fuzz_line_t;
+
+
 extern int LLVMFuzzerInitialize(int *argc, char ***argv);
 extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
@@ -96,10 +109,18 @@ static void nxt_parse_fuzz_free(nxt_parse_fuzz_mem_t *mem);
 static void nxt_parse_fuzz_compare(nxt_parse_fuzz_result_t *r1,
     nxt_parse_fuzz_result_t *r2);
 static void nxt_parse_fuzz_read(u_char *start, size_t length);
+static nxt_int_t nxt_parse_fuzz_expect(nxt_mp_t *mp, uint8_t flags, u_char *p,
+    u_char *end, nxt_parse_fuzz_line_t *line);
+static nxt_int_t nxt_parse_fuzz_expect_fields(u_char *p, u_char *end);
+static void nxt_parse_fuzz_check_line(nxt_http_request_parse_t *rp,
+    nxt_parse_fuzz_line_t *line);
 static void nxt_parse_fuzz_check_path(nxt_mp_t *mp,
     nxt_http_request_parse_t *rp);
+static nxt_int_t nxt_parse_fuzz_path(u_char *p, u_char *end,
+    nxt_bool_t encoded_slashes, u_char *out, size_t *length);
 static void nxt_parse_fuzz_check_fields(nxt_http_request_parse_t *rp,
     u_char *end);
+static nxt_bool_t nxt_parse_fuzz_is_name(u_char c);
 static nxt_int_t nxt_parse_fuzz_hex(u_char c);
 static uint32_t nxt_parse_fuzz_rand(uint32_t *state);
 
@@ -137,7 +158,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     uint8_t                        flags;
     uint32_t                       seed;
     nxt_mp_t                       *mp;
+    nxt_int_t                      expected;
     nxt_uint_t                     i;
+    nxt_parse_fuzz_line_t          line;
     nxt_parse_fuzz_result_t        whole, other;
     const nxt_parse_fuzz_parser_t  *parser;
 
@@ -160,7 +183,17 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     nxt_parse_fuzz_run(&nxt_http_parsers[0], mp, data, size, flags, 0, &whole);
 
+    expected = nxt_parse_fuzz_expect(mp, flags, whole.mem->start,
+                                     whole.mem->start + size, &line);
+
+    if (whole.ret != expected) {
+        nxt_thread_log_alert("http parse fuzz: result is %i, expected %i",
+                             whole.ret, expected);
+        abort();
+    }
+
     if (whole.ret == NXT_DONE) {
+        nxt_parse_fuzz_check_line(&whole.rp, &line);
         nxt_parse_fuzz_check_path(mp, &whole.rp);
         nxt_parse_fuzz_check_fields(&whole.rp,
                                     whole.mem->start + size - whole.rest);
@@ -317,18 +350,10 @@ nxt_parse_fuzz_eq(u_char *s1, size_t len1, u_char *s2, size_t len2)
 
 
 /*
- * A field name longer than 255 bytes that also has a bad byte is refused with
- * 431 if a read ends before that byte, and with 400 if not.  Both refuse the
- * request, so the difference is allowed.
+ * r1 is the complete run.  A field name longer than 255 bytes that also has a
+ * bad byte is refused with 400 there, and with 431 if a read ends before that
+ * byte.  Both refuse the request, so this one difference is allowed.
  */
-
-static nxt_int_t
-nxt_parse_fuzz_verdict(nxt_int_t ret)
-{
-    return (ret == NXT_HTTP_PARSE_TOO_LARGE_FIELD) ? NXT_HTTP_PARSE_INVALID
-                                                   : ret;
-}
-
 
 static void
 nxt_parse_fuzz_compare(nxt_parse_fuzz_result_t *r1, nxt_parse_fuzz_result_t *r2)
@@ -337,7 +362,10 @@ nxt_parse_fuzz_compare(nxt_parse_fuzz_result_t *r1, nxt_parse_fuzz_result_t *r2)
     nxt_http_fields_iter_t    i1, i2;
     nxt_http_request_parse_t  *p1, *p2;
 
-    if (nxt_parse_fuzz_verdict(r1->ret) != nxt_parse_fuzz_verdict(r2->ret)) {
+    if (r1->ret != r2->ret
+        && (r1->ret != NXT_HTTP_PARSE_INVALID
+            || r2->ret != NXT_HTTP_PARSE_TOO_LARGE_FIELD))
+    {
         nxt_thread_log_alert("http parse fuzz: results differ: %i/%i",
                              r1->ret, r2->ret);
         abort();
@@ -409,26 +437,223 @@ nxt_parse_fuzz_read(u_char *start, size_t length)
 
 
 /*
- * The path as RFC 3986 defines it: cut the target at the first "?" or "#",
- * decode it, then remove the empty, "." and ".." segments.  An encoded "%",
- * "#" or "?" is data, and so is an encoded "/" if encoded_slashes is set.
+ * The result that a request must give: NXT_DONE for a complete header,
+ * NXT_AGAIN if the request is good so far but the header does not end, or the
+ * error.  It reads one byte after another and has no fast path.  Where the
+ * parser is not as strict as RFC 9112, it follows the parser: a method can be
+ * empty, and more than one space can separate the parts of the request line.
  */
+
+static nxt_int_t
+nxt_parse_fuzz_expect(nxt_mp_t *mp, uint8_t flags, u_char *p, u_char *end,
+    nxt_parse_fuzz_line_t *line)
+{
+    u_char      *cut, *out;
+    size_t      length;
+    nxt_int_t   ret;
+    nxt_uint_t  i;
+
+    static const u_char  version[] = "HTTP/0.0";
+
+    while (p < end && (*p == '\r' || *p == '\n')) {
+        p++;
+    }
+
+    line->method = p;
+
+    while (p < end && ((*p >= 'A' && *p <= 'Z') || *p == '_' || *p == '-')) {
+        p++;
+    }
+
+    if (p == end) {
+        return NXT_AGAIN;
+    }
+
+    if (*p != ' ') {
+        return NXT_HTTP_PARSE_INVALID;
+    }
+
+    line->method_end = p;
+
+    while (p < end && *p == ' ') {
+        p++;
+    }
+
+    if (p == end) {
+        return NXT_AGAIN;
+    }
+
+    if (*p != '/') {
+        return NXT_HTTP_PARSE_INVALID;
+    }
+
+    line->target = p;
+
+    while (p < end && *p > ' ' && *p != 0x7F) {
+        p++;
+    }
+
+    if (p == end) {
+        return NXT_AGAIN;
+    }
+
+    if (*p != ' ') {
+        return NXT_HTTP_PARSE_INVALID;
+    }
+
+    line->target_end = p;
+
+    while (p < end && *p == ' ') {
+        p++;
+    }
+
+    line->version = p;
+
+    /* A "0" in version[] stands for any digit. */
+
+    for (i = 0; i < nxt_length(version); i++) {
+        if (p == end) {
+            return NXT_AGAIN;
+        }
+
+        if (version[i] == '0' ? (*p < '0' || *p > '9') : (*p != version[i])) {
+            return NXT_HTTP_PARSE_INVALID;
+        }
+
+        p++;
+    }
+
+    if (p == end) {
+        return NXT_AGAIN;
+    }
+
+    if (*p != '\r' && *p != '\n') {
+        return NXT_HTTP_PARSE_INVALID;
+    }
+
+    if (line->version[5] != '1') {
+        return NXT_HTTP_PARSE_UNSUPPORTED_VERSION;
+    }
+
+    if (*p == '\r') {
+        p++;
+
+        if (p == end) {
+            return NXT_AGAIN;
+        }
+
+        if (*p != '\n') {
+            return NXT_HTTP_PARSE_INVALID;
+        }
+    }
+
+    for (cut = line->target; cut < line->target_end; cut++) {
+        if (*cut == '?' || *cut == '#') {
+            break;
+        }
+    }
+
+    out = nxt_mp_alloc(mp, cut - line->target + 1);
+    nxt_parse_fuzz_assert(out != NULL);
+
+    ret = nxt_parse_fuzz_path(line->target, cut,
+                              (flags & NXT_PARSE_FUZZ_SLASHES) != 0,
+                              out, &length);
+    if (ret != NXT_OK) {
+        return ret;
+    }
+
+    return nxt_parse_fuzz_expect_fields(p + 1, end);
+}
+
+
+static nxt_int_t
+nxt_parse_fuzz_expect_fields(u_char *p, u_char *end)
+{
+    u_char      *name;
+    nxt_bool_t  del;
+
+    for ( ;; ) {
+        name = p;
+
+        while (p < end && nxt_parse_fuzz_is_name(*p)) {
+            p++;
+        }
+
+        if (p == end) {
+            return (p - name > 255) ? NXT_HTTP_PARSE_TOO_LARGE_FIELD
+                                    : NXT_AGAIN;
+        }
+
+        if (p != name) {
+            if (*p != ':') {
+                return NXT_HTTP_PARSE_INVALID;
+            }
+
+            if (p - name > 255) {
+                return NXT_HTTP_PARSE_TOO_LARGE_FIELD;
+            }
+
+            del = 0;
+
+            for (p++; p < end && (*p >= ' ' || *p == '\t'); p++) {
+                del |= (*p == 0x7F);
+            }
+
+            if (p == end) {
+                /* The parser looks for DEL only when the line is complete. */
+                return NXT_AGAIN;
+            }
+
+            if (del) {
+                return NXT_HTTP_PARSE_INVALID;
+            }
+        }
+
+        /* The end of a field line, or the empty line that ends the header. */
+
+        if (*p == '\r') {
+            p++;
+
+            if (p == end) {
+                return NXT_AGAIN;
+            }
+        }
+
+        if (*p != '\n') {
+            return NXT_HTTP_PARSE_INVALID;
+        }
+
+        if (*name == '\r' || *name == '\n') {
+            return NXT_DONE;
+        }
+
+        p++;
+    }
+}
+
+
+static void
+nxt_parse_fuzz_check_line(nxt_http_request_parse_t *rp,
+    nxt_parse_fuzz_line_t *line)
+{
+    nxt_parse_fuzz_assert(rp->method.start == line->method);
+    nxt_parse_fuzz_assert(rp->method.length
+                          == (size_t) (line->method_end - line->method));
+    nxt_parse_fuzz_assert(rp->target_start == line->target);
+    nxt_parse_fuzz_assert(rp->target_end == line->target_end);
+    nxt_parse_fuzz_assert(memcmp(rp->version.str, line->version, 8) == 0);
+}
+
 
 static void
 nxt_parse_fuzz_check_path(nxt_mp_t *mp, nxt_http_request_parse_t *rp)
 {
-    u_char      c, *p, *end, *cut, *out, *o, *seg;
-    nxt_int_t   high, low;
-    nxt_bool_t  slash;
+    u_char     *p, *end, *cut, *out;
+    size_t     length;
+    nxt_int_t  ret;
 
     end = rp->target_end;
-
-    nxt_parse_fuzz_assert(end > rp->target_start);
-    nxt_parse_fuzz_assert(rp->target_start[0] == '/');
-
-    for (p = rp->target_start; p < end; p++) {
-        nxt_parse_fuzz_assert(*p > ' ' && *p != 0x7F);
-    }
 
     for (cut = rp->target_start; cut < end; cut++) {
         if (*cut == '?' || *cut == '#') {
@@ -449,7 +674,32 @@ nxt_parse_fuzz_check_path(nxt_mp_t *mp, nxt_http_request_parse_t *rp)
     out = nxt_mp_alloc(mp, cut - rp->target_start + 1);
     nxt_parse_fuzz_assert(out != NULL);
 
-    p = rp->target_start + 1;
+    ret = nxt_parse_fuzz_path(rp->target_start, cut, rp->encoded_slashes, out,
+                              &length);
+
+    nxt_parse_fuzz_assert(ret == NXT_OK);
+    nxt_parse_fuzz_assert(nxt_parse_fuzz_eq(rp->path.start, rp->path.length,
+                                            out, length));
+}
+
+
+/*
+ * The path as RFC 3986 defines it: the caller cuts the target at the first "?"
+ * or "#", this function decodes it, then removes the empty, "." and ".."
+ * segments.  An encoded "%", "#" or "?" is data, and so is an encoded "/" if
+ * encoded_slashes is set.  A bad escape, an encoded NUL and a path that goes
+ * above the root are errors.
+ */
+
+static nxt_int_t
+nxt_parse_fuzz_path(u_char *p, u_char *end, nxt_bool_t encoded_slashes,
+    u_char *out, size_t *length)
+{
+    u_char      c, *o, *seg;
+    nxt_int_t   high, low;
+    nxt_bool_t  slash;
+
+    p++;
     o = out;
     *o++ = '/';
     seg = o;
@@ -458,21 +708,25 @@ nxt_parse_fuzz_check_path(nxt_mp_t *mp, nxt_http_request_parse_t *rp)
         /* The end of the path also ends the last segment. */
         slash = 1;
 
-        if (p < cut) {
+        if (p < end) {
             c = *p++;
             slash = (c == '/');
 
             if (c == '%') {
-                nxt_parse_fuzz_assert(cut - p >= 2);
+                if (end - p < 2) {
+                    return NXT_HTTP_PARSE_INVALID;
+                }
 
                 high = nxt_parse_fuzz_hex(p[0]);
                 low = nxt_parse_fuzz_hex(p[1]);
-                nxt_parse_fuzz_assert(high >= 0 && low >= 0);
+
+                if (high < 0 || low < 0 || high + low == 0) {
+                    return NXT_HTTP_PARSE_INVALID;
+                }
 
                 c = (u_char) (high * 16 + low);
-                nxt_parse_fuzz_assert(c != '\0');
 
-                if (rp->encoded_slashes && (c == '/' || c == '%')) {
+                if (encoded_slashes && (c == '/' || c == '%')) {
                     *o++ = '%';
                     *o++ = p[0];
                     c = p[1];
@@ -497,8 +751,9 @@ nxt_parse_fuzz_check_path(nxt_mp_t *mp, nxt_http_request_parse_t *rp)
             o = seg;
 
         } else if (o - seg == 2 && seg[0] == '.' && seg[1] == '.') {
-            /* The parser must refuse a path that goes above the root. */
-            nxt_parse_fuzz_assert(seg - out > 1);
+            if (seg - out == 1) {
+                return NXT_HTTP_PARSE_INVALID;
+            }
 
             for (o = seg - 1; o[-1] != '/'; o--) { /* void */ }
 
@@ -513,8 +768,9 @@ nxt_parse_fuzz_check_path(nxt_mp_t *mp, nxt_http_request_parse_t *rp)
         }
     }
 
-    nxt_parse_fuzz_assert(nxt_parse_fuzz_eq(rp->path.start, rp->path.length,
-                                            out, o - out));
+    *length = o - out;
+
+    return NXT_OK;
 }
 
 
@@ -578,13 +834,10 @@ nxt_parse_fuzz_check_fields(nxt_http_request_parse_t *rp, u_char *end)
             c = nxt_lowcase(*line);
             hash = nxt_http_field_hash_char(hash, c);
 
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-                continue;
-            }
+            nxt_parse_fuzz_assert(nxt_parse_fuzz_is_name(c));
 
-            nxt_parse_fuzz_assert(c != '\0'
-                                  && strchr("!#$%&'*+.^_`|~", c) != NULL);
-            unsafe = 1;
+            unsafe |= !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                        || c == '-');
         }
 
         line = eol + 1;
@@ -605,6 +858,15 @@ nxt_parse_fuzz_check_fields(nxt_http_request_parse_t *rp, u_char *end)
     }
 
     nxt_parse_fuzz_assert(f == NULL);
+}
+
+
+static nxt_bool_t
+nxt_parse_fuzz_is_name(u_char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+           || (c >= '0' && c <= '9')
+           || (c != '\0' && strchr("!#$%&'*+-.^_`|~", c) != NULL);
 }
 
 

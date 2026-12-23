@@ -82,10 +82,12 @@ one aborts on a difference, so a wrong answer is reported like a crash.
 - `fuzz_http_parse` runs the HTTP/1 request parser alone, without the router
   and without `nxt_h1proto.c`.  It parses each request in one pass, and a few
   bytes at a time with the unread bytes moved to a new buffer when one is
-  full, as the router does.  Both runs must agree, and the path and the fields
-  must match a second, simpler implementation in the target.  Byte 0 holds the
-  parser flags, byte 1 seeds the read sizes.  If the parser gets a second
-  copy, add it to `nxt_http_parsers[]`: all copies must give the same result.
+  full, as the router does.  Both runs must agree.  The result, the method,
+  the version, the path and the fields must match a second, simpler
+  implementation in the target, so a good request that the parser refuses, or
+  refuses with another error, is a finding too.  Byte 0 holds the parser
+  flags, byte 1 seeds the read sizes.  If the parser gets a second copy, add
+  it to `nxt_http_parsers[]`: all copies must give the same result.
 - `fuzz_http_ws_utf8` runs the UTF-8 check for WebSocket text messages and
   close reasons on masked frames that are split into several buffers.  It
   compares the verdict after each frame with a small validator written from
