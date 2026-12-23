@@ -499,6 +499,47 @@ def test_tls_module_router_without(unit):
     assert unit.request('get', '/config') == with_tls(), 'kept'
 
 
+def test_tls_module_controller_restart(unit):
+    """A controller that starts again keeps the running configuration."""
+    if option.system != 'Linux':
+        pytest.skip('requires /proc')
+
+    unit.real_module()
+    unit.start()
+
+    resp = unit.request('put', '/certificates/default', certificate(unit))
+    assert 'success' in resp, resp
+    assert 'success' in unit.conf(with_tls()), 'TLS configuration'
+
+    unit.stop()
+
+    for module in Path(unit.modules).glob('*.tls.so'):
+        module.unlink()
+
+    Path(unit.log).unlink()
+    Path(unit.control).unlink(missing_ok=True)
+    unit.start()
+
+    controller = next(
+        pid for pid, title in unit.processes().items() if 'controller' in title
+    )
+    os.kill(controller, signal.SIGKILL)
+
+    # The router skips the listener again.
+    for _ in range(100):
+        if unit.text().count('the listener is not opened') == 2:
+            break
+
+        time.sleep(0.1)
+
+    log = unit.text()
+    assert log.count('the listener is not opened') == 2, log
+    assert 'failed to apply previous configuration' not in log, log
+
+    assert unit.request('get', '/config') == with_tls(), 'kept'
+    assert HTTP1().get(port=8081)['status'] == 200, 'plain listener'
+
+
 def test_tls_module_stored_empty_tls(unit):
     """A stored "tls" without a certificate is not served in clear text."""
     conf = with_tls()

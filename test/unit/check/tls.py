@@ -9,8 +9,14 @@ def check_openssl(output_version, modules_dir):
     except subprocess.CalledProcessError:
         return False
 
-    if re.search('--tls-module', output_version):
+    tls_module = re.search('--tls-module', output_version)
+
+    if tls_module:
         # unitd loads none of several modules.
-        return len(list(Path(modules_dir).glob('*.tls.so'))) == 1
+        if len(list(Path(modules_dir).glob('*.tls.so'))) != 1:
+            return None
+
+        # As below: conftest.py reads "available[0]" as the version.
+        return tls_module
 
     return re.search('--openssl', output_version)

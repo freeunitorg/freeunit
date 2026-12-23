@@ -83,6 +83,14 @@ typedef struct {
     void                          (*server_free)(nxt_task_t *task,
                                       nxt_tls_conf_t *conf);
 
+    /*
+     * Takes over an accepted connection and starts the handshake.  It must
+     * set c->u.tls, c->io and c->sendfile.  After the handshake the module
+     * calls nxt_conn_read() if c->read or the io_read_handler of the read
+     * state is set, and otherwise queues the ready_handler of that state.
+     * After a failure it queues the close_handler or the error_handler.
+     * The module sets no timer.
+     */
     void                          (*conn_init)(nxt_task_t *task,
                                       nxt_tls_conf_t *conf, nxt_conn_t *c);
 
