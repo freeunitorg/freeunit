@@ -482,6 +482,9 @@ nxt_py_asgi_lifespan_send(PyObject *self, PyObject *dict)
     }
 
     type_str = PyUnicode_AsUTF8AndSize(type, &type_len);
+    if (nxt_slow_path(type_str == NULL)) {
+        return NULL;
+    }
 
     nxt_unit_debug(NULL, "asgi_lifespan_send type is '%.*s'",
                    (int) type_len, type_str);
@@ -529,7 +532,12 @@ nxt_py_asgi_lifespan_send_startup(nxt_py_asgi_lifespan_t *lifespan, int v,
         if (nxt_fast_path(message != NULL && PyUnicode_Check(message))) {
             message_str = PyUnicode_AsUTF8AndSize(message, &message_len);
 
-            nxt_unit_error(NULL, "%.*s", (int) message_len, message_str);
+            if (nxt_fast_path(message_str != NULL)) {
+                nxt_unit_error(NULL, "%.*s", (int) message_len, message_str);
+
+            } else {
+                nxt_python_print_exception();
+            }
         }
     }
 
