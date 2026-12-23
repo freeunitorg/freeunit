@@ -1375,6 +1375,9 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_keyvalue_members[] = {
     }, {
         .name       = nxt_string("server"),
         .type       = NXT_CONF_VLDT_STRING,
+    }, {
+        .name       = nxt_string("password"),
+        .type       = NXT_CONF_VLDT_STRING,
     },
 
     NXT_CONF_VLDT_END

@@ -2,13 +2,17 @@
 //! server.  The host holds the connection; the guest has no network access
 //! and sees only `wasi:keyvalue`.
 //!
-//! PROTOTYPE: one blocking TCP connection per worker, so a slow server
-//! stops every request of that worker.  No AUTH, no TLS, no database
-//! number, and no key prefix: two applications on one server share keys.
+//! "server" is "host:port" or "unix:/path"; "password" is sent with AUTH.
+//!
+//! PROTOTYPE: one blocking connection per worker, so a slow server stops
+//! every request of that worker.  No TLS (the module has no TLS stack), no
+//! database number, and no key prefix: two applications on one server share
+//! keys.
 
 use super::{KvBackend, KvError};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -16,9 +20,17 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 /// The largest reply that is read.
 const MAX_REPLY: usize = 64 * 1024 * 1024;
 
+trait Stream: std::io::Read + Write + Send {}
+
+impl Stream for TcpStream {}
+impl Stream for UnixStream {}
+
+type Conn = BufReader<Box<dyn Stream>>;
+
 pub struct RedisStore {
     addr: String,
-    conn: Mutex<Option<BufReader<TcpStream>>>,
+    password: Option<String>,
+    conn: Mutex<Option<Conn>>,
 }
 
 enum Reply {
@@ -32,10 +44,19 @@ fn invalid(what: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string())
 }
 
-fn read_reply(
-    r: &mut BufReader<TcpStream>,
-    depth: u8,
-) -> std::io::Result<Reply> {
+/// Write one command and read its reply.
+fn exchange(conn: &mut Conn, args: &[&[u8]]) -> std::io::Result<Reply> {
+    let mut req = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+        req.extend_from_slice(a);
+        req.extend_from_slice(b"\r\n");
+    }
+    conn.get_mut().write_all(&req)?;
+    read_reply(conn, 0)
+}
+
+fn read_reply(r: &mut Conn, depth: u8) -> std::io::Result<Reply> {
     let mut line = Vec::new();
     r.read_until(b'\n', &mut line)?;
     let line = line
@@ -76,14 +97,21 @@ fn read_reply(
 }
 
 impl RedisStore {
-    pub fn new(addr: String) -> RedisStore {
+    pub fn new(addr: String, password: Option<String>) -> RedisStore {
         RedisStore {
             addr,
+            password,
             conn: Mutex::new(None),
         }
     }
 
-    fn connect(&self) -> std::io::Result<BufReader<TcpStream>> {
+    fn open(&self) -> std::io::Result<Box<dyn Stream>> {
+        if let Some(path) = self.addr.strip_prefix("unix:") {
+            let s = UnixStream::connect(path)?;
+            s.set_read_timeout(Some(TIMEOUT))?;
+            s.set_write_timeout(Some(TIMEOUT))?;
+            return Ok(Box::new(s));
+        }
         let addr = self
             .addr
             .to_socket_addrs()?
@@ -93,19 +121,25 @@ impl RedisStore {
         s.set_read_timeout(Some(TIMEOUT))?;
         s.set_write_timeout(Some(TIMEOUT))?;
         s.set_nodelay(true)?;
-        Ok(BufReader::new(s))
+        Ok(Box::new(s))
+    }
+
+    fn connect(&self) -> std::io::Result<Conn> {
+        let mut conn = BufReader::new(self.open()?);
+        if let Some(p) = &self.password {
+            if let Reply::Error(e) =
+                exchange(&mut conn, &[b"AUTH", p.as_bytes()])?
+            {
+                return Err(invalid(&e));
+            }
+        }
+        Ok(conn)
     }
 
     /// Send one command.  A failed connection is dropped and the next call
     /// makes a new one; the command is not sent twice, as INCRBY must not
     /// count twice.
     fn call(&self, args: &[&[u8]]) -> Result<Reply, KvError> {
-        let mut req = format!("*{}\r\n", args.len()).into_bytes();
-        for a in args {
-            req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
-            req.extend_from_slice(a);
-            req.extend_from_slice(b"\r\n");
-        }
         let mut guard = match self.conn.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -115,8 +149,7 @@ impl RedisStore {
             Some(c) => c,
             None => self.connect().map_err(io)?,
         };
-        conn.get_mut().write_all(&req).map_err(io)?;
-        let reply = read_reply(&mut conn, 0).map_err(io)?;
+        let reply = exchange(&mut conn, args).map_err(io)?;
         *guard = Some(conn);
         match reply {
             Reply::Error(e) => Err(KvError::Other(format!("redis: {e}"))),

@@ -110,6 +110,8 @@ pub struct HostStore {
     arena_len: usize,
     max_order: u32,
     max_size: usize,
+    /// Bytes of `max_size` that only counters and locks may use.
+    reserve: usize,
 }
 
 // The mapping lives as long as the process, and every access to what is
@@ -158,6 +160,7 @@ impl HostStore {
             arena_len,
             max_order,
             max_size,
+            reserve: 0,
         };
 
         // SAFETY: the mapping is new, zeroed and seen by this process only.
@@ -174,6 +177,13 @@ impl HostStore {
         }
 
         Ok(store)
+    }
+
+    /// Keep `bytes` for increment() and set_if(): a store that the cache
+    /// has filled must still count tags and take locks.
+    pub fn with_reserve(mut self, bytes: usize) -> HostStore {
+        self.reserve = bytes.min(self.max_size);
+        self
     }
 
     fn header(&self) -> *mut Header {
@@ -426,9 +436,10 @@ impl Guard<'_> {
         key: &str,
         value: &[u8],
         expires: u64,
+        limit: usize,
     ) -> Result<(), KvError> {
-        match self.put(key, value, expires) {
-            Err(_) if self.sweep() => self.put(key, value, expires),
+        match self.put(key, value, expires, limit) {
+            Err(_) if self.sweep() => self.put(key, value, expires, limit),
             r => r,
         }
     }
@@ -438,6 +449,7 @@ impl Guard<'_> {
         key: &str,
         value: &[u8],
         expires: u64,
+        limit: usize,
     ) -> Result<(), KvError> {
         let s = self.store;
         let too_long = || KvError::Other("the key or value is too long".into());
@@ -475,7 +487,7 @@ impl Guard<'_> {
             });
             let want = (UNIT << order) as u64;
             let used = (*h).used;
-            if used - freed + want > s.max_size as u64 {
+            if used - freed + want > limit as u64 {
                 return Err(full(used as usize, s.max_size));
             }
 
@@ -546,7 +558,8 @@ impl KvBackend for HostStore {
     }
 
     fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError> {
-        self.lock()?.set(key, value, 0)
+        let limit = self.max_size - self.reserve;
+        self.lock()?.set(key, value, 0, limit)
     }
 
     fn set_with_ttl(
@@ -555,8 +568,9 @@ impl KvBackend for HostStore {
         value: &[u8],
         ttl_ms: u64,
     ) -> Result<(), KvError> {
-        self.lock()?
-            .set(key, value, now_ms().saturating_add(ttl_ms))
+        let limit = self.max_size - self.reserve;
+        let expires = now_ms().saturating_add(ttl_ms);
+        self.lock()?.set(key, value, expires, limit)
     }
 
     fn delete(&self, key: &str) -> Result<(), KvError> {
@@ -608,7 +622,7 @@ impl KvBackend for HostStore {
             return Ok(false);
         }
         let expires = ttl_ms.map_or(0, |t| now_ms().saturating_add(t));
-        g.set(key, value, expires)?;
+        g.set(key, value, expires, self.max_size)?;
         Ok(true)
     }
 
@@ -627,7 +641,8 @@ impl KvBackend for HostStore {
         let old = g.get(key);
         let (n, bytes) =
             incremented(old.as_ref().map(|(v, _)| v.as_slice()), delta)?;
-        g.set(key, &bytes, old.map_or(0, |(_, expires)| expires))?;
+        let expires = old.map_or(0, |(_, expires)| expires);
+        g.set(key, &bytes, expires, self.max_size)?;
         Ok(n)
     }
 }
@@ -815,6 +830,20 @@ mod tests {
         assert!(matches!(s.set_if("l", None, b"you", None), Ok(true)));
         assert!(matches!(s.delete_if("l", b"you"), Ok(true)));
         assert!(matches!(s.get("l"), Ok(None)));
+    }
+
+    #[test]
+    fn a_full_cache_leaves_room_for_counters_and_locks() {
+        let s = HostStore::create(64 * 1024).unwrap().with_reserve(4096);
+        let v = vec![0u8; 900];
+        let mut n = 0;
+        while s.set(&format!("k{n}"), &v).is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 60);
+        assert!(matches!(s.increment("tag", 1), Ok(1)));
+        assert!(matches!(s.set_if("lock", None, b"me", None), Ok(true)));
+        assert!(s.set("more", &v).is_err());
     }
 
     #[test]

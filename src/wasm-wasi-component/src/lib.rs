@@ -142,9 +142,11 @@ unsafe extern "C" fn setup(
             // worker of this application.
             let host = match scope {
                 keyvalue::Scope::Host => Some(Arc::new(
-                    keyvalue::shm::HostStore::create(max_size).map_err(
-                        |e| e.context("failed to create the keyvalue store"),
-                    )?,
+                    keyvalue::shm::HostStore::create(max_size)
+                        .map_err(|e| {
+                            e.context("failed to create the keyvalue store")
+                        })?
+                        .with_reserve(max_size / 16),
                 )),
                 _ => None,
             };
@@ -166,11 +168,26 @@ unsafe extern "C" fn setup(
                 .into_owned()
             };
 
+            let password_ptr = bindings::nxt_conf_get_object_member(
+                wasm_conf.keyvalue,
+                &mut bindings::nxt_string("password"),
+                ptr::null_mut(),
+            );
+            let password = (!password_ptr.is_null()).then(|| {
+                let mut s = bindings::nxt_string("");
+                bindings::nxt_conf_get_string(password_ptr, &mut s);
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    s.start, s.length,
+                ))
+                .into_owned()
+            });
+
             Some(KvConfig {
                 max_size,
                 scope,
                 host,
                 server,
+                password,
             })
         };
 
@@ -285,6 +302,8 @@ struct KvConfig {
     host: Option<Arc<keyvalue::shm::HostStore>>,
     /// With "scope": "redis", the address of the server.
     server: String,
+    /// With "scope": "redis", what AUTH sends.
+    password: Option<String>,
 }
 
 struct GlobalState {
@@ -405,9 +424,12 @@ impl GlobalState {
                 })?;
                 let kv: Arc<dyn keyvalue::KvBackend> = match &conf.host {
                     Some(host) => host.clone(),
-                    None if conf.scope == keyvalue::Scope::Redis => Arc::new(
-                        keyvalue::redis::RedisStore::new(conf.server.clone()),
-                    ),
+                    None if conf.scope == keyvalue::Scope::Redis => {
+                        Arc::new(keyvalue::redis::RedisStore::new(
+                            conf.server.clone(),
+                            conf.password.clone(),
+                        ))
+                    }
                     None => {
                         Arc::new(keyvalue::ProcessStore::new(conf.max_size))
                     }
