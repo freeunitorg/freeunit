@@ -409,15 +409,32 @@ nxt_js_call(nxt_task_t *task, nxt_js_conf_t *jcf, nxt_js_cache_t *cache,
             return NXT_ERROR;
         }
 
-        cache->vm = vm;
-
         ret = njs_vm_start(vm, &cache->array);
-        if (ret != NJS_OK) {
+
+        if (nxt_slow_path(ret != NJS_OK)) {
+            ret = njs_vm_exception_string(vm, &res);
+            if (ret == NJS_OK) {
+                nxt_alert(task, "js exception: %V", &res);
+            }
+
+            /*
+             * The top-level code of a module can throw, and cache->array is
+             * not set then.  The next template of the same request must not
+             * find this VM in the cache.
+             */
+            njs_vm_destroy(vm);
+
             return NXT_ERROR;
         }
+
+        cache->vm = vm;
     }
 
     value = njs_vm_array_prop(vm, &cache->array, js->index, &opaque_value);
+    if (nxt_slow_path(value == NULL)) {
+        return NXT_ERROR;
+    }
+
     func = njs_value_function(value);
 
     ret = njs_vm_external_create(vm, njs_value_arg(&opaque_value),
