@@ -2140,6 +2140,7 @@ nxt_http_comp_test_select(nxt_http_request_t *r, const nxt_str_t *value,
         enabled[i].type = &nxt_http_comp_compressors[i];
         enabled[i].opts.level = nxt_http_comp_compressors[i].def_compr;
         enabled[i].opts.min_len = (i == 0) ? -1 : min_len;
+        enabled[i].opts.max_len = 0;
     }
 
     conf.mime_types_rule = NULL;
