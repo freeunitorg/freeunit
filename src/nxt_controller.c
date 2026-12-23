@@ -614,7 +614,7 @@ nxt_controller_config_file_start(nxt_task_t *task, nxt_str_t *json)
 nxt_int_t
 nxt_controller_config_load(nxt_task_t *task, nxt_runtime_t *rt)
 {
-    u_char                 *start;
+    u_char                 *start, *file;
     nxt_mp_t               *mp;
     nxt_int_t              ret;
     nxt_str_t              text;
@@ -628,6 +628,8 @@ nxt_controller_config_load(nxt_task_t *task, nxt_runtime_t *rt)
                   rt->config_file);
         return NXT_ERROR;
     }
+
+    file = text.start;
 
     /* Skip UTF-8 BOM, as the control API does. */
     if (text.length >= 3 && memcmp(text.start, "\xEF\xBB\xBF", 3) == 0) {
@@ -653,11 +655,27 @@ nxt_controller_config_load(nxt_task_t *task, nxt_runtime_t *rt)
             return NXT_ERROR;
         }
 
+        /*
+         * nxt_conf_json_position() sets no value when the line of the
+         * error is not valid UTF-8.  Such a line has no column, so the
+         * alert gives the offset in the file.
+         */
+        line = 0;
+        column = 0;
+
         nxt_conf_json_position(start, error.pos, &line, &column);
 
-        nxt_alert(task, "the configuration file \"%s\" is not valid JSON at "
-                  "line %ui, column %ui: %s",
-                  rt->config_file, line, column, error.detail);
+        if (line != 0) {
+            nxt_alert(task, "the configuration file \"%s\" is not valid "
+                      "JSON at line %ui, column %ui: %s",
+                      rt->config_file, line, column, error.detail);
+
+        } else {
+            nxt_alert(task, "the configuration file \"%s\" is not valid "
+                      "JSON at offset %uz: %s",
+                      rt->config_file, (size_t) (error.pos - file),
+                      error.detail);
+        }
 
         return NXT_ERROR;
     }

@@ -216,6 +216,24 @@ def invalid_cases():
     ]
 
 
+def test_config_file_invalid_json_not_utf8(unitd):
+    # The line of the syntax error has a byte that is not UTF-8, so the
+    # error has no column.  The alert printed variables with no value.
+    Path(unitd.config).write_bytes(b'{"a\xff": 1, x}')
+
+    start(unitd, None)
+
+    assert unitd.process.wait(timeout=30) == 1, 'exit status'
+
+    config = re.escape(unitd.config)
+
+    assert re.search(
+        rf'\[alert\].+the configuration file "{config}" is not valid JSON at '
+        r'offset 10: ',
+        unitd.read_log(),
+    ), unitd.read_log()
+
+
 @pytest.mark.parametrize('conf, alert, modules', invalid_cases())
 def test_config_file_invalid_exits(unitd, require, conf, alert, modules):
     if modules:
