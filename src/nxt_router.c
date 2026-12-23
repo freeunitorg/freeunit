@@ -6592,24 +6592,32 @@ nxt_router_conf_release(nxt_task_t *task, nxt_socket_conf_joint_t *joint)
               rtcf, rtcf->count);
 
     if (--skcf->count != 0) {
-        skcf = NULL;
-        rtcf = NULL;
-
-    } else {
-        nxt_queue_remove(&skcf->link);
-
-        if (--rtcf->count != 0) {
-            rtcf = NULL;
-        }
+        nxt_thread_spin_unlock(lock);
+        return;
     }
+
+    nxt_queue_remove(&skcf->link);
 
     nxt_thread_spin_unlock(lock);
 
 #if (NXT_TLS)
-    if (skcf != NULL && skcf->tls != NULL) {
+    /*
+     * The TLS configuration is allocated from rtcf->mem_pool.  Free it
+     * before the reference to rtcf is dropped: after that another thread
+     * may destroy the pool.
+     */
+    if (skcf->tls != NULL) {
         task->thread->runtime->tls->server_free(task, skcf->tls);
     }
 #endif
+
+    nxt_thread_spin_lock(lock);
+
+    if (--rtcf->count != 0) {
+        rtcf = NULL;
+    }
+
+    nxt_thread_spin_unlock(lock);
 
     /* TODO remove engine->port */
 
