@@ -437,6 +437,14 @@ nxt_router_sender_test_refused(nxt_thread_t *thr, nxt_task_t *task,
     nxt_uint_t  i, refused;
     const char  *err;
 
+    /*
+     * The first check closes the descriptors of the message too, so it gets
+     * its own ones.
+     */
+    for (i = 0; i < 2; i++) {
+        m->msg.fd[i] = open("/dev/null", O_RDONLY);
+    }
+
     refused = nxt_router_test_senders_refused;
 
     res = nxt_router_test_msg_sender_ok(task, &m->msg);
@@ -538,7 +546,15 @@ nxt_router_sender_test_accepted(nxt_thread_t *thr, nxt_task_t *task,
 
     nxt_router_sender_test_msg(&m, t->type, sender, sender);
 
+    if (t->type == _NXT_PORT_MSG_NEW_PORT) {
+        m.msg.fd[0] = open("/dev/null", O_RDONLY);
+    }
+
     res = nxt_router_test_msg_sender_ok(task, &m.msg);
+
+    if (m.msg.fd[0] != -1) {
+        (void) close(m.msg.fd[0]);
+    }
 
     NXT_TEST_CHECK(thr->log, res, "router sender test: %s from %s: check "
                    "returned 0", t->name, who);
@@ -604,6 +620,16 @@ nxt_router_sender_test_run(nxt_thread_t *thr, nxt_task_t *task,
             return ret;
         }
     }
+
+    /* A NEW_PORT of a worker for itself, but with no descriptor. */
+
+    nxt_router_sender_test_msg(&m, _NXT_PORT_MSG_NEW_PORT,
+                               NXT_ROUTER_SENDER_TEST_WORKER,
+                               NXT_ROUTER_SENDER_TEST_WORKER);
+
+    NXT_TEST_CHECK(thr->log, !nxt_router_test_msg_sender_ok(task, &m.msg),
+                   "router sender test: NEW_PORT with no descriptor was "
+                   "accepted");
 
     /* A GET_MMAP with no buffer passes the check; its body must return. */
 
