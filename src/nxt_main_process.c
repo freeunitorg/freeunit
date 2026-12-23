@@ -2047,8 +2047,7 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
                 nxt_process_close_ports(task, process);
 
                 if (init.type == NXT_PROCESS_DISCOVERY
-                    && !nxt_main_modules_reported
-                    && (WTERMSIG(status) || WEXITSTATUS(status) != 0))
+                    && !nxt_main_modules_reported)
                 {
                     /*
                      * Main starts the controller and the router only when
@@ -2058,9 +2057,12 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
                      * up with a control socket that no process accepts
                      * on.  A unitd that runs as root without CAP_SETUID
                      * or CAP_SETGID ends here: discovery cannot switch
-                     * to the unprivileged user.
+                     * to the unprivileged user.  The exit code does not
+                     * matter: a discovery that is stopped by SIGTERM
+                     * exits with 0, and one that did its work exits only
+                     * after main got the report.
                      */
-                    nxt_alert(task, "discovery process %PI failed before "
+                    nxt_alert(task, "discovery process %PI ended before "
                               "it reported the modules, exiting", pid);
 
                     nxt_main_start_exit(task);
