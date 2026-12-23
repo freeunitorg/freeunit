@@ -737,3 +737,43 @@ def test_status_socket_fd(unitd):
 
         assert held(procs['unit: controller'], inodes[0]), 'controller'
         assert not held(procs['unit: router'], inodes[0]), f'router: {path}'
+
+
+def test_status_socket_large_report(unitd):
+    """A report of more than 16 KB comes to the controller in parts."""
+    unit = status_unit(unitd)
+
+    # The names are the end of the report.
+    names = [f'{i:03}' + 'x' * 200 for i in range(120)]
+    conf = {
+        'listeners': {},
+        'applications': {
+            name: {
+                'type': 'external',
+                'executable': '/bin/true',
+                'processes': {'max': 1, 'spare': 0},
+            }
+            for name in names
+        },
+    }
+
+    resp = req('put', '/config', unit.control, json.dumps(conf))
+    assert resp['status'] == 200, 'configuration'
+
+    for addr in (unit.control, unit.status):
+        resp = req('get', '/status', addr)
+        assert resp['status'] == 200, 'GET /status'
+        assert sorted(json.loads(resp['body'])['applications']) == names
+
+    resp = req('get', '/metrics', unit.status)
+    assert resp['status'] == 200, 'GET /metrics'
+    assert (
+        sorted(
+            re.findall(
+                r'^unit_application_requests_active{application="(.*)"} 0$',
+                resp['body'],
+                re.M,
+            )
+        )
+        == names
+    ), 'names in the metrics'
