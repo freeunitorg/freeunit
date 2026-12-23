@@ -7135,6 +7135,15 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
         nxt_http_request_header_send(task, r, nxt_http_request_send_body, NULL);
 
+        if (nxt_slow_path(r->error)) {
+            /* For example, a "response_headers" template failed. */
+            out = r->out;
+            r->out = NULL;
+
+            nxt_http_request_body_cancel(task, r, out);
+            return;
+        }
+
         if (r->websocket_upgrade)
         {
             app_port = req_rpc_data->app_port;
