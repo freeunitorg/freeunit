@@ -98,6 +98,10 @@ static nxt_int_t nxt_conf_vldt_mtypes_extension(nxt_conf_validation_t *vldt,
 static nxt_int_t nxt_conf_vldt_listener(nxt_conf_validation_t *vldt,
     nxt_str_t *name, nxt_conf_value_t *value);
 #if (NXT_TLS)
+#if (NXT_HAVE_TLS_MODULE)
+static nxt_int_t nxt_conf_vldt_tls(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
+#endif
 static nxt_int_t nxt_conf_vldt_certificate(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 #if (NXT_HAVE_OPENSSL_CONF_CMD)
@@ -615,7 +619,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_listener_members[] = {
     {
         .name       = nxt_string("tls"),
         .type       = NXT_CONF_VLDT_OBJECT,
+#if (NXT_HAVE_TLS_MODULE)
+        .validator  = nxt_conf_vldt_tls,
+#else
         .validator  = nxt_conf_vldt_object,
+#endif
         .u.members  = nxt_conf_vldt_tls_members,
     },
 #endif
@@ -3682,6 +3690,36 @@ nxt_conf_vldt_match_patterns_set_member(nxt_conf_validation_t *vldt,
 
 
 #if (NXT_TLS)
+
+#if (NXT_HAVE_TLS_MODULE)
+
+static nxt_int_t
+nxt_conf_vldt_tls(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
+    void *data)
+{
+    nxt_thread_t  *thread;
+
+    thread = nxt_thread();
+
+    if (thread->runtime->tls == NULL) {
+        /*
+         * A stored configuration passes: the router refuses it and logs
+         * why.  Its certificates were not read without a module, so their
+         * names cannot be checked here.
+         */
+        if (vldt->restored) {
+            return NXT_OK;
+        }
+
+        return nxt_conf_vldt_error(vldt, "The TLS module is not loaded, "
+                                   "so \"tls\" cannot be used.");
+    }
+
+    return nxt_conf_vldt_object(vldt, value, data);
+}
+
+#endif
+
 
 static nxt_int_t
 nxt_conf_vldt_certificate(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,

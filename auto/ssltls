@@ -48,3 +48,17 @@ if [ $NXT_OPENSSL = YES ]; then
                       }"
     . auto/feature
 fi
+
+
+if [ $NXT_TLS_MODULE = YES ]; then
+
+    # The module has the library; configure it with "./configure openssl".
+    NXT_TLS=YES
+
+    nxt_have=NXT_HAVE_TLS_MODULE . auto/have
+
+    # The configuration validation accepts "conf_commands" and "tickets".
+    # Every OpenSSL that a module can use, 1.1.1 or later, has both.
+    nxt_have=NXT_HAVE_OPENSSL_CONF_CMD . auto/have
+    nxt_have=NXT_HAVE_OPENSSL_TLSEXT . auto/have
+fi

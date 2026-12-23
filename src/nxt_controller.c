@@ -399,7 +399,11 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
      * library_init().  Without a backend it runs on: no bundle is read.
      */
     rt = task->thread->runtime;
+#if (NXT_HAVE_TLS_MODULE)
+    rt->tls = nxt_tls_module_load(task);
+#else
     rt->tls = nxt_service_get(rt->services, "SSL/TLS", "OpenSSL");
+#endif
 
     if (init->certs != NULL) {
         nxt_cert_info_init(task, init->certs);
@@ -2188,6 +2192,14 @@ nxt_controller_process_cert(nxt_task_t *task,
 
     c = req->conn;
 
+    /*
+     * Without a TLS module the stored bundles were not read, so "not found"
+     * or an empty list would be wrong.
+     */
+    if (nxt_slow_path(task->thread->runtime->tls == NULL)) {
+        goto no_tls;
+    }
+
     if (nxt_str_eq(&req->parser.method, "GET", 3)) {
 
         /*
@@ -2372,6 +2384,15 @@ invalid_name:
 
     resp.status = 400;
     resp.title = (u_char *) "Invalid certificate name.";
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+no_tls:
+
+    resp.status = 400;
+    resp.title = (u_char *) "TLS module is not loaded.";
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);

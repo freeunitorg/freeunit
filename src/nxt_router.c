@@ -664,14 +664,21 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
     nxt_log(task, NXT_LOG_INFO, "router started");
 
 #if (NXT_TLS)
+#if (NXT_HAVE_TLS_MODULE)
+    /* Without a module the router runs on and refuses "tls". */
+    rt->tls = nxt_tls_module_load(task);
+#else
     rt->tls = nxt_service_get(rt->services, "SSL/TLS", "OpenSSL");
     if (nxt_slow_path(rt->tls == NULL)) {
         return NXT_ERROR;
     }
+#endif
 
-    ret = rt->tls->library_init(task);
-    if (nxt_slow_path(ret != NXT_OK)) {
-        return ret;
+    if (rt->tls != NULL) {
+        ret = rt->tls->library_init(task);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return ret;
+        }
     }
 #endif
 
@@ -3800,6 +3807,23 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             if (listener == NULL) {
                 break;
             }
+
+#if (NXT_HAVE_TLS_MODULE)
+            /*
+             * The controller refuses "tls" without a TLS module, but not in
+             * a stored configuration.  Such a listener is not opened: it
+             * must not answer without TLS, and it must not stop the others.
+             */
+            if (nxt_slow_path(task->thread->runtime->tls == NULL
+                              && nxt_conf_get_path(listener, &certificate_path)
+                                 != NULL))
+            {
+                nxt_alert(task, "listener \"%V\" has \"tls\", but the TLS "
+                          "module is not loaded: the listener is not opened",
+                          &name);
+                continue;
+            }
+#endif
 
             nxt_memzero(&lscf, sizeof(lscf));
 

@@ -50,6 +50,8 @@ cat << END
   --regex-jit          try PCRE2 JIT, with interpreted fallback (off by default)
 
   --openssl            enable OpenSSL library usage
+  --tls-module         enable TLS with a loadable TLS module; unitd is not
+                       linked with a TLS library
 
   --zlib               enable zlib compression
   --zstd               enable zstd compression

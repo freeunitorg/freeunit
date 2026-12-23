@@ -122,6 +122,7 @@ NXT_LIB_UNIT_TEST_STATIC="libunit-tests.a"
 NXT_LIB_TLS_DEPS="src/nxt_tls.h"
 NXT_LIB_TLS_SRCS="src/nxt_cert.c"
 NXT_LIB_OPENSSL_SRCS="src/nxt_openssl.c src/nxt_openssl_cert.c"
+NXT_LIB_TLS_MODULE_SRCS="src/nxt_tls_module.c"
 
 NXT_LIB_PCRE_SRCS="src/nxt_pcre.c"
 NXT_LIB_PCRE2_SRCS="src/nxt_pcre2.c"
@@ -276,6 +277,10 @@ if [ $NXT_TLS = YES ]; then
     NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_TLS_SRCS"
 fi
 
+
+if [ $NXT_TLS_MODULE = YES ]; then
+    NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_TLS_MODULE_SRCS"
+fi
 
 if [ $NXT_OPENSSL = YES ]; then
     NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_OPENSSL_SRCS"

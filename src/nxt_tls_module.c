@@ -1,0 +1,175 @@
+
+/*
+ * Copyright (C) FreeUnit Community
+ */
+
+#include <nxt_main.h>
+#include <nxt_runtime.h>
+#include <nxt_conf.h>
+
+#include <dlfcn.h>
+#include <glob.h>
+
+
+/* The table that a module exports. */
+#define NXT_TLS_MODULE_SYMBOL  "nxt_tls_module"
+
+
+static const nxt_tls_lib_t *nxt_tls_module_open(nxt_task_t *task,
+    const char *file);
+static nxt_int_t nxt_tls_module_check(nxt_task_t *task, const char *file,
+    const nxt_tls_lib_t *lib);
+
+
+static const uint32_t  nxt_tls_module_compat[] = NXT_TLS_LIB_COMPAT;
+
+
+/*
+ * Loads the TLS module of the modules directory and adds it to the services.
+ * Returns NULL, with an alert that says why, if there is no usable module:
+ * the process runs on without TLS then.
+ */
+const nxt_tls_lib_t *
+nxt_tls_module_load(nxt_task_t *task)
+{
+    int                  ret;
+    glob_t               glb;
+    nxt_str_t            dir;
+    nxt_runtime_t        *rt;
+    nxt_service_t        service;
+    nxt_file_name_str_t  pattern;
+    const nxt_tls_lib_t  *lib;
+
+    rt = task->thread->runtime;
+
+    /* rt->modules is the pattern that finds the language modules. */
+    dir.start = (u_char *) rt->modules;
+    dir.length = nxt_strlen(rt->modules) - nxt_length("*.unit.so");
+
+    if (nxt_slow_path(nxt_file_name_create(rt->mem_pool, &pattern,
+                                           "%V*.tls.so%Z", &dir)
+                      != NXT_OK))
+    {
+        return NULL;
+    }
+
+    ret = glob((char *) pattern.start, 0, NULL, &glb);
+
+    if (ret != 0) {
+        nxt_alert(task, "no TLS module: %s \"%FN\"",
+                  (ret == GLOB_NOMATCH) ? "no file matches"
+                                        : "cannot search for",
+                  pattern.start);
+        return NULL;
+    }
+
+    lib = NULL;
+
+    if (glb.gl_pathc > 1) {
+        nxt_alert(task, "no TLS module is loaded: more than one file "
+                  "matches \"%FN\": \"%s\" and \"%s\"", pattern.start,
+                  glb.gl_pathv[0], glb.gl_pathv[1]);
+
+    } else {
+        lib = nxt_tls_module_open(task, glb.gl_pathv[0]);
+    }
+
+    globfree(&glb);
+
+    if (lib == NULL) {
+        return NULL;
+    }
+
+    service.type = "SSL/TLS";
+    service.name = "OpenSSL";
+    service.service = lib;
+
+    if (nxt_slow_path(nxt_service_add(rt->services, &service) != NXT_OK)) {
+        return NULL;
+    }
+
+    return lib;
+}
+
+
+static const nxt_tls_lib_t *
+nxt_tls_module_open(nxt_task_t *task, const char *file)
+{
+    void                 *dl;
+    const nxt_tls_lib_t  *lib;
+
+    dl = dlopen(file, RTLD_LOCAL | RTLD_NOW);
+
+    if (nxt_slow_path(dl == NULL)) {
+        nxt_alert(task, "failed to load TLS module \"%s\": %s",
+                  file, dlerror());
+        return NULL;
+    }
+
+    lib = dlsym(dl, NXT_TLS_MODULE_SYMBOL);
+
+    if (nxt_slow_path(lib == NULL)) {
+        nxt_alert(task, "failed to load TLS module \"%s\": no \"%s\" symbol",
+                  file, NXT_TLS_MODULE_SYMBOL);
+        goto fail;
+    }
+
+    if (nxt_slow_path(nxt_tls_module_check(task, file, lib) != NXT_OK)) {
+        goto fail;
+    }
+
+    /* The module stays loaded as long as the process runs. */
+
+    nxt_log(task, NXT_LOG_INFO, "TLS module \"%s\" loaded", file);
+
+    return lib;
+
+fail:
+
+    (void) dlclose(dl);
+
+    return NULL;
+}
+
+
+/*
+ * A table of another version can be shorter than this one, so nothing after
+ * "version" is read until the versions are equal.
+ */
+static nxt_int_t
+nxt_tls_module_check(nxt_task_t *task, const char *file,
+    const nxt_tls_lib_t *lib)
+{
+    nxt_uint_t  i, n;
+
+    if (nxt_slow_path(lib->version != NXT_TLS_LIB_VERSION)) {
+        nxt_alert(task, "failed to load TLS module \"%s\": its table version "
+                  "is %uD, unitd needs %d", file, lib->version,
+                  NXT_TLS_LIB_VERSION);
+        return NXT_ERROR;
+    }
+
+    if (nxt_slow_path(lib->compat_length != sizeof(nxt_tls_module_compat))) {
+        nxt_alert(task, "failed to load TLS module \"%s\": it was built for "
+                  "another unitd: %uD bytes of compatibility data, unitd "
+                  "has %uz", file, lib->compat_length,
+                  sizeof(nxt_tls_module_compat));
+        return NXT_ERROR;
+    }
+
+    n = nxt_nitems(nxt_tls_module_compat);
+
+    for (i = 0; i < n; i++) {
+        if (nxt_slow_path(lib->compat[i] != nxt_tls_module_compat[i])) {
+            /* The first item is the release. */
+            nxt_alert(task, "failed to load TLS module \"%s\": it was built "
+                      "for another unitd: release %uD, unitd is %uD; "
+                      "compatibility item %ui is %uD, unitd has %uD",
+                      file, lib->compat[0], nxt_tls_module_compat[0], i,
+                      lib->compat[i], nxt_tls_module_compat[i]);
+            return NXT_ERROR;
+        }
+    }
+
+    return NXT_OK;
+}

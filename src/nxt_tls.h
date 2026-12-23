@@ -147,6 +147,16 @@ struct nxt_tls_init_s {
 };
 
 
+#if (NXT_HAVE_TLS_MODULE)
+
+/*
+ * Loads the backend from a module file in the modules directory.  Returns
+ * NULL if there is none.  The router and the controller call it once.
+ */
+const nxt_tls_lib_t *nxt_tls_module_load(nxt_task_t *task);
+#endif
+
+
 #if (NXT_HAVE_OPENSSL)
 extern const nxt_tls_lib_t        nxt_openssl_lib;
 
