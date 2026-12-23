@@ -108,9 +108,10 @@ applies the files in `/docker-entrypoint.d/`, stops it and then runs the
 What to know about it:
 
 - **Use one `.json` file.**  Each one replaces the whole configuration, so
-  with several only the last one in name order stays.  The entrypoint
-  prints a warning that names it.  Before 1.37.4 the order of the
-  directory decided, and nothing was printed.
+  with several only the last one stays.  The order is that of the
+  directory, not of the names, and can change with the file system.
+  Since 1.37.4 the entrypoint prints a warning that names the file that
+  stays.
 - **Change parts of the configuration from a `.sh` script**, not from a
   wrapper around `unitd`.  The script sees the environment of the
   container, so it can set the optional values:
@@ -130,8 +131,8 @@ What to know about it:
   ```
 
   A PUT creates the last name of the path only: the second one needs
-  `"settings": {}` in the `.json` file.  Scripts run in name order (1.37.4
-  and later).  A
+  `"settings": {}` in the `.json` file.  Scripts run in the order of the
+  directory too, so use one script when the order matters.  A
   script that fails stops the container, so use `curl -f`.
 - **It runs on an empty state only.**  After `docker restart`, or with
   `/var/lib/unit/` on a volume, `unitd` loads the stored configuration and
