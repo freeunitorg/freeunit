@@ -75,9 +75,9 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        unit_response_headers() and unit_reset_statics(), which puts the
        static variables of functions back to their declared values. With PHP
        8.4 or later, a worker leaves its loop when OPcache waits for a
-       restart. Worker mode needs PHP 8.1 or later. An
-       application can have one worker target; requests for its other
-       targets get a 500 response. See docs/php-worker.md and
+       restart. Worker mode needs PHP 8.1 or later. An application can have
+       one worker target; requests for its other targets get a 500 response.
+       See docs/php-worker.md and
        https://github.com/freeunitorg/freeunit/issues/596.
 
     *) Bugfix: unitd did not exit when it could not create the pid file. The
