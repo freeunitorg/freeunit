@@ -10,6 +10,10 @@
 #include <dlfcn.h>
 #include <glob.h>
 
+#if (NXT_LINUX)
+#include <link.h>
+#endif
+
 
 /* The table that a module exports. */
 #define NXT_TLS_MODULE_SYMBOL  "nxt_tls_module"
@@ -17,6 +21,9 @@
 
 static const nxt_tls_lib_t *nxt_tls_module_open(nxt_task_t *task,
     const char *file);
+#if (NXT_LINUX)
+static nxt_int_t nxt_tls_module_complete(nxt_task_t *task, const char *name);
+#endif
 static nxt_int_t nxt_tls_module_check(nxt_task_t *task, const char *file,
     const nxt_tls_lib_t *lib);
 
@@ -98,6 +105,12 @@ nxt_tls_module_open(nxt_task_t *task, const char *file)
     void                 *dl;
     const nxt_tls_lib_t  *lib;
 
+#if (NXT_LINUX)
+    if (nxt_slow_path(nxt_tls_module_complete(task, file) != NXT_OK)) {
+        return NULL;
+    }
+#endif
+
     dl = dlopen(file, RTLD_LOCAL | RTLD_NOW);
 
     if (nxt_slow_path(dl == NULL)) {
@@ -130,6 +143,62 @@ fail:
 
     return NULL;
 }
+
+
+#if (NXT_LINUX)
+
+/*
+ * dlopen() maps the file and does not compare its size with the segments, so
+ * a file that was cut short raises SIGBUS there, and main would start the
+ * process again and again.  A linker puts the section headers at the end of
+ * the file: if they are inside it, the file is not cut.  Anything else that
+ * is wrong with the file is left to dlopen().
+ */
+static nxt_int_t
+nxt_tls_module_complete(nxt_task_t *task, const char *name)
+{
+    ssize_t          n;
+    uint64_t         end;
+    nxt_int_t        ret;
+    nxt_file_t       file;
+    ElfW(Ehdr)       eh;
+    nxt_file_info_t  fi;
+
+    nxt_memzero(&file, sizeof(nxt_file_t));
+
+    file.name = (nxt_file_name_t *) name;
+
+    ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    n = nxt_file_read(&file, (u_char *) &eh, sizeof(eh), 0);
+    ret = nxt_file_info(&file, &fi);
+
+    nxt_file_close(task, &file);
+
+    if (nxt_slow_path(n < 0 || ret != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    if (n != sizeof(eh) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) {
+        return NXT_OK;
+    }
+
+    end = (uint64_t) eh.e_shoff + (uint64_t) eh.e_shnum * eh.e_shentsize;
+
+    if (nxt_slow_path(end > (uint64_t) nxt_file_size(&fi))) {
+        nxt_alert(task, "failed to load TLS module \"%s\": the file is cut "
+                  "short: it has %O bytes and needs %uL", name,
+                  nxt_file_size(&fi), end);
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
+}
+
+#endif
 
 
 /*

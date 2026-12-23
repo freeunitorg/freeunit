@@ -285,6 +285,22 @@ def test_tls_module_not_a_library(unit):
     check_without_tls(unit, r'failed to load TLS module ".+/bad\.tls\.so": ')
 
 
+@pytest.mark.parametrize('percent', [5, 30, 60, 95])
+def test_tls_module_truncated(unit, percent):
+    if option.system != 'Linux':
+        pytest.skip('requires ELF')
+
+    unit.real_module()
+
+    module = next(Path(unit.modules).glob('*.tls.so'))
+    size = module.stat().st_size * percent // 100
+    os.truncate(module, size)
+
+    check_without_tls(
+        unit, rf'\.tls\.so": the file is cut short: it has {size} bytes'
+    )
+
+
 def test_tls_module_undefined_symbol(unit):
     unit.cc(
         'extern void no_such_function(void);\n'
