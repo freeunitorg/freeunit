@@ -1,4 +1,5 @@
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -11,12 +12,14 @@ from packaging import version
 
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
+from unit.applications.websockets import ApplicationWebsocket
 
 prerequisites = {
     'modules': {'python': lambda v: version.parse(v) >= version.parse('3.5')}
 }
 
 client = ApplicationPython(load_module='asgi')
+ws = ApplicationWebsocket()
 
 # The name of this application is in the process title.
 APP = 'ws_worker_exit'
@@ -35,6 +38,12 @@ HANDSHAKE = (
 
 # Binary frames of 100 bytes with a zero mask.
 FRAMES = (b'\x82\xe4\0\0\0\0' + b'x' * 100) * 4
+
+ALERTS = (
+    r'app process \d+ exited on signal 9',
+    r'sendmsg.+failed',
+    r'last message send failed',
+)
 
 
 def _flood(stop, opened):
@@ -87,19 +96,17 @@ def _restart(app):
     os.kill(app, signal.SIGKILL)
 
 
+@pytest.mark.parametrize('threads', [1, 4])
 @pytest.mark.parametrize('stop_app', [_kill, _restart])
-def test_asgi_websockets_worker_exit(skip_alert, stop_app):
+def test_asgi_websockets_worker_exit(skip_alert, stop_app, threads):
     """
     The router keeps working when an application process exits while its
-    connections are in use.
+    connections are in use.  With more than one thread, a connection uses
+    the port of a thread, not the main port of the process.
     """
-    skip_alert(
-        r'app process \d+ exited on signal 9',
-        r'sendmsg.+failed',
-        r'last message send failed',
-    )
+    skip_alert(*ALERTS)
 
-    client.load('websockets/discard', name=APP, processes=1)
+    client.load('websockets/discard', name=APP, processes=1, threads=threads)
 
     router = pid_by_name('unit: router')
     assert router is not None
@@ -142,3 +149,83 @@ def test_asgi_websockets_worker_exit(skip_alert, stop_app):
 
         for thread in threads:
             thread.join(10)
+
+
+def _open():
+    # The new process answers after the old one is gone.
+    for _ in range(100):
+        resp, sock, _ = ws.upgrade()
+
+        if resp['status'] == 101:
+            return sock
+
+        sock.close()
+        time.sleep(0.05)
+
+    raise AssertionError('no connection')
+
+
+@pytest.mark.skipif(
+    not os.path.isdir('/proc/self/fd'), reason='needs /proc/<pid>/fd'
+)
+@pytest.mark.parametrize('threads', [1, 4])
+def test_asgi_websockets_worker_exit_release(skip_alert, threads):
+    """
+    The router keeps the port of a process that exited only until the last
+    connection releases it.  Then it closes the descriptor and unmaps the
+    queue of the port.
+    """
+    skip_alert(*ALERTS)
+
+    client.load('websockets/discard', name=APP, processes=1, threads=threads)
+
+    router = pid_by_name('unit: router')
+    assert router is not None
+
+    def used():
+        fds = len(os.listdir(f'/proc/{router}/fd'))
+
+        with open(f'/proc/{router}/maps', encoding='utf-8') as maps:
+            shm = len(re.findall(r'unit\.\d+\.[0-9a-f]+', maps.read()))
+
+        return fds, shm
+
+    def replace_app():
+        sock = _open()
+        ws.frame_write(sock, ws.OP_BINARY, b'x' * 100)
+
+        os.kill(_wait_for_app(), signal.SIGKILL)
+
+        # The router closes the connections of the process.
+        try:
+            while sock.recv(4096):
+                pass
+
+        except OSError:
+            pass
+
+        sock.close()
+
+    def used_with_connection():
+        sock = _open()
+        ws.frame_write(sock, ws.OP_BINARY, b'x' * 100)
+        time.sleep(0.2)
+
+        try:
+            return used()
+
+        finally:
+            sock.close()
+
+    for _ in range(2):
+        replace_app()
+
+    before = used_with_connection()
+
+    for _ in range(ROUNDS):
+        replace_app()
+
+    after = used_with_connection()
+
+    assert after[0] < before[0] + ROUNDS, 'descriptors'
+    assert after[1] < before[1] + ROUNDS, 'mappings'
