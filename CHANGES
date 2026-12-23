@@ -88,6 +88,11 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        replaced conf.json. The refused file is now kept beside it as
        conf.json.rejected, and the log names it.
 
+    *) Bugfix: a stored TLS listener that could not be set up at start, for
+       example because a new OpenSSL does not know a value in
+       "conf_commands", stopped the whole configuration; now only this
+       listener stays closed, and the others run.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

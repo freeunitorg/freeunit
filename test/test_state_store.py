@@ -42,6 +42,7 @@ from conftest import unit_run, unit_stop
 from unit.applications.proto import ApplicationProto
 from unit.applications.tls import ApplicationTLS
 from unit.log import Log
+from unit.status import Status
 from unit import port as port_map
 from unit.utils import waitforsocket
 
@@ -720,7 +721,7 @@ REJECTED_CONF = {
 
 @pytest.mark.parametrize('reason', ['corrupted', 'invalid', 'router'])
 def test_state_store_rejected_kept(
-    requires_restart, require, skip_alert, reason
+    requires_restart, skip_alert, reason
 ):
     """The first store after a refused start keeps the refused file.
 
@@ -728,14 +729,19 @@ def test_state_store_rejected_kept(
     a file without the listeners and applications of the refused one."""
 
     if reason == 'router':
-        require({'modules': {'openssl': 'any'}})
+        try:
+            with open('/proc/sys/net/ipv4/ip_nonlocal_bind') as f:
+                if f.read().strip() != '0':
+                    pytest.skip('ip_nonlocal_bind lets 192.0.2.1 be bound')
+        except OSError:
+            pass
 
     skip_alert(
         r'failed to restore previous configuration',
         r'the previous configuration is invalid',
         r'failed to apply previous configuration',
         r'failed to apply new conf',
-        r'SSL_CONF_cmd',
+        r'bind\(.+\) failed',
         r'unlink\(".+conf\.json\.tmp"\) failed',
         r'failed to store current configuration',
         r'state store child \d+ failed',
@@ -749,12 +755,9 @@ def test_state_store_rejected_kept(
 
     try:
         if reason == 'router':
-            # A bundle is needed to get as far as the commands.
-            unit_run(state_dir=str(statedir))
-            client_tls.certificate()
-            unit_stop()
-
-            content = json.dumps(port_map.expected(REJECTED_CONF))
+            # An address for documentation (RFC 5737): bind() fails.
+            content = '{"listeners": {"192.0.2.1:8080": {"pass": "routes"}}, '
+            content += '"routes": []}'
 
         elif reason == 'invalid':
             content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
@@ -795,6 +798,106 @@ def test_state_store_rejected_kept(
 
         assert 'success' in client.conf({}, 'settings'), 'store after a restart'
         assert rejected.read_text() == content, 'a good start keeps no copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_tls_listener(
+    requires_restart, require, skip_alert
+):
+    """A TLS listener that cannot be set up at start does not stop the
+    others, and the configuration stays."""
+
+    require({'modules': {'openssl': 'any'}})
+
+    skip_alert(r'failed to set up TLS', r'SSL_CONF_cmd', r'failed to apply')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        unit_run(state_dir=str(statedir))
+        client_tls.certificate()
+        unit_stop()
+
+        conf = port_map.expected(REJECTED_CONF)
+        (statedir / 'conf.json').write_text(json.dumps(conf))
+
+        unit_run(state_dir=str(statedir))
+        waitforsocket(port_map.port(8080))
+
+        assert client.get()['status'] == 204, 'the plain listener'
+        assert client.conf_get('listeners') == conf['listeners'], 'conf stays'
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(('127.0.0.1', port_map.port(8081)))
+
+        # A change from a client is still all or nothing.
+        assert 'error' in client.conf('[]', 'routes'), 'refused change'
+        assert client.get()['status'] == 204, 'still runs'
+
+        # The operator corrects the value.
+        assert 'success' in client.conf_delete(
+            f'listeners/*:{port_map.port(8081)}/tls/conf_commands'
+        ), 'correct'
+        assert (
+            client_tls.get_ssl(port=8081)['status'] == 204
+        ), 'the TLS listener'
+        assert not (statedir / 'conf.json.rejected').exists(), 'no copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_tls_listener_released(
+    requires_restart, require, skip_alert, monkeypatch
+):
+    """The configuration that ran without its TLS listener is released."""
+
+    require({'modules': {'openssl': 'any', 'python': 'any'}})
+
+    skip_alert(r'failed to set up TLS', r'SSL_CONF_cmd')
+
+    # unit_run() checks that /status lists no application.
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        unit_run(state_dir=str(statedir))
+        client_tls.certificate()
+        unit_stop()
+
+        conf = json.loads(json.dumps(REJECTED_CONF))
+        conf['listeners']['*:8080']['pass'] = 'applications/empty'
+        conf['applications'] = {
+            "empty": {
+                "type": "python",
+                "processes": 1,
+                "path": f'{Path(__file__).parent}/python/empty',
+                "module": "wsgi",
+            }
+        }
+        (statedir / 'conf.json').write_text(
+            json.dumps(port_map.expected(conf))
+        )
+
+        unit_run(state_dir=str(statedir))
+        waitforsocket(port_map.port(8080))
+
+        assert client.get()['status'] == 200, 'the plain listener'
+        assert 'success' in client.conf(
+            {"listeners": {}, "applications": {}}
+        ), 'remove all'
+
+        assert Log.wait_for_record(
+            r'app process \d+ exited'
+        ), 'the application stops'
 
     finally:
         unit_stop()

@@ -133,6 +133,16 @@ an empty one, and the next change of any part replaced conf.json.  The refused
 file is now kept beside it as conf.json.rejected, and the log names it.
 </para>
 </change>
+
+<change type="bugfix">
+<para>
+a stored TLS listener that could not be set up at start, for example because a
+new OpenSSL does not know a value in "conf_commands", stopped the whole
+configuration; now only this listener stays closed, and the others run.
+</para>
+</change>
+
+
 </changes>
 
 
