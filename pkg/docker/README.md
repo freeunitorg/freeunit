@@ -137,8 +137,10 @@ What to know about it:
 - **It runs on an empty state only.**  After `docker restart`, or with
   `/var/lib/unit/` on a volume, `unitd` loads the stored configuration and
   no script runs, so a changed environment variable does not reach it.
-- **The applications start twice.**  The temporary `unitd` starts them as
-  the final one does, so an ASGI `lifespan` startup runs in both.
+- **The applications start twice when `spare` is not 0.**  The temporary
+  `unitd` starts them as the final one does, so an ASGI `lifespan` startup
+  runs in both.  With `"spare": 0` neither starts a process before the
+  first request, so the startup runs once.
 - **The control socket answers one request per connection.**  Each answer
   has `Connection: close` and the connection closes after it.  One `curl`
   per request works; a client that keeps its connection open has to open
