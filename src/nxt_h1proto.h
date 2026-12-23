@@ -95,10 +95,11 @@ struct nxt_h1proto_s {
  * The h1proto object is kept in the connection's socket.data, but that slot
  * is not the h1proto's alone: the peer side of a proxied request keeps
  * nxt_http_peer_t there, so that the generic connection handlers hand the
- * peer to the peer handlers (nxt_h1p_peer_connect()), and nxt_h1p_closing()
- * empties the slot.  Every h1proto points back at the connection that owns
- * it -- the accept path and the peer path bind them together, and the
- * keep-alive path zeroes the h1proto up to, never including, conn -- so the
+ * peer to the peer handlers (nxt_h1p_peer_connect()), and
+ * nxt_http_conn_closing() empties the slot.  Every h1proto points back at the
+ * connection that owns it -- the accept path and the peer path bind them
+ * together, and the keep-alive path zeroes the h1proto up to, never
+ * including, conn -- so the
  * object is a h1proto for this connection only when it does.  Reading the
  * slot without this check hands a peer object to code that reads it as a
  * h1proto: the conn field then comes from beyond that object, a zero that

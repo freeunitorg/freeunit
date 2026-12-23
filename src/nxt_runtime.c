@@ -502,7 +502,7 @@ nxt_runtime_quit(nxt_task_t *task, nxt_uint_t status)
  * Each conn is handed to its own protocol through c->read_state's
  * close_handler, the same contract nxt_conn_accept_close_idle_handler()
  * (nxt_conn_accept.c) uses to reclaim idle conns under fd pressure.  That
- * handler ends in the protocol's free path -- nxt_h1p_conn_free() for a
+ * handler ends in the protocol's free path -- nxt_http_conn_free() for a
  * router conn, nxt_controller_conn_free() for a controller conn -- which
  * releases everything the runtime cannot know about: the sockaddr from the
  * engine cache (nxt_conn_accept_alloc()), and for the router the listener

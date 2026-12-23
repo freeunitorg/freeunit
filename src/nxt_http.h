@@ -411,6 +411,17 @@ struct nxt_http_action_s {
 
 
 typedef struct {
+    /*
+     * The connection preface is over.  c->read is NULL or an empty buffer
+     * for the first read, and the protocol sets c->read_state.
+     */
+    void (*conn_start)(nxt_task_t *task, nxt_conn_t *c);
+    /*
+     * The wait for the first byte is over: a timeout, or the listener
+     * closes.  The protocol can send a last response, and closes.
+     */
+    void (*conn_idle_close)(nxt_task_t *task, nxt_conn_t *c);
+
     void (*body_read)(nxt_task_t *task, nxt_http_request_t *r);
     void (*local_addr)(nxt_task_t *task, nxt_http_request_t *r);
     void (*header_send)(nxt_task_t *task, nxt_http_request_t *r,
@@ -518,6 +529,9 @@ nxt_int_t nxt_http_init(nxt_task_t *task);
 nxt_int_t nxt_http_response_hash_init(nxt_task_t *task);
 
 void nxt_http_conn_init(nxt_task_t *task, void *obj, void *data);
+void nxt_http_conn_closing(nxt_task_t *task, nxt_conn_t *c);
+nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c, uintptr_t data);
+
 nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
 void nxt_http_request_error(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_status_t status);

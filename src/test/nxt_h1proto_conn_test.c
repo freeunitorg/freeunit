@@ -6,8 +6,8 @@
  * The slot that carries a h1proto is shared: the peer side of a proxied
  * request keeps nxt_http_peer_t in the connection's socket.data, so that the
  * generic connection handlers hand the peer to the peer handlers, and
- * nxt_h1p_closing() empties the slot.  A h1proto keeps the connection that
- * owns it in conn, so the object is a h1proto for this connection only when
+ * nxt_http_conn_closing() empties the slot.  A h1proto keeps the connection
+ * that owns it in conn, so the object is a h1proto for this connection only when
  * it points back at it.
  *
  * Reading the slot without that check is what crashed the router in
