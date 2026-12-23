@@ -1,0 +1,178 @@
+
+# Copyright (C) FreeUnit Community
+
+
+shift
+
+for nxt_option; do
+
+    case "$nxt_option" in
+        -*=*) value=`echo "$nxt_option" | sed -e 's/[-_a-zA-Z0-9]*=//'`     ;;
+           *) value="" ;;
+    esac
+
+    case "$nxt_option" in
+
+        --module=*)          NXT_RUSTLS_MODULE="$value"                      ;;
+        --include-path=*)    NXT_RUSTLS_INCLUDE_PATH="$value"                ;;
+        --lib-path=*)        NXT_RUSTLS_LIB_PATH="$value"                    ;;
+
+        --help)
+            cat << END
+
+    --module=NAME             set unit TLS module name, default: "rustls"
+    --include-path=DIRECTORY  set directory path to rustls.h of rustls-ffi
+    --lib-path=DIRECTORY      set directory path to librustls_ffi.a
+
+END
+            exit 0
+        ;;
+
+        *)
+            echo
+            echo $0: error: invalid rustls option \"$nxt_option\"
+            echo
+            exit 1
+        ;;
+    esac
+
+done
+
+
+if [ ! -f $NXT_AUTOCONF_DATA ]; then
+   echo
+   echo Please run common $0 before configuring module \"$nxt_module\".
+   echo
+   exit 1
+fi
+
+. $NXT_AUTOCONF_DATA
+
+
+if [ "${NXT_TLS_MODULE:-NO}" != YES ]; then
+    $echo
+    $echo $0: error: the TLS module needs unitd configured with --tls-module \
+        and without --openssl.
+    $echo
+    exit 1;
+fi
+
+
+NXT_RUSTLS_MODULE=${NXT_RUSTLS_MODULE=rustls}
+NXT_RUSTLS_INCLUDE_PATH=${NXT_RUSTLS_INCLUDE_PATH=}
+NXT_RUSTLS_LIB_PATH=${NXT_RUSTLS_LIB_PATH=}
+
+
+$echo "configuring rustls module"
+$echo "configuring rustls module ..." >> $NXT_AUTOCONF_ERR
+
+nxt_rustls_incs=
+nxt_rustls_libs="-lrustls_ffi"
+
+if [ -n "$NXT_RUSTLS_INCLUDE_PATH" ]; then
+    nxt_rustls_incs="-I$NXT_RUSTLS_INCLUDE_PATH"
+fi
+
+if [ -n "$NXT_RUSTLS_LIB_PATH" ]; then
+    nxt_rustls_libs="-L$NXT_RUSTLS_LIB_PATH $nxt_rustls_libs"
+fi
+
+# The native libraries of a Rust static library, from
+# "cargo rustc -- --print native-static-libs" on Linux.  The Rust code
+# stays hidden in the module.
+nxt_rustls_libs="-Wl,--exclude-libs,ALL $nxt_rustls_libs \
+    -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
+
+
+nxt_feature="rustls-ffi"
+nxt_feature_name=NXT_HAVE_RUSTLS
+nxt_feature_run=value
+nxt_feature_incs="$nxt_rustls_incs"
+nxt_feature_libs="$nxt_rustls_libs"
+nxt_feature_test="#include <stdio.h>
+                  #include <rustls.h>
+
+                  int main(void) {
+                      rustls_str  v;
+
+                      v = rustls_version();
+                      printf(\"\\\"%.*s\\\"\", (int) v.len, v.data);
+                      return 0;
+                  }"
+. auto/feature
+
+if [ $nxt_found = no ]; then
+    $echo
+    $echo $0: error: no rustls-ffi found.
+    $echo
+    exit 1;
+fi
+
+
+if grep "^$NXT_RUSTLS_MODULE:" $NXT_MAKEFILE > /dev/null 2>&1; then
+    $echo
+    $echo $0: error: duplicate \"$NXT_RUSTLS_MODULE\" module configured.
+    $echo
+    exit 1;
+fi
+
+
+$echo " + rustls module: ${NXT_RUSTLS_MODULE}.tls.so"
+
+. auto/cc/deps
+
+$echo >> $NXT_MAKEFILE
+
+nxt_src=src/nxt_rustls.c
+nxt_obj=${nxt_src%.c}-$NXT_RUSTLS_MODULE.o
+nxt_dep=${nxt_src%.c}-$NXT_RUSTLS_MODULE.dep
+nxt_dep_flags=`nxt_gen_dep_flags`
+nxt_dep_post=`nxt_gen_dep_post`
+nxt_objs="$NXT_BUILD_DIR/$nxt_obj"
+
+cat << END >> $NXT_MAKEFILE
+
+$NXT_BUILD_DIR/$nxt_obj:	$nxt_src $NXT_VERSION_H
+	\$(PP_CC) \$@
+	\$(v)\$(CC) -c \$(CFLAGS) -DNXT_HAVE_RUSTLS \$(NXT_INCS) $nxt_rustls_incs \\
+	$nxt_dep_flags \\
+	-o $NXT_BUILD_DIR/$nxt_obj $nxt_src
+	$nxt_dep_post
+
+-include $NXT_BUILD_DIR/$nxt_dep
+
+END
+
+
+nxt_so=$NXT_BUILD_DIR/lib/unit/modules/${NXT_RUSTLS_MODULE}.tls.so
+
+cat << END >> $NXT_MAKEFILE
+
+.PHONY: ${NXT_RUSTLS_MODULE}
+.PHONY: ${NXT_RUSTLS_MODULE}-install
+.PHONY: ${NXT_RUSTLS_MODULE}-uninstall
+
+all: ${NXT_RUSTLS_MODULE}
+
+${NXT_RUSTLS_MODULE}:	$nxt_so
+
+$nxt_so:	$nxt_objs
+	\$(PP_LD) \$@
+	\$(v)\$(NXT_MODULE_LINK) -o \$@ \\
+	$nxt_objs $nxt_rustls_libs $NXT_LD_OPT
+
+
+install: ${NXT_RUSTLS_MODULE}-install
+
+${NXT_RUSTLS_MODULE}-install: ${NXT_RUSTLS_MODULE} install-check
+	install -d \$(DESTDIR)$NXT_MODULESDIR
+	install -p $nxt_so \$(DESTDIR)$NXT_MODULESDIR/
+
+
+uninstall: ${NXT_RUSTLS_MODULE}-uninstall
+
+${NXT_RUSTLS_MODULE}-uninstall:
+	rm -f \$(DESTDIR)$NXT_MODULESDIR/${NXT_RUSTLS_MODULE}.tls.so
+	@rmdir -p \$(DESTDIR)$NXT_MODULESDIR 2>/dev/null || true
+
+END

@@ -9,6 +9,10 @@ case "$nxt_module" in
        . auto/modules/openssl
    ;;
 
+   rustls)
+       . auto/modules/rustls
+   ;;
+
    python)
        . auto/modules/python
    ;;
