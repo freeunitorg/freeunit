@@ -4355,6 +4355,7 @@ nxt_h1p_peer_timer_value(nxt_conn_t *c, uintptr_t data)
 static void
 nxt_h1p_peer_close(nxt_task_t *task, nxt_http_peer_t *peer)
 {
+    nxt_buf_t   *b;
     nxt_conn_t  *c;
 
     nxt_debug(task, "h1p peer close");
@@ -4402,6 +4403,17 @@ nxt_h1p_peer_close(nxt_task_t *task, nxt_http_peer_t *peer)
     c->block_read = 1;
     nxt_timer_disable(task->thread->engine, &c->read_timer);
     nxt_timer_disable(task->thread->engine, &c->write_timer);
+
+    /*
+     * The request was not sent completely.  The header buffer holds a retain
+     * of the request pool, and nxt_conn_close() only drops the pointer.
+     */
+    if (c->write != NULL) {
+        b = c->write;
+        c->write = NULL;
+
+        nxt_sendbuf_drain(task, &task->thread->engine->fast_work_queue, b);
+    }
 
     if (c->socket.fd != -1) {
         c->write_state = &nxt_h1p_peer_close_state;
