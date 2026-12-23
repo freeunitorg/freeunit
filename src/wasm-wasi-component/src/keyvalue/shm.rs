@@ -72,6 +72,8 @@ struct EntryHead {
     klen: u32,
     vlen: u32,
     order: u64,
+    /// The time of `now_ms()` at which the entry is gone, or 0 for never.
+    expires: u64,
 }
 
 /// The start of every free block.
@@ -82,6 +84,21 @@ struct FreeHead {
 }
 
 const HEAD: usize = std::mem::size_of::<EntryHead>();
+
+/// Milliseconds of a clock that every process of the host reads alike.
+fn now_ms() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+}
+
+fn expired(expires: u64) -> bool {
+    expires != 0 && now_ms() >= expires
+}
 
 pub struct HostStore {
     base: *mut u8,
@@ -362,16 +379,66 @@ impl Guard<'_> {
         }
     }
 
-    fn get(&self, key: &str) -> Option<Vec<u8>> {
+    /// The value and the expiry of `key`.  An expired entry is removed.
+    fn get(&mut self, key: &str) -> Option<(Vec<u8>, u64)> {
         let s = self.store;
         // SAFETY: under the lock.
         unsafe {
-            s.find(key, s.hash(key))
-                .map(|(off, _)| s.value_of(off).to_vec())
+            let (off, link) = s.find(key, s.hash(key))?;
+            let expires = (*s.at::<EntryHead>(off)).expires;
+            if expired(expires) {
+                self.writing();
+                s.remove(off, link);
+                return None;
+            }
+            Some((s.value_of(off).to_vec(), expires))
         }
     }
 
-    fn set(&mut self, key: &str, value: &[u8]) -> Result<(), KvError> {
+    /// Remove every expired entry.  `true` if there was one.
+    fn sweep(&mut self) -> bool {
+        let s = self.store;
+        let mut found = false;
+        // SAFETY: under the lock.
+        unsafe {
+            for i in 0..s.nbuckets {
+                let mut link = s.base.add(s.buckets_off).cast::<u64>().add(i);
+                while *link != 0 {
+                    let off = *link as usize - 1;
+                    let e = s.at::<EntryHead>(off);
+                    if expired((*e).expires) {
+                        self.writing();
+                        s.remove(off, link);
+                        found = true;
+                    } else {
+                        link = std::ptr::addr_of_mut!((*e).next);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Store the value.  A store that is full drops its expired entries,
+    /// which nothing else does for a key that is not read again.
+    fn set(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        expires: u64,
+    ) -> Result<(), KvError> {
+        match self.put(key, value, expires) {
+            Err(_) if self.sweep() => self.put(key, value, expires),
+            r => r,
+        }
+    }
+
+    fn put(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        expires: u64,
+    ) -> Result<(), KvError> {
         let s = self.store;
         let too_long = || KvError::Other("the key or value is too long".into());
         let klen = u32::try_from(key.len()).map_err(|_| too_long())?;
@@ -398,6 +465,7 @@ impl Guard<'_> {
                         value.len(),
                     );
                     (*e).vlen = vlen;
+                    (*e).expires = expires;
                     return Ok(());
                 }
             }
@@ -429,6 +497,7 @@ impl Guard<'_> {
                 klen,
                 vlen,
                 order: u64::from(order),
+                expires,
             };
             std::ptr::copy_nonoverlapping(
                 key.as_ptr(),
@@ -473,11 +542,21 @@ impl Drop for Guard<'_> {
 
 impl KvBackend for HostStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
-        Ok(self.lock()?.get(key))
+        Ok(self.lock()?.get(key).map(|(v, _)| v))
     }
 
     fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError> {
-        self.lock()?.set(key, value)
+        self.lock()?.set(key, value, 0)
+    }
+
+    fn set_with_ttl(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl_ms: u64,
+    ) -> Result<(), KvError> {
+        self.lock()?
+            .set(key, value, now_ms().saturating_add(ttl_ms))
     }
 
     fn delete(&self, key: &str) -> Result<(), KvError> {
@@ -502,9 +581,12 @@ impl KvBackend for HostStore {
                     *self.base.add(self.buckets_off).cast::<u64>().add(i);
                 while next != 0 {
                     let off = next as usize - 1;
-                    keys.push(
-                        String::from_utf8_lossy(self.key_of(off)).into_owned(),
-                    );
+                    if !expired((*self.at::<EntryHead>(off)).expires) {
+                        keys.push(
+                            String::from_utf8_lossy(self.key_of(off))
+                                .into_owned(),
+                        );
+                    }
                     next = (*self.at::<EntryHead>(off)).next;
                 }
                 i += 1;
@@ -516,8 +598,11 @@ impl KvBackend for HostStore {
 
     fn increment(&self, key: &str, delta: u64) -> Result<u64, KvError> {
         let mut g = self.lock()?;
-        let (n, bytes) = incremented(g.get(key).as_deref(), delta)?;
-        g.set(key, &bytes)?;
+        // A counter with an expiry keeps it: that is a rate limit.
+        let old = g.get(key);
+        let (n, bytes) =
+            incremented(old.as_ref().map(|(v, _)| v.as_slice()), delta)?;
+        g.set(key, &bytes, old.map_or(0, |(_, expires)| expires))?;
         Ok(n)
     }
 }
@@ -663,6 +748,30 @@ mod tests {
             panic!("list")
         };
         assert!(past.is_empty());
+    }
+
+    #[test]
+    fn expired_entries_are_gone_and_make_room() {
+        let s = HostStore::create(64 * 1024).unwrap();
+        let v = vec![0u8; 900];
+        let mut n = 0;
+        while s.set_with_ttl(&format!("k{n}"), &v, 200).is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 64);
+        assert!(matches!(s.exists("k0"), Ok(true)));
+        assert!(s.set("new", &v).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // Nobody reads k1..k63 again: the write that finds no room drops them.
+        assert!(s.set("new", &v).is_ok());
+        assert!(matches!(s.get("k0"), Ok(None)));
+        let Ok((keys, None)) = s.list_keys(0) else {
+            panic!("list")
+        };
+        assert_eq!(keys, ["new"]);
+        assert!(s.set_with_ttl("c", b"1", 60_000).is_ok());
+        assert!(matches!(s.increment("c", 1), Ok(2)));
+        assert!(s.lock().ok().unwrap().get("c").unwrap().1 != 0);
     }
 
     #[test]

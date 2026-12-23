@@ -342,7 +342,7 @@ def test_wasm_component_keyvalue_invalid():
     assert 'success' in conf_kv({}), 'empty'
 
     resp = conf_kv({"scope": "cluster"})
-    assert 'must be "process" or "host"' in resp.get('detail', '')
+    assert 'must be "process", "host" or "redis"' in resp.get('detail', '')
     assert 'error' in conf_kv({"scope": 1}), 'scope not a string'
     assert 'success' in conf_kv({"scope": "process"}), 'process'
     assert 'success' in conf_kv({"scope": "host"}), 'host'

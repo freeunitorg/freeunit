@@ -29,6 +29,7 @@
 //! * There is one bucket.  `open()` accepts only "" and "default" (the
 //!   same bucket); any other identifier gives `no-such-store`.
 
+pub mod redis;
 pub mod shm;
 
 use std::collections::BTreeMap;
@@ -52,6 +53,7 @@ mod generated {
     });
 }
 
+use generated::unit::keyvalue::expirable;
 use generated::wasi::keyvalue;
 
 /// The default for "keyvalue": {"max_size"}, in bytes.
@@ -65,6 +67,7 @@ const LIST_KEYS_PAGE: usize = 1000;
 pub enum Scope {
     Process,
     Host,
+    Redis,
 }
 
 /// Where the data of one application lives.  One bucket, so no bucket
@@ -76,6 +79,16 @@ pub trait KvBackend: Send + Sync {
     fn set(&self, key: &str, value: &[u8]) -> Result<(), KvError>;
 
     fn delete(&self, key: &str) -> Result<(), KvError>;
+
+    /// `set`, and the key is gone `ttl_ms` later.
+    fn set_with_ttl(
+        &self,
+        _key: &str,
+        _value: &[u8],
+        _ttl_ms: u64,
+    ) -> Result<(), KvError> {
+        Err(KvError::Other("this store has no expiry".into()))
+    }
 
     fn exists(&self, key: &str) -> Result<bool, KvError> {
         Ok(self.get(key)?.is_some())
@@ -392,14 +405,27 @@ impl keyvalue::atomics::Host for KvView<'_> {
     }
 }
 
+impl expirable::Host for KvView<'_> {
+    fn set_with_ttl(
+        &mut self,
+        bucket: Resource<KvBucket>,
+        key: String,
+        value: Vec<u8>,
+        ttl_ms: u64,
+    ) -> Result<(), KvError> {
+        self.bucket(&bucket)?.set_with_ttl(&key, &value, ttl_ms)
+    }
+}
+
 struct HasKv;
 
 impl HasData for HasKv {
     type Data<'a> = KvView<'a>;
 }
 
-/// Link `wasi:keyvalue/{store,batch}`, and `atomics` when the backend is
-/// shared by every worker of the application.
+/// Link `wasi:keyvalue/{store,batch}`; `atomics` and
+/// `unit:keyvalue/expirable` too when the backend is shared by every worker
+/// of the application.
 pub fn add_to_linker<T: Send + 'static>(
     linker: &mut Linker<T>,
     f: fn(&mut T) -> KvView<'_>,
@@ -409,6 +435,7 @@ pub fn add_to_linker<T: Send + 'static>(
     keyvalue::batch::add_to_linker::<_, HasKv>(linker, f)?;
     if atomics {
         keyvalue::atomics::add_to_linker::<_, HasKv>(linker, f)?;
+        expirable::add_to_linker::<_, HasKv>(linker, f)?;
     }
     Ok(())
 }

@@ -1,0 +1,11 @@
+// wasi:keyvalue has no expiry.  This interface adds it, for the backends
+// that can drop a value by itself: "scope": "host" and "scope": "redis".
+package unit:keyvalue@0.1.0;
+
+interface expirable {
+  use wasi:keyvalue/store@0.2.0-draft.{bucket, error};
+
+  /// Like bucket.set(), but the key is gone `ttl-ms` milliseconds later.
+  set-with-ttl: func(bucket: borrow<bucket>, key: string, value: list<u8>,
+                     ttl-ms: u64) -> result<_, error>;
+}

@@ -1372,6 +1372,9 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_keyvalue_members[] = {
         .name       = nxt_string("scope"),
         .type       = NXT_CONF_VLDT_STRING,
         .validator  = nxt_conf_vldt_wasm_wc_kv_scope,
+    }, {
+        .name       = nxt_string("server"),
+        .type       = NXT_CONF_VLDT_STRING,
     },
 
     NXT_CONF_VLDT_END
@@ -4695,15 +4698,18 @@ nxt_conf_vldt_wasm_wc_kv_scope(nxt_conf_validation_t *vldt,
 
     static const nxt_str_t  process = nxt_string("process");
     static const nxt_str_t  host = nxt_string("host");
+    static const nxt_str_t  redis = nxt_string("redis");
 
     nxt_conf_get_string(value, &scope);
 
-    if (nxt_strstr_eq(&scope, &process) || nxt_strstr_eq(&scope, &host)) {
+    if (nxt_strstr_eq(&scope, &process) || nxt_strstr_eq(&scope, &host)
+        || nxt_strstr_eq(&scope, &redis))
+    {
         return NXT_OK;
     }
 
-    return nxt_conf_vldt_error(vldt, "The \"scope\" must be \"process\" "
-                               "or \"host\".");
+    return nxt_conf_vldt_error(vldt, "The \"scope\" must be \"process\""
+                               ", \"host\" or \"redis\".");
 }
 
 

@@ -12,4 +12,5 @@ world keyvalue {
   import wasi:keyvalue/store@0.2.0-draft;
   import wasi:keyvalue/batch@0.2.0-draft;
   import wasi:keyvalue/atomics@0.2.0-draft;
+  import unit:keyvalue/expirable@0.1.0;
 }

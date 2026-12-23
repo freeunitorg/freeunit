@@ -16,14 +16,14 @@ use tokio::sync::mpsc;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::p2::add_to_linker_async;
-use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView,
-                    WasiView};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
-use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody,
-                         WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks,
-                         WasiHttpView};
+use wasmtime_wasi_http::{
+    Error as HttpError, RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView,
+    WasiHttpHooks, WasiHttpView,
+};
 
 #[allow(
     non_camel_case_types,
@@ -132,6 +132,7 @@ unsafe extern "C" fn setup(
                 bindings::nxt_conf_get_string(scope_ptr, &mut s);
                 match std::slice::from_raw_parts(s.start, s.length) {
                     b"host" => keyvalue::Scope::Host,
+                    b"redis" => keyvalue::Scope::Redis,
                     _ => keyvalue::Scope::Process,
                 }
             };
@@ -145,13 +146,31 @@ unsafe extern "C" fn setup(
                         |e| e.context("failed to create the keyvalue store"),
                     )?,
                 )),
-                keyvalue::Scope::Process => None,
+                _ => None,
+            };
+
+            // "server": the address of the Redis, "scope": "redis" only.
+            let server_ptr = bindings::nxt_conf_get_object_member(
+                wasm_conf.keyvalue,
+                &mut bindings::nxt_string("server"),
+                ptr::null_mut(),
+            );
+            let server = if server_ptr.is_null() {
+                "127.0.0.1:6379".to_string()
+            } else {
+                let mut s = bindings::nxt_string("");
+                bindings::nxt_conf_get_string(server_ptr, &mut s);
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    s.start, s.length,
+                ))
+                .into_owned()
             };
 
             Some(KvConfig {
                 max_size,
                 scope,
                 host,
+                server,
             })
         };
 
@@ -264,6 +283,8 @@ struct KvConfig {
     /// With "scope": "host", the store the prototype mapped before it
     /// forked this worker.
     host: Option<Arc<keyvalue::shm::HostStore>>,
+    /// With "scope": "redis", the address of the server.
+    server: String,
 }
 
 struct GlobalState {
@@ -369,7 +390,7 @@ impl GlobalState {
         // below, at start, rather than on its first request.
         let kv = match &global_config.keyvalue {
             Some(conf) => {
-                let atomics = conf.scope == keyvalue::Scope::Host;
+                let atomics = conf.scope != keyvalue::Scope::Process;
                 keyvalue::add_to_linker(
                     &mut linker,
                     |s: &mut StoreState| keyvalue::KvView {
@@ -383,6 +404,9 @@ impl GlobalState {
                 })?;
                 let kv: Arc<dyn keyvalue::KvBackend> = match &conf.host {
                     Some(host) => host.clone(),
+                    None if conf.scope == keyvalue::Scope::Redis => Arc::new(
+                        keyvalue::redis::RedisStore::new(conf.server.clone()),
+                    ),
                     None => {
                         Arc::new(keyvalue::ProcessStore::new(conf.max_size))
                     }
