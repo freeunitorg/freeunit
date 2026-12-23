@@ -138,17 +138,24 @@ def test_status_socket_absent_by_default(unitd):
     assert not list(Path(unit.dir).glob('status*')), 'no status files'
 
 
-def test_status_socket_other_user(unitd):
+@pytest.mark.parametrize(
+    'args',
+    [('--status-mode', '0666'), ('--status-user', 'nobody')],
+    ids=['mode', 'user'],
+)
+def test_status_socket_other_user(unitd, args):
     """A peer with another uid may read /status through the status
-    socket.  The control socket still rejects it, even when its file
-    mode would let it connect."""
+    socket when the mode or the owner of the socket file lets it.  The
+    control socket still rejects it, even when its file mode would let it
+    connect: the owner of the status socket is no peer of the control
+    socket."""
     if os.geteuid() != 0:
         pytest.skip('requires root')
 
     user = nobody()
     peer = (user.pw_uid, user.pw_gid, [])
 
-    unit = unitd('--status-mode', '0666', status=True)
+    unit = unitd(*args, status=True)
 
     os.chmod(unit.control, 0o666)
 
@@ -174,6 +181,9 @@ def test_status_socket_same_as_control(unitd):
     unit = unitd('--status', 'unix:{dir}/control.unit.sock', wait=False)
 
     assert unit.process.wait(timeout=TIMEOUT) != 0, 'unitd refused to start'
+
+    # Neither the socket nor the temporary name it was bound to is left.
+    assert not list(Path(unit.dir).glob('*.sock*')), 'no socket file'
 
 
 def test_status_socket_abstract(unitd):
@@ -223,7 +233,6 @@ def test_status_socket_connection_limit(unitd):
     control socket.  unitd runs with 128 descriptors, and the peer opens
     200 status connections, each with one byte of a request, so that none
     of them is idle and reclaimed."""
-
 
     # The soft and the hard limit: unitd raises its soft limit to the hard
     # one.

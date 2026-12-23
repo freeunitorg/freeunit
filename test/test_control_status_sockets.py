@@ -12,8 +12,11 @@ to the peers that it trusts, the status socket "GET /status" and
 and test_control_socket_*.py for what only the control socket does.
 """
 
+import json
 import os
+import signal
 import stat
+import time
 from pathlib import Path
 
 import pytest
@@ -110,8 +113,8 @@ def test_socket_failed_start(unitd, kind):
     assert not Path(unit.control).exists(), 'control socket file'
 
 
-def children(pid):
-    """The /proc entries of the children of pid, by title."""
+def processes(pgid):
+    """The /proc entries of the processes of the group pgid, by title."""
     found = {}
 
     for entry in Path('/proc').iterdir():
@@ -121,7 +124,8 @@ def children(pid):
         except (OSError, IndexError):
             continue
 
-        if int(fields[1]) == pid:
+        # A zombie has no title.
+        if title and int(fields[2]) == pgid:
             found[title.split('\0')[0].strip()] = entry
 
     return found
@@ -138,16 +142,56 @@ def holds(proc, inode):
     return False
 
 
+def wait_for(done):
+    deadline = time.monotonic() + TIMEOUT
+
+    while not done():
+        assert time.monotonic() < deadline, 'timeout'
+        time.sleep(0.1)
+
+
 @pytest.mark.skipif(option.system != 'Linux', reason='/proc is Linux only')
-def test_sockets_fd(unitd):
-    """Only main and the controller hold the listening sockets."""
+@pytest.mark.parametrize('state', ['start', 'respawn', 'application'])
+def test_sockets_fd(unitd, require, state):
+    """Only main and the controller hold the listening sockets.  main keeps
+    them for a controller that it starts again, which serves both as the
+    first one did.  An application must not have them: it could answer in
+    place of the controller."""
+    if state == 'application':
+        require({'modules': {'python': 'any'}})
+
     unit = unitd(status=True)
     main = unit.process.pid
+
+    if state == 'respawn':
+        old = processes(main)['unit: controller']
+        os.kill(int(old.name), signal.SIGKILL)
+
+        wait_for(
+            lambda: processes(main).get('unit: controller') not in (None, old)
+        )
 
     for kind in KINDS:
         assert api(getattr(unit, kind)) == API[kind], f'{kind} API'
 
-    procs = children(main)
+    if state == 'application':
+        conf = {
+            'applications': {
+                'app': {
+                    'type': 'python',
+                    'processes': 1,
+                    'path': f'{option.test_dir}/python/empty',
+                    'module': 'wsgi',
+                }
+            }
+        }
+
+        resp = req('put', '/config', unit.control, json.dumps(conf))
+        assert resp['status'] == 200, resp['body']
+
+        wait_for(lambda: 'unit: "app" application' in processes(main))
+
+    procs = processes(main)
     assert {'unit: controller', 'unit: router'} <= procs.keys(), 'processes'
 
     rows = Path(f'/proc/{main}/net/unix').read_text().splitlines()[1:]
@@ -163,5 +207,6 @@ def test_sockets_fd(unitd):
         ]
         assert len(inodes) == 1, f'listening socket {path}'
 
-        assert holds(procs['unit: controller'], inodes[0]), 'controller'
-        assert not holds(procs['unit: router'], inodes[0]), f'router: {path}'
+        for title, proc in procs.items():
+            keeps = title.startswith(('unit: main', 'unit: controller'))
+            assert holds(proc, inodes[0]) == keeps, f'{title}: {path}'
