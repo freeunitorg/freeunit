@@ -11425,6 +11425,16 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
+    /*
+     * The message has a plain body.  There is no buffer if the body could not
+     * be read.
+     */
+    if (nxt_slow_path(msg->buf == NULL)) {
+        nxt_alert(task, "get_mmap_handler: no message buffer");
+
+        return;
+    }
+
     if (nxt_slow_path(nxt_buf_used_size(msg->buf)
                       < (int) sizeof(nxt_port_msg_get_mmap_t)))
     {
