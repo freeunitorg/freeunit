@@ -2455,6 +2455,13 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
 
         /* n == 0 || n == NXT_ERROR */
 
+        /*
+         * Give back the nitems credit and the buffer, as the other exits do.
+         * With the credit kept, a sender would not announce its messages.
+         */
+        nxt_atomic_fetch_add(&queue->nitems, -1);
+        nxt_port_buf_free(port, b);
+
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            nxt_port_error_handler, task, &port->socket, NULL);
         return;
