@@ -21,7 +21,9 @@ for nxt_option; do
         --help)
             cat << END
 
-    --module=NAME             set unit TLS module name, default: "openssl"
+    --module=NAME             set unit TLS module name, default: "openssl1",
+                              "openssl3" or "openssl4", from the version of
+                              the library
     --include-path=DIRECTORY  set directory path to the OpenSSL headers
     --lib-path=DIRECTORY      set directory path to the OpenSSL libraries
 
@@ -59,7 +61,7 @@ if [ "${NXT_TLS_MODULE:-NO}" != YES ]; then
 fi
 
 
-NXT_OPENSSL_MODULE=${NXT_OPENSSL_MODULE=openssl}
+NXT_OPENSSL_MODULE=${NXT_OPENSSL_MODULE=}
 NXT_OPENSSL_INCLUDE_PATH=${NXT_OPENSSL_INCLUDE_PATH=}
 NXT_OPENSSL_LIB_PATH=${NXT_OPENSSL_LIB_PATH=}
 
@@ -81,6 +83,50 @@ if [ -n "$NXT_OPENSSL_LIB_PATH" ]; then
 fi
 
 . auto/openssl-library
+
+
+# The two paths are separate options, so the headers of one OpenSSL can meet
+# the library of another.  They link, because most names are the same.
+
+nxt_feature="OpenSSL headers and library of one version"
+nxt_feature_name=
+nxt_feature_run=yes
+nxt_feature_incs="$nxt_openssl_incs"
+nxt_feature_libs="$nxt_openssl_libs"
+nxt_feature_test="#include <openssl/crypto.h>
+
+                  int main(void) {
+                      return (OpenSSL_version_num() >> 20)
+                             != (OPENSSL_VERSION_NUMBER >> 20);
+                  }"
+. auto/feature
+
+if [ $nxt_found = no ]; then
+    $echo
+    $echo $0: error: the OpenSSL headers and the library have different \
+        versions, check --include-path and --lib-path.
+    $echo
+    exit 1;
+fi
+
+
+# The major versions have different library names and can be installed side by
+# side, so each one gives a module of its own name.
+
+nxt_feature="OpenSSL major version"
+nxt_feature_run=value
+nxt_feature_test="#include <openssl/crypto.h>
+#include <stdio.h>
+
+                  int main(void) {
+                      printf(\"%lu\", OpenSSL_version_num() >> 28);
+                      return 0;
+                  }"
+. auto/feature
+
+if [ -z "$NXT_OPENSSL_MODULE" ]; then
+    NXT_OPENSSL_MODULE=openssl$nxt_feature_value
+fi
 
 
 if grep "^$NXT_OPENSSL_MODULE:" $NXT_MAKEFILE > /dev/null 2>&1; then

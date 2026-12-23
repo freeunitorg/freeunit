@@ -213,6 +213,19 @@ nxt_openssl_library_init(nxt_task_t *task)
     nxt_log(task, NXT_LOG_INFO, "%s, %xl",
             OpenSSL_version(OPENSSL_VERSION), nxt_openssl_version);
 
+#if (NXT_HAVE_TLS_MODULE)
+
+    /*
+     * If the process already has a library of the same name, the dynamic
+     * linker gives that one to the module, whatever path the module names.
+     */
+    if ((nxt_openssl_version >> 20) < (OPENSSL_VERSION_NUMBER >> 20)) {
+        nxt_log(task, NXT_LOG_WARN, "the TLS module was built with \"%s\", "
+                "but runs with the older \"%s\"", OPENSSL_VERSION_TEXT,
+                OpenSSL_version(OPENSSL_VERSION));
+    }
+
+#endif
 
     index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
 
