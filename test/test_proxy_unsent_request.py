@@ -18,6 +18,7 @@ import os
 import platform
 import socket
 import sys
+import time
 
 import pytest
 
@@ -53,6 +54,20 @@ def run_server(path):
         conn.close()
 
 
+def wait_for_server(path):
+    # A request that comes before the server listens fails with an alert.
+    for _ in range(100):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            try:
+                sock.connect(path)
+                return
+
+            except OSError:
+                time.sleep(0.1)
+
+    pytest.fail('upstream server did not start')
+
+
 def rss_kb(pid):
     with open(f'/proc/{pid}/status', encoding='utf-8') as f:
         for line in f:
@@ -81,6 +96,7 @@ def test_proxy_unsent_request_memory(temp_dir):
     path = f'{temp_dir}/upstream.sock'
 
     run_process(run_server, path)
+    wait_for_server(path)
 
     assert 'success' in client.conf(
         {
