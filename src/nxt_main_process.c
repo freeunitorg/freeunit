@@ -1769,6 +1769,17 @@ nxt_main_process_sigterm_handler(nxt_task_t *task, void *obj, void *data)
     nxt_debug(task, "sigterm handler signo:%d (%s)",
               (int) (uintptr_t) obj, data);
 
+    if (nxt_exiting) {
+        /*
+         * The exit has started already.  nxt_runtime_quit() would end it
+         * at once, as it does for the last call from the SIGCHLD handler,
+         * and main would leave its children running.
+         */
+        nxt_log(task, NXT_LOG_NOTICE, "signal %d ignored, already exiting",
+                (int) (uintptr_t) obj);
+        return;
+    }
+
     rt = task->thread->runtime;
 
     /*
@@ -1791,6 +1802,17 @@ nxt_main_process_sigquit_handler(nxt_task_t *task, void *obj, void *data)
 
     nxt_debug(task, "sigquit handler signo:%d (%s)",
               (int) (uintptr_t) obj, data);
+
+    if (nxt_exiting) {
+        /*
+         * The exit has started already.  nxt_runtime_quit() would end it
+         * at once, as it does for the last call from the SIGCHLD handler,
+         * and main would leave its children running.
+         */
+        nxt_log(task, NXT_LOG_NOTICE, "signal %d ignored, already exiting",
+                (int) (uintptr_t) obj);
+        return;
+    }
 
     rt = task->thread->runtime;
 
