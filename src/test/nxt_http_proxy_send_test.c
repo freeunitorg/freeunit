@@ -56,6 +56,8 @@ nxt_http_proxy_send_test_case(nxt_thread_t *thr, uint8_t closed)
     task = thr->task;
     task->thread = thr;
 
+    nxt_http_proto[NXT_HTTP_PROTO_H1] = nxt_h1p_lib.table;
+
     nxt_memzero(&engine, sizeof(nxt_event_engine_t));
     engine.mem_pool = nxt_mp_create(1024, 128, 256, 32);
     mp = nxt_mp_create(1024, 128, 256, 32);

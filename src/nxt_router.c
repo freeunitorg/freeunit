@@ -7203,7 +7203,7 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
              */
             nxt_timer_disable(task->thread->engine, &r->timer);
 
-            nxt_h1p_websocket_start(task, r);
+            nxt_http_proto[r->protocol].ws_start(task, r);
 
         } else {
             r->state = &nxt_http_request_send_state;

@@ -13,7 +13,11 @@
 #include <nxt_router.h>
 
 
-typedef struct nxt_h1p_websocket_timer_s nxt_h1p_websocket_timer_t;
+typedef struct {
+    nxt_timer_t               timer;
+    nxt_h1proto_t             *h1p;
+    nxt_msec_t                keepalive_interval;
+} nxt_h1p_websocket_timer_t;
 
 
 /*
@@ -118,6 +122,15 @@ nxt_h1p_from_conn(nxt_conn_t *c)
 
     return &slot->h1p;
 }
+
+
+void nxt_h1p_websocket_first_frame_start(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_buf_t *ws_frame);
+void nxt_h1p_websocket_frame_start(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_buf_t *ws_frame);
+void nxt_h1p_complete_buffers(nxt_task_t *task, nxt_h1proto_t *h1p,
+    nxt_bool_t all);
+nxt_msec_t nxt_h1p_conn_request_timer_value(nxt_conn_t *c, uintptr_t data);
 void nxt_h1p_shutdown(nxt_task_t *task, nxt_conn_t *c);
 
 #if (NXT_TESTS)

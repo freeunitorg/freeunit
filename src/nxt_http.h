@@ -92,13 +92,6 @@ typedef struct {
 
 typedef struct nxt_h1proto_s        nxt_h1proto_t;
 
-struct nxt_h1p_websocket_timer_s {
-    nxt_timer_t                     timer;
-    nxt_h1proto_t                   *h1p;
-    nxt_msec_t                      keepalive_interval;
-};
-
-
 typedef union {
     void                            *any;
     nxt_h1proto_t                   *h1;
@@ -434,9 +427,33 @@ typedef struct {
     void (*peer_read)(nxt_task_t *task, nxt_http_peer_t *peer);
     void (*peer_close)(nxt_task_t *task, nxt_http_peer_t *peer);
 
+    void (*ws_start)(nxt_task_t *task, nxt_http_request_t *r);
     void (*ws_frame_start)(nxt_task_t *task, nxt_http_request_t *r,
         nxt_buf_t *ws_frame);
+
+    /*
+     * The response fields that the protocol adds, for the variables.
+     * resp_connection() returns 0 for "close", 1 for "keep-alive", and
+     * -1 if the response has no "Connection" field.
+     */
+    nxt_int_t (*resp_connection)(nxt_task_t *task, nxt_http_proto_t proto);
+    nxt_bool_t (*resp_chunked)(nxt_task_t *task, nxt_http_proto_t proto);
 } nxt_http_proto_table_t;
+
+
+/* Change the version when nxt_http_proto_lib_t or the table changes. */
+#define NXT_HTTP_PROTO_LIB_VERSION  1
+
+typedef struct {
+    uint32_t                    version;  /* Must stay the first member. */
+    uint32_t                    compat_length;  /* In bytes. */
+    const uint32_t              *compat;
+    const char                  *name;
+
+    nxt_int_t                   (*init)(nxt_task_t *task);
+
+    nxt_http_proto_table_t      table;
+} nxt_http_proto_lib_t;
 
 
 typedef struct {
@@ -498,7 +515,6 @@ nxt_http_date(u_char *buf, struct tm *tm)
 
 
 nxt_int_t nxt_http_init(nxt_task_t *task);
-nxt_int_t nxt_h1p_init(nxt_task_t *task);
 nxt_int_t nxt_http_response_hash_init(nxt_task_t *task);
 
 void nxt_http_conn_init(nxt_task_t *task, void *obj, void *data);
@@ -636,20 +652,13 @@ extern nxt_time_string_t  nxt_http_date_cache;
 
 extern nxt_lvlhsh_t                        nxt_response_fields_hash;
 
-extern const nxt_http_proto_table_t  nxt_http_proto[];
+/* Indexed by nxt_http_protocol_t.  nxt_http_init() fills it. */
+extern nxt_http_proto_table_t  nxt_http_proto[];
 
-void nxt_h1p_websocket_first_frame_start(nxt_task_t *task,
-    nxt_http_request_t *r, nxt_buf_t *ws_frame);
-void nxt_h1p_websocket_frame_start(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_buf_t *ws_frame);
-void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
-void nxt_h1p_complete_buffers(nxt_task_t *task, nxt_h1proto_t *h1p,
-    nxt_bool_t all);
-nxt_msec_t nxt_h1p_conn_request_timer_value(nxt_conn_t *c, uintptr_t data);
+/* The HTTP/1 backend, in nxt_h1proto.c. */
+extern const nxt_http_proto_lib_t  nxt_h1p_lib;
 
 int nxt_http_cond_value(nxt_task_t *task, nxt_http_request_t *r,
     nxt_tstr_cond_t *cond);
-
-extern const nxt_conn_state_t  nxt_h1p_idle_close_state;
 
 #endif  /* _NXT_HTTP_H_INCLUDED_ */

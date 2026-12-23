@@ -26,6 +26,7 @@ static void nxt_http_conn_test(nxt_task_t *task, void *obj, void *data);
 static void nxt_http_conn_tls_conf_release(nxt_task_t *task, void *obj,
     void *data);
 #endif
+static nxt_int_t nxt_h1p_init(nxt_task_t *task);
 static ssize_t nxt_h1p_idle_io_read_handler(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_proto_init(nxt_task_t *task, void *obj, void *data);
 static void nxt_h1p_conn_request_init(nxt_task_t *task, void *obj, void *data);
@@ -57,11 +58,16 @@ static void nxt_h1p_conn_request_body_read(nxt_task_t *task, void *obj,
 static void nxt_h1p_request_local_addr(nxt_task_t *task, nxt_http_request_t *r);
 static void nxt_h1p_request_header_send(nxt_task_t *task,
     nxt_http_request_t *r, nxt_work_handler_t body_handler, void *data);
+static void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
 static void nxt_h1p_request_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
 static nxt_buf_t *nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
 static nxt_off_t nxt_h1p_request_body_bytes_sent(nxt_task_t *task,
+    nxt_http_proto_t proto);
+static nxt_int_t nxt_h1p_resp_connection(nxt_task_t *task,
+    nxt_http_proto_t proto);
+static nxt_bool_t nxt_h1p_resp_chunked(nxt_task_t *task,
     nxt_http_proto_t proto);
 static void nxt_h1p_request_discard(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *last);
@@ -97,7 +103,6 @@ static void nxt_h1p_idle_response_timeout(nxt_task_t *task, void *obj,
     void *data);
 static nxt_msec_t nxt_h1p_idle_response_timer_value(nxt_conn_t *c,
     uintptr_t data);
-void nxt_h1p_shutdown(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_closing(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_ws_shutdown(nxt_task_t *task, void *obj, void *data);
 static void nxt_h1p_conn_closing(nxt_task_t *task, void *obj, void *data);
@@ -140,6 +145,7 @@ static const nxt_conn_state_t  nxt_h1p_read_body_state;
 static const nxt_conn_state_t  nxt_h1p_request_send_state;
 static const nxt_conn_state_t  nxt_h1p_timeout_response_state;
 static const nxt_conn_state_t  nxt_h1p_keepalive_state;
+static const nxt_conn_state_t  nxt_h1p_idle_close_state;
 static const nxt_conn_state_t  nxt_h1p_close_state;
 static const nxt_conn_state_t  nxt_h1p_peer_connect_state;
 static const nxt_conn_state_t  nxt_h1p_peer_header_send_state;
@@ -150,9 +156,13 @@ static const nxt_conn_state_t  nxt_h1p_peer_read_state;
 static const nxt_conn_state_t  nxt_h1p_peer_close_state;
 
 
-const nxt_http_proto_table_t  nxt_http_proto[3] = {
-    /* NXT_HTTP_PROTO_H1 */
-    {
+const nxt_http_proto_lib_t  nxt_h1p_lib = {
+    .version = NXT_HTTP_PROTO_LIB_VERSION,
+    .name = "http1",
+
+    .init = nxt_h1p_init,
+
+    .table = {
         .body_read        = nxt_h1p_request_body_read,
         .local_addr       = nxt_h1p_request_local_addr,
         .header_send      = nxt_h1p_request_header_send,
@@ -167,10 +177,12 @@ const nxt_http_proto_table_t  nxt_http_proto[3] = {
         .peer_read        = nxt_h1p_peer_read,
         .peer_close       = nxt_h1p_peer_close,
 
+        .ws_start         = nxt_h1p_websocket_start,
         .ws_frame_start   = nxt_h1p_websocket_frame_start,
+
+        .resp_connection  = nxt_h1p_resp_connection,
+        .resp_chunked     = nxt_h1p_resp_chunked,
     },
-    /* NXT_HTTP_PROTO_H2      */
-    /* NXT_HTTP_PROTO_DEVNULL */
 };
 
 
@@ -215,7 +227,7 @@ static nxt_http_field_proc_t           nxt_h1p_peer_fields[] = {
 };
 
 
-nxt_int_t
+static nxt_int_t
 nxt_h1p_init(nxt_task_t *task)
 {
     nxt_int_t  ret;
@@ -2052,7 +2064,7 @@ nxt_h1p_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
  * client pipelined with the handshake, and those bytes are dispatched through
  * r->state, so the state has to be final here.
  */
-void
+static void
 nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r)
 {
     nxt_h1proto_t  *h1p;
@@ -2295,6 +2307,26 @@ nxt_h1p_request_body_bytes_sent(nxt_task_t *task, nxt_http_proto_t proto)
     sent = h1p->conn->sent - h1p->sent_before_body;
 
     return (sent > 0) ? sent : 0;
+}
+
+
+static nxt_int_t
+nxt_h1p_resp_connection(nxt_task_t *task, nxt_http_proto_t proto)
+{
+    nxt_bool_t     http11;
+    nxt_h1proto_t  *h1p;
+
+    h1p = proto.h1;
+    http11 = nxt_h1p_is_http11(h1p);
+
+    return (http11 ^ h1p->keepalive) ? h1p->keepalive : -1;
+}
+
+
+static nxt_bool_t
+nxt_h1p_resp_chunked(nxt_task_t *task, nxt_http_proto_t proto)
+{
+    return proto.h1->chunked;
 }
 
 
@@ -2871,7 +2903,7 @@ static const nxt_conn_state_t  nxt_h1p_keepalive_state
 };
 
 
-const nxt_conn_state_t  nxt_h1p_idle_close_state
+static const nxt_conn_state_t  nxt_h1p_idle_close_state
     nxt_aligned(64) =
 {
     .close_handler = nxt_h1p_idle_close,

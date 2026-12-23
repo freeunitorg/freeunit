@@ -92,16 +92,24 @@ nxt_time_string_t  nxt_http_date_cache = {
 };
 
 
+nxt_http_proto_table_t  nxt_http_proto[3];
+
+
 nxt_int_t
 nxt_http_init(nxt_task_t *task)
 {
-    nxt_int_t  ret;
+    nxt_int_t                   ret;
+    const nxt_http_proto_lib_t  *lib;
 
-    ret = nxt_h1p_init(task);
+    lib = &nxt_h1p_lib;
+
+    ret = lib->init(task);
 
     if (ret != NXT_OK) {
         return ret;
     }
+
+    nxt_http_proto[NXT_HTTP_PROTO_H1] = lib->table;
 
     return nxt_http_response_hash_init(task);
 }
