@@ -179,6 +179,7 @@ const nxt_sig_event_t  nxt_main_process_signals[] = {
 nxt_uint_t  nxt_conf_ver;
 
 static nxt_bool_t  nxt_exiting;
+static nxt_bool_t  nxt_main_modules_reported;
 
 static nxt_main_store_t  nxt_main_store;
 
@@ -2045,6 +2046,30 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
 
                 nxt_process_close_ports(task, process);
 
+                if (init.type == NXT_PROCESS_DISCOVERY
+                    && !nxt_main_modules_reported
+                    && (WTERMSIG(status) || WEXITSTATUS(status) != 0))
+                {
+                    /*
+                     * Main starts the controller and the router only when
+                     * discovery reports the modules, see
+                     * nxt_main_port_modules_handler(), and discovery is
+                     * not restarted.  Without this exit, main would stay
+                     * up with a control socket that no process accepts
+                     * on.  A unitd that runs as root without CAP_SETUID
+                     * or CAP_SETGID ends here: discovery cannot switch
+                     * to the unprivileged user.
+                     */
+                    nxt_alert(task, "discovery process %PI failed before "
+                              "it reported the modules, exiting", pid);
+
+                    nxt_main_start_exit(task);
+
+                    nxt_runtime_quit(task, 1);
+
+                    continue;
+                }
+
 #if (NXT_HAVE_UNIX_DOMAIN)
                 if (init.type == NXT_PROCESS_ROUTER) {
                     /*
@@ -2505,6 +2530,8 @@ nxt_main_port_modules_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         nxt_port_recv_msg_close_fds(msg);
         return;
     }
+
+    nxt_main_modules_reported = 1;
 
     if (nxt_exiting) {
         nxt_debug(task, "ignoring discovered modules, exiting");
