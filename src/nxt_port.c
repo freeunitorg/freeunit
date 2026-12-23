@@ -237,6 +237,12 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
 
     port->app = NULL;
 
+    /* Still open if nxt_router_app_restart_handler() replaced it. */
+
+    if (port->id == NXT_SHARED_PORT_ID && port->pair[1] != -1) {
+        nxt_port_close(task, port);
+    }
+
     /*
      * port->socket is embedded in the port, so it dies with the memory pool
      * released at the end of this function.  A change queued for it is held
@@ -313,6 +319,12 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
             nxt_alert(task, "port %p %d:%d was linked to a process without "
                       "a process reference", port, port->pid, port->id);
         }
+    }
+
+    /* See nxt_router_new_port_handler(). */
+
+    if (port->main_app_port != NULL && port->main_app_port != port) {
+        nxt_port_use(task, port->main_app_port, -1);
     }
 
     nxt_mp_release(port->mem_pool);

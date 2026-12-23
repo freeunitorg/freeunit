@@ -564,6 +564,7 @@ jobs:
               test/test_idle_close_wait.py:12
               test/test_status.py:11
               test/test_access_log.py:11
+              test/test_app_remove_respawn.py:10
             "
 
             shared=""
@@ -992,7 +993,20 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo apt install -y clang lld
-          sudo apt install -y "libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev-wasm32"
+          rt="libclang-rt-$(clang -dumpversion | cut -d. -f1)-dev-wasm32"
+          sudo apt install -y "$rt"
+          # The package ships the builtins only as
+          # lib/wasi/libclang_rt.builtins-wasm32.a, and clang looks for
+          # the wasm32-wasip1 ones under another directory and name
+          # (clang 21: .../libclang_rt.builtins.a).  The archive is the
+          # same for both targets: take it from the package's file list.
+          wasip1=$(clang --target=wasm32-wasip1 -rtlib=compiler-rt -print-libgcc-file-name)
+          wasi=$(dpkg -L "$rt" | grep '/libclang_rt\.builtins[^/]*\.a$' | head -n 1)
+          if [ ! -e "$wasip1" ]; then
+            ls -l "$wasi"
+            sudo mkdir -p "$(dirname "$wasip1")"
+            sudo ln -s "$wasi" "$wasip1"
+          fi
         if: steps.metadata.outputs.module == 'wasm'
 
       ##
@@ -1228,16 +1242,21 @@ jobs:
       # shutdown event, test_tls_certificate_update_restart restarts it to
       # check that a replaced bundle survives, and test_state_store.py runs
       # unitd on its own state directory and stops it while a store runs.
+      # test_python_isolation_no_setuid.py starts unitd as another user.
       # test_njs_modules.py stores njs modules and starts unitd again to
       # check what it loads from the state directory.
+      # test_python_isolation_rootfs_mount_ns_refused_stored starts unitd on a
+      # stored configuration with a seccomp filter that refuses unshare().
       # test_python_shm_limit_stored, test_settings_timeout_stored,
       # test_settings_size_negative_stored,
       # test_access_log_credential_header_stored,
+      # test_applications_python_name_stored, test_python_isolation_stored.py,
       # test_compressors_level_stored, test_compressors_missing_stored,
       # test_response_headers_name_reserved_stored,
       # test_response_headers_name_reserved_stored_null and
       # test_routes_match_host_idn_stored start unitd on a stored
       # configuration.
+      # test_quit_race.py stops unitd in the middle of a start.
       # All need --restart, which the run above does not pass, so they skip
       # there.  Run them again, off the default base port: no other step runs
       # a requires_restart test with --port.
@@ -1250,17 +1269,23 @@ jobs:
                    JAVA_HOME="${JAVA_HOME:-}" TZ="${TZ:-}" \
             /usr/bin/pytest-3 --print-log --restart --port 18080 \
             test/test_asgi_lifespan.py \
+            test/test_python_isolation_no_setuid.py \
             test/test_njs_modules.py \
+            test/test_quit_race.py \
             test/test_state_store.py \
             test/test_python_shm_limit.py::test_python_shm_limit_stored \
             test/test_settings.py::test_settings_timeout_stored \
             test/test_settings.py::test_settings_size_negative_stored \
+            test/test_routing.py::test_routes_source_malformed_stored \
             test/test_config_validation_errors.py::test_access_log_credential_header_stored \
+            test/test_configuration.py::test_applications_python_name_stored \
+            test/test_python_isolation_stored.py \
             test/test_conf_compressors_object.py::test_compressors_level_stored \
             test/test_conf_compressors_object.py::test_compressors_missing_stored \
             test/test_response_headers.py::test_response_headers_name_reserved_stored \
             test/test_response_headers.py::test_response_headers_name_reserved_stored_null \
             test/test_routing.py::test_routes_match_host_idn_stored \
+            test/test_python_isolation.py::test_python_isolation_rootfs_mount_ns_refused_stored \
             test/test_tls.py::test_tls_certificate_update_restart
         if: ${{ !cancelled() && steps.metadata.outputs.module == 'python' }}
 
@@ -1490,6 +1515,11 @@ jobs:
       fail-fast: false
       matrix:
         sanitizer: [none, address]
+        # A pull request runs the address leg only: it builds and runs the
+        # same JIT cases, under ASan.  The plain leg runs on the master push
+        # and in the weekly run.
+        exclude:
+          - sanitizer: ${{ github.event_name == 'pull_request' && 'none' || 'no-such-leg' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -1621,6 +1651,11 @@ jobs:
       fail-fast: false
       matrix:
         cc: [clang, gcc]
+        # A pull request runs the clang leg only, c-tests-jit (address)
+        # builds with gcc and ASan.  The gcc leg runs on the master push and
+        # in the weekly run.
+        exclude:
+          - cc: ${{ github.event_name == 'pull_request' && 'gcc' || 'no-such-cc' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -1742,7 +1777,7 @@ jobs:
   hardening-strict-fedora:
     name: hardening-strict-fedora (${{ matrix.cc }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -1759,17 +1794,30 @@ jobs:
       # git before checkout: without it actions/checkout downloads the tree
       # through the REST API.  auto/cc/test needs which.  binutils and
       # diffutils give check-test-hooks.sh nm, objcopy and cmp.
-      # dnf already gives up on a mirror after 30 s without data (its default
-      # timeout); the step limit bounds the whole install.  It takes 15-33 s.
+      # It takes 15-33 s.  A mirror can be so slow that it takes more than 5
+      # minutes, and dnf stays with it while it sends 1000 B/s.  So leave a
+      # mirror below 100 kB/s, and try three times, 4 minutes each.  The
+      # packages that are complete stay in the cache.
       - name: Install packages
-        timeout-minutes: 5
+        timeout-minutes: 14
         run: |
-          dnf -y install --setopt=install_weak_deps=False \
-              git gcc make which binutils diffutils findutils \
-              openssl-devel pcre2-devel
-          if [ "${{ matrix.cc }}" = clang ]; then
-            dnf -y install --setopt=install_weak_deps=False clang
-          fi
+          for n in 1 2 3; do
+            if timeout 240 \
+                 dnf -y install --setopt=install_weak_deps=False \
+                   --setopt=minrate=100k --setopt=timeout=20 \
+                   --setopt=keepcache=True \
+                   git gcc make which binutils diffutils findutils \
+                   openssl-devel pcre2-devel \
+                   ${{ matrix.cc == 'clang' && 'clang' || '' }}
+            then
+              break
+            fi
+            if [ "$n" = 3 ]; then
+              exit 1
+            fi
+            echo "Install attempt $n failed, retrying"
+            sleep $((n * 10))
+          done
 
       - uses: actions/checkout@v7
 
@@ -1901,20 +1949,35 @@ jobs:
   # uses.  The container runs as root, so there is no sudo.
   c-tests-almalinux8:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     container:
       image: almalinux:8
 
     steps:
-      # dnf already gives up on a mirror after 30 s without data (its default
-      # timeout); the step limit bounds the whole install.  It takes 15-33 s.
+      # It takes 15-33 s.  A mirror can be so slow that it takes more than 5
+      # minutes, and dnf stays with it while it sends 1000 B/s.  So leave a
+      # mirror below 100 kB/s, and try three times, 4 minutes each.  The
+      # packages that are complete stay in the cache.
       - name: Install packages
-        timeout-minutes: 5
+        timeout-minutes: 14
         run: |
-          dnf -y install --setopt=install_weak_deps=False \
-              git gcc make which binutils diffutils findutils \
-              openssl-devel pcre2-devel
+          for n in 1 2 3; do
+            if timeout 240 \
+                 dnf -y install --setopt=install_weak_deps=False \
+                   --setopt=minrate=100k --setopt=timeout=20 \
+                   --setopt=keepcache=True \
+                   git gcc make which binutils diffutils findutils \
+                   openssl-devel pcre2-devel
+            then
+              break
+            fi
+            if [ "$n" = 3 ]; then
+              exit 1
+            fi
+            echo "Install attempt $n failed, retrying"
+            sleep $((n * 10))
+          done
 
       - uses: actions/checkout@v7
 

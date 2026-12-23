@@ -17,7 +17,9 @@
  *   - a configuration that comes after the apply ends, but before the
  *     waiting one starts, replaces it rather than starting first;
  *   - when nxt_router_temp_conf() fails, the router closes the shared memory
- *     descriptor of the configuration.  Nothing else owns it then.
+ *     descriptor of the configuration.  Nothing else owns it then;
+ *   - when a job ends the apply, the waiting configuration does not start
+ *     with the task of the job, which is freed with the apply.
  */
 
 #include <nxt_main.h>
@@ -47,7 +49,8 @@ nxt_router_conf_overlap_test(nxt_thread_t *thr)
     nxt_event_engine_t      engine, *saved_engine;
     nxt_router_temp_conf_t  *tmcf;
     void                    *obj, *data;
-    nxt_task_t              *wq_task;
+    nxt_task_t              *wq_task, *job_task;
+    nxt_joint_job_t         *job;
     nxt_queue_link_t        *lnk;
     nxt_port_send_msg_t     *sm;
 
@@ -311,6 +314,56 @@ nxt_router_conf_overlap_test(nxt_thread_t *thr)
                       "router conf overlap test: the descriptor of a "
                       "configuration stayed open after "
                       "nxt_router_temp_conf() failed");
+        goto done;
+    }
+
+    /* A job of a worker engine ends the apply and frees its own task. */
+
+    nxt_router_test_conf_applying_set(1);
+
+    b->mem.pos = b->mem.start;
+    msg.port_msg.stream = 5;
+
+    nxt_router_test_conf_data_handler(task, &msg);
+
+    tmcf = nxt_router_test_temp_conf(task);
+    if (nxt_slow_path(tmcf == NULL)) {
+        goto done;
+    }
+
+    tmcf->router_conf->router = &test_router;
+    tmcf->port = port;
+    nxt_port_use(task, port, 1);
+
+    job = nxt_mp_get(tmcf->mem_pool, sizeof(nxt_joint_job_t));
+    if (nxt_slow_path(job == NULL)) {
+        goto done;
+    }
+
+    job->task = engine.task;
+    job->tmcf = tmcf;
+    job_task = &job->task;
+
+    nxt_router_test_conf_wait(job);
+
+    while (engine.fast_work_queue.head != NULL) {
+        handler = nxt_work_queue_pop(&engine.fast_work_queue, &wq_task, &obj,
+                                     &data);
+
+        if (wq_task == job_task) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router conf overlap test: the end of an apply "
+                          "queued work with the task that it frees");
+            goto done;
+        }
+
+        handler(wq_task, obj, data);
+    }
+
+    if (nxt_router_test_conf_deferred()) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router conf overlap test: the waiting configuration "
+                      "did not start when a job ended the apply");
         goto done;
     }
 

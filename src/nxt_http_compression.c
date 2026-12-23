@@ -432,7 +432,7 @@ nxt_http_comp_static_response_length(nxt_task_t *task, nxt_http_request_t *r,
                                      size_t static_buf_len, size_t *out_total)
 {
     bool                 last;
-    size_t               in_size, out_size, rest, n;
+    size_t               in_size, in_buf_size, out_size, rest, n;
     ssize_t              cbytes;
     uint8_t              *in, *out;
     nxt_int_t            ret;
@@ -441,20 +441,20 @@ nxt_http_comp_static_response_length(nxt_task_t *task, nxt_http_request_t *r,
     *out_total = 0;
 
     in_size = nxt_file_size(fi);
-    out_size = nxt_http_comp_bound(ctx, nxt_min(in_size, static_buf_len))
+    in_buf_size = nxt_min(in_size, static_buf_len);
+    out_size = nxt_http_comp_bound(ctx, in_buf_size)
                + NXT_HTTP_COMP_FLUSH_SLACK;
 
-    in = nxt_mem_mmap(NULL, in_size, PROT_READ, MAP_SHARED, f->fd, 0);
-    if (nxt_slow_path(in == MAP_FAILED)) {
-        nxt_alert(task, "mmap(%uz) of source failed %E", in_size, nxt_errno);
+    /*
+     * The file is read, not mapped: another process can truncate it, and a
+     * read of a mapping past the end of the file is SIGBUS in the router.
+     */
+    in = nxt_malloc(in_buf_size + out_size);
+    if (nxt_slow_path(in == NULL)) {
         return NXT_ERROR;
     }
 
-    out = nxt_malloc(out_size);
-    if (nxt_slow_path(out == NULL)) {
-        nxt_mem_munmap(in, in_size);
-        return NXT_ERROR;
-    }
+    out = in + in_buf_size;
 
     ret = NXT_OK;
     rest = in_size;
@@ -464,8 +464,14 @@ nxt_http_comp_static_response_length(nxt_task_t *task, nxt_http_request_t *r,
 
         last = n == rest;
 
-        cbytes = nxt_http_comp_compress(ctx, out, out_size,
-                                        in + in_size - rest, n, last);
+        if (nxt_slow_path(nxt_file_read(f, in, n, in_size - rest)
+                          != (ssize_t) n))
+        {
+            ret = NXT_ERROR;
+            break;
+        }
+
+        cbytes = nxt_http_comp_compress(ctx, out, out_size, in, n, last);
         if (cbytes == -1) {
             ret = NXT_ERROR;
             break;
@@ -475,8 +481,7 @@ nxt_http_comp_static_response_length(nxt_task_t *task, nxt_http_request_t *r,
         rest -= n;
     } while (rest > 0);
 
-    nxt_free(out);
-    nxt_mem_munmap(in, in_size);
+    nxt_free(in);
 
     return ret;
 }
@@ -487,10 +492,9 @@ nxt_http_comp_compress_static_response(nxt_task_t *task, nxt_http_request_t *r,
                                        nxt_file_t **f, nxt_file_info_t *fi,
                                        size_t static_buf_len, size_t *out_total)
 {
-    size_t               in_size, out_size, rest;
+    size_t               in_size, in_buf_size, out_size, rest;
     char                 *tmp_path, *p;
     uint8_t              *in, *out;
-    nxt_int_t            ret;
     nxt_file_t           tfile;
     nxt_runtime_t        *rt = task->thread->runtime;
     nxt_http_comp_ctx_t  *ctx = r->comp_ctx;
@@ -521,49 +525,21 @@ nxt_http_comp_compress_static_response(nxt_task_t *task, nxt_http_request_t *r,
 
     in_size = nxt_file_size(fi);
 
+    in_buf_size = nxt_min(in_size, static_buf_len);
+    out_size = nxt_http_comp_bound(ctx, in_buf_size)
+               + NXT_HTTP_COMP_FLUSH_SLACK;
+
     /*
-     * One bound for the whole file, plus room for the flush marker each
-     * static_buf_len piece but the last ends with.  bound() promises room
-     * for one call over the whole input, not for the flushes.  zlib's bound
-     * for the non-default 9-bit window is the conservative one, about n / 8
-     * to spare, which hid that; with the 15-bit window it is tight, and an
-     * incompressible file of more than one piece filled the mapping before
-     * Z_FINISH completed, about 5 bytes short per flush.
-     * NXT_HTTP_COMP_FLUSH_SLACK per piece is what the application path adds
-     * per part as well.
+     * Neither file is mapped.  Another process can truncate the source, and
+     * the file system of the temporary file can be full.  An access to a
+     * mapping is SIGBUS in the router then, and a read or a write is an error.
      */
-    out_size = nxt_http_comp_bound(ctx, in_size)
-               + (in_size / static_buf_len + 1) * NXT_HTTP_COMP_FLUSH_SLACK;
-
-    ret = ftruncate(tfile.fd, out_size);
-    if (nxt_slow_path(ret == -1)) {
-        nxt_alert(task, "ftruncate(%d<%s>, %uz) failed %E",
-                  tfile.fd, tmp_path, out_size, nxt_errno);
-        nxt_file_close(task, &tfile);
-        nxt_file_close(task, *f);
-        *f = NULL;
-        return NXT_ERROR;
+    in = nxt_malloc(in_buf_size + out_size);
+    if (nxt_slow_path(in == NULL)) {
+        goto fail;
     }
 
-    in = nxt_mem_mmap(NULL, in_size, PROT_READ, MAP_SHARED, (*f)->fd, 0);
-    if (nxt_slow_path(in == MAP_FAILED)) {
-        nxt_alert(task, "mmap(%uz) of source failed %E", in_size, nxt_errno);
-        nxt_file_close(task, &tfile);
-        nxt_file_close(task, *f);
-        *f = NULL;
-        return NXT_ERROR;
-    }
-
-    out = nxt_mem_mmap(NULL, out_size, PROT_READ|PROT_WRITE, MAP_SHARED,
-                       tfile.fd, 0);
-    if (nxt_slow_path(out == MAP_FAILED)) {
-        nxt_alert(task, "mmap(%uz) of temp failed %E", out_size, nxt_errno);
-        nxt_mem_munmap(in, in_size);
-        nxt_file_close(task, &tfile);
-        nxt_file_close(task, *f);
-        *f = NULL;
-        return NXT_ERROR;
-    }
+    out = in + in_buf_size;
 
     rest = in_size;
 
@@ -576,41 +552,46 @@ nxt_http_comp_compress_static_response(nxt_task_t *task, nxt_http_request_t *r,
 
         last = n == rest;
 
-        cbytes = nxt_http_comp_compress(ctx, out + *out_total,
-                                        out_size - *out_total,
-                                        in + in_size - rest, n, last);
+        if (nxt_slow_path(nxt_file_read(*f, in, n, in_size - rest)
+                          != (ssize_t) n))
+        {
+            nxt_log(task, NXT_LOG_ERR, "file \"%FN\" changed while it was "
+                    "compressed", (*f)->name);
+            goto fail;
+        }
+
+        cbytes = nxt_http_comp_compress(ctx, out, out_size, in, n, last);
         if (cbytes == -1) {
-            nxt_file_close(task, &tfile);
-            nxt_mem_munmap(in, in_size);
-            nxt_mem_munmap(out, out_size);
-            nxt_file_close(task, *f);
-            *f = NULL;
-            return NXT_ERROR;
+            goto fail;
+        }
+
+        if (nxt_slow_path(nxt_file_write(&tfile, out, cbytes, *out_total)
+                          != cbytes))
+        {
+            nxt_alert(task, "write to temporary file %s failed", tmp_path);
+            goto fail;
         }
 
         *out_total += cbytes;
         rest -= n;
     } while (rest > 0);
 
-    nxt_mem_munmap(in, in_size);
-    msync(out, out_size, MS_ASYNC);
-    nxt_mem_munmap(out, out_size);
-
-    ret = ftruncate(tfile.fd, *out_total);
-    if (nxt_slow_path(ret == -1)) {
-        nxt_alert(task, "ftruncate(%d<%s>, %uz) failed %E",
-                  tfile.fd, tmp_path, *out_total, nxt_errno);
-        nxt_file_close(task, &tfile);
-        nxt_file_close(task, *f);
-        *f = NULL;
-        return NXT_ERROR;
-    }
+    nxt_free(in);
 
     nxt_file_close(task, *f);
 
     **f = tfile;
 
     return NXT_OK;
+
+fail:
+
+    nxt_free(in);
+    nxt_file_close(task, &tfile);
+    nxt_file_close(task, *f);
+    *f = NULL;
+
+    return NXT_ERROR;
 }
 
 

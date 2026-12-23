@@ -1378,6 +1378,11 @@ nxt_ruby_atexit(void)
     nxt_ruby_done_strings();
 
     ruby_cleanup(0);
+
+    if (nxt_ruby_ctxs != NULL) {
+        nxt_unit_free(NULL, nxt_ruby_ctxs);
+        nxt_ruby_ctxs = NULL;
+    }
 }
 
 
@@ -1560,5 +1565,10 @@ nxt_ruby_join_threads(nxt_unit_ctx_t *ctx, nxt_ruby_app_conf_t *c)
         nxt_ruby_ctx_done(&nxt_ruby_ctxs[i]);
     }
 
-    nxt_unit_free(ctx, nxt_ruby_ctxs);
+    /*
+     * The array is freed in nxt_ruby_atexit(), after ruby_cleanup(): an
+     * at_exit block or an on_worker_shutdown hook can still write to the
+     * rack.errors of a request a worker thread served, and that handle
+     * reads its context to see that the request is over.
+     */
 }

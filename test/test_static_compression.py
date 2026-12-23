@@ -1,7 +1,10 @@
 import gzip
 import os
 import random
+import subprocess
+import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -1265,3 +1268,77 @@ def test_static_compression_incompressible_multi_piece(temp_dir):
     assert status == 200, 'status'
     assert hdrs.get('Content-Encoding') == 'gzip', 'coded'
     assert gzip.decompress(body) == data, 'complete gzip stream'
+
+
+def get_gzip(url):
+    return client.get(
+        url=url,
+        headers={
+            'Host': 'localhost',
+            'Accept-Encoding': 'gzip',
+            'Connection': 'close',
+        },
+    )
+
+
+def test_static_compression_file_truncated(skip_alert, temp_dir):
+    # Another process truncates the file while the router compresses it.
+    # The router must refuse the request, not die of SIGBUS.
+    skip_alert(r'process \d+ exited on signal')
+
+    path = Path(f'{temp_dir}/assets/truncated.css')
+    data = random.Random(0).randbytes(1024 * 1024) * 64
+    path.write_bytes(data)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(get_gzip, '/truncated.css')
+
+        # The compression of 64 MiB takes longer than this.
+        time.sleep(0.3)
+        os.truncate(path, 4096)
+
+        assert future.result().get('status') == 500, 'truncated'
+
+    assert get_gzip('/big.css')['status'] == 200, 'next request'
+
+
+def test_static_compression_tmpdir_full(
+    require, skip_alert, temp_dir, tmp_path
+):
+    # The file system of the temporary files has no space left.
+    require({'privileged_user': True})
+
+    skip_alert(
+        r'process \d+ exited on signal',
+        r'write to temporary file .* failed',
+        r'pwrite\(.*No space left',
+    )
+
+    # A small file system over temp_dir hides what is there, also the assets.
+    # So this file is in another directory, and unitd is configured before.
+    for path in (tmp_path, *tmp_path.parents[:2]):
+        path.chmod(0o755)
+
+    path = tmp_path / 'random.css'
+    path.write_bytes(random.Random(0).randbytes(1024 * 1024))
+
+    assert 'success' in client.conf(
+        f'"{tmp_path}$uri"', 'routes/0/action/share'
+    ), 'share'
+
+    mounted = subprocess.run(
+        ['mount', '-t', 'tmpfs', '-o', 'size=64k,mode=1777', 'tmpfs', temp_dir],
+        check=False,
+        capture_output=True,
+    )
+
+    if mounted.returncode != 0:
+        pytest.skip(f'could not mount a tmpfs: {mounted.stderr.decode()}')
+
+    try:
+        assert get_gzip('/random.css').get('status') == 500, 'no space'
+
+    finally:
+        subprocess.check_call(['umount', '-l', temp_dir])
+
+    assert get_gzip('/random.css')['status'] == 200, 'next request'

@@ -313,6 +313,16 @@ nxt_js_compile(nxt_js_conf_t *jcf)
         return NXT_OK;
     }
 
+    /*
+     * nxt_router_conf_apply() runs again after each application start and
+     * after the access log is opened, and calls this every time.  The
+     * configuration has not changed since the first call, so keep the VM
+     * rather than leak it.
+     */
+    if (jcf->vm != NULL) {
+        return NXT_OK;
+    }
+
     jcf->vm = nxt_js_vm_create(jcf);
     if (nxt_slow_path(jcf->vm == NULL)) {
         return NXT_ERROR;

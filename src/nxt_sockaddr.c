@@ -611,7 +611,6 @@ nxt_sockaddr_unix_parse(nxt_mp_t *mp, nxt_str_t *addr)
      *   (Null bytes in the name have no special significance.)
      */
     if (path[0] == '@') {
-        path[0] = '\0';
         socklen--;
 #if !(NXT_LINUX)
         nxt_thread_log_error(NXT_LOG_ERR,
@@ -638,6 +637,14 @@ nxt_sockaddr_unix_parse(nxt_mp_t *mp, nxt_str_t *addr)
     if (nxt_fast_path(sa != NULL)) {
         sa->u.sockaddr_un.sun_family = AF_UNIX;
         nxt_memcpy(sa->u.sockaddr_un.sun_path, path, length);
+
+        /*
+         * Write the NUL to the copy: "addr" can be a command line argument,
+         * which the process title shows later.
+         */
+        if (path[0] == '@') {
+            sa->u.sockaddr_un.sun_path[0] = '\0';
+        }
     }
 
     return sa;
@@ -795,7 +802,7 @@ nxt_inet_addr(u_char *buf, size_t length)
     in_addr_t   addr;
     nxt_uint_t  digit, octet, dots;
 
-    if (nxt_slow_path(*(buf + length - 1) == '.')) {
+    if (nxt_slow_path(length == 0 || *(buf + length - 1) == '.')) {
         return INADDR_NONE;
     }
 

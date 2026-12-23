@@ -92,6 +92,78 @@ and `"nts_base"` names the NTS base of the plain image. The script
 `php-<version>-zts` image that is not ZTS. The test workflow has a
 `php-<version>-zts` leg that tests the module with the ZTS build.
 
+## Initial configuration: `/docker-entrypoint.d/`
+
+When `/var/lib/unit/` is empty, the entrypoint starts a temporary `unitd`,
+applies the files in `/docker-entrypoint.d/`, stops it and then runs the
+`CMD` of the image:
+
+| File | What the entrypoint does |
+|------|--------------------------|
+| `*.pem` | PUT to `/certificates/<name>` |
+| `*.js` | PUT to `/js_modules/<name>` |
+| `*.json` | PUT to the whole `/config` |
+| `*.sh` | runs it after the uploads, while the temporary `unitd` listens on `/var/run/control.unit.sock`; it must be executable |
+
+What to know about it:
+
+- **Use one `.json` file.**  Each one replaces the whole configuration, so
+  with several only the last one stays.  The order is that of the
+  directory, not of the names, and can change with the file system.
+  Since 1.37.4 the entrypoint prints a warning that names the file that
+  stays.
+- **Change parts of the configuration from a `.sh` script**, not from a
+  wrapper around `unitd`.  The script sees the environment of the
+  container, so it can set the optional values:
+
+  ```sh
+  #!/bin/sh
+  set -e
+  sock=/var/run/control.unit.sock
+  if [ -n "$STATIC_ROOT" ]; then
+      curl -fsS -X PUT -d "\"$STATIC_ROOT\$uri\"" --unix-socket $sock \
+          http://localhost/config/routes/0/action/share
+  fi
+  if [ -n "$BODY_TMP" ]; then
+      curl -fsS -X PUT -d "{\"body_temp_path\": \"$BODY_TMP\"}" \
+          --unix-socket $sock http://localhost/config/settings/http
+  fi
+  ```
+
+  A PUT creates the last name of the path only: the second one needs
+  `"settings": {}` in the `.json` file.  Scripts run in the order of the
+  directory too, so use one script when the order matters.  A
+  script that fails stops the container, so use `curl -f`.
+- **It runs on an empty state only.**  After `docker restart`, or with
+  `/var/lib/unit/` on a volume, `unitd` loads the stored configuration and
+  no script runs, so a changed environment variable does not reach it.
+- **The applications start twice when `spare` is not 0.**  The temporary
+  `unitd` starts them as the final one does, so an ASGI `lifespan` startup
+  runs in both.  With `"spare": 0` neither starts a process before the
+  first request, so the startup runs once.
+- **The control socket answers one request per connection.**  Each answer
+  has `Connection: close` and the connection closes after it.  One `curl`
+  per request works; a client that keeps its connection open has to open
+  a new one for each request.
+
+### Start an ASGI application with the configuration
+
+The ASGI `lifespan` startup runs when an application process starts.
+`unitd` starts `spare` processes with the configuration and the others on
+requests.  Without `processes`, and with `"processes": N`, `spare` is the
+same as `max`, so the processes start at once.  With `"spare": 0` the
+first request starts the first process.  To run the startup at boot
+without a request, keep `"spare": 1`, or leave `processes` out.
+
+### Request bodies on a small tmpfs
+
+A request body larger than `body_buffer_size` (16 KiB by default) goes to
+an unlinked file in `settings.http.body_temp_path`, which is the `--tmpdir`
+of `unitd` when it is not set: `/var/tmp` in these images.  When that
+directory is a small tmpfs, or `/dev/shm`, large uploads fail when it is
+full.  Point `body_temp_path` to a volume of the right size; the user
+`unitd` runs as has to be able to write there.
+
 ## Security: CVE-2026-31431 (AF_ALG privilege escalation)
 
 CVE-2026-31431 is a **kernel bug** (CVSS 7.8) — local privilege escalation via
@@ -227,7 +299,7 @@ What to know about it:
   `chown`.  A tmpfs is created root-owned; see
   `test/security/docker/README.md` for the ownership a non-root container
   needs there.
-- **The control socket can have no file at all** (1.38.0 and later, Linux):
+- **The control socket can have no file at all** (1.37.4 and later, Linux):
   `--control unix:@unit-control`, then
   `curl --abstract-unix-socket unit-control http://localhost/`.  An abstract
   socket has no file permissions.  The controller accepts root, the user

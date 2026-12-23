@@ -397,6 +397,17 @@ nxt_http_conn_test(nxt_task_t *task, void *obj, void *data)
 
     tls = joint->socket_conf->tls;
 
+    if (nxt_slow_path(tls == NULL)) {
+        /*
+         * A reconfiguration removed "tls" from the listener while the
+         * connection was idle.  nxt_http_conn_init() chose this handler
+         * from the configuration of that time, and the listener has no
+         * TLS configuration to start a handshake with now.
+         */
+        nxt_h1p_closing(task, c);
+        return;
+    }
+
     /*
      * The connection holds the listener configuration until it is freed.
      * The TLS connection reads its nxt_tls_conf_t, which lives in the memory
@@ -418,7 +429,7 @@ nxt_http_conn_test(nxt_task_t *task, void *obj, void *data)
 
     joint->count++;
 
-    tls->conn_init(task, tls, c);
+    tls->lib->conn_init(task, tls, c);
 }
 
 
@@ -2212,7 +2223,7 @@ nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
 
             tail = nxt_http_buf_mem(task, r, sizeof(tail_chunk));
             if (nxt_slow_path(tail == NULL)) {
-                return NULL;
+                goto fail;
             }
 
             *prev = tail;
@@ -2242,7 +2253,7 @@ nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
 
     header = nxt_http_buf_mem(task, r, chunk_size);
     if (nxt_slow_path(header == NULL)) {
-        return NULL;
+        goto fail;
     }
 
     header->next = out;
@@ -2257,6 +2268,19 @@ nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
     h1p->chunk_sent = 1;
 
     return header;
+
+fail:
+
+    /*
+     * Nothing will send "out" now: complete its buffers as the discard of a
+     * failed request does.  They hold r->mem_pool references and may be
+     * application mmap chunks, and the last one closes the request.  "out"
+     * is this function's own head, so it includes the tail chunk when that
+     * was put first.
+     */
+    nxt_sendbuf_drain(task, &task->thread->engine->fast_work_queue, out);
+
+    return NULL;
 }
 
 
@@ -3220,6 +3244,14 @@ nxt_h1p_peer_connect(nxt_task_t *task, nxt_http_peer_t *peer)
 
 fail:
 
+    /*
+     * No connection was made, so peer->proto.h1 is still NULL and the pool
+     * is not owned by anything; nxt_h1p_peer_close() checks for the former.
+     */
+    if (mp != NULL) {
+        nxt_mp_destroy(mp);
+    }
+
     peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
 
     r->state->error_handler(task, r, peer);
@@ -3793,26 +3825,30 @@ nxt_h1p_peer_header_read_done(nxt_task_t *task, void *obj, void *data)
         }
 
         if (nxt_buf_mem_used_size(&b->mem) != 0) {
-            if (h1p->chunked) {
-                /*
-                 * r->resp fields ($response_header_*) point into the header
-                 * buffer "b".  Hold "b" until r->mem_pool is destroyed after
-                 * access logging so neither a framing-only tail ("0\r\n\r\n")
-                 * nor early slice completion recycles "b" while r->resp still
-                 * references it.
-                 */
-                if (nxt_slow_path(nxt_http_proxy_buf_mem_hold(task, r, b)
-                                  != NXT_OK))
-                {
-                    peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
-                    break;
-                }
+            /*
+             * r->resp fields ($response_header_*) point into the header
+             * buffer "b".  Hold "b" until r->mem_pool is destroyed after
+             * access logging, so that neither a framing-only tail
+             * ("0\r\n\r\n") nor an early completion of the first body bytes
+             * recycles "b" while r->resp still references it.
+             */
+            if (nxt_slow_path(nxt_http_proxy_buf_mem_hold(task, r, b)
+                              != NXT_OK))
+            {
+                peer->status = NXT_HTTP_INTERNAL_SERVER_ERROR;
+                break;
+            }
 
-                /*
-                 * retain = 1 keeps the parser from queueing b's completion;
-                 * the pool cleanup owns the buffer now.
-                 */
-                b->retain = 1;
+            /*
+             * The pool cleanup owns the buffer now.  retain = 1 keeps the
+             * chunk parser from queueing b's completion, and tells the
+             * completion of a relayed "b" not to free it.
+             */
+            b->retain = 1;
+
+            if (!h1p->chunked) {
+                /* The completion of "b" drops this reference. */
+                nxt_mp_retain(r->mem_pool);
             }
 
             nxt_h1p_peer_body_process(task, peer, b);
@@ -4290,6 +4326,11 @@ nxt_h1p_peer_close(nxt_task_t *task, nxt_http_peer_t *peer)
     nxt_debug(task, "h1p peer close");
 
     peer->closed = 1;
+
+    /* nxt_h1p_peer_connect() failed before it made the connection. */
+    if (nxt_slow_path(peer->proto.h1 == NULL)) {
+        return;
+    }
 
     c = peer->proto.h1->conn;
 
