@@ -124,9 +124,10 @@ ssize_t nxt_sendbuf_copy_coalesce(nxt_conn_t *c, nxt_buf_mem_t *bm,
     nxt_buf_t *b, size_t limit);
 
 nxt_buf_t *nxt_sendbuf_update(nxt_buf_t *b, size_t sent);
-nxt_buf_t *nxt_sendbuf_completion(nxt_task_t *task, nxt_work_queue_t *wq,
+NXT_EXPORT nxt_buf_t *nxt_sendbuf_completion(nxt_task_t *task,
+    nxt_work_queue_t *wq, nxt_buf_t *b);
+NXT_EXPORT void nxt_sendbuf_drain(nxt_task_t *task, nxt_work_queue_t *wq,
     nxt_buf_t *b);
-void nxt_sendbuf_drain(nxt_task_t *task, nxt_work_queue_t *wq, nxt_buf_t *b);
 
 
 #endif /* _NXT_SENDBUF_H_INCLUDED_ */

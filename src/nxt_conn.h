@@ -255,7 +255,7 @@ NXT_EXPORT void nxt_conn_timer(nxt_event_engine_t *engine, nxt_conn_t *c,
 NXT_EXPORT nxt_sockaddr_t *nxt_conn_local_addr(nxt_task_t *task,
     nxt_conn_t *c);
 
-void nxt_conn_sys_socket(nxt_task_t *task, void *obj, void *data);
+NXT_EXPORT void nxt_conn_sys_socket(nxt_task_t *task, void *obj, void *data);
 void nxt_conn_io_connect(nxt_task_t *task, void *obj, void *data);
 nxt_int_t nxt_conn_socket(nxt_task_t *task, nxt_conn_t *c);
 void nxt_conn_connect_test(nxt_task_t *task, void *obj, void *data);
