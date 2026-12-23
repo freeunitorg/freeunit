@@ -7033,6 +7033,12 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         }
 
         nxt_http_request_send_body(task, r, NULL);
+
+        if (r->state == &nxt_http_websocket && msg->port_msg.last == 0) {
+            /* A PONG can wait for the end of the application's frame. */
+            nxt_h1p_websocket_pong_next(task, r);
+        }
+
     } else {
         ret = nxt_router_response_header_parse(task, r, b);
         if (nxt_slow_path(ret != NXT_OK)) {
