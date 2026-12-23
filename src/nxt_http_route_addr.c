@@ -250,7 +250,7 @@ nxt_http_route_addr_pattern_parse(nxt_mp_t *mp,
          * INADDR_NONE has all the bits set, so the mask hides an error when
          * the prefix is below 32.  Earlier versions accepted such a pattern,
          * and a stored configuration can hold one.  So it is parsed as
-         * before and marked; the validator refuses it in an update.
+         * before and marked; the validator warns about it.
          *
          * INADDR_NONE is also the value of 255.255.255.255, which is valid.
          *
