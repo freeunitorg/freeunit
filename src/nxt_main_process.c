@@ -111,6 +111,7 @@ static void nxt_main_store_close_fds(void);
 static nxt_int_t nxt_main_store_close_proc_fds(void);
 #endif
 static nxt_int_t nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt);
+static nxt_int_t nxt_main_store_copy(nxt_task_t *task, nxt_runtime_t *rt);
 static nxt_int_t nxt_main_store_files(nxt_task_t *task, u_char *p,
     size_t size, nxt_bool_t version);
 static void nxt_main_start_exit(nxt_task_t *task);
@@ -3642,39 +3643,50 @@ fail:
 /*
  * Keep conf.json as "conf.json.rejected" before a store replaces it.  unitd
  * could not apply this file at start and runs an empty configuration, so the
- * store holds none of its listeners and applications.
+ * store holds none of its listeners and applications.  Only the last refused
+ * file is kept.
  *
- * A hard link needs no space and keeps the mode and the owner, and conf.json
- * is there all the time.  rename() then replaces an older copy.  On a file
- * system without hard links conf.json itself is renamed: until the store
- * ends there is no conf.json, and the file that was there is one that unitd
- * cannot apply.
+ * A hard link needs no space and keeps the mode and the owner.  rename() then
+ * replaces an older copy.  Where a link cannot be made, for example on a file
+ * system without hard links, the content is copied.  conf.json stays in place
+ * in both cases, so a store that fails loses nothing.
  */
 static nxt_int_t
 nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt)
 {
-    const char  *from;
+    nxt_int_t    ret;
+    struct stat  lst, st;
 
     if (nxt_slow_path(unlink(rt->conf_tmp) != 0 && nxt_errno != NXT_ENOENT)) {
         nxt_alert(task, "unlink(\"%s\") failed %E", rt->conf_tmp, nxt_errno);
         return NXT_ERROR;
     }
 
-    from = rt->conf_tmp;
+    if (lstat(rt->conf, &lst) == 0 && S_ISLNK(lst.st_mode)
+        && stat(rt->conf, &st) == 0)
+    {
+        /* link() would keep the link, and not what it points to. */
+        ret = nxt_main_store_copy(task, rt);
 
-    if (link(rt->conf, rt->conf_tmp) != 0) {
-        if (nxt_errno == NXT_ENOENT) {
-            /* An operator has moved the file away. */
-            return NXT_OK;
-        }
+    } else if (link(rt->conf, rt->conf_tmp) == 0) {
+        ret = nxt_file_rename((nxt_file_name_t *) rt->conf_tmp,
+                              (nxt_file_name_t *) rt->conf_rejected);
 
-        from = rt->conf;
+        /*
+         * rename() leaves the old name when it fails, and also when both
+         * names are links to one file, after a store that failed.
+         */
+        (void) unlink(rt->conf_tmp);
+
+    } else if (nxt_errno == NXT_ENOENT) {
+        /* An operator has moved the file away. */
+        return NXT_OK;
+
+    } else {
+        ret = nxt_main_store_copy(task, rt);
     }
 
-    if (nxt_slow_path(nxt_file_rename((nxt_file_name_t *) from,
-                                      (nxt_file_name_t *) rt->conf_rejected)
-                      != NXT_OK))
-    {
+    if (nxt_slow_path(ret != NXT_OK)) {
         return NXT_ERROR;
     }
 
@@ -3682,6 +3694,59 @@ nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt)
             "change replaces it", rt->conf, rt->conf_rejected);
 
     return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_main_store_copy(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    u_char           *buf;
+    size_t           size;
+    ssize_t          n;
+    nxt_int_t        ret;
+    nxt_file_t       file;
+    nxt_file_info_t  fi;
+
+    nxt_memzero(&file, sizeof(nxt_file_t));
+
+    file.name = (nxt_file_name_t *) rt->conf;
+    file.log_level = NXT_LOG_ERR;
+
+    ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    buf = NULL;
+
+    ret = nxt_file_info(&file, &fi);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    ret = NXT_ERROR;
+    size = nxt_file_size(&fi);
+
+    /* An empty file is refused at start too. */
+    buf = nxt_malloc(size + 1);
+    if (nxt_slow_path(buf == NULL)) {
+        goto done;
+    }
+
+    n = nxt_file_read(&file, buf, size, 0);
+    if (nxt_slow_path(n != (ssize_t) size)) {
+        goto done;
+    }
+
+    ret = nxt_main_file_store(task, rt->state, rt->conf_tmp, rt->conf_rejected,
+                              buf, size);
+
+done:
+
+    nxt_free(buf);
+    nxt_file_close(task, &file);
+
+    return ret;
 }
 
 
