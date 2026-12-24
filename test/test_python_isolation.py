@@ -323,7 +323,9 @@ def test_python_isolation_rootfs_symlinked_mount_dst(
     require({'privileged_user': True})
 
     # A destination whose path goes through a symlink out of the rootfs
-    # is refused, and no directory is created behind the symlink.
+    # is refused, and no directory is created behind the symlink.  Nothing
+    # unmounts that destination: the path goes through the symlink.  The
+    # prototype exits, and the kernel removes its mount namespace.
     tops = lang_deps_tops(temp_dir)
     if not tops:
         pytest.skip('no language_deps destination under /usr or /opt')
@@ -336,33 +338,8 @@ def test_python_isolation_rootfs_symlinked_mount_dst(
 
     assert client.get()['status'] != 200, 'symlinked destination refused'
 
-    wait_for_refusal(rootfs, tops, findall, wait_for_record)
-
-    assert sorted(p.name for p in decoy.iterdir()) == [], 'decoy is empty'
-    assert not host_mounts(temp_dir), 'no mount in the namespace of unitd'
-
-
-def test_python_isolation_rootfs_symlinked_mount_dst_no_unmount(
-    findall, require, skip_alert, temp_dir, wait_for_record
-):
-    require({'privileged_user': True})
-
-    # When the prototype refuses a destination because of a symlink, nothing
-    # unmounts that destination: the path goes through the symlink.  The
-    # prototype exits, and the kernel removes its mount namespace.
-    tops = lang_deps_tops(temp_dir)
-    if not tops:
-        pytest.skip('no language_deps destination under /usr or /opt')
-
-    rootfs, _ = symlinked_rootfs(temp_dir)
-
-    skip_alert(r'mount destination .*', r'failed to apply', r'process .* exited')
-
-    client.load('empty', isolation={'rootfs': str(rootfs)})
-    client.get()
-
     pid, dst = wait_for_refusal(rootfs, tops, findall, wait_for_record)
-    dst = re.escape(dst)
+    assert dst, 'refused destination'
 
     assert wait_for_record(fr'process {pid} exited'), 'prototype exited'
 
@@ -371,7 +348,8 @@ def test_python_isolation_rootfs_symlinked_mount_dst_no_unmount(
     time.sleep(0.5)
 
     assert not findall(r'umount2\('), 'the main process unmounts nothing'
-    assert dst and not host_mounts(temp_dir), 'no mount left'
+    assert sorted(p.name for p in decoy.iterdir()) == [], 'decoy is empty'
+    assert not host_mounts(temp_dir), 'no mount in the namespace of unitd'
 
 
 def wait_for_failed_prototype(rootfs, wait_for_record):
@@ -477,8 +455,13 @@ def conf_two(rootfs, names):
     return conf
 
 
-def request(delay='0', tag=None, port=8080):
-    headers = {'Host': 'localhost', 'X-Delay': delay, 'Connection': 'close'}
+def request(delay='0', tag=None, port=8080, gate=''):
+    headers = {
+        'Host': 'localhost',
+        'X-Delay': delay,
+        'X-Gate': gate,
+        'Connection': 'close',
+    }
 
     if tag is not None:
         headers['X-Tag'] = tag
@@ -829,24 +812,34 @@ def test_python_isolation_rootfs_restart_overlap(
 
     for tag in ('one', 'two'):
         with ThreadPoolExecutor(1) as pool:
-            late = pool.submit(request, '4')
-            time.sleep(0.5)
+            # The late request runs until the gate opens in the old tmpfs.
+            late = pool.submit(request, tag='late', gate='/tmp/gate')
 
-            assert 'success' in client.conf_get(
-                '/control/applications/requeue_count/restart'
-            )
-            assert request(tag=tag) == 200, 'new prototype'
+            try:
+                assert waitfor(
+                    lambda: 'late\n' in (tmp_log(old[0]) or '')
+                ), 'late request'
 
-            both = app_pids('requeue_count', 'prototype')
-            new = [pid for pid in both if pid not in old]
+                assert 'success' in client.conf_get(
+                    '/control/applications/requeue_count/restart'
+                )
+                assert request(tag=tag) == 200, 'new prototype'
 
-            assert len(both) == 2 and len(new) == 1, 'overlap'
-            assert mount_ns(new[0]) != mount_ns(old[0]), 'own namespace'
+                both = app_pids('requeue_count', 'prototype')
+                new = [pid for pid in both if pid not in old]
 
-            mounts = app_mounts(new[0])
+                assert len(both) == 2 and len(new) == 1, 'overlap'
+                assert mount_ns(new[0]) != mount_ns(old[0]), 'own namespace'
 
-            assert [p for p, _ in mounts] == points, 'the same destinations'
-            assert not host_mounts(temp_dir), 'no mount of unitd'
+                mounts = app_mounts(new[0])
+
+                assert [p for p, _ in mounts] == points, (
+                    'the same destinations'
+                )
+                assert not host_mounts(temp_dir), 'no mount of unitd'
+
+            finally:
+                Path(f'/proc/{old[0]}/root/tmp/gate').touch()
 
             assert late.result() == 200, 'old prototype'
 

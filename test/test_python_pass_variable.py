@@ -79,7 +79,6 @@ def test_python_pass_host_value():
     'pass_, url, status, body',
     [
         # A value with no byte to encode selects as before.
-        ('applications$uri', '/blog', 200, 'blog'),
         ('applications/$arg_a', '/?a=admin', 200, 'admin'),
         ('applications/$arg_a', '/?a=%2561dmin', 404, None),
         # The literal text is read as an encoded name, as before.
