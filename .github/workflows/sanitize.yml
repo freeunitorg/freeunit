@@ -52,6 +52,13 @@ on:
       - '.github/workflows/sanitize.yml'
       - '.github/scripts/check-sanitizer-reports.sh'
       - '.github/sanitizer-allowlist.txt'
+  # The python leg is the slowest (about 6 minutes) and its pytest subset
+  # largely repeats the python legs of build-test.yml, so a pull request
+  # skips it.  It runs on every master and pre-* push, every night and on a
+  # manual run, with the other legs.
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
 
 concurrency:
   # Cancel superseded runs for the same pull request.  Non-PR events fall back
@@ -88,8 +95,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A pull request skips the python leg.  The exclude alone does not
+        # do it: GitHub applies the include list after the exclude, and an
+        # include entry that matches no combination becomes a new one.  So on
+        # a pull request the python entry names php instead.  It then adds
+        # its keys to the php combination, and the php entry below sets each
+        # of those keys again.  Keep the python entry first, and give it no
+        # key that the php entry does not set.
+        runtime: [python, php, go]
+        exclude:
+          - runtime: ${{ github.event_name == 'pull_request' && 'python' || 'none' }}
         include:
-          - runtime: python
+          - runtime: ${{ github.event_name == 'pull_request' && 'php' || 'python' }}
             apt: python3-dev libpython3-dev
             configure: python --config=python3-config
             make: python3
@@ -115,6 +132,10 @@ jobs:
             # assertions are nxt_assert()s, live only in the --debug build
             # configured below.  In the release test legs both the assertions
             # and ASan's report are compiled out.
+            #
+            # test_proxy_interim drops 1xx responses of the upstream and keeps
+            # the response header buffer between reads.  Without ASan and
+            # UBSan a released buffer can still hold the old bytes.
             #
             # test_chunked's split-read case drives a chunked request body whose
             # framing arrives in its own segments, which is how the request read
@@ -163,6 +184,34 @@ jobs:
             # test_settings_body_temp_path is here because the old code read
             # "body_temp_path" from released memory.  Only a --debug build
             # fills that memory, so only this leg makes the test fail.
+            #
+            # test_asgi_websockets_access_log is here because the old code
+            # wrote the access log record of a WebSocket request from header
+            # buffers that were released at the upgrade.  Only ASan reports
+            # the read when the engine has freed such a buffer.
+            #
+            # test_python_local_addr_reconf is here because the old code read
+            # the listener address from a released configuration.  A release
+            # build can keep the old bytes, so only ASan makes the test fail.
+            #
+            # test_static_mtime_range serves files whose mtime has no HTTP
+            # date.  The old code read outside the month table for some of
+            # them, and only ASan reports that read.
+            #
+            # test_asgi_websockets_unsent is here because a WebSocket that
+            # ends with unsent data can leave the router with a freed buffer
+            # in its write chain.  Without ASan that read is often silent.
+            #
+            # test_asgi_websockets_unsent_tls is here because the old code
+            # ran a queued read after the TLS shutdown had cleared the read
+            # state.  A release build crashes there too.  No other test of
+            # this list closes a TLS connection with unsent data.
+            #
+            # test_app_remove_respawn is here because the old code took a
+            # reference from zero to an application that was being freed.
+            # When the timing hits, the second free is a use after free.
+            # ASan reports it each time; a release build does not always
+            # crash.
             tests: >-
               test/test_graceful_reload.py
               test/test_state_store.py
@@ -170,6 +219,7 @@ jobs:
               test/test_static.py
               test/test_conn_task_race.py
               test/test_proxy.py
+              test/test_proxy_interim.py
               test/test_chunked.py
               test/test_conn_recycle.py
               test/test_app_lifecycle.py
@@ -177,6 +227,12 @@ jobs:
               test/test_settings.py
               test/test_python_targets.py
               test/test_settings_body_temp_path.py
+              test/test_asgi_websockets_access_log.py
+              test/test_python_local_addr_reconf.py
+              test/test_static_mtime_range.py
+              test/test_asgi_websockets_unsent.py
+              test/test_asgi_websockets_unsent_tls.py
+              test/test_app_remove_respawn.py
           - runtime: php
             apt: ""
             configure: php
@@ -189,10 +245,15 @@ jobs:
             # On the old code it fails only when libunit fills released
             # memory, and only a --debug build does that.  Every build-test
             # leg is a release build.
+            #
+            # test_php_script_open checks the debug record that says a fixed
+            # script ran from OPcache without an open; it skips that check
+            # without --debug.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
               test/test_php_targets.py
+              test/test_php_script_open.py
               test/test_app_lifecycle.py
           # Go is where the app-side port-fd double-close actually manifested
           # (a flaky "close(N) failed: Bad file descriptor" in the go isolation
@@ -232,8 +293,8 @@ jobs:
       - name: Install packages
         timeout-minutes: 5
         run: |
-          sudo apt-get -y update
-          sudo apt-get -y install build-essential libpcre2-dev libssl-dev \
+          sudo sh "$GITHUB_WORKSPACE/.github/scripts/apt-get.sh" -y update
+          sudo sh "$GITHUB_WORKSPACE/.github/scripts/apt-get.sh" -y install build-essential libpcre2-dev libssl-dev \
                                   python3-pytest ${{ matrix.apt }}
 
       # PHP's toolchain (php-config, embed SAPI) comes from setup-php rather

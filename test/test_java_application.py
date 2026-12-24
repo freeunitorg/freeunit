@@ -1,7 +1,12 @@
 import io
+import os
 import re
+import signal
+import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 from unit.applications.lang.java import ApplicationJava
 from unit.option import option
@@ -896,6 +901,77 @@ def test_java_application_server_name():
     assert resp['headers']['X-Server-Name'] == 'localhost', 'no host name'
 
 
+def test_java_application_local_port(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    assert 'success' in client.conf(
+        {
+            "*:8080": {"pass": "applications/addresses"},
+            "*:8081": {"pass": "applications/addresses"},
+            f"unix:{sock}": {"pass": "applications/addresses"},
+        },
+        'listeners',
+    )
+
+    for port in (port_map.port(8080), port_map.port(8081)):
+        headers = client.get(port=port)['headers']
+        assert headers['X-Local-Port'] == headers['X-Server-Port']
+        assert headers['X-Local-Port'] == str(port)
+        assert headers['X-Local-Addr'] == '127.0.0.1'
+        assert headers['X-Local-Name'] == '127.0.0.1'
+
+    headers = client.get(sock_type='unix', addr=sock)['headers']
+    assert headers['X-Local-Port'] == '0'
+    assert headers['X-Local-Name'] == 'unix'
+
+
+def test_java_application_remote_host(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    listener = {
+        "pass": "applications/addresses",
+        "forwarded": {
+            "client_ip": "X-Forwarded-For",
+            "source": ["127.0.0.1", "unix"],
+        },
+    }
+    assert 'success' in client.conf(
+        {"*:8080": listener, f"unix:{sock}": listener}, 'listeners'
+    )
+
+    def remote(xff=None, **kwargs):
+        headers = {'Host': 'localhost', 'Connection': 'close'}
+        if xff is not None:
+            headers['X-Forwarded-For'] = xff
+
+        headers = client.get(headers=headers, **kwargs)['headers']
+        return headers['X-Remote-Addr'], headers['X-Remote-Host']
+
+    assert remote() == ('127.0.0.1', '127.0.0.1')
+
+    for addr in ('192.0.2.7', '2001:db8::7', '::1', '1:2:3:4:5:6:7:8'):
+        assert remote(addr) == (addr, addr)
+
+    assert remote(sock_type='unix', addr=sock) == ('unix:', 'unix')
+
+
+def test_java_application_local_name_ipv6():
+    client.load('addresses')
+
+    assert 'success' in client.conf(
+        {"[::1]:8080": {"pass": "applications/addresses"}}, 'listeners'
+    )
+
+    headers = client.get(sock_type='ipv6')['headers']
+
+    assert headers['X-Local-Addr'] == '::1'
+    assert headers['X-Local-Name'] == '::1'
+    assert headers['X-Remote-Host'] == '::1'
+    assert headers['X-Local-Port'] == str(port_map.port(8080))
+
+
 def test_java_application_get_header():
     client.load('get_header')
 
@@ -1052,6 +1128,72 @@ def test_java_application_get_header_names():
     ), 'get header names not equal'
 
 
+def test_java_application_get_header_names_each():
+    client.load('get_header_names')
+
+    def names(**kwargs):
+        headers = client.get(
+            headers={'Host': 'localhost', 'Connection': 'close', **kwargs}
+        )['headers']
+
+        return [
+            headers[f'X-Reply-{i}'].lower()
+            for i in range(len(headers))
+            if f'X-Reply-{i}' in headers
+        ]
+
+    base = ['host', 'connection']
+
+    assert names(**{'x-aba': '1', 'x-aar': '2'}) == base + ['x-aba', 'x-aar']
+    assert names(**{'x-aar': '1', 'x-aba': '2'}) == base + ['x-aar', 'x-aba']
+
+    # The same name gives one element, also when the case differs.
+    assert names(**{'X-Same': ['1', '2'], 'x-same': '3'}) == base + ['x-same']
+
+
+def test_java_application_response_headers():
+    client.load('response_headers')
+
+    headers = client.get()['headers']
+
+    # What the application reads back is what the client gets.
+    for name in ('X-Short', 'X-Long', 'X-Apart'):
+        sent = headers[name]
+        sent = sent if isinstance(sent, list) else [sent]
+
+        assert headers[f'Values-{name}'] == ','.join(sent), name
+
+    assert headers['X-Short'] == '3'
+    assert headers['X-Long'] == '33'
+    assert headers['X-Apart'] == ['1', '2']
+
+    assert 'X-Removed' not in headers
+    assert headers['Values-X-Removed'] == ''
+
+    assert headers['Names'] == 'X-Short,X-Apart,X-Long,X-Case,X-Between'
+
+
+def test_java_application_log(findall, wait_for_record):
+    client.load('log')
+
+    assert client.get()['status'] == 200
+
+    assert wait_for_record(r'ASCII text, end') is not None
+    assert (
+        wait_for_record(r'Текст не из ASCII, конец') is not None
+    )
+    assert wait_for_record(r'Request.isUserInRole: роль, конец') is not None
+
+    assert len(findall(r'Request.login: user-name$')) == 1
+    assert len(findall(r'Request.login: WARNING: .* is deprecated, in 1.38 ')) == 1
+    assert len(findall(r'second-argument')) == 0
+
+    assert len(findall(r'failed to send redirect: .* at index 15$')) == 1
+
+    # A debug build traces the calls of the application.
+    assert len(findall(r'^(?!.*\[debug\]).*/link\?value=')) == 0
+
+
 def test_java_application_header_int():
     client.load('header_int')
 
@@ -1170,6 +1312,46 @@ def test_java_application_threads():
     assert len(socks) == len(threads), 'threads differs'
 
 
+def test_java_application_threads_stack():
+    # musl gives a thread 128K of stack, and the JVM keeps most of it as
+    # guard zones: a worker thread answered 500 with a StackOverflowError.
+
+    client.load('threads')
+
+    assert 'success' in client.conf(
+        '4', 'applications/threads/threads'
+    ), 'configure 4 threads'
+
+    socks = []
+
+    for _ in range(4):
+        sock = client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '2',
+                'X-Depth': '2000',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+
+        socks.append(sock)
+
+        time.sleep(0.25)  # required to avoid greedy request reading
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
+
+
 def test_java_input_readline_bounds():
     client.load('input_readline_bounds')
 
@@ -1191,6 +1373,146 @@ def test_java_input_readline_bounds():
         )['status']
         == 200
     ), 'worker survived'
+
+
+@pytest.mark.parametrize('buffer_size', [1024, 16])
+def test_java_input_skip(buffer_size):
+    # With the small buffer the body is in a file, not in shared memory.
+    client.load('input_skip')
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': buffer_size}}, 'settings'
+    )
+
+    body = '0123456789' * 8
+
+    def check(skip, skipped):
+        resp = client.post(
+            headers={
+                'Host': 'localhost',
+                'X-Skip': str(skip),
+                'Connection': 'close',
+            },
+            body=body,
+        )
+
+        assert resp['status'] == 200, f'status {skip}'
+        assert resp['headers']['X-Skipped'] == str(skipped), f'skipped {skip}'
+        assert resp['body'] == body[skipped:], f'body {skip}'
+
+    check(5, 5)
+    check(79, 79)
+    check(80, 80)
+    check(1000, 80)
+    check(0, 0)
+    check(-1, 0)
+
+
+def test_java_upgrade_error():
+    client.load('upgrade_error', processes=1)
+
+    # The service() call fails after the upgrade, and the client gets a 500.
+    # The request must end: the router sends no frames and no close for it.
+    resp = client.get(url='/error')
+    assert resp['status'] == 500, 'error status'
+    assert 'after upgrade' in resp['body'], 'error body'
+
+    for _ in range(50):
+        active = client.conf_get(
+            '/status/applications/upgrade_error/requests/active'
+        )
+        if active == 0:
+            break
+
+        time.sleep(0.1)
+
+    assert active == 0, 'no active requests'
+
+
+def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
+    # The application gets the headers of a request and then QUIT, but no body.
+    # libunit calls the close handler for the request, which the request
+    # handler has not seen.
+    skip_alert(r'.*')
+
+    client.load('threads', processes=1)
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': 16}}, 'settings'
+    )
+    assert client.get()['status'] == 200, 'init'
+
+    ps = subprocess.check_output(
+        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
+    ).decode()
+
+    def child(ppid, name):
+        m = re.search(fr'^\s*(\d+)\s+{ppid}\s+unit: {name}', ps, re.M)
+        assert m is not None, name
+        return int(m.group(1))
+
+    router = child(unit_pid, 'router')
+    prototype = child(unit_pid, '"threads" prototype')
+    app = child(prototype, '"threads" application')
+
+    # The router queues both requests while the application is stopped.
+    os.kill(app, signal.SIGSTOP)
+
+    try:
+        socks = [
+            client.post(
+                headers={'Host': 'localhost', 'Connection': 'close'},
+                body='0123456789' * 8,
+                no_recv=True,
+            )
+        ]
+
+        # Different threads of the router can serve the two connections, and
+        # the application must read this request first.
+        time.sleep(0.3)
+
+        socks.append(
+            client.get(
+                headers={
+                    'Host': 'localhost',
+                    'X-Delay': '2',
+                    'Connection': 'close',
+                },
+                no_recv=True,
+            )
+        )
+        time.sleep(0.3)
+
+        # The router does not run any more, so it does not send the body.
+        os.kill(router, signal.SIGSTOP)
+        os.kill(app, signal.SIGCONT)
+        time.sleep(0.7)
+
+        os.kill(prototype, signal.SIGTERM)
+
+        assert (
+            wait_for_record(r'active request on ctx quit') is not None
+        ), 'the request is active'
+
+        # The application exits after the slow request.
+        for _ in range(50):
+            if not Path(f'/proc/{app}').exists():
+                break
+
+            time.sleep(0.1)
+
+    finally:
+        os.kill(router, signal.SIGCONT)
+
+        if Path(f'/proc/{app}').exists():
+            os.kill(app, signal.SIGCONT)
+
+    for sock in socks:
+        sock.close()
+
+    assert (
+        wait_for_record(fr'process {app} exited on signal', wait=10) is None
+    ), 'the application did not crash'
 
 
 def test_java_cstring_nul():
@@ -1217,3 +1539,321 @@ def test_java_cstring_nul():
 
     resp = conf_app({"unit_jars": ""})
     assert 'must not be empty' in resp.get('detail', ''), 'unit_jars empty'
+
+
+def test_java_application_static_slash_after_file():
+    client.load('welcome_files')
+
+    resp = client.get(url='/dir1/index.txt')
+
+    assert resp['status'] == 200, 'file'
+    assert resp['headers']['X-TXT-Filter'] == '1', 'file filter'
+
+    assert client.get(url='/dir1/')['status'] == 200, 'directory'
+    assert client.get(url='/dir3/index.txt')['headers']['X-App-Servlet'] == '1'
+
+    # A slash after a file name names a directory that does not exist.
+    for url in ['/dir1/index.txt/', '/dir3/index.txt/', '/dir1/index.txt//']:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 404, url
+        assert 'This is index.txt.' not in resp['body'], f'{url} body'
+        assert 'never' not in resp['body'], f'{url} mapped body'
+
+
+def test_java_application_jsp_slash_after_file():
+    client.load('jsp')
+
+    assert client.get(url='/index.jsp')['headers']['X-Unit-JSP'] == 'ok'
+
+    for url in ['/index.jsp/', '/index.jsp//']:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 404, url
+        assert '<%' not in resp['body'], f'{url} body'
+
+
+def test_java_application_path_resolved_protected(temp_dir):
+    client.load('welcome_files')
+
+    Path(f'{temp_dir}/java/META-INF').mkdir(parents=True, exist_ok=True)
+    Path(f'{temp_dir}/java/META-INF/page.txt').write_text('text\n')
+
+    assert client.get(url='/WEB-INF/web.xml')['status'] == 404, 'direct'
+    assert client.get(url='/META-INF/')['status'] == 404, 'direct dir'
+    assert client.get(url='/META-INF/page.txt')['status'] == 404, 'direct 2'
+
+    for url in [
+        '/./WEB-INF/web.xml',
+        '/%2e/WEB-INF/web.xml',
+        '/%2E/WEB-INF/web.xml',
+        '/.//WEB-INF/web.xml',
+        '//WEB-INF/web.xml',
+        '/dir1/../WEB-INF/web.xml',
+        '/dir1/%2e%2e/WEB-INF/web.xml',
+        '/dir1/./../WEB-INF/web.xml',
+        '/./WEB-INF/',
+        '/./WEB-INF',
+        '/./META-INF/',
+        '/./META-INF/page.txt',
+        '/dir1/../META-INF/page.txt',
+        '/.%2fWEB-INF/web.xml',
+        '/dir1%2f..%2fWEB-INF/web.xml',
+        '/dir1%2F%2E%2E%2FMETA-INF/page.txt',
+    ]:
+        assert client.get(url=url)['status'] == 404, url
+
+
+def test_java_application_path_resolved_mapping():
+    client.load('welcome_files')
+
+    for url in [
+        '/./dir3/index.txt',
+        '/%2e/dir3/index.txt',
+        '/.//dir3/index.txt',
+        '/dir3//index.txt',
+        '/dir1/../dir3/index.txt',
+    ]:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 200, url
+        assert resp['headers'].get('X-App-Servlet') == '1', url
+
+    resp = client.get(url='/./dir1/index.txt')
+
+    assert resp['status'] == 200, 'static file'
+    assert 'This is index.txt.' in resp['body'], 'static file body'
+
+    resp = client.get(url='/./dir1/')
+
+    assert resp['status'] == 200, 'welcome file'
+    assert 'This is index.txt.' in resp['body'], 'welcome file body'
+
+
+def test_java_application_path_resolved_path_info():
+    client.load('url_pattern')
+
+    headers = client.get(url='/foo/./bar/index.html')['headers']
+
+    assert headers['X-Id'] == 'servlet1', 'dot servlet'
+    assert headers['X-Request-URI'] == '/foo/./bar/index.html', 'dot uri'
+    assert headers['X-Servlet-Path'] == '/foo/bar', 'dot servlet path'
+    assert headers['X-Path-Info'] == '/index.html', 'dot path info'
+
+    headers = client.get(url='/foo//bar/index.html')['headers']
+
+    assert headers['X-Id'] == 'servlet1', 'slash servlet'
+    assert headers['X-Request-URI'] == '/foo//bar/index.html', 'slash uri'
+    assert headers['X-Servlet-Path'] == '/foo/bar', 'slash servlet path'
+    assert headers['X-Path-Info'] == '/index.html', 'slash path info'
+
+    headers = client.get(url='/baz/../catalog')['headers']
+
+    assert headers['X-Id'] == 'servlet3', 'dots servlet'
+    assert headers['X-Request-URI'] == '/baz/../catalog', 'dots uri'
+    assert headers['X-Servlet-Path'] == '/catalog', 'dots servlet path'
+    assert headers['X-Path-Info'] == 'null', 'dots path info'
+
+
+def test_java_application_path_resolved_encoded_slash():
+    client.load('welcome_files')
+
+    resp = client.get(url='/dir1%2findex.txt')
+
+    assert resp['status'] == 200, 'encoded slash'
+    assert 'This is index.txt.' in resp['body'], 'encoded slash body'
+
+    resp = client.get(url='/dir1%2f..%2fdir3/index.txt')
+
+    assert resp['status'] == 200, 'mapped path'
+    assert resp['headers'].get('X-App-Servlet') == '1', 'mapped path servlet'
+
+    resp = client.get(url='/dir1/index.txt%2f')
+
+    assert resp['status'] == 404, 'file name, encoded slash'
+    assert 'This is index.txt.' not in resp['body'], 'file name body'
+
+    client.load('url_pattern')
+
+    headers = client.get(url='/foo/bar/a%2fb')['headers']
+
+    assert headers['X-Id'] == 'servlet1', 'path info servlet'
+    assert headers['X-Request-URI'] == '/foo/bar/a%2fb', 'path info uri'
+    assert headers['X-Servlet-Path'] == '/foo/bar', 'path info servlet path'
+    assert headers['X-Path-Info'] == '/a/b', 'path info'
+
+
+def test_java_application_path_resolved_invalid():
+    client.load('welcome_files')
+
+    for url in ['/dir1\\index.txt', '/dir1/index.txt|', '/{dir1}/']:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 400, url
+        assert 'Exception' not in resp['body'], f'{url} body'
+
+
+def test_java_application_path_resolved_filter():
+    client.load('filter_prefix')
+
+    assert client.get(url='/pub/index.txt')['status'] == 200, 'public'
+
+    for url in [
+        '/admin/index.txt',
+        '/./admin/index.txt',
+        '/%2e/admin/index.txt',
+        '/.//admin/index.txt',
+        '//admin/index.txt',
+        '/pub/../admin/index.txt',
+        '/admin/./index.txt',
+        '/admin//index.txt',
+    ]:
+        assert client.get(url=url)['status'] == 403, url
+
+
+def test_java_application_protected_jsp(temp_dir):
+    client.load('jsp')
+
+    for d in ['WEB-INF', 'META-INF', 'web-inf']:
+        Path(f'{temp_dir}/java/{d}').mkdir(parents=True, exist_ok=True)
+        Path(f'{temp_dir}/java/{d}/page.jsp').write_text(
+            '<% response.setHeader("X-Page", "1"); %>page\n'
+        )
+
+    assert client.get(url='/index.jsp')['headers']['X-Unit-JSP'] == 'ok'
+
+    for url in [
+        '/WEB-INF/page.jsp',
+        '/META-INF/page.jsp',
+        '/./WEB-INF/page.jsp',
+        '/web-inf/page.jsp',
+    ]:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 404, url
+        assert 'X-Page' not in resp['headers'], url
+
+
+def test_java_application_protected_case(temp_dir):
+    client.load('welcome_files')
+
+    for d in ['web-inf', 'Meta-Inf']:
+        Path(f'{temp_dir}/java/{d}').mkdir(parents=True, exist_ok=True)
+        Path(f'{temp_dir}/java/{d}/index.txt').write_text('text\n')
+
+        assert client.get(url=f'/{d}/index.txt')['status'] == 404, d
+        assert client.get(url=f'/{d}/')['status'] == 404, f'{d} dir'
+
+
+def test_java_application_protected_dispatch():
+    client.load('forward')
+
+    resp = client.get(url='/WEB-INF/index.html')
+
+    assert resp['status'] == 404, 'servlet below WEB-INF'
+    assert 'X-REQUEST-Id' not in resp['headers'], 'servlet did not run'
+
+    headers = client.get(url='/fwd?uri=/WEB-INF/index.html')['headers']
+
+    assert headers['X-FORWARD-Id'] == 'data', 'forward to servlet'
+    assert (
+        headers['X-FORWARD-Servlet-Path'] == '/WEB-INF/index.html'
+    ), 'forward servlet path'
+
+    resp = client.get(url='/fwd?uri=/WEB-INF/web.xml')
+
+    assert resp['status'] == 200, 'forward to static file'
+    assert 'X-Exception' not in resp['headers'], 'forward no exception'
+
+    client.load('include')
+
+    resp = client.get(url='/WEB-INF/index.html')
+
+    assert resp['status'] == 404, 'include servlet below WEB-INF'
+
+    body = client.get(url='/inc?uri=/WEB-INF/index.html')['body']
+
+    assert (
+        'javax.servlet.include.servlet_path: /WEB-INF/index.html' in body
+    ), 'include of servlet'
+
+
+def test_java_application_path_resolved_dispatch_relative(temp_dir):
+    client.load('dispatch_relative')
+
+    Path(f'{temp_dir}/java/WEB-INF/page.txt').write_text('protected\n')
+
+    for url in ['/', '/WEB-INF/..', '/WEB-INF/%2e%2e', '/?m=include']:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 200, url
+        assert 'This is the root page.txt.' in resp['body'], url
+        assert 'protected' not in resp['body'], f'{url} body'
+
+    resp = client.get(url='/WEB-INF/..?m=include')
+
+    assert 'This is the root page.txt.' in resp['body'], 'include'
+    assert 'protected' not in resp['body'], 'include body'
+
+
+def test_java_application_protected_error_page(temp_dir):
+    client.load('error_page')
+
+    Path(f'{temp_dir}/java/web-inf').mkdir(parents=True, exist_ok=True)
+    Path(f'{temp_dir}/java/web-inf/page.txt').write_text('text\n')
+
+    assert 'This is index.txt.' in client.get(url='/index.txt')['body']
+
+    for url in [
+        '/none.txt',
+        '/WEB-INF/web.xml',
+        '/./WEB-INF/web.xml',
+        '/web-inf/page.txt',
+    ]:
+        resp = client.get(url=url)
+
+        assert resp['status'] == 404, url
+        assert 'This is the error page for 404.' in resp['body'], url
+
+
+def test_java_application_path_resolved_context_path(temp_dir):
+    client.load('welcome_files')
+
+    Path(f'{temp_dir}/outside.txt').write_text('outside\n')
+
+    assert 'success' in client.conf(
+        '["-Dnginx.unit.context.path=/ctx"]',
+        'applications/welcome_files/options',
+    ), 'context path'
+
+    resp = client.get(url='/ctx/dir1/index.txt')
+
+    assert resp['status'] == 200, 'inside'
+    assert 'This is index.txt.' in resp['body'], 'inside body'
+
+    assert client.get(url='/ctx/WEB-INF/web.xml')['status'] == 404, 'direct'
+
+    for url in [
+        '/ctx/../outside.txt',
+        '/ctx/%2e%2e/outside.txt',
+        '/ctx/../',
+        '/ctx/./WEB-INF/web.xml',
+        '/ctx/dir1/../WEB-INF/web.xml',
+    ]:
+        assert client.get(url=url)['status'] == 404, url
+
+
+def test_java_application_path_resolved_above_root(temp_dir):
+    client.load('welcome_files')
+
+    Path(f'{temp_dir}/outside.txt').write_text('above-root-marker\n')
+
+    assert client.get(url='/dir1/index.txt')['status'] == 200, 'inside'
+
+    # No context path is set.  The first segment after "//" must not let
+    # the ".." segment leave the application directory.
+
+    resp = client.get(url='//x/../outside.txt')
+
+    assert resp['status'] == 404, 'above the root'
+    assert 'above-root-marker' not in resp['body'], 'above the root body'

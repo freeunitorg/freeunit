@@ -11,6 +11,19 @@
 #include <nxt_usdt.h>
 
 
+/*
+ * port->socket_msg: the one socket message that was read ahead of its
+ * READ_SOCKET marker.  It is kept until the marker arrives, or until the
+ * next such message takes its place.  dropped_after counts the datagrams
+ * refused after it; their markers come after its marker.  A negative
+ * port->from_socket counts the markers of messages that are done with.
+ */
+typedef struct {
+    nxt_port_recv_msg_t  msg;
+    nxt_int_t            dropped_after;
+} nxt_port_suspended_msg_t;
+
+
 #define NXT_PORT_MAX_ENQUEUE_BUF_SIZE \
           (int) (NXT_PORT_QUEUE_MSG_SIZE - sizeof(nxt_port_msg_t))
 
@@ -36,6 +49,7 @@ static nxt_int_t nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     nxt_port_send_msg_t *msg, nxt_bool_t skip_backlogged);
 static nxt_port_send_msg_t *nxt_port_msg_alloc(const nxt_port_send_msg_t *m);
 static nxt_int_t nxt_port_msg_dup_fds(nxt_port_send_msg_t *msg);
+static void nxt_port_drop_ahead(nxt_port_t *port);
 static nxt_int_t nxt_port_write_msgs(nxt_task_t *task, void *obj,
     void *data, nxt_bool_t *send_failed);
 static void nxt_port_write_handler(nxt_task_t *task, void *obj, void *data);
@@ -198,6 +212,10 @@ getsockopt_fail:
     nxt_socket_close(task, port->pair[1]);
 
 socketpair_fail:
+
+    /* nxt_port_release() must not close the numbers again. */
+    port->pair[0] = -1;
+    port->pair[1] = -1;
 
     return NXT_ERROR;
 }
@@ -2019,7 +2037,17 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
                  */
                 nxt_port_close_fds(msg.fd);
 
-                goto fail;
+                /*
+                 * Only this message is wrong, not the port: drop it and read
+                 * on, as nxt_port_queue_read_handler() does.
+                 */
+                nxt_port_buf_free(port, b);
+
+                if (port->socket.read_ready) {
+                    continue;
+                }
+
+                return;
             }
 
             msg.buf = b;
@@ -2053,11 +2081,29 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
             return;
         }
 
+        nxt_port_buf_free(port, b);
+
 fail:
         /* n == 0 || error  */
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            nxt_port_error_handler, task, &port->socket, NULL);
         return;
+    }
+}
+
+
+static void
+nxt_port_drop_ahead(nxt_port_t *port)
+{
+    nxt_port_recv_msg_t  *smsg;
+
+    smsg = port->socket_msg;
+
+    if (smsg != NULL && smsg->size != 0) {
+        ((nxt_port_suspended_msg_t *) smsg)->dropped_after++;
+
+    } else {
+        port->from_socket--;
     }
 }
 
@@ -2072,7 +2118,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
     struct iovec         iov[2];
     nxt_recv_oob_t       oob;
     nxt_port_queue_t     *queue;
-    nxt_port_recv_msg_t  msg, *smsg;
+    nxt_port_recv_msg_t  msg, *smsg, older;
     uint8_t              qmsg[NXT_PORT_QUEUE_MSG_SIZE];
 
     port = nxt_container_of(obj, nxt_port_t, socket);
@@ -2101,7 +2147,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         msg.cmsg_pid = -1;
 #endif
 
-        if (port->from_socket == 0) {
+        if (port->from_socket <= 0) {
             n = nxt_port_queue_recv(queue, qmsg);
 
             if (n < 0 && !port->socket.read_ready) {
@@ -2116,6 +2162,12 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
             }
 
             if (n == 1 && qmsg[0] == _NXT_PORT_MSG_READ_SOCKET) {
+                /*
+                 * While from_socket is negative, the marker is that of a
+                 * socket message that was read ahead of it and dropped:
+                 * it only brings from_socket back to 0, so the handler does
+                 * not wait on the socket for a message that is gone.
+                 */
                 port->from_socket++;
 
                 nxt_debug(task, "port{%d,%d} %d: dequeue 1 read_socket %d",
@@ -2144,6 +2196,11 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                 smsg->size = 0;
 
                 port->from_socket--;
+
+                /* The markers of the messages dropped after it are next. */
+                port->from_socket -=
+                    ((nxt_port_suspended_msg_t *) smsg)->dropped_after;
+                ((nxt_port_suspended_msg_t *) smsg)->dropped_after = 0;
 
                 nxt_debug(task, "port{%d,%d} %d: use suspended message %d",
                           (int) port->pid, (int) port->id, port->socket.fd,
@@ -2239,8 +2296,17 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                      * termination.  Decrementing here as well as there would
                      * give back one credit twice.
                      */
-                    if (port->from_socket > 0) {
+                    if (n == (ssize_t) sizeof(nxt_port_msg_t)
+                        && msg.port_msg.type == _NXT_PORT_MSG_READ_QUEUE)
+                    {
+                        /* A wake-up has no marker, so count none. */
+
+                    } else if (port->from_socket > 0) {
                         port->from_socket--;
+
+                    } else {
+                        /* Ahead of its marker: see nxt_port_suspended_msg_t. */
+                        nxt_port_drop_ahead(port);
                     }
 
                     nxt_port_buf_free(port, b);
@@ -2275,16 +2341,17 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                       (int) n);
 
             if (n > 0) {
-                if (port->from_socket == 0) {
+                if (port->from_socket <= 0) {
                     nxt_debug(task, "port{%d,%d} %d: suspend message %d",
                               (int) port->pid, (int) port->id, port->socket.fd,
                               (int) n);
 
                     smsg = port->socket_msg;
+                    older.size = 0;
 
                     if (nxt_slow_path(smsg == NULL)) {
-                        smsg = nxt_mp_alloc(port->mem_pool,
-                                            sizeof(nxt_port_recv_msg_t));
+                        smsg = nxt_mp_zalloc(port->mem_pool,
+                                          sizeof(nxt_port_suspended_msg_t));
 
                         if (nxt_slow_path(smsg == NULL)) {
                             nxt_alert(task, "port{%d,%d} %d: suspend message "
@@ -2292,24 +2359,36 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                       (int) port->pid, (int) port->id,
                                       port->socket.fd);
 
+                            /*
+                             * Drop the message and keep draining, as the
+                             * OOB error above does.  A bare return kept the
+                             * nitems credit, so no later queue message was
+                             * announced on the socket and the port stalled;
+                             * it also leaked the buffer.
+                             */
                             nxt_port_close_fds(msg.fd);
+                            nxt_port_buf_free(port, b);
+                            nxt_port_drop_ahead(port);
 
-                            return;
+                            continue;
                         }
 
                         port->socket_msg = smsg;
 
-                    } else {
-                        if (nxt_slow_path(smsg->size != 0)) {
-                            nxt_alert(task, "port{%d,%d} %d: too many suspend "
-                                            "messages",
-                                      (int) port->pid, (int) port->id,
-                                      port->socket.fd);
+                    } else if (nxt_slow_path(smsg->size != 0)) {
+                        /*
+                         * A second message ahead of its marker.  A sender
+                         * that puts the marker first cannot cause it.  The
+                         * queue is empty, so the older message waits for
+                         * nothing: handle it now, as if its marker had come,
+                         * and keep the new one.  A dropped message would
+                         * leave its marker count to a later, honest one.
+                         */
+                        older = *smsg;
 
-                            nxt_port_close_fds(msg.fd);
-
-                            return;
-                        }
+                        port->from_socket -= 1 +
+                            ((nxt_port_suspended_msg_t *) smsg)->dropped_after;
+                        ((nxt_port_suspended_msg_t *) smsg)->dropped_after = 0;
                     }
 
                     smsg->port_msg = msg.port_msg;
@@ -2321,6 +2400,15 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
 #if (NXT_USE_CMSG_PID)
                     smsg->cmsg_pid = msg.cmsg_pid;
 #endif
+
+                    if (nxt_slow_path(older.size != 0)) {
+                        msg = older;
+                        msg.port = port;
+                        b = older.buf;
+                        n = older.size;
+
+                        goto process;
+                    }
 
                     continue;
                 }
@@ -2366,6 +2454,13 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         }
 
         /* n == 0 || n == NXT_ERROR */
+
+        /*
+         * Give back the nitems credit and the buffer, as the other exits do.
+         * With the credit kept, a sender would not announce its messages.
+         */
+        nxt_atomic_fetch_add(&queue->nitems, -1);
+        nxt_port_buf_free(port, b);
 
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            nxt_port_error_handler, task, &port->socket, NULL);

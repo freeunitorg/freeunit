@@ -164,6 +164,8 @@ NXT_TEST_SRCS=" \
     src/test/nxt_rbtree1.c \
     src/test/nxt_rbtree_test.c \
     src/test/nxt_term_parse_test.c \
+    src/test/nxt_time_parse_test.c \
+    src/test/nxt_inet6_addr_test.c \
     src/test/nxt_msec_diff_test.c \
     src/test/nxt_mp_test.c \
     src/test/nxt_lvlhsh_test.c \
@@ -185,6 +187,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_http_chunk_parse_test.c \
     src/test/nxt_http_validate_host_test.c \
     src/test/nxt_http_request_body_alloc_test.c \
+    src/test/nxt_http_proxy_send_test.c \
     src/test/nxt_http_comp_select_test.c \
     src/test/nxt_conf_parse_test.c \
     src/test/nxt_port_fail_test.c \
@@ -216,7 +219,9 @@ NXT_TEST_SRCS=" \
     src/test/nxt_router_sender_test.c \
     src/test/nxt_router_stale_joint_test.c \
     src/test/nxt_router_websocket_test.c \
+    src/test/nxt_router_idle_quit_test.c \
     src/test/nxt_router_engine_port_test.c \
+    src/test/nxt_router_restart_port_test.c \
     src/test/nxt_router_access_log_test.c \
     src/test/nxt_main_start_process_reply_test.c \
     src/test/nxt_main_file_store_test.c \
@@ -236,7 +241,9 @@ NXT_TEST_SRCS=" \
     src/test/nxt_cloexec_test.c \
     src/test/nxt_controller_peer_test.c \
     src/test/nxt_checked_test.c \
+    src/test/nxt_timer_rearm_test.c \
     src/test/nxt_conn_close_test.c \
+    src/test/nxt_conn_sendfile_test.c \
     src/test/nxt_router_prepare_msg_test.c \
     src/test/nxt_router_response_parse_test.c \
     src/test/nxt_port_frag_test.c \

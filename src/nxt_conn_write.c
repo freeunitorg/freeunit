@@ -217,7 +217,12 @@ nxt_conn_io_sendfile(nxt_task_t *task, nxt_sendbuf_t *sb)
     b = sb->buf;
 
     for ( ;; ) {
-        size = b->file_end - b->file_pos;
+        /*
+         * A result above sb->limit wraps the limit in nxt_conn_io_write().
+         * Compare unsigned: a limit above the nxt_off_t range is not negative.
+         */
+        size = nxt_min((uint64_t) (b->file_end - b->file_pos),
+                       (uint64_t) sb->limit);
 
         n = nxt_sendfile(b->file->fd, sb->socket, b->file_pos, size);
 
@@ -415,6 +420,12 @@ nxt_event_conn_io_sendbuf(nxt_conn_t *c, nxt_buf_t *b, size_t limit)
     nxt_uint_t              niob;
     struct iovec            iob[NXT_IOBUF_MAX];
     nxt_sendbuf_coalesce_t  sb;
+
+    /*
+     * nxt_sendbuf_mem_coalesce() ORs into sb.last, so every member
+     * starts zeroed rather than only the ones set below.
+     */
+    nxt_memzero(&sb, sizeof(nxt_sendbuf_coalesce_t));
 
     sb.buf = b;
     sb.iobuf = iob;

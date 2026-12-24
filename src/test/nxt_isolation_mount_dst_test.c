@@ -10,7 +10,11 @@
  * branch.  This test runs each case twice: once as unitd runs it, and once
  * with the second branch forced through nxt_isolation_test_mount_dst_open().
  *
- * The walk needs no privileges, so the test runs as any user.
+ * The walk of the unmount creates nothing and refuses each symlink in both
+ * branches.  No walk returns the rootfs.
+ *
+ * The walk needs no privileges, so the test runs as any user.  The overlap
+ * test at the end mounts, and is skipped where it cannot.
  *
  * The rootfs of each case:
  *
@@ -19,6 +23,7 @@
  *   r/a/esc -> ../../decoy     the same link one level down
  *   r/real/lib/
  *   r/lib -> real/lib          a link inside the rootfs
+ *   r/self -> .                a link to the rootfs
  */
 
 #include <nxt_main.h>
@@ -30,6 +35,10 @@
 #include <dirent.h>
 #include <ftw.h>
 
+#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
+#include <sched.h>
+#endif
+
 
 typedef struct {
     const char  *name;
@@ -40,6 +49,10 @@ typedef struct {
     const char  *comp;
     /* Only openat2() resolves the destination. */
     nxt_bool_t  openat2_only;
+    /* The walk of the mount, not of the unmount. */
+    nxt_bool_t  create;
+    /* openat2() resolves the destination to the rootfs. */
+    nxt_bool_t  rootfs;
 } nxt_isolation_mount_dst_case_t;
 
 
@@ -54,11 +67,15 @@ typedef struct {
 
 
 static const nxt_isolation_mount_dst_case_t  nxt_mount_dst_cases[] = {
-    { "symlink out of rootfs", "usr/lib/python3.12", NULL, "usr", 0 },
+    { "symlink out of rootfs", "usr/lib/python3.12", NULL, "usr", 0, 1, 0 },
     { "symlink out of rootfs below a directory", "a/esc/lib", NULL, "esc",
-      0 },
-    { "symlink inside rootfs", "lib/x", "real/lib/x", "lib", 1 },
-    { "no symlink", "a/b/c", "a/b/c", NULL, 0 },
+      0, 1, 0 },
+    { "symlink inside rootfs", "lib/x", "real/lib/x", "lib", 1, 1, 0 },
+    { "symlink to the rootfs", "self", NULL, "self", 0, 1, 1 },
+    { "no symlink", "a/b/c", "a/b/c", NULL, 0, 1, 0 },
+    { "unmount, symlink inside rootfs", "lib", NULL, "lib", 0, 0, 0 },
+    { "unmount, symlink to the rootfs", "self", NULL, "self", 0, 0, 0 },
+    { "unmount, no symlink", "real/lib", "real/lib", NULL, 0, 0, 0 },
 };
 
 
@@ -142,7 +159,8 @@ nxt_isolation_mount_dst_test_setup(int tmp_fd)
         || mkdirat(tmp_fd, "r/real/lib", 0777) != 0
         || symlinkat("../decoy", tmp_fd, "r/usr") != 0
         || symlinkat("../../decoy", tmp_fd, "r/a/esc") != 0
-        || symlinkat("real/lib", tmp_fd, "r/lib") != 0)
+        || symlinkat("real/lib", tmp_fd, "r/lib") != 0
+        || symlinkat(".", tmp_fd, "r/self") != 0)
     {
         return NXT_ERROR;
     }
@@ -190,7 +208,8 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
     fd = -1;
 
     ret = nxt_isolation_test_mount_dst_open(&task, rootfs_fd, tc->rel,
-                                            ctx->fallback, &openat2_used, &fd);
+                                            tc->create, ctx->fallback,
+                                            &openat2_used, &fd);
 
     use_openat2 = !ctx->fallback && ctx->have_openat2;
     refused = (tc->comp != NULL && (!tc->openat2_only || !use_openat2));
@@ -217,11 +236,17 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
         {
             u_char  want_msg[128];
 
-            (void) nxt_sprintf(want_msg, want_msg + sizeof(want_msg),
-                               "component \"%s\" %s%Z", tc->comp,
-                               use_openat2
-                               ? "escapes rootfs or is not a directory: "
-                               : "is a symlink or not a directory");
+            if (use_openat2 && tc->rootfs) {
+                (void) nxt_sprintf(want_msg, want_msg + sizeof(want_msg),
+                                   "destination %s is the rootfs%Z", tc->rel);
+
+            } else {
+                (void) nxt_sprintf(want_msg, want_msg + sizeof(want_msg),
+                                   "component \"%s\" %s%Z", tc->comp,
+                                   (use_openat2 && tc->create)
+                                   ? "escapes rootfs or is not a directory: "
+                                   : "is a symlink or not a directory");
+            }
 
             NXT_TEST_CHECK(ctx->log,
                            strstr((char *) ctx->msg, (char *) want_msg)
@@ -329,9 +354,216 @@ nxt_isolation_mount_dst_test_have_openat2(void)
 #endif
 
 
+#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
+
+#define NXT_OVERLAP_TEST_ROUNDS   200
+#define NXT_OVERLAP_TEST_SKIPPED  2
+
+
+/* As a language directory in another one, the last mount is in the first. */
+static const char  *nxt_overlap_dirs[] = { "lib", "tmp", "lib/site" };
+
+
+static void
+nxt_isolation_overlap_test_log_handler(nxt_uint_t level, nxt_log_t *log,
+    const char *fmt, ...)
+{
+    /* A restart that fails is counted, not logged. */
+}
+
+
+/* The number of mounts at "path". */
+
+static nxt_uint_t
+nxt_isolation_overlap_test_count(const char *path)
+{
+    char        line[4096], point[4096];
+    FILE        *f;
+    nxt_uint_t  n;
+
+    f = fopen("/proc/self/mountinfo", "re");
+    if (f == NULL) {
+        return 0;
+    }
+
+    n = 0;
+
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, "%*s %*s %*s %*s %4095s", point) == 1
+            && nxt_strcmp(point, path) == 0)
+        {
+            n++;
+        }
+    }
+
+    fclose(f);
+
+    return n;
+}
+
+
+/*
+ * One restart: the mounts of the old prototype are there, a child mounts the
+ * same ones as the new prototype does, and this process unmounts the old ones
+ * as the main process does.  "shift" ns are between the two.  The child must
+ * succeed, and one mount must stay at each directory.
+ */
+
+static nxt_bool_t
+nxt_isolation_overlap_test_round(nxt_task_t *task, nxt_process_t *process,
+    nxt_nsec_t shift)
+{
+    int             status;
+    pid_t           pid;
+    nxt_uint_t      i;
+    nxt_bool_t      ok;
+    nxt_fs_mount_t  *mnt;
+
+    if (nxt_isolation_prepare_rootfs(task, process) != NXT_OK) {
+        return 0;
+    }
+
+    pid = fork();
+
+    if (pid == 0) {
+        _exit(nxt_isolation_prepare_rootfs(task, process) != NXT_OK);
+    }
+
+    nxt_nanosleep(shift);
+
+    nxt_isolation_test_unmount_all(task, process);
+
+    ok = (pid != -1 && waitpid(pid, &status, 0) == pid && status == 0);
+
+    mnt = process->isolation.mounts->elts;
+
+    for (i = 0; i < process->isolation.mounts->nelts; i++) {
+        ok &= (nxt_isolation_overlap_test_count((char *) mnt[i].dst) == 1);
+    }
+
+    while (i > 0) {
+        i--;
+        while (umount2((char *) mnt[i].dst, MNT_DETACH) == 0) { /* void */ }
+    }
+
+    return ok;
+}
+
+
+static int
+nxt_isolation_overlap_test_child(void *data)
+{
+    char                           *tmpdir;
+    u_char                         *p, rootfs[256];
+    nxt_mp_t                       *mp;
+    nxt_log_t                      log;
+    nxt_task_t                     task;
+    nxt_uint_t                     i, failed;
+    nxt_process_t                  process;
+    nxt_fs_mount_t                 *mnt;
+    nxt_isolation_mount_dst_ctx_t  *ctx;
+
+    ctx = data;
+
+    /* The mount points of /proc/self/mountinfo have no symlink. */
+    tmpdir = realpath(ctx->tmpdir, NULL);
+    if (tmpdir == NULL) {
+        return 1;
+    }
+
+    if (unshare(CLONE_NEWNS) != 0
+        || mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0
+        || mount("test", tmpdir, "tmpfs", 0, "") != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, ctx->log, "mount overlap test skipped: "
+                      "cannot mount %E", nxt_errno);
+        return NXT_OVERLAP_TEST_SKIPPED;
+    }
+
+    /* The mount of "test", and all below it, goes with this process. */
+
+    (void) nxt_sprintf(rootfs, rootfs + sizeof(rootfs), "%s/r%Z", tmpdir);
+
+    if (mkdir((char *) rootfs, 0755) != 0) {
+        return 1;
+    }
+
+    log.level = NXT_LOG_ALERT;
+    log.ident = 0;
+    log.handler = nxt_isolation_overlap_test_log_handler;
+    log.ctx_handler = NULL;
+    log.ctx = NULL;
+
+    nxt_memzero(&task, sizeof(task));
+    task.thread = nxt_thread();
+    task.log = &log;
+    task.thread->log = &log;
+
+    nxt_memzero(&process, sizeof(process));
+    process.name = "overlap test";
+    process.isolation.rootfs = rootfs;
+    process.isolation.automount.language_deps = 1;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (mp == NULL) {
+        return 1;
+    }
+
+    process.isolation.mounts = nxt_array_create(mp, 4, sizeof(nxt_fs_mount_t));
+    if (process.isolation.mounts == NULL) {
+        return 1;
+    }
+
+    for (i = 0; i < nxt_nitems(nxt_overlap_dirs); i++) {
+        mnt = nxt_array_zero_add(process.isolation.mounts);
+        p = nxt_mp_alloc(mp, sizeof(rootfs));
+        if (mnt == NULL || p == NULL) {
+            return 1;
+        }
+
+        (void) nxt_sprintf(p, p + sizeof(rootfs), "%s/%s%Z", rootfs,
+                           nxt_overlap_dirs[i]);
+
+        mnt->src = (u_char *) "tmpfs";
+        mnt->dst = p;
+        mnt->type = NXT_FS_TMP;
+        mnt->name = (u_char *) "tmpfs";
+        mnt->data = (u_char *) "";
+    }
+
+    failed = 0;
+
+    for (i = 0; i < NXT_OVERLAP_TEST_ROUNDS; i++) {
+        failed += !nxt_isolation_overlap_test_round(&task, &process,
+                                                    (i % 40) * 10000);
+    }
+
+    /*
+     * Either process can be stopped for longer than the other one waits for
+     * the lock, so a small number of restarts can fail.  Without the lock 5 or
+     * more fail with one CPU, and 40 or more with two.
+     */
+
+    nxt_log_error(NXT_LOG_NOTICE, ctx->log, "mount overlap test: %ui of %d "
+                  "restarts lost a mount or failed", failed,
+                  NXT_OVERLAP_TEST_ROUNDS);
+
+    if (failed > NXT_OVERLAP_TEST_ROUNDS / 50) {
+        return 1;
+    }
+
+    return 0;
+}
+
+#endif
+
+
 nxt_int_t
 nxt_isolation_mount_dst_test(nxt_thread_t *thr)
 {
+#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
+    int                            ret;
+#endif
     nxt_uint_t                     i, fallback;
     nxt_isolation_mount_dst_ctx_t  ctx;
 
@@ -373,6 +605,20 @@ nxt_isolation_mount_dst_test(nxt_thread_t *thr)
     }
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "mount destination test passed");
+
+#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
+    ret = nxt_test_in_child(thr, "mount overlap test",
+                            nxt_isolation_overlap_test_child, &ctx);
+
+    if (ret == NXT_OVERLAP_TEST_SKIPPED) {
+        return NXT_OK;
+    }
+
+    NXT_TEST_CHECK(thr->log, ret == 0,
+                   "mount overlap test failed: the child gave %d", ret);
+
+    nxt_log_error(NXT_LOG_NOTICE, thr->log, "mount overlap test passed");
+#endif
 
     return NXT_OK;
 }

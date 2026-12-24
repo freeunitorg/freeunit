@@ -102,6 +102,11 @@ typedef struct {
     nxt_clone_t              clone;
 #endif
 
+#if (NXT_HAVE_CLONE_NEWNS)
+    /* CLONE_NEWNS is set for the mounts only: the root is a chroot(). */
+    uint8_t                  automount_ns;  /* 1 bit */
+#endif
+
 #if (NXT_HAVE_PR_SET_NO_NEW_PRIVS)
     uint8_t                  new_privs;   /* 1 bit */
 #endif
@@ -154,6 +159,13 @@ struct nxt_process_s {
      * src/nxt_main_process.c.
      */
     nxt_pid_t                parent_ns_pid;
+
+    /*
+     * The stderr of this worker is the "stderr" file of its application, not
+     * the main log.  nxt_app_set_logs() sets it in the worker when it has
+     * opened the file, and main gets it with WHOAMI.
+     */
+    nxt_bool_t               own_stderr;
 
     const char               *name;
     nxt_port_t               *parent_port;
@@ -284,7 +296,11 @@ rlim_t nxt_process_nofile_target(rlim_t cur, rlim_t max);
 nxt_int_t nxt_process_nofile_raise(nxt_task_t *task);
 
 #if (NXT_TESTS)
+nxt_int_t nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process);
 void nxt_process_test_nofile_failure(nxt_err_t err);
+#if (NXT_HAVE_LINUX_NS)
+nxt_int_t nxt_process_test_pipe_timer(nxt_fd_t fd, short event);
+#endif
 #endif
 
 #if (NXT_HAVE_SETPROCTITLE)
