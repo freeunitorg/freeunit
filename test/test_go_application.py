@@ -1,6 +1,7 @@
 import os
 import re
 import socket
+import threading
 
 import pytest
 
@@ -327,3 +328,48 @@ def test_go_application_large_response(one_cpu):
                 received += len(data)
 
         assert received > size, 'the whole response'
+
+
+def test_go_application_body_after_headers_ack():
+    """A request whose body comes after the headers is never lost.
+
+    The router sends a body that does not fit in its buffer only after the
+    application has acknowledged the headers.  A Go application reads the
+    headers and the body in two threads.  The body could be read before the
+    request was in the table of waiting requests.  It was dropped then, and
+    the request got no answer.  This was about 7 of 10000 requests, so the
+    test sends many.
+    """
+    client.load('mirror')
+
+    body = b'x' * 20000
+    req = (
+        b'POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+        b'Content-Length: %d\r\n\r\n' % len(body)
+    ) + body
+
+    answered = []
+
+    def post_many():
+        for _ in range(1500):
+            try:
+                with socket.create_connection(
+                    ('127.0.0.1', port_map.port(8080)), timeout=5
+                ) as sock:
+                    sock.sendall(req)
+
+                    if sock.recv(64).startswith(b'HTTP/1.1 200'):
+                        answered.append(1)
+
+            except OSError:
+                continue
+
+    threads = [threading.Thread(target=post_many) for _ in range(8)]
+
+    for t in threads:
+        t.start()
+
+    for t in threads:
+        t.join()
+
+    assert len(answered) == 12000, f'{12000 - len(answered)} without an answer'

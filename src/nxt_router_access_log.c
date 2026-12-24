@@ -75,6 +75,8 @@ static void nxt_router_access_log_ready(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_router_access_log_error(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static void nxt_router_access_log_reopen(nxt_task_t *task,
+    nxt_router_access_log_t *access_log);
 static void nxt_router_access_log_reopen_completion(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_access_log_reopen_ready(nxt_task_t *task,
@@ -931,8 +933,51 @@ typedef struct {
 } nxt_router_access_log_reopen_t;
 
 
+/*
+ * All live logs are reopened, not only the current one: a log that a request
+ * of an old configuration keeps is written, and a new configuration can reuse
+ * it by its path.  While the holds are taken no link leaves the queue, and
+ * only this thread adds one, so the second pass needs no lock.
+ */
+
 void
 nxt_router_access_log_reopen_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_queue_t              *logs;
+    nxt_queue_link_t         *lnk, *next;
+    nxt_router_access_log_t  *access_log;
+
+    logs = &nxt_router->access_logs;
+
+    nxt_thread_spin_lock(&nxt_router->lock);
+
+    for (lnk = nxt_queue_first(logs);
+         lnk != nxt_queue_tail(logs);
+         lnk = nxt_queue_next(lnk))
+    {
+        access_log = nxt_queue_link_data(lnk, nxt_router_access_log_t, link);
+        access_log->count++;
+    }
+
+    nxt_thread_spin_unlock(&nxt_router->lock);
+
+    for (lnk = nxt_queue_first(logs);
+         lnk != nxt_queue_tail(logs);
+         lnk = next)
+    {
+        next = nxt_queue_next(lnk);
+
+        access_log = nxt_queue_link_data(lnk, nxt_router_access_log_t, link);
+        nxt_router_access_log_reopen(task, access_log);
+    }
+}
+
+
+/* The caller holds the log; the hold ends here or with the reply of main. */
+
+static void
+nxt_router_access_log_reopen(nxt_task_t *task,
+    nxt_router_access_log_t *access_log)
 {
     nxt_mp_t                        *mp;
     uint32_t                        stream;
@@ -940,17 +985,11 @@ nxt_router_access_log_reopen_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_buf_t                       *b;
     nxt_port_t                      *main_port, *router_port;
     nxt_runtime_t                   *rt;
-    nxt_router_access_log_t         *access_log;
     nxt_router_access_log_reopen_t  *reopen;
-
-    access_log = nxt_router->access_log;
-
-    if (access_log == NULL) {
-        return;
-    }
 
     mp = nxt_mp_create(1024, 128, 256, 32);
     if (nxt_slow_path(mp == NULL)) {
+        nxt_router_access_log_release(task, &nxt_router->lock, access_log);
         return;
     }
 
@@ -965,8 +1004,6 @@ nxt_router_access_log_reopen_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      */
     reopen->mem_pool = mp;
     reopen->access_log = access_log;
-
-    nxt_router_access_log_use(&nxt_router->lock, access_log);
 
     b = nxt_buf_mem_alloc(mp, access_log->path.length + 1, 0);
     if (nxt_slow_path(b == NULL)) {
@@ -1004,9 +1041,7 @@ nxt_router_access_log_reopen_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
 fail:
 
-    if (reopen != NULL) {
-        nxt_router_access_log_release(task, &nxt_router->lock, access_log);
-    }
+    nxt_router_access_log_release(task, &nxt_router->lock, access_log);
 
     nxt_mp_destroy(mp);
 }
@@ -1036,7 +1071,9 @@ nxt_router_access_log_reopen_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
     access_log = reopen->access_log;
 
-    if (access_log == nxt_router->access_log) {
+    /* Main has not opened the file of a new log yet: nothing to replace. */
+
+    if (access_log->fd != -1) {
 
         /*
          * Under the mutex no record is partly written, so a record and its

@@ -280,6 +280,61 @@ def test_python_application_204_transfer_encoding():
     ), '204 header transfer encoding'
 
 
+@pytest.mark.parametrize(
+    'value, fields',
+    [
+        ('chunked', ['chunked']),
+        ('Chunked', ['chunked']),
+        # Another coding describes the body, so it is not dropped.
+        ('gzip', ['gzip', 'chunked']),
+    ],
+)
+def test_python_application_transfer_encoding(value, fields):
+    # A client may refuse a response with two "chunked" fields.
+    client.load('chunked')
+
+    raw = client.post(
+        headers={
+            'Host': 'localhost',
+            'Connection': 'close',
+            'X-Transfer': value,
+        },
+        body='0123456789',
+        raw_resp=True,
+    )
+
+    head, _, body = raw.partition('\r\n\r\n')
+    sent = re.findall(r'^transfer-encoding: (.*?)\r?$', head, re.I | re.M)
+
+    assert head.startswith('HTTP/1.1 200 '), 'status'
+    assert sent == fields, 'Transfer-Encoding'
+    assert body == 'a\r\n0123456789\r\n0\r\n\r\n', 'one chunked coding'
+
+
+def test_python_application_transfer_encoding_own_http_10():
+    # Without the chunked coding of the router, the field can describe a body
+    # that the application has framed.  A proxy that sends HTTP/1.0 reads it.
+    client.load('chunked')
+
+    body = '3\r\nabc\r\n0\r\n\r\n'
+
+    raw = client.post(
+        headers={
+            'Host': 'localhost',
+            'Connection': 'close',
+            'X-Transfer': 'chunked',
+        },
+        body=body,
+        http_10=True,
+        raw_resp=True,
+    )
+
+    head, _, resp_body = raw.partition('\r\n\r\n')
+
+    assert head.count('Transfer-Encoding: chunked') == 1, 'field kept'
+    assert resp_body == body, 'body as sent'
+
+
 def test_python_application_ctx_iter_atexit(wait_for_record):
     client.load('ctx_iter_atexit')
 

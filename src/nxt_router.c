@@ -102,6 +102,7 @@ typedef struct {
     nxt_app_joint_t           *app_joint;
     nxt_router_start_timer_t  *start_timer;
     uint32_t                  generation;
+    nxt_pid_t                 peer;   /* START_PROCESS was sent to it. */
     uint8_t                   proto;  /* 1 bit */
     /*
      * Not a start attempt at all any more: the registration was put back on
@@ -403,7 +404,7 @@ static void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count, nxt_bool_t unaccounted);
 static void nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
     nxt_port_recv_msg_t *msg, nxt_app_joint_t *app_joint, uint32_t generation,
-    nxt_bool_t proto);
+    nxt_pid_t peer, nxt_bool_t proto);
 static void nxt_router_app_unaccounted_release(nxt_task_t *task,
     nxt_app_t *app);
 
@@ -669,6 +670,20 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
 
     nxt_log(task, NXT_LOG_INFO, "router started");
 
+#if (defined(__GLIBC__))
+    /*
+     * The first pthread_exit() in a process loads this library, and glibc
+     * aborts the process if it cannot.  A router thread exits also after a
+     * configuration that failed because no descriptor was free, and then the
+     * library cannot be opened.  So it is loaded here and stays loaded.
+     */
+    if (nxt_slow_path(dlopen("libgcc_s.so.1", RTLD_NOW) == NULL)) {
+        nxt_log(task, NXT_LOG_WARN, "dlopen(\"libgcc_s.so.1\") failed: "
+                "\"%s\"; the router may stop when one of its threads exits",
+                dlerror());
+    }
+#endif
+
 #if (NXT_TLS)
     /* Without a TLS module the router runs on and refuses "tls". */
     rt->tls = nxt_tls_lib_load(task);
@@ -835,6 +850,7 @@ nxt_router_start_app_process_handler(nxt_task_t *task, nxt_port_t *port,
 
     app_joint_rpc->app_joint = app->joint;
     app_joint_rpc->generation = app->generation;
+    app_joint_rpc->peer = dport->pid;
     app_joint_rpc->proto = (b != NULL);
     app_joint_rpc->start_timer = st;
 
@@ -1982,6 +1998,11 @@ nxt_router_new_port_check(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return "not a new port of the sender";
     }
 
+    /* nxt_port_close() takes a port without a descriptor for a closed one. */
+    if (nxt_slow_path(msg->fd[0] == -1)) {
+        return "new port without a descriptor";
+    }
+
     return NULL;
 }
 
@@ -2599,11 +2620,20 @@ nxt_router_app_process_remove_pid(nxt_task_t *task, nxt_port_t *port,
 static void
 nxt_router_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
+    nxt_runtime_t       *rt;
     nxt_event_engine_t  *engine;
 
     nxt_port_remove_pid_handler(task, msg);
 
-    nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0)
+    rt = task->thread->runtime;
+
+    /*
+     * Not nxt_router->engines: a "listen_threads" decrease removes an engine
+     * from that queue at once, but its thread still serves the requests that
+     * it has.  rt->engines has the engine until its thread has ended.  The
+     * main engine is there too, without a port.
+     */
+    nxt_queue_each(engine, &rt->engines, nxt_event_engine_t, link)
     {
         if (nxt_fast_path(engine->port != NULL)) {
             nxt_port_post(task, engine->port, nxt_router_app_process_remove_pid,
@@ -6739,6 +6769,9 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
     port->engine = task->thread->engine;
     nxt_mp_thread_adopt(port->mem_pool);
 
+    /* Works posted while the thread was ending hold the port. */
+    nxt_port_post_cancel(task, engine);
+
     /*
      * The worker thread is gone, so nothing reads port->pair[0] any more:
      * close the socket pair and the queue memfd.  Without this every engine
@@ -6947,9 +6980,12 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
          * needs no reply, but the last message is the worker saying it is
          * done: this is where the port it was running on may rejoin the idle
          * economy.  A message that is not the last one proves nothing yet;
-         * the response can still be streaming.
+         * the response can still be streaming.  The same is true for an
+         * acknowledgement, whatever its "last" flag says.
          */
-        if (msg->port_msg.last != 0) {
+        if (msg->port_msg.last != 0
+            && msg->port_msg.type != _NXT_PORT_MSG_REQ_HEADERS_ACK)
+        {
             nxt_router_app_abandoned_settle(task, req_rpc_data);
         }
 
@@ -7073,6 +7109,12 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         }
 
         nxt_http_request_send_body(task, r, NULL);
+
+        if (r->state == &nxt_http_websocket && msg->port_msg.last == 0) {
+            /* A PONG can wait for the end of the application's frame. */
+            nxt_h1p_websocket_pong_next(task, r);
+        }
+
     } else {
         ret = nxt_router_response_header_parse(task, r, b);
         if (nxt_slow_path(ret != NXT_OK)) {
@@ -7168,6 +7210,15 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         }
 
         nxt_http_request_header_send(task, r, nxt_http_request_send_body, NULL);
+
+        if (nxt_slow_path(r->error)) {
+            /* For example, a "response_headers" template failed. */
+            out = r->out;
+            r->out = NULL;
+
+            nxt_http_request_body_cancel(task, r, out);
+            return;
+        }
 
         if (r->websocket_upgrade)
         {
@@ -7914,6 +7965,7 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
         nxt_router_app_start_expired(task, app, msg, app_joint,
                                      app_joint_rpc->generation,
+                                     app_joint_rpc->peer,
                                      app_joint_rpc->proto);
 
         return;
@@ -8103,6 +8155,10 @@ nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app, uint32_t count,
  *     into an RPC error) -- and nxt_router_app_port_error() gives the slot
  *     back.
  *
+ * If the prototype of a silent worker dies first, nobody can report the
+ * worker, so the death of the prototype gives the slot back: the reaper has
+ * the prototype as its peer.  The silent worker can outlive it uncounted.
+ *
  * Neither is guaranteed: a process wedged forever is exactly the case this
  * exists for, and it holds its slot for as long as it lives.  That is the
  * intended trade.  A configuration reload that replaces the nxt_app_t is the
@@ -8112,7 +8168,7 @@ nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app, uint32_t count,
 static void
 nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
     nxt_port_recv_msg_t *msg, nxt_app_joint_t *app_joint, uint32_t generation,
-    nxt_bool_t proto)
+    nxt_pid_t peer, nxt_bool_t proto)
 {
     uint32_t             stream;
     nxt_app_joint_rpc_t  *reaper;
@@ -8160,6 +8216,15 @@ nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
      */
 
     reaper->proto = proto;
+
+    /*
+     * Only the prototype can report the death of a silent worker.  If the
+     * prototype dies first, its own death must give the slot back.
+     */
+
+    reaper->peer = peer;
+
+    nxt_port_rpc_ex_set_peer(task, msg->port, reaper, peer);
 
     nxt_debug(task, "app '%V' stream #%uD kept to account for the process an "
                     "expired start left behind", &app->name, stream);
@@ -11446,6 +11511,16 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_slow_path(port == NULL)) {
         nxt_alert(task, "get_mmap_handler: reply_port %PI:%d not found",
                   msg->port_msg.pid, msg->port_msg.reply_port);
+
+        return;
+    }
+
+    /*
+     * The message has a plain body.  There is no buffer if the body could not
+     * be read.
+     */
+    if (nxt_slow_path(msg->buf == NULL)) {
+        nxt_alert(task, "get_mmap_handler: no message buffer");
 
         return;
     }

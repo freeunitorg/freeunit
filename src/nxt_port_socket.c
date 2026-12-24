@@ -2037,7 +2037,17 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
                  */
                 nxt_port_close_fds(msg.fd);
 
-                goto fail;
+                /*
+                 * Only this message is wrong, not the port: drop it and read
+                 * on, as nxt_port_queue_read_handler() does.
+                 */
+                nxt_port_buf_free(port, b);
+
+                if (port->socket.read_ready) {
+                    continue;
+                }
+
+                return;
             }
 
             msg.buf = b;
@@ -2070,6 +2080,8 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
 
             return;
         }
+
+        nxt_port_buf_free(port, b);
 
 fail:
         /* n == 0 || error  */
@@ -2442,6 +2454,13 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         }
 
         /* n == 0 || n == NXT_ERROR */
+
+        /*
+         * Give back the nitems credit and the buffer, as the other exits do.
+         * With the credit kept, a sender would not announce its messages.
+         */
+        nxt_atomic_fetch_add(&queue->nitems, -1);
+        nxt_port_buf_free(port, b);
 
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            nxt_port_error_handler, task, &port->socket, NULL);

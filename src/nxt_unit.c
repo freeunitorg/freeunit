@@ -1819,8 +1819,8 @@ static int
 nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
     nxt_unit_request_info_t **preq)
 {
-    int                           res;
     char                          *method, *target, *preread;
+    int                           res, wait_body;
     nxt_unit_impl_t               *lib;
     nxt_unit_port_id_t            port_id;
     nxt_unit_request_t            hdr;
@@ -2040,18 +2040,19 @@ nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
     }
 
     if (nxt_fast_path(res == NXT_UNIT_OK)) {
-        res = nxt_unit_send_req_headers_ack(req);
-        if (nxt_slow_path(res == NXT_UNIT_ERROR)) {
-            nxt_unit_request_done(req, NXT_UNIT_ERROR);
-
-            return NXT_UNIT_ERROR;
-        }
-
         lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
 
-        if (req->content_length
-            > (uint64_t) (req->content_buf->end - req->content_buf->free))
-        {
+        wait_body = req->content_length
+                    > (uint64_t) (req->content_buf->end
+                                  - req->content_buf->free);
+
+        /*
+         * The router sends the rest of the body after the acknowledgement.
+         * Another thread can read it at once: a Go application reads the
+         * shared port and the port of the context in two threads.  So the
+         * request must be in the hash before the acknowledgement is sent.
+         */
+        if (wait_body) {
             res = nxt_unit_request_hash_add(ctx, req);
             if (nxt_slow_path(res != NXT_UNIT_OK)) {
                 nxt_unit_req_warn(req, "failed to add request to hash");
@@ -2060,14 +2061,22 @@ nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
 
                 return NXT_UNIT_ERROR;
             }
+        }
 
-            /*
-             * If application have separate data handler, we may start
-             * request processing and process data when it is arrived.
-             */
-            if (lib->callbacks.data_handler == NULL) {
-                return NXT_UNIT_OK;
-            }
+        res = nxt_unit_send_req_headers_ack(req);
+        if (nxt_slow_path(res == NXT_UNIT_ERROR)) {
+            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+
+            return NXT_UNIT_ERROR;
+        }
+
+        /*
+         * If application have separate data handler, we may start
+         * request processing and process data when it is arrived.
+         * Otherwise "req" belongs to the thread that reads the body.
+         */
+        if (wait_body && lib->callbacks.data_handler == NULL) {
+            return NXT_UNIT_OK;
         }
 
         if (preq == NULL) {
@@ -7172,7 +7181,7 @@ nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx)
 static void
 nxt_unit_process_ready_req(nxt_unit_ctx_t *ctx)
 {
-    int                           res;
+    int                           res, wait_body;
     nxt_queue_t                   ready_req;
     nxt_unit_impl_t               *lib;
     nxt_unit_ctx_impl_t           *ctx_impl;
@@ -7214,16 +7223,13 @@ nxt_unit_process_ready_req(nxt_unit_ctx_t *ctx)
             continue;
         }
 
-        res = nxt_unit_send_req_headers_ack(req);
-        if (nxt_slow_path(res != NXT_UNIT_OK)) {
-            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        wait_body = req->content_length
+                    > (uint64_t) (req->content_buf->end
+                                  - req->content_buf->free);
 
-            continue;
-        }
+        /* The hash is first, see nxt_unit_process_req_headers(). */
 
-        if (req->content_length
-            > (uint64_t) (req->content_buf->end - req->content_buf->free))
-        {
+        if (wait_body) {
             res = nxt_unit_request_hash_add(ctx, req);
             if (nxt_slow_path(res != NXT_UNIT_OK)) {
                 nxt_unit_req_warn(req, "failed to add request to hash");
@@ -7232,14 +7238,17 @@ nxt_unit_process_ready_req(nxt_unit_ctx_t *ctx)
 
                 continue;
             }
+        }
 
-            /*
-             * If application have separate data handler, we may start
-             * request processing and process data when it is arrived.
-             */
-            if (lib->callbacks.data_handler == NULL) {
-                continue;
-            }
+        res = nxt_unit_send_req_headers_ack(req);
+        if (nxt_slow_path(res != NXT_UNIT_OK)) {
+            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+
+            continue;
+        }
+
+        if (wait_body && lib->callbacks.data_handler == NULL) {
+            continue;
         }
 
         lib->callbacks.request_handler(&req_impl->req);

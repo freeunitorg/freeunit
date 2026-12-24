@@ -73,6 +73,7 @@ shutdown
 signalfd4
 socket
 socketpair
+umask
 uname
 unlink
 wait4
