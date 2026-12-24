@@ -446,6 +446,8 @@ typedef struct {
 
     nxt_listen_socket_t    *listen;
 
+    int                    backlog;
+
     size_t                 header_buffer_size;
     size_t                 large_header_buffer_size;
     size_t                 large_header_buffers;

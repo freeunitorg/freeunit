@@ -310,6 +310,8 @@ static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
 static void nxt_router_conf_end(nxt_task_t *task);
 static void nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj,
     void *data);
+static void nxt_router_listen_backlog_update(nxt_task_t *task,
+    nxt_queue_t *sockets);
 static void nxt_router_socket_confs_detach(nxt_queue_t *sockets);
 static void nxt_router_conf_ready(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf);
@@ -3161,6 +3163,8 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
     nxt_router_socket_confs_detach(&keeping_sockets);
     nxt_router_socket_confs_detach(&deleting_sockets);
 
+    nxt_router_listen_backlog_update(task, &updating_sockets);
+
     nxt_router_engines_post(router, tmcf);
 
     nxt_queue_add(&router->sockets, &updating_sockets);
@@ -3183,6 +3187,31 @@ fail:
     nxt_router_conf_error(task, tmcf);
 
     return;
+}
+
+
+/*
+ * A listener that stays keeps its socket, and listen() sets the new backlog.
+ * If listen() fails, the alert is enough: the listener works as before.
+ */
+
+static void
+nxt_router_listen_backlog_update(nxt_task_t *task, nxt_queue_t *sockets)
+{
+    nxt_socket_conf_t    *skcf;
+    nxt_listen_socket_t  *ls;
+
+    nxt_queue_each(skcf, sockets, nxt_socket_conf_t, link) {
+
+        ls = skcf->listen;
+
+        if (ls->backlog != skcf->backlog
+            && nxt_listen_socket(task, ls->socket, skcf->backlog) == NXT_OK)
+        {
+            ls->backlog = skcf->backlog;
+        }
+
+    } nxt_queue_loop;
 }
 
 
@@ -4992,6 +5021,8 @@ nxt_router_socket_conf(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
         return NULL;
     }
 
+    skcf->backlog = backlog > -1 ? backlog : NXT_LISTEN_BACKLOG;
+
     size = nxt_sockaddr_size(sa);
 
     ret = nxt_router_listen_socket_find(tmcf, skcf, sa);
@@ -5011,7 +5042,7 @@ nxt_router_socket_conf(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
         nxt_listen_socket_remote_size(ls);
 
         ls->socket = -1;
-        ls->backlog = backlog > -1 ? backlog : NXT_LISTEN_BACKLOG;
+        ls->backlog = skcf->backlog;
         ls->flags = NXT_NONBLOCK;
         ls->read_after_accept = 1;
     }
