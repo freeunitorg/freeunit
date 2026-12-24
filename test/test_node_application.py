@@ -276,6 +276,47 @@ def test_node_application_double_end():
     assert client.get()['status'] == 200, 'double end 2'
 
 
+def test_node_application_end_callback(wait_for_record):
+    client.load('end_callback')
+
+    # end(callback) is the same as end() with a callback: the response ends.
+    resp = client.get()
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == '', 'body'
+    assert wait_for_record(r'end callback') is not None, 'callback'
+
+
+def test_node_application_response_calls():
+    client.load('response_calls')
+
+    def headers(url):
+        resp = client.get(url=url)
+        assert resp['status'] == 200, f'{url} status'
+        assert resp['body'] == 'ok', f'{url} body'
+        return resp['headers']
+
+    assert headers('/chain')['X-Name'] == '1', 'setHeader() returns this'
+    assert headers('/no-reason')['X-Name'] == '1', 'reason is undefined'
+
+    array = headers('/array')
+    assert array['X-Name'] == '1', 'array of headers replaces a header'
+    assert array['Set-Cookie'] == ['a=1', 'b=2'], 'the same name twice'
+
+    prototype = headers('/prototype')
+    assert prototype['Constructor'] == '1', 'constructor'
+    assert prototype['__proto__'] == '2', '__proto__'
+    assert prototype['X-Name'] == '3', 'header after them'
+
+
+def test_node_application_header_characters():
+    client.load('header_characters')
+
+    resp = client.get()
+    assert resp['status'] == 200, 'status'
+    assert 'X-Other' not in resp['headers'], 'no other header'
+    assert resp['body'] == 'TypeError TypeError TypeError', 'refused'
+
+
 def test_node_application_write_return():
     client.load('write_return')
 
