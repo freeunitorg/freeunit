@@ -36,6 +36,13 @@ curl_put()
 }
 
 if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
+    # The base image sets JAVA_VERSION, such as "jdk-26.0.1+8".
+    case "$JAVA_VERSION" in
+        jdk-26*)
+            echo "$0: Warning: the java-26 image is deprecated: Java 26 is past its end of life, and there will be no java-26 image of Unit 1.38; use java-27, or java-25 for long-term support"
+            ;;
+    esac
+
     if /usr/bin/find "/var/lib/unit/" -mindepth 1 -print -quit 2>/dev/null | /bin/grep -q .; then
         echo "$0: /var/lib/unit/ is not empty, skipping initial configuration..."
     else
@@ -84,6 +91,11 @@ if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
             if [ "$NCONFIGS" -gt 1 ]; then
                 echo "$0: Warning: $NCONFIGS .json files found; each one replaces the whole configuration, so only the last one, $LASTCONFIG, stays"
                 echo "$0: Warning: put the configuration into one .json file, or change parts of it from a .sh script"
+                # Unit 1.38 applies the files in name order.
+                NEXTCONFIG=$(list_files "*.json" | LC_ALL=C /usr/bin/sort | /usr/bin/tail -n 1)
+                if [ "$NEXTCONFIG" != "$LASTCONFIG" ]; then
+                    echo "$0: Warning: Unit 1.38 will apply the files in name order, so another one, $NEXTCONFIG, will stay"
+                fi
             fi
             for f in $(list_files "*.json"); do
                 echo "$0: Applying configuration $f";
@@ -91,6 +103,9 @@ if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
             done
 
             echo "$0: Looking for shell scripts in /docker-entrypoint.d/..."
+            if [ "$(list_files "*.sh")" != "$(list_files "*.sh" | LC_ALL=C /usr/bin/sort)" ]; then
+                echo "$0: Warning: the .sh files run in the order of the directory; Unit 1.38 will run them in name order; if the order matters, use one script"
+            fi
             for f in $(list_files "*.sh"); do
                 echo "$0: Launching $f";
                 "$f"
