@@ -10,8 +10,6 @@ request first and prints what it saw (run with -s), then asserts.
 
 from pathlib import Path
 
-import pytest
-
 from unit.applications.proto import ApplicationProto
 
 client = ApplicationProto()
@@ -175,20 +173,24 @@ EDGE_CASES = [
 ]
 
 
-@pytest.mark.parametrize('template, url, headers, status, path', EDGE_CASES)
-def test_rewrite_value_is_data(findall, template, url, headers, status, path):
-    assert 'success' in client.conf(
-        {
-            "listeners": {"*:8080": {"pass": "routes"}},
-            "routes": [{"action": {"rewrite": template, "return": 200}}],
-            "applications": {},
-            "settings": {"http": {"log_route": True}},
-        }
-    ), 'configuration'
+def test_rewrite_value_is_data(findall):
+    for template, url, headers, status, path in EDGE_CASES:
+        case = f'{template} {url} {headers}'
 
-    before = len(findall(REWRITTEN))
-    sent = {'Host': 'localhost', 'Connection': 'close', **(headers or {})}
-    resp = client.get(url=url, headers=sent)
+        assert 'success' in client.conf(
+            {
+                "listeners": {"*:8080": {"pass": "routes"}},
+                "routes": [{"action": {"rewrite": template, "return": 200}}],
+                "applications": {},
+                "settings": {"http": {"log_route": True}},
+            }
+        ), f'configuration: {case}'
 
-    assert resp['status'] == status, 'status'
-    assert last_rewrite(findall, before) == path, 'rewritten path'
+        before = len(findall(REWRITTEN))
+        sent = {'Host': 'localhost', 'Connection': 'close', **(headers or {})}
+        resp = client.get(url=url, headers=sent)
+
+        assert resp['status'] == status, f'status: {case}'
+        assert (
+            last_rewrite(findall, before) == path
+        ), f'rewritten path: {case}'

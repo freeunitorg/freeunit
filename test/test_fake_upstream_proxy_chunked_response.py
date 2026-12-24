@@ -26,7 +26,6 @@ import socket
 import ssl
 import struct
 import subprocess
-import time
 
 import pytest
 
@@ -205,7 +204,7 @@ def test_proxy_chunked_response_tls():
 
 
 @_skipif_no_fake_upstream
-def test_proxy_chunked_response_client_abort(findall):
+def test_proxy_chunked_response_client_abort(findall, wait_for_record):
     """Client RST mid-TLS-write must not log SSL_write broken pipe at [alert].
 
     Reproduces the Gitea `git clone` incident (#72 case 7): the client aborts
@@ -247,8 +246,9 @@ def test_proxy_chunked_response_client_abort(findall):
         )
         sock.close()
 
-        # Give the router time to attempt the next write and log the result.
-        time.sleep(1)
+        # Wait until the router has attempted the next write and logged the
+        # result, at either level.
+        wait_for_record(r'SSL_write.*failed')
 
         assert not findall(r'\[alert\].*SSL_write.*failed'), (
             'client disconnect logged SSL_write failure at [alert] '

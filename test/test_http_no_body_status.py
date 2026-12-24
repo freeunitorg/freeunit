@@ -40,19 +40,29 @@ def split_response(raw):
     return head, rest
 
 
-def request_raw(url, method='GET', sock=None, headers=None):
-    kwargs = {
-        'url': url,
-        'headers': KEEPALIVE if headers is None else headers,
-        'raw_resp': True,
-        'read_timeout': 1,
-        'start': True,
-    }
+def request_raw(url, method='GET', headers=None):
+    sock = client.http(
+        method,
+        url=url,
+        headers=KEEPALIVE if headers is None else headers,
+        no_recv=True,
+    )
+    sock.settimeout(10)
 
-    if sock is not None:
-        kwargs['sock'] = sock
+    raw = b''
 
-    return client.http(method, **kwargs)
+    while b'\r\n\r\n' not in raw:
+        part = sock.recv(4096)
+        if not part:
+            break
+
+        raw += part
+
+    # No byte may follow the header.  A byte that comes after this short wait
+    # breaks the next response on the connection, which every caller reads.
+    raw += client.recvall(sock, read_timeout=0.2)
+
+    return raw.decode(), sock
 
 
 @pytest.mark.parametrize('status', [204, 304])

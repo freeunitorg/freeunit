@@ -420,7 +420,8 @@ def test_perl_keepalive_body():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        read_timeout=5,
+        framed=True,
     )
 
     assert resp['body'] == body, 'keep-alive 1'
@@ -485,7 +486,7 @@ def test_perl_application_threads():
         sock = client.get(
             headers={
                 'Host': 'localhost',
-                'X-Delay': '2',
+                'X-Delay': '1',
                 'Connection': 'close',
             },
             no_recv=True,

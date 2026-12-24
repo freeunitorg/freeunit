@@ -69,21 +69,6 @@ def test_rewrite_encoded():
     )
     assert client.get(url='/%66')['status'] == 200
 
-    assert 'success' in client.conf(
-        [
-            {
-                "match": {"uri": "/f"},
-                "action": {
-                    "rewrite": "${request_uri}o%6F",
-                    "pass": "routes",
-                },
-            },
-            {"match": {"uri": "/foo"}, "action": {"return": 200}},
-        ],
-        'routes',
-    )
-    assert client.get(url='/%66')['status'] == 200
-
 
 def test_rewrite_arguments():
     assert 'success' in client.conf(

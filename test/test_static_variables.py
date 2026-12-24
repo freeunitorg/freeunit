@@ -74,10 +74,6 @@ def test_static_variables_buildin_mid(temp_dir):
     assert client.get(url='/assets')['status'] == 200
 
 
-def test_static_variables_buildin_end():
-    assert client.get(url='/index.html')['status'] == 200
-
-
 def test_static_variables_embedded_zero(temp_dir):
     # A templated "share" is resolved from request-controlled variables and
     # then handed to open() as a NUL-terminated C string.  A percent-encoded

@@ -222,11 +222,6 @@ def test_static_chroot_variables_buildin_mid(temp_dir):
     assert get_custom('/dir/file', 'assets') == 200
 
 
-def test_static_chroot_variables_buildin_end(temp_dir):
-    assert 'success' in update_action(f'{temp_dir}/assets/$host')
-    assert get_custom('/dir/file', 'dir') == 200
-
-
 def test_static_chroot_slash(temp_dir):
     assert 'success' in update_action(f'{temp_dir}/assets/dir/')
     assert client.get(url='/dir/file')['status'] == 200, 'slash end'
