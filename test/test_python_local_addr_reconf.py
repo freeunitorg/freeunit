@@ -44,7 +44,7 @@ def test_python_local_addr_after_reconf(findall):
     resp, sock = client.get(
         headers={'Host': 'localhost', 'Connection': 'keep-alive'},
         start=True,
-        read_timeout=1,
+        framed=True,
     )
     first = (
         resp['status'],

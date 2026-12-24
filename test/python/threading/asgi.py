@@ -19,7 +19,7 @@ class Foo(threading.Thread):
         for _ in range(3):
             self.log_index(i)
             i += 1
-            time.sleep(1)
+            time.sleep(0.2)
             self.log_index(i)
             i += 1
 
