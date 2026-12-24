@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import socket
 import stat
@@ -28,27 +29,42 @@ def mode(path):
     return stat.S_IMODE(path.lstat().st_mode)
 
 
-requires_swap = pytest.mark.skipif(
+requires_preload = pytest.mark.skipif(
     option.system != 'Linux' or shutil.which('cc') is None,
     reason='requires Linux and a C compiler',
 )
+
+
+def preload(path, name):
+    """Builds a library from a file of the test directory, and returns the
+    value of LD_PRELOAD.  The AddressSanitizer library of unitd must be the
+    first.  There is none when the compiler put it into unitd."""
+
+    lib = path / f'{name}.so'
+    first = []
+
+    subprocess.check_call(
+        ['cc', '-shared', '-fPIC', '-o', str(lib)]
+        + [f'{option.test_dir}/{name}.c', '-ldl']
+    )
+
+    if option.configure_flag['asan']:
+        libs = subprocess.check_output(
+            ['ldd', f'{option.current_dir}/build/sbin/unitd'], text=True
+        )
+
+        first = re.findall(r'=> (\S*/lib[^/\s]*asan[^/\s]*\.so\S*)', libs)
+
+    return ' '.join(first + [str(lib)])
 
 
 def swap_env(path, sock, kind):
     """Builds the library that replaces the socket file with a link to
     another file: a hard link to a socket, or a symbolic link to a file."""
 
-    if option.configure_flag['asan']:
-        pytest.skip('AddressSanitizer must be the first library')
-
-    lib = path / 'bind_swap.so'
+    lib = preload(path, 'bind_swap')
     other = path / 'other'
     link = f'{sock}.swap'
-
-    subprocess.check_call(
-        ['cc', '-shared', '-fPIC', '-o', str(lib)]
-        + [f'{option.test_dir}/bind_swap.c', '-ldl']
-    )
 
     if kind == 'socket':
         with socket.socket(socket.AF_UNIX) as bound:
@@ -62,7 +78,7 @@ def swap_env(path, sock, kind):
 
     other.chmod(0o600)
 
-    return other, str(lib)
+    return other, lib
 
 
 def test_listener_unix_mode(temp_dir):
@@ -102,7 +118,7 @@ def test_listener_unix_mode_default_acl(temp_dir):
     assert client.get(sock_type='unix', addr=str(sock))['status'] == 200
 
 
-@requires_swap
+@requires_preload
 @pytest.mark.parametrize('kind', ['file', 'socket'])
 def test_listener_unix_mode_other_file(
     kind, monkeypatch, requires_restart, skip_alert, tmp_path
@@ -131,7 +147,7 @@ def test_listener_unix_mode_other_file(
         unit_stop()
 
 
-@requires_swap
+@requires_preload
 @pytest.mark.parametrize('kind', ['file', 'socket'])
 def test_control_unix_mode_other_file(kind, tmp_path):
     """The same for the control socket: it is made under a temporary name,
