@@ -86,7 +86,8 @@ status, the superglobals, the uploaded files, the request body and the
 request state of the session and filter extensions.  Nothing else is reset:
 static and global variables, objects, ini_set() changes and the working
 directory stay, so the application must not keep request data in them.  A
-session save handler must be registered in each request.  Functions
+session save handler that the script sets before its first request stays, and
+one that a request sets ends with that request.  Functions
 registered with register_shutdown_function() run when the script ends.
 </para>
 <para>

@@ -62,8 +62,9 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        and the request state of the session and filter extensions. Nothing
        else is reset: static and global variables, objects, ini_set()
        changes and the working directory stay, so the application must not
-       keep request data in them. A session save handler must be registered
-       in each request. Functions registered with
+       keep request data in them. A session save handler that the script
+       sets before its first request stays, and one that a request sets ends
+       with that request. Functions registered with
        register_shutdown_function() run when the script ends.
 
        A fatal error, a timeout or exit() in the callable ends the script:
