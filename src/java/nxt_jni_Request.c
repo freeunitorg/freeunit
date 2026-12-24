@@ -491,28 +491,16 @@ nxt_java_Request_getLocalName(JNIEnv *env, jclass cls, jlong req_ptr)
 static jint JNICALL
 nxt_java_Request_getLocalPort(JNIEnv *env, jclass cls, jlong req_ptr)
 {
-    jint                res;
-    char                *local, *colon, tmp;
+    char                *p;
     nxt_unit_request_t  *r;
 
     r = nxt_jlong2ptr(req_ptr);
 
-    local = nxt_unit_sptr_get(&r->local_addr);
-    colon = memchr(local, ':', r->local_addr_length);
+    /* The port of a UNIX domain socket is an empty string, which gives 0. */
 
-    if (colon == NULL) {
-        return 80;
-    }
+    p = nxt_unit_sptr_get(&r->local_port);
 
-    tmp = local[r->local_addr_length];
-
-    local[r->local_addr_length] = '\0';
-
-    res = strtol(colon + 1, NULL, 10);
-
-    local[r->local_addr_length] = tmp;
-
-    return res;
+    return strtol(p, NULL, 10);
 }
 
 
