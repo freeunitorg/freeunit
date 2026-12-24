@@ -1,5 +1,6 @@
 import ctypes
 import errno
+import fcntl
 import functools
 import json
 import os
@@ -686,12 +687,23 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
         )
         assert client.get()['status'] == 200, 'without "mount"'
 
-        client.conf({"listeners": {}, "applications": {}})
+        # unitd locks the rootfs directory for the unmount.  A process of the
+        # application can hold that lock, and unitd then does not wait long.
+        rootfs_fd = os.open(rootfs, os.O_RDONLY)
 
-        assert waitfor(lambda: app_gone('empty')), 'application exited'
-        assert waitfor(lambda: not host_mounts(workdir)), (
-            'no mount left at the end'
-        )
+        try:
+            fcntl.flock(rootfs_fd, fcntl.LOCK_EX)
+
+            client.conf({"listeners": {}, "applications": {}})
+
+            assert waitfor(lambda: app_gone('empty')), 'application exited'
+            assert waitfor(lambda: not host_mounts(workdir)), (
+                'no mount left at the end'
+            )
+            assert wait_for_record(r'\[warn\].+flock\(rootfs '), 'lock'
+
+        finally:
+            os.close(rootfs_fd)
 
         # The start fails at "proc".  "tmp" leads to a mount of the host.
         rootfs = workdir / 's'
