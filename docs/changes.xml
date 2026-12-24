@@ -140,6 +140,8 @@ the last refused file is kept.
 a value in "conf_commands" of a stored TLS listener that the TLS library does
 not accept at start, for example after an update of OpenSSL, stopped the whole
 configuration; now only this listener stays closed, and the others run.
+A conf.json that unitd has not written itself, without a "version" file beside
+it, still applies as a whole or not at all.
 </para>
 </change>
 

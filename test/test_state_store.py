@@ -821,6 +821,7 @@ def test_state_store_rejected_tls_listener(
     try:
         unit_run(state_dir=str(statedir))
         client_tls.certificate()
+        assert 'success' in client.conf(SMALL_CONF), 'unitd writes "version"'
         unit_stop()
 
         conf = port_map.expected(REJECTED_CONF)
@@ -852,6 +853,51 @@ def test_state_store_rejected_tls_listener(
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+def test_state_store_rejected_tls_listener_foreign(
+    requires_restart, require, skip_alert
+):
+    """A conf.json that unitd has not written, with no version file, applies
+    as a whole: whoever wrote it sees no listener when it was refused."""
+
+    require({'modules': {'openssl': 'any'}})
+
+    skip_alert(
+        r'failed to apply previous configuration',
+        r'failed to apply new conf',
+        r'SSL_CONF_cmd',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        unit_run(state_dir=str(statedir))
+        client_tls.certificate()
+        unit_stop()
+
+        assert not (statedir / 'version').exists(), 'nothing stored yet'
+
+        conf = json.dumps(port_map.expected(REJECTED_CONF))
+        (statedir / 'conf.json').write_text(conf)
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(
+            r'failed to apply previous configuration'
+        ), 'refused'
+        assert client.conf_get('listeners') == {}, 'no listener'
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(('127.0.0.1', port_map.port(8080)))
+
+        assert 'success' in client.conf(SMALL_CONF), 'a new store'
+        assert (statedir / 'conf.json.rejected').read_text() == conf, 'kept'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
 def test_state_store_rejected_tls_listener_released(
     requires_restart, require, skip_alert, monkeypatch
 ):
@@ -871,6 +917,7 @@ def test_state_store_rejected_tls_listener_released(
     try:
         unit_run(state_dir=str(statedir))
         client_tls.certificate()
+        assert 'success' in client.conf(SMALL_CONF), 'unitd writes "version"'
         unit_stop()
 
         conf = json.loads(json.dumps(REJECTED_CONF))

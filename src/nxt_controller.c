@@ -217,6 +217,14 @@ static enum {
     NXT_CONTROLLER_STORED_REJECTED,
     NXT_CONTROLLER_STORED_KEEPING,   /* A store that keeps a copy runs. */
 } nxt_controller_stored_state;
+
+/*
+ * The configuration comes from a conf.json that unitd has not written: there
+ * is no version file beside it.  A program that starts unitd with its own file
+ * looks at the listeners to learn whether the file was applied, so such a file
+ * applies as a whole or not at all.
+ */
+static nxt_bool_t              nxt_controller_conf_foreign;
 #if (NXT_TLS)
 static nxt_bool_t              nxt_controller_cert_storing;
 static nxt_bool_t              nxt_controller_cert_deleting;
@@ -297,6 +305,7 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
     nxt_conf_ver = 12500;
 
     nxt_controller_stored_state = NXT_CONTROLLER_STORED_ACCEPTED;
+    nxt_controller_conf_foreign = 0;
 
     ret = nxt_controller_file_read(task, rt->conf, &ctrl_init.conf, mp);
     if (nxt_slow_path(ret == NXT_ERROR)) {
@@ -308,6 +317,8 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
         if (nxt_slow_path(ret == NXT_ERROR)) {
             return NXT_ERROR;
         }
+
+        nxt_controller_conf_foreign = (ret == NXT_DECLINED);
 
         if (ret == NXT_OK) {
             /* unitd writes no line end, but an editor may add one. */
@@ -1060,7 +1071,8 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
 
     /* A "--config" file applies as a whole, or unitd ends. */
     msg.restored = (handler == nxt_controller_conf_init_handler
-                    && rt->config_file == NULL);
+                    && rt->config_file == NULL
+                    && !nxt_controller_conf_foreign);
 
     b->mem.free = nxt_cpymem(b->mem.pos, &msg, sizeof(msg));
 
@@ -3551,6 +3563,8 @@ nxt_controller_process_conf_store(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         if (nxt_controller_stored_state == NXT_CONTROLLER_STORED_KEEPING) {
             nxt_controller_stored_state = NXT_CONTROLLER_STORED_ACCEPTED;
         }
+
+        nxt_controller_conf_foreign = 0;
 
         resp.status = 200;
         resp.title = (u_char *) "Reconfiguration done.";
