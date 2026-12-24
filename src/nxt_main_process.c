@@ -119,6 +119,9 @@ static void nxt_main_store_cancel(nxt_task_t *task);
 static nxt_bool_t nxt_main_store_cancelled(nxt_pid_t pid, int status);
 static nxt_bool_t nxt_main_store_exited(nxt_task_t *task, nxt_pid_t pid,
     int status);
+static nxt_int_t nxt_main_file_replace(nxt_task_t *task, const char *dir,
+    const char *tmp_name, const char *name, u_char *buf, size_t size,
+    nxt_bool_t inherit);
 static nxt_int_t nxt_main_file_store_inherit(nxt_task_t *task,
     nxt_file_t *tmp, const char *name);
 static void nxt_main_port_access_log_handler(nxt_task_t *task,
@@ -3738,8 +3741,8 @@ nxt_main_store_copy(nxt_task_t *task, nxt_runtime_t *rt)
         goto done;
     }
 
-    ret = nxt_main_file_store(task, rt->state, rt->conf_tmp, rt->conf_rejected,
-                              buf, size);
+    ret = nxt_main_file_store_private(task, rt->state, rt->conf_tmp,
+                                      rt->conf_rejected, buf, size);
 
 done:
 
@@ -3867,6 +3870,27 @@ nxt_int_t
 nxt_main_file_store(nxt_task_t *task, const char *dir, const char *tmp_name,
     const char *name, u_char *buf, size_t size)
 {
+    return nxt_main_file_replace(task, dir, tmp_name, name, buf, size, 1);
+}
+
+
+/*
+ * The same for a file that is a copy of another one.  An older copy may be
+ * readable for more users than the new content, so its mode and ownership
+ * are not carried over: the file is always 0600 and belongs to unitd.
+ */
+nxt_int_t
+nxt_main_file_store_private(nxt_task_t *task, const char *dir,
+    const char *tmp_name, const char *name, u_char *buf, size_t size)
+{
+    return nxt_main_file_replace(task, dir, tmp_name, name, buf, size, 0);
+}
+
+
+static nxt_int_t
+nxt_main_file_replace(nxt_task_t *task, const char *dir, const char *tmp_name,
+    const char *name, u_char *buf, size_t size, nxt_bool_t inherit)
+{
     size_t      written;
     ssize_t     n;
     nxt_int_t   ret;
@@ -3932,10 +3956,11 @@ nxt_main_file_store(nxt_task_t *task, const char *dir, const char *tmp_name,
         }
     }
 
-    if (nxt_slow_path(nxt_main_file_store_inherit(task, &file, name)
-                      != NXT_OK))
-    {
-        goto fail;
+    if (inherit) {
+        ret = nxt_main_file_store_inherit(task, &file, name);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            goto fail;
+        }
     }
 
     /*
