@@ -566,6 +566,7 @@ static nxt_msec_t          nxt_router_drain_deadline;
 static nxt_uint_t          nxt_router_drain_quiet;
 static nxt_atomic_t        nxt_router_drain_engines;
 static nxt_work_t          nxt_router_drain_close_work;
+static nxt_work_t          *nxt_router_drain_works;
 static nxt_event_engine_t  *nxt_router_drain_main;
 
 /* The answers that wait, see nxt_router_reply_later(). */
@@ -2182,6 +2183,7 @@ nxt_router_gate_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 static void
 nxt_router_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
+    nxt_uint_t          n;
     nxt_work_t          *work;
     nxt_event_engine_t  *engine;
 
@@ -2207,29 +2209,41 @@ nxt_router_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_router_drain_close_work.handler = nxt_router_quit_close_listeners;
     nxt_router_drain_close_work.task = &engine->task;
 
-    nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0) {
-        nxt_atomic_fetch_add(&nxt_router_drain_engines, 1);
-    } nxt_queue_loop;
+    n = 0;
 
     nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0) {
-
-        work = nxt_zalloc(sizeof(nxt_work_t));
-        if (nxt_slow_path(work == NULL)) {
-            /*
-             * The engine keeps accepting until the router exits, and the
-             * listening sockets stay open; the flag still closes each
-             * connection after its response.
-             */
-            continue;
-        }
-
-        work->handler = nxt_router_quit_drain_engine;
-        work->task = &engine->task;
-        work->obj = work;
-
-        nxt_event_engine_post(engine, work);
-
+        n++;
     } nxt_queue_loop;
+
+    /*
+     * One allocation for the jobs of all engines: either each engine gets
+     * its job and the last one shuts the listening sockets down, or no
+     * engine gets one.  Then the engines keep accepting until the router
+     * exits, and the flag still closes each connection after its response.
+     */
+    work = (n != 0) ? nxt_zalloc(n * sizeof(nxt_work_t)) : NULL;
+
+    if (nxt_slow_path(work == NULL)) {
+        n = 0;
+    }
+
+    nxt_router_drain_works = work;
+
+    nxt_atomic_store(&nxt_router_drain_engines, n);
+
+    if (n != 0) {
+        nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t,
+                       link0)
+        {
+            work->handler = nxt_router_quit_drain_engine;
+            work->task = &engine->task;
+
+            nxt_event_engine_post(engine, work);
+
+            work++;
+
+        } nxt_queue_loop;
+    }
 
     engine = task->thread->engine;
 
@@ -2260,8 +2274,6 @@ nxt_router_quit_drain_engine(nxt_task_t *task, void *obj, void *data)
     nxt_listen_event_t  *lev;
     nxt_event_engine_t  *engine;
 
-    nxt_free(obj);
-
     engine = task->thread->engine;
 
     nxt_queue_each(lev, &engine->listen_connections, nxt_listen_event_t,
@@ -2291,6 +2303,10 @@ nxt_router_quit_drain_engine(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_router_quit_close_listeners(nxt_task_t *task, void *obj, void *data)
 {
+    /* Each engine has run its job, so the jobs are free. */
+    nxt_free(nxt_router_drain_works);
+    nxt_router_drain_works = NULL;
+
     nxt_router_quit_shutdown_sockets(task, &nxt_router->sockets);
 
     if (nxt_router_conf_applying) {
