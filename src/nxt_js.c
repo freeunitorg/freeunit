@@ -232,7 +232,7 @@ nxt_js_add_module(nxt_js_conf_t *jcf, nxt_str_t *name, nxt_str_t *text)
 
 
 nxt_js_t *
-nxt_js_add_tpl(nxt_js_conf_t *jcf, nxt_str_t *str, nxt_uint_t flags)
+nxt_js_add_tpl(nxt_js_conf_t *jcf, nxt_str_t *str)
 {
     size_t     size;
     u_char     *p, *start;
@@ -244,22 +244,7 @@ nxt_js_add_tpl(nxt_js_conf_t *jcf, nxt_str_t *str, nxt_uint_t flags)
                                            "args, headers, cookies, vars) {"
                                            "    return ");
 
-    /*
-     * Append a newline character if newline is true.
-     * Append a terminating null character if strz is true.
-     */
-    static const nxt_str_t  newline_str = nxt_string(" + '\\x0A'");
-    static const nxt_str_t  strz_str = nxt_string(" + '\\x00'");
-
     size = func_str.length + str->length + 1;
-
-    if (flags & NXT_TSTR_NEWLINE) {
-        size += newline_str.length;
-    }
-
-    if (flags & NXT_TSTR_STRZ) {
-        size += strz_str.length;
-    }
 
     start = nxt_mp_nget(jcf->pool, size);
     if (nxt_slow_path(start == NULL)) {
@@ -270,14 +255,6 @@ nxt_js_add_tpl(nxt_js_conf_t *jcf, nxt_str_t *str, nxt_uint_t flags)
 
     p = nxt_cpymem(p, func_str.start, func_str.length);
     p = nxt_cpymem(p, str->start, str->length);
-
-    if (flags & NXT_TSTR_NEWLINE) {
-        p = nxt_cpymem(p, newline_str.start, newline_str.length);
-    }
-
-    if (flags & NXT_TSTR_STRZ) {
-        p = nxt_cpymem(p, strz_str.start, strz_str.length);
-    }
 
     *p++ = '}';
 
@@ -432,15 +409,32 @@ nxt_js_call(nxt_task_t *task, nxt_js_conf_t *jcf, nxt_js_cache_t *cache,
             return NXT_ERROR;
         }
 
-        cache->vm = vm;
-
         ret = njs_vm_start(vm, &cache->array);
-        if (ret != NJS_OK) {
+
+        if (nxt_slow_path(ret != NJS_OK)) {
+            ret = njs_vm_exception_string(vm, &res);
+            if (ret == NJS_OK) {
+                nxt_alert(task, "js exception: %V", &res);
+            }
+
+            /*
+             * The top-level code of a module can throw, and cache->array is
+             * not set then.  The next template of the same request must not
+             * find this VM in the cache.
+             */
+            njs_vm_destroy(vm);
+
             return NXT_ERROR;
         }
+
+        cache->vm = vm;
     }
 
     value = njs_vm_array_prop(vm, &cache->array, js->index, &opaque_value);
+    if (nxt_slow_path(value == NULL)) {
+        return NXT_ERROR;
+    }
+
     func = njs_value_function(value);
 
     ret = njs_vm_external_create(vm, njs_value_arg(&opaque_value),
@@ -462,6 +456,12 @@ nxt_js_call(nxt_task_t *task, nxt_js_conf_t *jcf, nxt_js_cache_t *cache,
     ret = njs_vm_invoke(vm, func, njs_value_arg(&arguments), n,
                         njs_value_arg(&retval));
 
+    /* njs_vm_value_string() would give the text of an exception as a value. */
+
+    if (ret == NJS_OK) {
+        ret = njs_vm_value_to_string(vm, &res, njs_value_arg(&retval));
+    }
+
     if (ret != NJS_OK) {
         ret = njs_vm_exception_string(vm, &res);
         if (ret == NJS_OK) {
@@ -470,8 +470,6 @@ nxt_js_call(nxt_task_t *task, nxt_js_conf_t *jcf, nxt_js_cache_t *cache,
 
         return NXT_ERROR;
     }
-
-    ret = njs_vm_value_string(vm, &res, njs_value_arg(&retval));
 
     str->length = res.length;
     str->start = res.start;

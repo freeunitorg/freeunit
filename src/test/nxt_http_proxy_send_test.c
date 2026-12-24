@@ -145,11 +145,109 @@ nxt_http_proxy_send_test_case(nxt_thread_t *thr, uint8_t closed)
 }
 
 
+static void
+nxt_http_proxy_send_test_destroyed(nxt_task_t *task, void *obj, void *data)
+{
+    *(nxt_uint_t *) obj = 1;
+}
+
+
+static void
+nxt_http_proxy_send_test_end(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_mp_release(obj);
+}
+
+
+static void
+nxt_http_proxy_send_test_completion(nxt_task_t *task, void *obj, void *data)
+{
+    *(nxt_uint_t *) data += 1;
+}
+
+
+/*
+ * The body is dropped when the end of the request is in the queue already.
+ * The pool must stay until the buffers of the body are completed.
+ */
+
+static int
+nxt_http_proxy_send_test_cancel(nxt_thread_t *thr)
+{
+    void                *obj, *data;
+    nxt_mp_t            *mp;
+    nxt_buf_t           b;
+    nxt_uint_t          destroyed, completed;
+    nxt_task_t          *task, *wq_task;
+    nxt_event_engine_t  engine;
+    nxt_work_handler_t  handler;
+    nxt_http_request_t  r;
+
+    task = thr->task;
+    task->thread = thr;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (mp == NULL) {
+        return 1;
+    }
+
+    nxt_memzero(&engine, sizeof(nxt_event_engine_t));
+    nxt_work_queue_cache_create(&engine.work_queue_cache, 16);
+    engine.fast_work_queue.cache = &engine.work_queue_cache;
+    engine.task = *task;
+    thr->engine = &engine;
+
+    nxt_memzero(&r, sizeof(nxt_http_request_t));
+    nxt_memzero(&b, sizeof(nxt_buf_t));
+
+    r.mem_pool = mp;
+
+    destroyed = 0;
+    completed = 0;
+
+    if (nxt_mp_cleanup(mp, nxt_http_proxy_send_test_destroyed, task,
+                       &destroyed, NULL)
+        != NXT_OK)
+    {
+        return 1;
+    }
+
+    b.completion_handler = nxt_http_proxy_send_test_completion;
+    b.parent = &completed;
+
+    nxt_work_queue_add(&engine.fast_work_queue, nxt_http_proxy_send_test_end,
+                       task, mp, NULL);
+
+    nxt_http_request_body_cancel(task, &r, &b);
+
+    while (engine.fast_work_queue.head != NULL) {
+        handler = nxt_work_queue_pop(&engine.fast_work_queue, &wq_task, &obj,
+                                     &data);
+        handler(wq_task, obj, data);
+
+        if (destroyed && !completed) {
+            nxt_log_alert(thr->log, "http proxy send test: the pool is "
+                          "destroyed before the body is completed");
+            return 1;
+        }
+    }
+
+    if (!destroyed || completed != 1) {
+        nxt_log_alert(thr->log, "http proxy send test: cancel: destroyed:%ui "
+                      "completed:%ui", destroyed, completed);
+        return 1;
+    }
+
+    return 0;
+}
+
+
 static int
 nxt_http_proxy_send_test_child(void *data)
 {
     return nxt_http_proxy_send_test_case(data, 0)
-           || nxt_http_proxy_send_test_case(data, 1);
+           || nxt_http_proxy_send_test_case(data, 1)
+           || nxt_http_proxy_send_test_cancel(data);
 }
 
 

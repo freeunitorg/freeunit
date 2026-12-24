@@ -14,6 +14,9 @@
  *
  * nxt_router_free_app(): the ports of the additional contexts of a process
  * leave rt->ports, and the exit of the process does not release them again.
+ *
+ * nxt_port_post_cancel(): works posted to an engine whose thread has ended
+ * release the port, and their handler does not run.
  */
 
 #include <nxt_main.h>
@@ -236,6 +239,89 @@ nxt_port_release_test_free_app(void *data)
 }
 
 
+static void
+nxt_port_release_test_signal(nxt_event_engine_t *engine, nxt_uint_t signo)
+{
+}
+
+
+static void
+nxt_port_release_test_posted(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    *(nxt_uint_t *) data += 1;
+}
+
+
+static int
+nxt_port_release_test_post_cancel(void *data)
+{
+    nxt_uint_t    i, runs;
+    nxt_task_t    *task;
+    nxt_port_t    *port;
+    nxt_thread_t  *thr;
+
+    static nxt_event_engine_t  engine, ended;
+
+    thr = nxt_thread();
+    task = thr->task;
+
+    thr->runtime = data;
+    thr->engine = &engine;
+
+    ended.task = *task;
+    ended.event.signal = nxt_port_release_test_signal;
+    nxt_work_queue_cache_create(&ended.work_queue_cache, 16);
+    ended.fast_work_queue.cache = &ended.work_queue_cache;
+
+    port = nxt_port_new(task, 0, nxt_pid, NXT_PROCESS_ROUTER);
+    if (port == NULL) {
+        return 2;
+    }
+
+    port->pair[0] = -1;
+    port->pair[1] = -1;
+    port->engine = &ended;
+    runs = 0;
+
+    /* The thread has moved the first work, but not the second one. */
+
+    for (i = 0; i < 2; i++) {
+        if (nxt_port_post(task, port, nxt_port_release_test_posted, &runs)
+            != NXT_OK)
+        {
+            return 2;
+        }
+
+        if (i == 0) {
+            nxt_locked_work_queue_move(thr, &ended.locked_work_queue,
+                                       &ended.fast_work_queue);
+        }
+    }
+
+    if (port->use_count != 3 || ended.fast_work_queue.head == NULL) {
+        return 3;
+    }
+
+#if (NXT_DEBUG)
+    /* The queue of another thread of this process. */
+    ended.fast_work_queue.pid = nxt_pid;
+    ended.fast_work_queue.tid = nxt_thread_tid(thr) + 1;
+#endif
+
+    port->engine = &engine;
+
+    nxt_port_post_cancel(task, &ended);
+
+    if (port->use_count != 1 || runs != 0) {
+        return 4;
+    }
+
+    nxt_port_use(task, port, -1);
+
+    return 0;
+}
+
+
 nxt_int_t
 nxt_port_release_test(nxt_thread_t *thr)
 {
@@ -271,9 +357,15 @@ nxt_port_release_test(nxt_thread_t *thr)
     rc = nxt_test_in_child(thr, "port release free app test",
                            nxt_port_release_test_free_app, rt);
 
+    NXT_TEST_CHECK(thr->log, rc == 0, "port release free app test failed at "
+                   "step %d", rc);
+
+    rc = nxt_test_in_child(thr, "port post cancel test",
+                           nxt_port_release_test_post_cancel, rt);
+
     nxt_mp_destroy(mp);
 
-    NXT_TEST_CHECK(thr->log, rc == 0, "port release free app test failed at "
+    NXT_TEST_CHECK(thr->log, rc == 0, "port post cancel test failed at "
                    "step %d", rc);
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "port release test passed");

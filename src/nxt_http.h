@@ -441,6 +441,8 @@ typedef struct {
     void (*peer_close)(nxt_task_t *task, nxt_http_peer_t *peer);
 
     void (*ws_start)(nxt_task_t *task, nxt_http_request_t *r);
+    /* A part of a message of the application is in the output chain. */
+    void (*ws_app_sent)(nxt_task_t *task, nxt_http_request_t *r);
     void (*ws_frame_start)(nxt_task_t *task, nxt_http_request_t *r,
         nxt_buf_t *ws_frame);
 
@@ -627,6 +629,8 @@ NXT_H1_API nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
 NXT_H1_API nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
 NXT_H1_API void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
     void *data);
+void nxt_http_request_body_cancel(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_buf_t *out);
 void nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data);
 
 NXT_H1_API nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,

@@ -1039,7 +1039,8 @@ def test_tls_certificate_key_rsa():
     ), 'certificate key rsa'
 
 
-def test_tls_certificate_key_ec(temp_dir):
+@pytest.mark.parametrize('params', [False, True])
+def test_tls_certificate_key_ec(params, temp_dir):
     client.load('empty')
 
     client.openssl_conf()
@@ -1048,7 +1049,7 @@ def test_tls_certificate_key_ec(temp_dir):
         [
             'openssl',
             'ecparam',
-            '-noout',
+            *([] if params else ['-noout']),
             '-genkey',
             '-out',
             f'{temp_dir}/ec.key',
@@ -1057,6 +1058,9 @@ def test_tls_certificate_key_ec(temp_dir):
         ],
         stderr=subprocess.STDOUT,
     )
+
+    key = Path(f'{temp_dir}/ec.key').read_text(encoding='utf-8')
+    assert ('BEGIN EC PARAMETERS' in key) == params, 'parameters block'
 
     subprocess.check_output(
         [
@@ -1081,6 +1085,22 @@ def test_tls_certificate_key_ec(temp_dir):
     assert (
         client.conf_get('/certificates/ec/key') == 'ECDH'
     ), 'certificate key ec'
+
+    add_tls(cert='ec')
+
+    assert client.get_ssl()['status'] == 200, 'request with ec key'
+
+
+def test_tls_certificate_ec_parameters_only(skip_alert, temp_dir):
+    skip_alert(r'no key found')
+
+    client.load('empty')
+
+    params = subprocess.check_output(
+        ['openssl', 'ecparam', '-name', 'prime256v1']
+    )
+
+    assert 'error' in client.conf(params, '/certificates/ec'), 'no key'
 
 
 def test_tls_certificate_chain_options(date_to_sec_epoch, sec_epoch):

@@ -45,6 +45,66 @@ def test_usr1_access_log(search_in_file, temp_dir, unit_pid, wait_for_record):
     assert search_in_file(r'/usr1', log_new) is None, 'rename new 2'
 
 
+def test_usr1_access_log_not_current(temp_dir, unit_pid, wait_for_record):
+    # A request of the old configuration keeps its log open, and the next
+    # configuration with the same path uses that log again.
+    client.load('delayed')
+
+    assert 'success' in client.conf(
+        [
+            {
+                "match": {"uri": "/long"},
+                "action": {"pass": "applications/delayed"},
+            },
+            {"action": {"return": 200}},
+        ],
+        'routes',
+    )
+    assert 'success' in client.conf('"routes"', 'listeners/*:8080/pass')
+
+    # Start the worker first: the configuration changes while it works.
+    assert client.get(url='/long')['status'] == 200
+
+    log_path = f'{temp_dir}/access.log'
+
+    assert 'success' in client.conf(f'"{log_path}"', 'access_log')
+
+    sock = client.get(
+        headers={
+            'Host': 'localhost',
+            'Content-Length': '0',
+            'X-Parts': '1',
+            'X-Delay': '4',
+            'Connection': 'close',
+        },
+        url='/long',
+        no_recv=True,
+    )
+
+    assert client.get(url='/first')['status'] == 200
+    assert wait_for_record(r'"GET /first', 'access.log') is not None
+
+    assert 'success' in client.conf(f'"{temp_dir}/other.log"', 'access_log')
+
+    Path(log_path).rename(f'{temp_dir}/access.log.1')
+
+    os.kill(unit_pid, signal.SIGUSR1)
+
+    assert waitforfiles(log_path), 'reopen'
+
+    assert 'success' in client.conf(f'"{log_path}"', 'access_log')
+    assert client.get(url='/second')['status'] == 200
+
+    assert (
+        wait_for_record(r'"GET /second', 'access.log') is not None
+    ), 'new file'
+
+    client.recvall(sock)
+    sock.close()
+
+    assert wait_for_record(r'"GET /long', 'access.log') is not None, 'long'
+
+
 def test_usr1_unit_log(search_in_file, temp_dir, unit_pid, wait_for_record):
     client.load('log_body')
 

@@ -65,6 +65,38 @@ def test_njs_iteration():
     check_expression('/${Object.values(headers).sort().join()}')
 
 
+def test_njs_template_operator(search_in_file, wait_for_record, temp_dir):
+    """The whole result of an expression is used, whichever operand it is."""
+    create_files('str.txt')
+
+    path = f'`{temp_dir}/assets/${{args.f}}`'
+
+    set_share(f'"`${{args.f || ``}}` ? {path} : ``"')
+    resp = client.get(url='/?f=str.txt')
+    assert resp['status'] == 200
+    assert resp['headers']['Content-Type'] == 'text/plain'
+
+    # An empty operand gives an empty path.
+    set_share(f'"`${{args.f || ``}}` && {path}"')
+    assert client.get(url='/?f=str.txt')['status'] == 200
+    assert client.get()['status'] == 404
+    assert search_in_file('embedded zero byte') is None
+
+    # The same for the newline that ends a record of the access log.
+    assert 'success' in client.conf(
+        {
+            'path': f'{temp_dir}/access.log',
+            'format': '`${args.f || ``}` ? `with ${args.f}` : `none`',
+        },
+        'access_log',
+    )
+
+    client.get(url='/?f=1')
+    client.get(url='/?f=2')
+    assert wait_for_record(r'^with 1$', 'access.log') is not None
+    assert wait_for_record(r'^with 2$', 'access.log') is not None
+
+
 def test_njs_variables(temp_dir):
     create_files('str', 'localhost', '127.0.0.1')
 
@@ -114,6 +146,35 @@ def test_njs_variables_cacheable(temp_dir):
 
     check_rewrite('/str', '${uri}')
     check_rewrite('/str', '${vars.uri}')
+
+
+def test_njs_variables_client():
+    """Each name read from "vars" gives its own value."""
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {
+                    "action": {
+                        "return": 302,
+                        "location": "`/${vars.arg_a}-${vars.header_x_b}"
+                        "-${vars.cookie_c}-${vars.arg_a}`",
+                    }
+                }
+            ],
+        }
+    )
+
+    resp = client.get(
+        url='/?a=one',
+        headers={
+            'Host': 'localhost',
+            'X-B': 'two',
+            'Cookie': 'c=three',
+            'Connection': 'close',
+        },
+    )
+    assert resp['headers']['Location'] == '/one-two-three-one'
 
 
 def test_njs_variables_cacheable_access_log(findall, temp_dir):
@@ -171,6 +232,17 @@ def test_njs_headers_name_case(findall, wait_for_record, temp_dir):
         'f undefined',
         'end 2',
     ]
+
+
+def test_njs_result_no_string(skip_alert, wait_for_record):
+    """A result that has no string form is an error, not a file name."""
+    skip_alert(r'js exception:')
+
+    for result in ('Object.create(null)', 'Symbol()'):
+        set_share(f'"`` || {result}"')
+        assert client.get()['status'] == 500, result
+
+    assert wait_for_record(r'js exception: TypeError') is not None
 
 
 def test_njs_invalid(skip_alert):
