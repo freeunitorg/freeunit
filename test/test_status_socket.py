@@ -176,6 +176,24 @@ def test_status_socket_other_user(unitd, args):
     assert resp == b'', 'control socket rejects nobody'
 
 
+def test_status_socket_other_user_default(unitd):
+    """The status socket checks no peer credentials, so the default mode is
+    what keeps the other users out."""
+    if os.geteuid() != 0:
+        pytest.skip('requires root')
+
+    user = nobody()
+    unit = unitd(status=True)
+
+    resp = raw(
+        unit.status,
+        b'GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n',
+        (user.pw_uid, user.pw_gid, []),
+    )
+    assert resp.startswith(b'connect: '), 'nobody cannot connect'
+    assert b'Permission denied' in resp, 'reason'
+
+
 def test_status_socket_same_as_control(unitd):
     """The status socket may not take over the control socket."""
     unit = unitd('--status', 'unix:{dir}/control.unit.sock', wait=False)

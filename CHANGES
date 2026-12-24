@@ -52,15 +52,16 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        subpaths and "GET /metrics"; any other method gets 405 and any other
        path gets 404. It leaves out the file names of the modules and of the
        access log, and a warning is logged for a non-loopback IP address. It
-       does not check peer credentials, so an application user, such as a
-       web worker, can read /status but cannot change the configuration.
-       "--status-mode", "--status-user" and "--status-group" set the
-       permissions of a UNIX-domain status socket; the mode defaults to
-       0600. An abstract UNIX-domain address is refused, as it has no file
-       permissions. So that its peers cannot use up the connections of the
-       control API, the status socket serves at most 16 connections at a
-       time, and a client has 5 seconds to send its request. The socket is
-       not opened by default.
+       does not check peer credentials: whoever can connect to it can read
+       /status but cannot change the configuration. "--status-mode",
+       "--status-user" and "--status-group" set the permissions of a
+       UNIX-domain status socket. The mode defaults to 0600, so an
+       application user, such as a web worker, can connect only when one of
+       them lets it. An abstract UNIX-domain address is refused, as it has
+       no file permissions. So that its peers cannot use up the connections
+       of the control API, the status socket serves at most 16 connections
+       at a time, and a client has 5 seconds to send its request. The socket
+       is not opened by default.
 
     *) Feature: "GET /metrics" of the control API and of the status socket
        gives the numbers of /status in the Prometheus text format, so
