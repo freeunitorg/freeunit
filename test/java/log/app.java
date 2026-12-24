@@ -17,6 +17,9 @@ public class app extends HttpServlet
         getServletContext().log("ASCII text, end");
         getServletContext().log("Текст не из ASCII, конец");
 
+        /* The server logs the user name only. */
+        request.login("user-name", "second-argument");
+
         /* The server logs this call with its argument. */
         request.isUserInRole("роль, конец");
     }

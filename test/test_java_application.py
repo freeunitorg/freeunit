@@ -1173,7 +1173,7 @@ def test_java_application_response_headers():
     assert headers['Names'] == 'X-Short,X-Apart,X-Long,X-Case,X-Between'
 
 
-def test_java_application_log(wait_for_record):
+def test_java_application_log(findall, wait_for_record):
     client.load('log')
 
     assert client.get()['status'] == 200
@@ -1183,6 +1183,9 @@ def test_java_application_log(wait_for_record):
         wait_for_record(r'Текст не из ASCII, конец') is not None
     )
     assert wait_for_record(r'Request.isUserInRole: роль, конец') is not None
+
+    assert len(findall(r'Request.login: user-name$')) == 1
+    assert len(findall(r'second-argument')) == 0
 
 
 def test_java_application_header_int():
