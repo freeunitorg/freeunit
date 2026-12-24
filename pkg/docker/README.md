@@ -111,7 +111,8 @@ What to know about it:
   with several only the last one stays.  The order is that of the
   directory, not of the names, and can change with the file system.
   Since 1.37.4 the entrypoint prints a warning that names the file that
-  stays.
+  stays.  1.38 will use name order; a second warning names the file that
+  will stay then, if it is another one.
 - **Change parts of the configuration from a `.sh` script**, not from a
   wrapper around `unitd`.  The script sees the environment of the
   container, so it can set the optional values:
@@ -132,7 +133,8 @@ What to know about it:
 
   A PUT creates the last name of the path only: the second one needs
   `"settings": {}` in the `.json` file.  Scripts run in the order of the
-  directory too, so use one script when the order matters.  A
+  directory too, so use one script when the order matters.  1.38 will run
+  them in name order, and a warning says when that changes the order.  A
   script that fails stops the container, so use `curl -f`.
 - **It runs on an empty state only.**  After `docker restart`, or with
   `/var/lib/unit/` on a volume, `unitd` loads the stored configuration and
