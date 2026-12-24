@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -13,8 +14,18 @@ from conftest import unit_run
 from conftest import unit_stop
 from unit.control import Control
 from unit.option import option
+from unit.unitd import Unitd
 
 client = Control()
+
+
+@pytest.fixture
+def unitd():
+    instance = Unitd()
+
+    yield instance
+
+    instance.stop()
 
 
 def conf(addr):
@@ -27,6 +38,35 @@ def conf(addr):
 
 def mode(path):
     return stat.S_IMODE(path.lstat().st_mode)
+
+
+def answers(unitd):
+    try:
+        return unitd.get()['status'] == 200
+
+    except (pytest.fail.Exception, OSError, KeyError):
+        return False
+
+
+def default_acl(path):
+    """Makes a directory with a default ACL that gives nothing to the group
+    and to other users."""
+
+    path.mkdir(mode=0o755)
+
+    # u::rwx, g::---, o::---
+    entries = ((0x01, 7), (0x04, 0), (0x20, 0))
+
+    acl = struct.pack('<I', 2) + b''.join(
+        struct.pack('<HHI', tag, perm, 0xFFFFFFFF) for tag, perm in entries
+    )
+
+    try:
+        os.setxattr(path, 'system.posix_acl_default', acl)
+    except OSError as err:
+        pytest.skip(f'no default ACL: {err}')
+
+    return path
 
 
 requires_preload = pytest.mark.skipif(
@@ -96,26 +136,51 @@ def test_listener_unix_mode_default_acl(temp_dir):
     """A default ACL of the directory that gives nothing to other users does
     not change who can connect."""
 
-    path = Path(temp_dir) / 'acl'
-    path.mkdir(mode=0o755)
-
-    # u::rwx, g::---, o::---
-    entries = ((0x01, 7), (0x04, 0), (0x20, 0))
-
-    acl = struct.pack('<I', 2) + b''.join(
-        struct.pack('<HHI', tag, perm, 0xFFFFFFFF) for tag, perm in entries
-    )
-
-    try:
-        os.setxattr(path, 'system.posix_acl_default', acl)
-    except OSError as err:
-        pytest.skip(f'no default ACL: {err}')
-
-    sock = path / 'listener.sock'
+    sock = default_acl(Path(temp_dir) / 'acl') / 'listener.sock'
 
     assert 'success' in client.conf(conf(sock)), 'configure'
     assert mode(sock) == 0o666, 'all users can connect'
     assert client.get(sock_type='unix', addr=str(sock))['status'] == 200
+
+
+@requires_preload
+@pytest.mark.parametrize('proc', [True, False], ids=['proc', 'no_proc'])
+def test_listener_unix_mode_no_fchmodat2(proc, monkeypatch, tmp_path, unitd):
+    """Without fchmodat2() the mode is set through /proc.  Without /proc too,
+    the socket keeps the mode that bind() gave it."""
+
+    lib = preload(tmp_path, 'no_fchmodat')
+    sock = default_acl(Path(unitd.dir) / 'acl') / 'listener.sock'
+
+    unitd.listener = str(sock)
+
+    Path(unitd.state).mkdir()
+    Path(f'{unitd.state}/conf.json').write_text(
+        json.dumps(unitd.returning(200)), encoding='utf-8'
+    )
+
+    with monkeypatch.context() as context:
+        context.setenv('LD_PRELOAD', lib)
+
+        if not proc:
+            context.setenv('NO_PROC_CHMOD', '1')
+
+        unitd.start()
+
+    # The listener answers after main has set the mode.
+    unitd.wait_for(lambda: answers(unitd), 'no answer from the listener')
+
+    if proc:
+        assert mode(sock) == 0o666, 'all users can connect'
+        return
+
+    assert mode(sock) == 0o600, 'the mode from bind()'
+
+    assert re.search(
+        r'fchmodat\("[^"]+/listener\.sock"\) failed \(22: [^)]+\), '
+        r'chmod\("/proc/self/fd/\d+"\) failed \(2: ',
+        unitd.read_log(),
+    ), 'both calls and their errors'
 
 
 @requires_preload
