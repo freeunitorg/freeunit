@@ -3358,13 +3358,16 @@ nxt_unit_response_send(nxt_unit_request_info_t *req)
     mmap_buf = nxt_container_of(req->response_buf, nxt_unit_mmap_buf_t, buf);
 
     rc = nxt_unit_mmap_buf_send(req, mmap_buf, 0);
-    if (nxt_fast_path(rc == NXT_UNIT_OK)) {
-        req->response = NULL;
-        req->response_buf = NULL;
-        req_impl->state = NXT_UNIT_RS_RESPONSE_SENT;
 
-        nxt_unit_mmap_buf_free(mmap_buf);
-    }
+    /*
+     * The buffer is released also when the send fails, for example because
+     * the router has exited.  nxt_unit_request_done() must not send it again.
+     */
+    req->response = NULL;
+    req->response_buf = NULL;
+    req_impl->state = NXT_UNIT_RS_RESPONSE_SENT;
+
+    nxt_unit_mmap_buf_free(mmap_buf);
 
     return rc;
 }

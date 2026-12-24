@@ -1293,6 +1293,14 @@ jobs:
             test/test_tls.py::test_tls_certificate_update_restart
         if: ${{ !cancelled() && steps.metadata.outputs.module == 'python' }}
 
+      # As above, for PHP: test_quit_request.py stops unitd during a request.
+      - name: Run the PHP test that stops unitd, with --restart
+        timeout-minutes: 2
+        run: |
+          sudo /usr/bin/pytest-3 --print-log --restart --port 18080 \
+            test/test_quit_request.py
+        if: ${{ !cancelled() && steps.metadata.outputs.module == 'php' }}
+
   # C unit-test suite (src/test/ -> build/tests): HTTP parser, port/IPC
   # fault-injection, lvlhsh, mp, rbtree, base64, utf8, clone creds, etc.
   # Previously compiled but never executed in CI; runs here on every PR as its
