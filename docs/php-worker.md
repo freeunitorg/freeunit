@@ -442,12 +442,12 @@ application.
 - **Sessions.**  At the end of each request Unit writes and closes an open
   session, as `session_write_close()` does; `$_SESSION` is removed before
   the next request, which starts with a fresh session state.  A session
-  save handler registered with `session_set_save_handler()` is dropped at
-  the end of a request and again when the next request starts, so
-  register it in each request, before `session_start()` (Symfony does).
-  A handler registered once while the script boots is dropped before the
-  first request, and `session_start()` then throws `Error: Invalid
-  callback`.  FrankenPHP keeps such a handler; Unit does not.
+  save handler that a request registers with `session_set_save_handler()`
+  is dropped at the end of that request, because it can hold objects of the
+  request; register it in each request, before `session_start()` (Symfony
+  and Drupal do).  A handler that the script registers outside of a request,
+  as a rule while it boots, stays for all requests, also after one that
+  used another handler.
   With `session.use_only_cookies=0`, `session_start()` defines the
   constant `SID` with the session id.  PHP cannot undefine a constant
   inside the long PHP request of a worker, so at the end of each request

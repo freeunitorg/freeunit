@@ -600,6 +600,47 @@ def test_php_worker_session_handler_dropped(temp_dir):
         assert resp['body'] == 'files 1', 'the configured handler'
 
 
+@pytest.mark.parametrize('kind', ['object', 'functions'])
+def test_php_worker_session_handler_boot(temp_dir, kind):
+    """A save handler that the script sets before the loop serves each request.
+
+    The one that a request sets ends with that request, and the first one is
+    back in the next.
+    """
+
+    _load(
+        script='savehandler.php',
+        environment={'HANDLER': kind},
+        options=_admin(**{'session.save_path': temp_dir}),
+    )
+
+    _, first = _json()
+    if first == 'no session':
+        pytest.skip('session extension is not loaded')
+
+    assert first == ['user', 'boot', 1], 'first request'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 2], 'second request'
+
+    _, body = _json(url='/?set=1')
+    assert body == ['user', 'request', 1], 'a handler of the request'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 3], 'the first handler is back'
+
+    _, body = _json(url='/?files=1')
+    assert body[0] == 'files', 'session.save_handler of the request'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 4], 'and back after it'
+
+    assert client.get(url='/?exit=1')['body'] == 'exit'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 1], 'the handler of a new process'
+
+
 def test_php_worker_time_limit_reset():
     _load()
 

@@ -12,6 +12,9 @@
 #if (PHP_VERSION_ID >= 80100)
 #include "ext/spl/spl_exceptions.h"
 #include "ext/standard/php_filestat.h"
+#if (HAVE_PHP_SESSION)
+#include "ext/session/php_session.h"
+#endif
 #include "ext/standard/php_fopen_wrappers.h"
 #include "Zend/zend_exceptions.h"
 #include "Zend/zend_smart_str.h"
@@ -82,6 +85,25 @@ typedef struct {
 #define NXT_PHP_WORKER_INI      2
 
 
+#if (HAVE_PHP_SESSION)
+
+/* The save handler of session_set_save_handler(). */
+
+#define NXT_PHP_WORKER_SESSION_FUNCS                                          \
+    (sizeof(((php_ps_globals *) 0)->mod_user_names) / sizeof(zval))
+
+typedef struct {
+    zval                     funcs[NXT_PHP_WORKER_SESSION_FUNCS];
+    const ps_module          *default_mod;
+#if (PHP_VERSION_ID >= 80600)
+    nxt_bool_t               object_methods;
+#endif
+    nxt_bool_t               set;
+} nxt_php_worker_session_t;
+
+#endif
+
+
 /*
  * The state of a process that runs a worker target.  The members that a
  * zend_catch sets, or that are read after a zend_try, are here in static
@@ -100,6 +122,10 @@ typedef struct {
 
     /* Before the request; NULL: not known. */
     zend_string              *ini[NXT_PHP_WORKER_INI];
+
+#if (HAVE_PHP_SESSION)
+    nxt_php_worker_session_t  session;
+#endif
 
     nxt_unit_request_info_t  *parked;       /* FIFO of overflow requests */
     nxt_unit_request_info_t  **parked_tail;
@@ -244,6 +270,12 @@ static nxt_unit_request_info_t *nxt_php_worker_unpark(void);
 static zend_long nxt_php_worker_max_execution_time(void);
 static void nxt_php_worker_ini_save(void);
 static void nxt_php_worker_ini_restore(nxt_bool_t restore);
+#if (HAVE_PHP_SESSION)
+static php_ps_globals *nxt_php_worker_session_globals(void);
+#endif
+static void nxt_php_worker_session_save(void);
+static void nxt_php_worker_session_restore(void);
+static void nxt_php_worker_session_release(void);
 static void nxt_php_worker_add_response_header(sapi_header_struct *h,
     zval *return_value);
 #endif
@@ -2924,8 +2956,9 @@ static const char  *nxt_php_worker_modules[] = { "filter", "session" };
  * session_set_save_handler() sets "session.save_handler" to "user", and the
  * RSHUTDOWN of the session extension drops the handler: without the old
  * value, session_start() of a later request that has no handler of its own
- * would throw.  Other ini_set() changes stay: a framework makes them once
- * for each process, often while it serves the first request.
+ * would throw.  See also nxt_php_worker_session_save().  Other ini_set()
+ * changes stay: a framework makes them once for each process, often while
+ * it serves the first request.
  */
 static const nxt_str_t  nxt_php_worker_ini[NXT_PHP_WORKER_INI] = {
     nxt_string("max_execution_time"),
@@ -3499,8 +3532,18 @@ nxt_php_worker_ini_save(void)
 static void
 nxt_php_worker_ini_restore(nxt_bool_t restore)
 {
-    nxt_uint_t   i;
-    zend_string  *name, *value, *old;
+    nxt_uint_t      i;
+    zend_string     *name, *value, *old;
+#if (HAVE_PHP_SESSION)
+    php_ps_globals  *ps;
+
+    /* PHP refuses the value "user" that it did not set itself. */
+    ps = nxt_php_worker_session_globals();
+
+    if (ps != NULL) {
+        ps->set_handler = 1;
+    }
+#endif
 
     for (i = 0; i < NXT_PHP_WORKER_INI; i++) {
         old = nxt_php_worker.ini[i];
@@ -3525,6 +3568,147 @@ nxt_php_worker_ini_restore(nxt_bool_t restore)
 
         zend_string_release(old);
     }
+
+#if (HAVE_PHP_SESSION)
+    if (ps != NULL) {
+        ps->set_handler = 0;
+    }
+#endif
+}
+
+
+#if (HAVE_PHP_SESSION)
+
+/*
+ * The globals of the session extension, or NULL.  They are found through
+ * the module entry: the extension can be a shared one that is not loaded,
+ * so this module must not refer to its symbols.
+ */
+static php_ps_globals *
+nxt_php_worker_session_globals(void)
+{
+    zend_module_entry  *module;
+
+    module = zend_hash_str_find_ptr(&module_registry, "session",
+                                    nxt_length("session"));
+
+    if (module == NULL || module->globals_size != sizeof(php_ps_globals)) {
+        return NULL;
+    }
+
+#ifdef ZTS
+    return TSRMG_BULK(*module->globals_id_ptr, php_ps_globals *);
+#else
+    return module->globals_ptr;
+#endif
+}
+
+#endif
+
+
+/*
+ * Keeps the save handler that the script set outside of a request, as a
+ * framework does while it boots.  The RSHUTDOWN of the session extension
+ * drops it before and after each request, and nxt_php_worker_session_restore()
+ * puts it back.  A handler that a request sets ends with that request: it
+ * can hold objects of the request.
+ */
+static void
+nxt_php_worker_session_save(void)
+{
+#if (HAVE_PHP_SESSION)
+    zval                      *funcs;
+    nxt_uint_t                i;
+    php_ps_globals            *ps;
+    nxt_php_worker_session_t  *s;
+
+    s = &nxt_php_worker.session;
+    s->set = 0;
+
+    ps = nxt_php_worker_session_globals();
+
+    if (ps == NULL) {
+        return;
+    }
+
+    funcs = (zval *) &ps->mod_user_names;
+
+    /* The first one is "open", which each handler has. */
+    if (Z_ISUNDEF(funcs[0])) {
+        return;
+    }
+
+    for (i = 0; i < NXT_PHP_WORKER_SESSION_FUNCS; i++) {
+        ZVAL_COPY(&s->funcs[i], &funcs[i]);
+    }
+
+    s->default_mod = ps->default_mod;
+#if (PHP_VERSION_ID >= 80600)
+    s->object_methods = ps->mod_user_uses_object_methods_as_handlers;
+#endif
+    s->set = 1;
+#endif
+}
+
+
+/*
+ * Runs after the RSHUTDOWN of the session extension, so no handler is set.
+ * No PHP code runs here.
+ */
+static void
+nxt_php_worker_session_restore(void)
+{
+#if (HAVE_PHP_SESSION)
+    zval                      *funcs;
+    nxt_uint_t                i;
+    php_ps_globals            *ps;
+    nxt_php_worker_session_t  *s;
+
+    s = &nxt_php_worker.session;
+
+    if (!s->set) {
+        return;
+    }
+
+    ps = nxt_php_worker_session_globals();
+    funcs = (zval *) &ps->mod_user_names;
+
+    for (i = 0; i < NXT_PHP_WORKER_SESSION_FUNCS; i++) {
+        ZVAL_COPY(&funcs[i], &s->funcs[i]);
+    }
+
+    ps->default_mod = s->default_mod;
+#if (PHP_VERSION_ID >= 80600)
+    ps->mod_user_uses_object_methods_as_handlers = s->object_methods;
+#endif
+#endif
+}
+
+
+/* The last reference to a handler can run its destructor. */
+static void
+nxt_php_worker_session_release(void)
+{
+#if (HAVE_PHP_SESSION)
+    nxt_uint_t                i;
+    nxt_php_worker_session_t  *s;
+
+    s = &nxt_php_worker.session;
+
+    if (!s->set) {
+        return;
+    }
+
+    s->set = 0;
+
+    zend_try {
+        for (i = 0; i < NXT_PHP_WORKER_SESSION_FUNCS; i++) {
+            zval_ptr_dtor(&s->funcs[i]);
+        }
+    } zend_catch {
+        nxt_php_worker.bailout = 1;
+    } zend_end_try();
+#endif
 }
 
 
@@ -3780,8 +3964,11 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
     w->display_errors = PG(display_errors);
     PG(display_errors) = 0;
 
+    nxt_php_worker_session_save();
+
     zend_try {
         nxt_php_worker_deactivate();
+        nxt_php_worker_session_restore();
         nxt_php_worker_request_info(req);
         nxt_php_worker_request_startup(req);
 
@@ -3837,12 +4024,19 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
          * nxt_php_execute() does.
          */
         nxt_php_worker_ini_restore(0);
+
+        if (!w->bailout) {
+            nxt_php_worker_session_release();
+        }
+
         return;
     }
 
     /* request -> idle. */
     nxt_php_worker_deactivate();
     nxt_php_worker_ini_restore(1);
+    nxt_php_worker_session_restore();
+    nxt_php_worker_session_release();
 
     /* NULL after unit_finish_request(). */
     if (ctx->req != NULL) {
