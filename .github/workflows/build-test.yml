@@ -1429,7 +1429,8 @@ jobs:
 
   # unitd without HTTP/1 for the listeners, and the backend in a module.  It
   # guards the border between the core and HTTP/1: a direct call from one to
-  # the other does not break the default build.
+  # the other does not break the default build.  The request limiter is in a
+  # module here too, for the same reason.
   http1-module:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -1451,8 +1452,10 @@ jobs:
 
       - name: Configure unit and the modules
         run: |
-          ./configure --http1-module --tls-module --tests --debug
+          ./configure --http1-module --tls-module --limit-req-module \
+            --tests --debug
           ./configure http1
+          ./configure limit_req
           ./configure openssl
           ./configure python --config=python3-config
 
@@ -1465,6 +1468,10 @@ jobs:
           grep -F nxt_http_conn_init "$RUNNER_TEMP/symbols.txt"
           if grep -F nxt_h1p_ "$RUNNER_TEMP/symbols.txt"; then
             echo "::error::unitd of a --http1-module build has HTTP/1 code"
+            exit 1
+          fi
+          if grep -F nxt_limit_zone_ "$RUNNER_TEMP/symbols.txt"; then
+            echo "::error::unitd of a --limit-req-module build has the limiter"
             exit 1
           fi
 
@@ -1483,8 +1490,10 @@ jobs:
             test/test_http1_module.py test/test_http_header.py \
             test/test_chunked.py test/test_proxy.py test/test_proxy_chunked.py \
             test/test_asgi_websockets.py test/test_variables.py \
+            test/test_limit_req.py test/test_limit_req_module.py \
             2>&1 | tee http1.log
           grep -F 'test_http1_module_with_tls_module PASSED' http1.log
+          grep -F 'test_limit_req_module_restart PASSED' http1.log
 
   # Compile-only leg with 32-bit size_t and pointers and a 64-bit off_t, the
   # widths of i386, armv7 and armhf.  A type-width -Werror (#582, #579) folds

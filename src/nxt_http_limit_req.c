@@ -18,6 +18,17 @@ typedef struct {
 } nxt_http_limit_req_conf_t;
 
 
+static nxt_int_t nxt_http_limit_req_conf_init(nxt_task_t *task,
+    nxt_router_temp_conf_t *tmcf, nxt_http_action_t *action,
+    nxt_conf_value_t *cv);
+static void nxt_http_limit_req_conf_apply(nxt_task_t *task,
+    nxt_router_conf_t *rtcf);
+static void nxt_http_limit_req_conf_release(nxt_task_t *task,
+    nxt_thread_spinlock_t *lock, nxt_router_conf_t *rtcf);
+static nxt_int_t nxt_http_limit_req_headers(nxt_task_t *task,
+    nxt_http_request_t *r);
+static nxt_int_t nxt_http_limit_req_check(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_http_limit_req_t *limit);
 static nxt_http_limit_zone_t *nxt_http_limit_zone_get(nxt_task_t *task,
     nxt_router_t *router, nxt_str_t *name, nxt_str_t *key,
     nxt_http_limit_zone_conf_t *zcf);
@@ -31,6 +42,23 @@ static nxt_int_t nxt_http_limit_req_request_key(nxt_task_t *task,
 static uint64_t nxt_http_limit_req_now(nxt_task_t *task);
 static nxt_int_t nxt_http_limit_req_reject(nxt_task_t *task,
     nxt_http_request_t *r, nxt_http_limit_req_t *limit, uint64_t wait_us);
+
+
+static const uint32_t  nxt_http_limit_req_compat[] =
+    NXT_HTTP_LIMIT_REQ_LIB_COMPAT;
+
+
+const nxt_http_limit_req_lib_t  nxt_http_limit_req_lib = {
+    .version = NXT_HTTP_LIMIT_REQ_LIB_VERSION,
+    .compat_length = sizeof(nxt_http_limit_req_compat),
+    .compat = nxt_http_limit_req_compat,
+
+    .conf_init = nxt_http_limit_req_conf_init,
+    .zones_apply = nxt_http_limit_req_conf_apply,
+    .zones_release = nxt_http_limit_req_conf_release,
+    .headers = nxt_http_limit_req_headers,
+    .check = nxt_http_limit_req_check,
+};
 
 
 static nxt_conf_map_t  nxt_http_limit_req_conf[] = {
@@ -70,49 +98,6 @@ static nxt_conf_map_t  nxt_http_limit_req_conf[] = {
         offsetof(nxt_http_limit_req_conf_t, dry_run),
     },
 };
-
-
-/*
- * "name" or "name:keys".  NXT_ERROR: the form is wrong.  NXT_DECLINED: the
- * size is not an integer from 1 to NXT_LIMIT_KEYS_MAX.
- */
-
-nxt_int_t
-nxt_http_limit_req_zone_parse(const nxt_str_t *zone, nxt_str_t *name,
-    uint32_t *keys_max)
-{
-    u_char     *p;
-    size_t     length;
-    nxt_int_t  n;
-
-    p = memchr(zone->start, ':', zone->length);
-
-    if (p == NULL) {
-        *name = *zone;
-        *keys_max = NXT_HTTP_LIMIT_REQ_KEYS_DEFAULT;
-
-    } else {
-        name->start = zone->start;
-        name->length = p - zone->start;
-
-        p++;
-        length = zone->start + zone->length - p;
-
-        n = (length != 0) ? nxt_int_parse(p, length) : -1;
-
-        if (n < 1 || n > NXT_LIMIT_KEYS_MAX) {
-            return NXT_DECLINED;
-        }
-
-        *keys_max = n;
-    }
-
-    if (name->length == 0) {
-        return NXT_ERROR;
-    }
-
-    return NXT_OK;
-}
 
 
 /*
@@ -293,8 +278,8 @@ nxt_http_limit_zone_find(nxt_router_conf_t *rtcf, nxt_str_t *name)
 }
 
 
-nxt_int_t
-nxt_http_limit_req_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
+static nxt_int_t
+nxt_http_limit_req_conf_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_http_action_t *action, nxt_conf_value_t *cv)
 {
     uint32_t                    keys_max;
@@ -409,8 +394,8 @@ nxt_http_limit_req_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
  * a zone that it alone has, leaves the report at once.
  */
 
-void
-nxt_http_limit_req_zones_apply(nxt_task_t *task, nxt_router_conf_t *rtcf)
+static void
+nxt_http_limit_req_conf_apply(nxt_task_t *task, nxt_router_conf_t *rtcf)
 {
     nxt_router_t                *router;
     nxt_queue_link_t            *lnk;
@@ -461,15 +446,11 @@ nxt_http_limit_req_zones_apply(nxt_task_t *task, nxt_router_conf_t *rtcf)
 }
 
 
-void
-nxt_http_limit_req_zones_release(nxt_task_t *task,
+static void
+nxt_http_limit_req_conf_release(nxt_task_t *task,
     nxt_thread_spinlock_t *lock, nxt_router_conf_t *rtcf)
 {
     nxt_http_limit_zone_conf_t  *zcf, *end;
-
-    if (rtcf->limit_zones == NULL) {
-        return;
-    }
 
     zcf = rtcf->limit_zones->elts;
     end = zcf + rtcf->limit_zones->nelts;
@@ -635,7 +616,7 @@ nxt_http_limit_req_reject(nxt_task_t *task, nxt_http_request_t *r,
  * and HAProxy.
  */
 
-nxt_int_t
+static nxt_int_t
 nxt_http_limit_req_check(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_limit_req_t *limit)
 {
@@ -715,7 +696,7 @@ nxt_http_limit_req_check(nxt_task_t *task, nxt_http_request_t *r,
  * an action takes effect at the body stage, which looks at every action.
  */
 
-nxt_int_t
+static nxt_int_t
 nxt_http_limit_req_headers(nxt_task_t *task, nxt_http_request_t *r)
 {
     nxt_int_t             ret;

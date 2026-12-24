@@ -713,20 +713,35 @@ static void
 nxt_router_greet_controller(nxt_task_t *task, nxt_port_t *controller_port)
 {
     nxt_buf_t  *b;
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
+    uint8_t    missing;
+#endif
 
     b = NULL;
 
-#if (NXT_HAVE_HTTP1_MODULE)
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
     /*
-     * A body says that there is no HTTP/1 module: the controller must
-     * refuse "listeners".  If the allocation fails, the controller accepts
-     * them, and nxt_router_conf_create() does not open them.
+     * A body says which modules there are not: the controller must refuse
+     * "listeners" without HTTP/1, and "limit_req" without the limiter.  If
+     * the allocation fails, the controller accepts them, and
+     * nxt_router_conf_create() does not open the listeners, and
+     * nxt_http_limit_req_init() refuses the limits.
      */
-    if (nxt_slow_path(task->thread->runtime->http1_missing)) {
+    missing = 0;
+
+    if (task->thread->runtime->http1_missing) {
+        missing |= NXT_ROUTER_NO_HTTP1;
+    }
+
+    if (task->thread->runtime->limit_req_missing) {
+        missing |= NXT_ROUTER_NO_LIMIT_REQ;
+    }
+
+    if (nxt_slow_path(missing != 0)) {
         b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, 1, 0);
 
         if (nxt_fast_path(b != NULL)) {
-            *b->mem.free++ = 1;
+            *b->mem.free++ = missing;
         }
     }
 #endif

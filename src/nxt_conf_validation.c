@@ -4009,6 +4009,23 @@ nxt_conf_vldt_limit_req(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 {
     nxt_int_t                   ret;
     nxt_conf_vldt_limit_zone_t  zone;
+#if (NXT_HAVE_LIMIT_REQ_MODULE)
+    nxt_thread_t                *thread;
+#endif
+
+#if (NXT_HAVE_LIMIT_REQ_MODULE)
+    /*
+     * A stored configuration passes: the router does not limit its requests
+     * and logs why.
+     */
+    thread = nxt_thread();
+
+    if (nxt_slow_path(thread->runtime->limit_req_missing && !vldt->restored)) {
+        return nxt_conf_vldt_error(vldt, "The limit_req module is not "
+                                   "loaded, so \"limit_req\" cannot be "
+                                   "used.");
+    }
+#endif
 
     ret = nxt_conf_vldt_object(vldt, value, nxt_conf_vldt_limit_req_members);
     if (ret != NXT_OK) {

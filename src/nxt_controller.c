@@ -776,6 +776,9 @@ nxt_controller_router_ready_handler(nxt_task_t *task,
 {
     nxt_port_t     *router_port;
     nxt_runtime_t  *rt;
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
+    uint8_t        missing;
+#endif
 
     rt = task->thread->runtime;
 
@@ -783,9 +786,16 @@ nxt_controller_router_ready_handler(nxt_task_t *task,
 
     nxt_controller_router_ready = 1;
 
-#if (NXT_HAVE_HTTP1_MODULE)
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
     /* See nxt_router_greet_controller(). */
-    rt->http1_missing = (nxt_buf_mem_used_size(&msg->buf->mem) != 0);
+    missing = 0;
+
+    if (nxt_buf_mem_used_size(&msg->buf->mem) != 0) {
+        missing = *msg->buf->mem.pos;
+    }
+
+    rt->http1_missing = (missing & NXT_ROUTER_NO_HTTP1) != 0;
+    rt->limit_req_missing = (missing & NXT_ROUTER_NO_LIMIT_REQ) != 0;
 #endif
 
     if (router_port != NULL) {

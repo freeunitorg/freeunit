@@ -669,7 +669,7 @@ NXT_HTTP_API nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c,
 NXT_HTTP_API nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
 NXT_HTTP_API void nxt_http_request_error(nxt_task_t *task,
     nxt_http_request_t *r, nxt_http_status_t status);
-void nxt_http_request_error_retry_after(nxt_task_t *task,
+NXT_HTTP_API void nxt_http_request_error_retry_after(nxt_task_t *task,
     nxt_http_request_t *r, nxt_http_status_t status, uint32_t retry_after);
 void nxt_http_request_read_body(nxt_task_t *task, nxt_http_request_t *r);
 NXT_HTTP_API nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task,
@@ -715,7 +715,7 @@ nxt_http_action_t *nxt_http_action_create(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf, nxt_str_t *pass);
 nxt_int_t nxt_http_routes_resolve(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf);
-nxt_http_action_t *nxt_http_route_peek(nxt_task_t *task,
+NXT_HTTP_API nxt_http_action_t *nxt_http_route_peek(nxt_task_t *task,
     nxt_http_request_t *r, nxt_http_action_t *action);
 nxt_int_t nxt_http_pass_segments(nxt_mp_t *mp, nxt_str_t *pass,
     nxt_str_t *segments, nxt_uint_t n);

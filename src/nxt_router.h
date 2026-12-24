@@ -17,6 +17,14 @@ typedef struct nxt_http_request_s  nxt_http_request_t;
 #include <nxt_router_request.h>
 
 
+/*
+ * The body of the first message of the router to the controller: the modules
+ * that could not be loaded.
+ */
+#define NXT_ROUTER_NO_HTTP1      1
+#define NXT_ROUTER_NO_LIMIT_REQ  2
+
+
 typedef struct nxt_http_action_s               nxt_http_action_t;
 typedef struct nxt_http_routes_s               nxt_http_routes_t;
 typedef struct nxt_http_forward_s              nxt_http_forward_t;

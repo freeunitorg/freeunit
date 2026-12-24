@@ -54,7 +54,6 @@ NXT_LIB_SRCS=" \
     src/nxt_work_queue.c \
     src/nxt_service.c \
     src/nxt_log_moderation.c \
-    src/nxt_limit_zone.c \
     src/nxt_event_engine.c \
     src/nxt_timer.c \
     src/nxt_fd_event.c \
@@ -90,7 +89,7 @@ NXT_LIB_SRCS=" \
     src/nxt_http_route.c \
     src/nxt_http_route_addr.c \
     src/nxt_http_rewrite.c \
-    src/nxt_http_limit_req.c \
+    src/nxt_http_limit_req_module.c \
     src/nxt_http_set_headers.c \
     src/nxt_http_return.c \
     src/nxt_http_static.c \
@@ -134,6 +133,9 @@ NXT_LIB_HTTP1_SRCS=" \
     src/nxt_sha1.c \
 "
 NXT_LIB_HTTP_MODULE_SRCS="src/nxt_http_module.c"
+
+# "limit_req"; unitd calls it through the table in nxt_http_limit_req.h.
+NXT_LIB_LIMIT_REQ_SRCS="src/nxt_http_limit_req.c src/nxt_limit_zone.c"
 
 NXT_LIB_CORE_MODULE_SRCS="src/nxt_core_module.c"
 
@@ -327,7 +329,19 @@ elif [ $NXT_HAVE_NGHTTP2 = YES ]; then
 fi
 
 
-if [ $NXT_TLS_MODULE = YES ] || [ $NXT_HTTP_MODULE = YES ]; then
+# The C tests call the limiter too.
+if [ $NXT_LIMIT_REQ_MODULE = YES ]; then
+    nxt_have=NXT_HAVE_LIMIT_REQ_MODULE . auto/have
+    NXT_LIB_TEST_SRCS="$NXT_LIB_TEST_SRCS $NXT_LIB_LIMIT_REQ_SRCS"
+
+else
+    NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_LIMIT_REQ_SRCS"
+fi
+
+
+if [ $NXT_TLS_MODULE = YES ] || [ $NXT_HTTP_MODULE = YES ] \
+   || [ $NXT_LIMIT_REQ_MODULE = YES ]
+then
     NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_CORE_MODULE_SRCS"
 fi
 

@@ -85,7 +85,96 @@ struct nxt_http_limit_req_s {
 };
 
 
-nxt_int_t nxt_http_limit_req_zone_parse(const nxt_str_t *zone,
+/*
+ * The limiter is in unitd, or in the file "limit_req*.filter.so" of the
+ * modules directory (--limit-req-module).  The table is all that unitd calls
+ * in it.  It starts with nxt_core_module_head_t.
+ */
+
+#define NXT_HTTP_LIMIT_REQ_LIB_VERSION  1
+
+typedef struct {
+    uint32_t        version;        /* Must stay the first member. */
+    uint32_t        compat_length;  /* In bytes. */
+    const uint32_t  *compat;
+
+    /* The configuration, on the main thread of the router. */
+    nxt_int_t       (*conf_init)(nxt_task_t *task,
+                                 nxt_router_temp_conf_t *tmcf,
+                                 nxt_http_action_t *action,
+                                 nxt_conf_value_t *cv);
+    void            (*zones_apply)(nxt_task_t *task, nxt_router_conf_t *rtcf);
+    /* On any thread; only when the configuration has zones. */
+    void            (*zones_release)(nxt_task_t *task,
+                                     nxt_thread_spinlock_t *lock,
+                                     nxt_router_conf_t *rtcf);
+
+    /*
+     * A request.  Not NXT_OK: the response is sent, and the caller leaves
+     * the request alone.
+     */
+    nxt_int_t       (*headers)(nxt_task_t *task, nxt_http_request_t *r);
+    nxt_int_t       (*check)(nxt_task_t *task, nxt_http_request_t *r,
+                             nxt_http_limit_req_t *limit);
+} nxt_http_limit_req_lib_t;
+
+
+/*
+ * The items that must be equal in the module and in unitd: the release, the
+ * debug build, the options that change a type, and the sizes of the types
+ * that both of them access.  /status reads the zones without a call.
+ */
+#define NXT_HTTP_LIMIT_REQ_LIB_COMPAT                                         \
+    {                                                                         \
+        NXT_VERNUM,                                                           \
+        NXT_DEBUG,                                                            \
+        NXT_HTTP_PROTO_LIB_OPTIONS,                                           \
+        sizeof(nxt_http_limit_req_lib_t),                                     \
+        sizeof(nxt_http_limit_req_t),                                         \
+        sizeof(nxt_http_limit_zone_t),                                        \
+        sizeof(nxt_http_limit_zone_conf_t),                                   \
+        sizeof(nxt_limit_zone_t),                                             \
+        sizeof(nxt_http_request_t),                                           \
+        sizeof(nxt_http_action_t),                                            \
+        sizeof(nxt_socket_conf_t),                                            \
+        sizeof(nxt_socket_conf_joint_t),                                      \
+        sizeof(nxt_router_t),                                                 \
+        sizeof(nxt_router_conf_t),                                            \
+        sizeof(nxt_router_temp_conf_t),                                       \
+        sizeof(nxt_tstr_cache_t),                                             \
+        sizeof(nxt_conf_map_t),                                               \
+        sizeof(nxt_array_t),                                                  \
+        sizeof(nxt_sockaddr_t),                                               \
+        sizeof(nxt_event_engine_t),                                           \
+        sizeof(nxt_timer_t),                                                  \
+        sizeof(nxt_task_t),                                                   \
+        sizeof(nxt_thread_t),                                                 \
+        sizeof(nxt_runtime_t),                                                \
+        sizeof(nxt_log_t),                                                    \
+        sizeof(nxt_log_moderation_t),                                         \
+    }
+
+
+#if (NXT_HTTP_MODULE_BUILD)
+/* The loader finds the table by this name. */
+#define nxt_http_limit_req_lib  nxt_http_limit_req_module
+NXT_EXPORT extern const nxt_http_limit_req_lib_t  nxt_http_limit_req_module;
+
+#else
+extern const nxt_http_limit_req_lib_t  nxt_http_limit_req_lib;
+#endif
+
+
+/* The table in use; NULL when the file of the module could not be loaded. */
+#if (NXT_HAVE_LIMIT_REQ_MODULE)
+extern const nxt_http_limit_req_lib_t  *nxt_http_limit_req;
+#else
+extern const nxt_http_limit_req_lib_t  *const nxt_http_limit_req;
+#endif
+
+
+void nxt_http_limit_req_load(nxt_task_t *task);
+NXT_HTTP_API nxt_int_t nxt_http_limit_req_zone_parse(const nxt_str_t *zone,
     nxt_str_t *name, uint32_t *keys_max);
 size_t nxt_http_limit_req_key(const nxt_sockaddr_t *sa, u_char *key);
 
@@ -96,11 +185,6 @@ void nxt_http_limit_req_zones_apply(nxt_task_t *task,
     nxt_router_conf_t *rtcf);
 void nxt_http_limit_req_zones_release(nxt_task_t *task,
     nxt_thread_spinlock_t *lock, nxt_router_conf_t *rtcf);
-
-nxt_int_t nxt_http_limit_req_headers(nxt_task_t *task,
-    nxt_http_request_t *r);
-nxt_int_t nxt_http_limit_req_check(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_http_limit_req_t *limit);
 
 
 #endif /* _NXT_HTTP_LIMIT_REQ_H_INCLUDED_ */

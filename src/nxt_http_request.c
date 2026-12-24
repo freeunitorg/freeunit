@@ -159,6 +159,8 @@ nxt_http_init(nxt_task_t *task)
     }
 #endif
 
+    nxt_http_limit_req_load(task);
+
     return nxt_http_response_hash_init(task);
 }
 
@@ -439,7 +441,7 @@ nxt_http_request_start(nxt_task_t *task, void *obj, void *data)
     /* After "client_ip": the limit key is the address it gives. */
 
     if (skcf->router_conf->limit_zones != NULL) {
-        ret = nxt_http_limit_req_headers(task, r);
+        ret = nxt_http_limit_req->headers(task, r);
         if (ret != NXT_OK) {
             /* The 429 or the 500 is sent. */
             return;
@@ -743,7 +745,8 @@ nxt_http_request_action_run(nxt_task_t *task, nxt_http_request_t *r,
 {
     for ( ;; ) {
         if (action->limit_req != NULL
-            && nxt_http_limit_req_check(task, r, action->limit_req) != NXT_OK)
+            && nxt_http_limit_req->check(task, r, action->limit_req)
+               != NXT_OK)
         {
             /* The 429 or the 500 is sent. */
             return;

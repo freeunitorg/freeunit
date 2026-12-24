@@ -40,8 +40,10 @@ def http1_module_build():
 def unit():
     instance = Unit()
 
-    # Without a TLS module a --tls-module build logs an alert of its own.
+    # Without its other modules a build logs alerts of its own.
     instance.copy('*.tls.so')
+    instance.copy('http2*.proto.so')
+    instance.copy('*.filter.so')
 
     yield instance
 
