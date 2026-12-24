@@ -1451,14 +1451,33 @@ def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
         assert m is not None, name
         return int(m.group(1))
 
+    def stop(pid):
+        # A process with several threads still runs for a moment after kill().
+        os.kill(pid, signal.SIGSTOP)
+
+        for _ in range(100):
+            try:
+                if all(
+                    stat.read_text().rpartition(')')[2].split()[0] == 'T'
+                    for stat in Path(f'/proc/{pid}/task').glob('*/stat')
+                ):
+                    return
+
+            except (FileNotFoundError, ProcessLookupError):
+                pass  # A thread has just exited.
+
+            time.sleep(0.05)
+
+        pytest.fail(f'process {pid} did not stop')
+
     router = child(unit_pid, 'router')
     prototype = child(unit_pid, '"threads" prototype')
     app = child(prototype, '"threads" application')
 
     # The router queues both requests while the application is stopped.
-    os.kill(app, signal.SIGSTOP)
-
     try:
+        stop(app)
+
         socks = [
             client.post(
                 headers={'Host': 'localhost', 'Connection': 'close'},
@@ -1484,7 +1503,7 @@ def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
         time.sleep(0.3)
 
         # The router does not run any more, so it does not send the body.
-        os.kill(router, signal.SIGSTOP)
+        stop(router)
         os.kill(app, signal.SIGCONT)
         time.sleep(0.7)
 
