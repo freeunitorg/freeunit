@@ -7,12 +7,15 @@
 #include <nxt_core_module.h>
 
 #include <dlfcn.h>
+#include <glob.h>
 
 #if (NXT_LINUX)
 #include <link.h>
 #endif
 
 
+static const void *nxt_core_module_open(nxt_task_t *task, const char *file,
+    const nxt_core_module_type_t *type);
 #if (NXT_LINUX)
 static nxt_int_t nxt_core_module_complete(nxt_task_t *task, const char *name,
     const nxt_core_module_type_t *type);
@@ -22,6 +25,65 @@ static nxt_int_t nxt_core_module_check(nxt_task_t *task, const char *file,
 
 
 const void *
+nxt_core_module_load(nxt_task_t *task, const nxt_core_module_type_t *type,
+    const char *name)
+{
+    int                  ret;
+    glob_t               glb;
+    nxt_str_t            dir;
+    const void           *table;
+    nxt_runtime_t        *rt;
+    nxt_file_name_str_t  pattern;
+
+    rt = task->thread->runtime;
+
+    /* rt->modules is the pattern that finds the language modules. */
+    dir.start = (u_char *) rt->modules;
+    dir.length = nxt_strlen(rt->modules) - nxt_length("*.unit.so");
+
+    if (nxt_slow_path(nxt_file_name_create(rt->mem_pool, &pattern,
+                                           "%V%s%s%s%Z", &dir,
+                                           (name != NULL) ? name
+                                                          : type->prefix,
+                                           (name != NULL) ? "" : "*",
+                                           type->suffix)
+                      != NXT_OK))
+    {
+        return NULL;
+    }
+
+    if (name != NULL) {
+        return nxt_core_module_open(task, (char *) pattern.start, type);
+    }
+
+    ret = glob((char *) pattern.start, 0, NULL, &glb);
+
+    if (ret != 0) {
+        nxt_alert(task, "no %s: %s \"%FN\"", type->kind,
+                  (ret == GLOB_NOMATCH) ? "no accessible file matches"
+                                        : "cannot search for",
+                  pattern.start);
+        return NULL;
+    }
+
+    table = NULL;
+
+    if (glb.gl_pathc > 1) {
+        nxt_alert(task, "no %s is loaded: more than one file matches "
+                  "\"%FN\": \"%s\" and \"%s\"%s", type->kind, pattern.start,
+                  glb.gl_pathv[0], glb.gl_pathv[1], type->hint);
+
+    } else {
+        table = nxt_core_module_open(task, glb.gl_pathv[0], type);
+    }
+
+    globfree(&glb);
+
+    return table;
+}
+
+
+static const void *
 nxt_core_module_open(nxt_task_t *task, const char *file,
     const nxt_core_module_type_t *type)
 {

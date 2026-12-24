@@ -34,6 +34,14 @@ typedef struct {
 typedef struct {
     const char      *kind;          /* For the log, such as "TLS module". */
     const char      *symbol;        /* The table that the module exports. */
+    /*
+     * The files of this kind in the modules directory are
+     * "<prefix>*<suffix>".
+     */
+    const char      *prefix;
+    const char      *suffix;
+    /* The end of the alert about two files: how to choose one, or "". */
+    const char      *hint;
     uint32_t        version;
     uint32_t        compat_length;  /* In bytes. */
     /*
@@ -45,11 +53,13 @@ typedef struct {
 
 
 /*
- * Loads the file and returns its table.  Returns NULL, with an alert that
- * says why, if the module cannot be used.
+ * Loads the module of the modules directory and returns its table.  If
+ * "name" is not NULL, the file is "<name><suffix>" and no other.  Otherwise
+ * one file only must match "<prefix>*<suffix>".  Returns NULL, with an alert
+ * that says why, if there is no usable module.
  */
-const void *nxt_core_module_open(nxt_task_t *task, const char *file,
-    const nxt_core_module_type_t *type);
+const void *nxt_core_module_load(nxt_task_t *task,
+    const nxt_core_module_type_t *type, const char *name);
 
 
 #endif /* _NXT_CORE_MODULE_H_INCLUDED_ */
