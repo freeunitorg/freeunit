@@ -668,6 +668,20 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
 
     nxt_log(task, NXT_LOG_INFO, "router started");
 
+#if (defined(__GLIBC__))
+    /*
+     * The first pthread_exit() in a process loads this library, and glibc
+     * aborts the process if it cannot.  A router thread exits also after a
+     * configuration that failed because no descriptor was free, and then the
+     * library cannot be opened.  So it is loaded here and stays loaded.
+     */
+    if (nxt_slow_path(dlopen("libgcc_s.so.1", RTLD_NOW) == NULL)) {
+        nxt_log(task, NXT_LOG_WARN, "dlopen(\"libgcc_s.so.1\") failed: "
+                "\"%s\"; the router may stop when one of its threads exits",
+                dlerror());
+    }
+#endif
+
 #if (NXT_TLS)
     rt->tls = nxt_service_get(rt->services, "SSL/TLS", "OpenSSL");
     if (nxt_slow_path(rt->tls == NULL)) {
