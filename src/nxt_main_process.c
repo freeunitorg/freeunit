@@ -111,6 +111,7 @@ static nxt_int_t nxt_main_store_close_proc_fds(void);
 static nxt_int_t nxt_main_store_files(nxt_task_t *task, u_char *p,
     size_t size, nxt_bool_t version);
 static void nxt_main_start_exit(nxt_task_t *task);
+static void nxt_main_exit_escalate(nxt_task_t *task, int signo);
 static void nxt_main_store_cancel(nxt_task_t *task);
 static nxt_bool_t nxt_main_store_cancelled(nxt_pid_t pid, int status);
 static nxt_bool_t nxt_main_store_exited(nxt_task_t *task, nxt_pid_t pid,
@@ -179,6 +180,16 @@ const nxt_sig_event_t  nxt_main_process_signals[] = {
 nxt_uint_t  nxt_conf_ver;
 
 static nxt_bool_t  nxt_exiting;
+
+/*
+ * While main exits, a SIGTERM or SIGINT kills the processes that are left
+ * only if the last step of the exit is at least this old.  A supervisor can
+ * send the signal twice at once, as systemd does when ExecStop= sends it
+ * too.  That is one request to exit, and not a request to kill.
+ */
+#define NXT_MAIN_EXIT_STEP  (500 * 1000000ULL)
+
+static nxt_nsec_t  nxt_exit_step_time;
 
 static nxt_main_store_t  nxt_main_store;
 
@@ -1775,8 +1786,7 @@ nxt_main_process_sigterm_handler(nxt_task_t *task, void *obj, void *data)
          * at once, as it does for the last call from the SIGCHLD handler,
          * and main would leave its children running.
          */
-        nxt_log(task, NXT_LOG_NOTICE, "signal %d ignored, already exiting",
-                (int) (uintptr_t) obj);
+        nxt_main_exit_escalate(task, (int) (uintptr_t) obj);
         return;
     }
 
@@ -2852,8 +2862,126 @@ static void
 nxt_main_start_exit(nxt_task_t *task)
 {
     nxt_exiting = 1;
+    nxt_exit_step_time = nxt_thread_monotonic_time(task->thread);
 
     nxt_main_store_cancel(task);
+}
+
+
+/*
+ * SIGTERM or SIGINT while main exits.  The signal makes the exit one step
+ * stricter, and the SIGCHLD handler still ends it:
+ *
+ * 1. A graceful exit (SIGQUIT) becomes the fast one.  All processes get
+ *    the QUIT of a first SIGTERM.
+ *
+ * 2. A fast exit kills the processes that are left.  This is for a process
+ *    that does not read its QUIT, as an application process does while it
+ *    runs a request that never ends.  Main sends SIGKILL only to a process
+ *    that it forked: that pid is not reused before main reaps it.  The
+ *    record of an application process is made from the WHOAMI that the
+ *    process sent, and its parent is the prototype.  So main asks the
+ *    prototype to kill its application processes, and the prototype exits
+ *    when it has reaped them: see nxt_proto_quit_handler().
+ *
+ * 3. One more signal kills the prototypes too.  A prototype that is still
+ *    there did not read its port, so its application processes can
+ *    outlive main then.
+ *
+ * Steps 2 and 3 need a signal that comes NXT_MAIN_EXIT_STEP or more after
+ * the step before; an earlier one is ignored.  Main does not kill the state
+ * store child, and waits for it as before.
+ */
+static void
+nxt_main_exit_escalate(nxt_task_t *task, int signo)
+{
+    nxt_nsec_t     now;
+    nxt_bool_t     again;
+    nxt_port_t     *port;
+    nxt_process_t  *process;
+    nxt_runtime_t  *rt;
+
+    rt = task->thread->runtime;
+    now = nxt_thread_monotonic_time(task->thread);
+
+    if (rt->quit_mode == NXT_PORT_QUIT_GRACEFUL) {
+        nxt_log(task, NXT_LOG_NOTICE, "signal %d received, the graceful "
+                "exit becomes fast", signo);
+
+        rt->quit_mode = NXT_PORT_QUIT_NORMAL;
+        nxt_exit_step_time = now;
+
+        nxt_runtime_process_each(rt, process) {
+
+            nxt_process_port_each(process, port) {
+
+                nxt_runtime_port_send_quit(task, rt, port);
+
+            } nxt_process_port_loop;
+
+        } nxt_runtime_process_loop;
+
+        return;
+    }
+
+    if (now - nxt_exit_step_time < NXT_MAIN_EXIT_STEP) {
+        nxt_log(task, NXT_LOG_NOTICE, "signal %d ignored, already exiting",
+                signo);
+        return;
+    }
+
+    again = (rt->quit_mode == NXT_PORT_QUIT_KILL);
+
+    nxt_log(task, NXT_LOG_WARN, "signal %d received again, killing the "
+            "processes that are left", signo);
+
+    rt->quit_mode = NXT_PORT_QUIT_KILL;
+    nxt_exit_step_time = now;
+
+    nxt_runtime_process_each(rt, process) {
+
+        if (nxt_queue_is_empty(&process->ports)) {
+            continue;
+        }
+
+        port = nxt_process_port_first(process);
+
+        /*
+         * The SIGCHLD handler closes the ports of a process that it has
+         * reaped.  The record can stay for a while, and the pid is free.
+         */
+        if (port->pair[1] == -1) {
+            continue;
+        }
+
+        switch (port->type) {
+
+        case NXT_PROCESS_PROTOTYPE:
+            if (!again) {
+                nxt_runtime_port_send_quit(task, rt, port);
+                break;
+            }
+
+            nxt_fallthrough;
+
+        case NXT_PROCESS_DISCOVERY:
+        case NXT_PROCESS_CONTROLLER:
+        case NXT_PROCESS_ROUTER:
+            nxt_debug(task, "kill(%PI, SIGKILL)", process->pid);
+
+            if (nxt_slow_path(kill(process->pid, SIGKILL) != 0)) {
+                nxt_alert(task, "kill(%PI, SIGKILL) failed %E",
+                          process->pid, nxt_errno);
+            }
+
+            break;
+
+        default:
+            /* Main itself or an application process. */
+            break;
+        }
+
+    } nxt_runtime_process_loop;
 }
 
 

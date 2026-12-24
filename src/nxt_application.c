@@ -88,6 +88,7 @@ static void nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 static void nxt_proto_process_created_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_proto_quit_children(nxt_task_t *task);
+static void nxt_proto_kill_children(nxt_task_t *task);
 static void nxt_proto_report_child_pid(nxt_task_t *task,
     nxt_process_t *process, nxt_uint_t level);
 static void nxt_proto_kill_silent(nxt_task_t *task, void *obj, void *data);
@@ -1441,6 +1442,7 @@ static void
 nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
     uint8_t        quit_mode;
+    nxt_bool_t     kill_children;
     nxt_runtime_t  *rt;
 
     /*
@@ -1452,21 +1454,35 @@ nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * value other than the two defined ones normalise to
      * NXT_PORT_QUIT_NORMAL, so a malformed sender cannot propagate a
      * bogus byte through the whole worker pool.
+     *
+     * NXT_PORT_QUIT_KILL is for the prototype itself and is not forwarded:
+     * see nxt_proto_kill_children().
      */
     quit_mode = NXT_PORT_QUIT_NORMAL;
+    kill_children = 0;
 
-    if (msg->buf != NULL && nxt_buf_mem_used_size(&msg->buf->mem) >= 1
-        && msg->buf->mem.pos[0] == NXT_PORT_QUIT_GRACEFUL)
-    {
-        quit_mode = NXT_PORT_QUIT_GRACEFUL;
+    if (msg->buf != NULL && nxt_buf_mem_used_size(&msg->buf->mem) >= 1) {
+
+        if (msg->buf->mem.pos[0] == NXT_PORT_QUIT_GRACEFUL) {
+            quit_mode = NXT_PORT_QUIT_GRACEFUL;
+
+        } else if (msg->buf->mem.pos[0] == NXT_PORT_QUIT_KILL) {
+            kill_children = 1;
+        }
     }
 
-    nxt_debug(task, "prototype quit handler (quit_mode=%d)", quit_mode);
+    nxt_debug(task, "prototype quit handler (quit_mode=%d, kill=%d)",
+              quit_mode, kill_children);
 
     rt = task->thread->runtime;
     rt->quit_mode = quit_mode;
 
-    nxt_proto_quit_children(task);
+    if (kill_children) {
+        nxt_proto_kill_children(task);
+
+    } else {
+        nxt_proto_quit_children(task);
+    }
 
     nxt_proto_exiting = 1;
 
@@ -1614,6 +1630,45 @@ nxt_proto_kill_silent(nxt_task_t *task, void *obj, void *data)
                     "kill(%PI, SIGKILL) failed for an app process that never "
                     "announced itself %E",
                     process->isolated_pid, nxt_errno);
+        }
+    }
+    nxt_queue_loop;
+}
+
+
+/*
+ * Main got SIGTERM again while it was exiting the fast way, and asks for
+ * the end of the application processes: see nxt_main_exit_escalate().  They
+ * have got a QUIT already.  One that is still here does not read its port,
+ * as when it runs a request that never ends.
+ *
+ * The prototype does this and not main, because it is the parent: it knows
+ * each pid from fork(), and no other process gets that pid before the
+ * prototype reaps it.  The prototype then exits from its SIGCHLD handler as
+ * after any QUIT.
+ *
+ * The request can also come from another holder of this port: the router
+ * or an application process of this prototype.  It reaches only these
+ * processes, as a QUIT from them does.
+ */
+
+static void
+nxt_proto_kill_children(nxt_task_t *task)
+{
+    nxt_process_t  *process;
+
+    nxt_queue_each(process, &nxt_proto_children, nxt_process_t, link) {
+
+        nxt_log(task, NXT_LOG_NOTICE, "app process %PI did not exit; "
+                "killing it", process->isolated_pid);
+
+        /* isolated_pid, as in nxt_proto_kill_silent(). */
+
+        if (nxt_fast_path(process->isolated_pid > 0)
+            && kill(process->isolated_pid, SIGKILL) == -1)
+        {
+            nxt_alert(task, "kill(%PI, SIGKILL) failed %E",
+                      process->isolated_pid, nxt_errno);
         }
     }
     nxt_queue_loop;

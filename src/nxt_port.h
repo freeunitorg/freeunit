@@ -215,10 +215,15 @@ nxt_static_assert(_NXT_PORT_MSG_SCRIPT_STORE == 37,
  * between fast and graceful exit on the receiving side.  When the
  * message arrives without a payload, the receiver defaults to
  * NXT_PORT_QUIT_NORMAL (see src/nxt_unit.c nxt_unit_process_msg).
+ *
+ * NXT_PORT_QUIT_KILL goes from main to a prototype only, and no
+ * application process gets it: see nxt_main_exit_escalate() and
+ * nxt_proto_quit_handler().
  */
 typedef enum {
     NXT_PORT_QUIT_NORMAL   = 0,
     NXT_PORT_QUIT_GRACEFUL = 1,
+    NXT_PORT_QUIT_KILL     = 2,
 } nxt_port_quit_mode_t;
 
 
