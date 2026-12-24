@@ -127,10 +127,14 @@ class Unit:
             start_new_session=True,
         )
 
-        # The controller listens after the router applied the stored
-        # configuration, or refused it.
+        # The main process creates the control socket before it starts the
+        # other processes, so its file says little.  The controller accepts
+        # a connection only after the router applied the stored
+        # configuration, or refused it: after an answer the log and the
+        # listeners are in that state.
         for _ in range(150):
             if Path(self.control).exists():
+                self.request('get', '/config')
                 return
 
             time.sleep(0.1)
