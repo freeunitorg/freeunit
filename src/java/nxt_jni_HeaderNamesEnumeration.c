@@ -19,6 +19,8 @@ static jlong JNICALL nxt_java_HeaderNamesEnumeration_nextElementPos(JNIEnv *env,
     jclass cls, jlong headers_ptr, jlong size, jlong pos);
 static jstring JNICALL nxt_java_HeaderNamesEnumeration_nextElement(JNIEnv *env,
     jclass cls, jlong headers_ptr, jlong size, jlong pos);
+static jlong nxt_java_HeaderNames_next(nxt_unit_field_t *f, jlong size,
+    jlong pos);
 
 
 static jclass     nxt_java_HeaderNamesEnumeration_class;
@@ -92,20 +94,7 @@ nxt_java_HeaderNamesEnumeration_nextElementPos(JNIEnv *env, jclass cls,
 
     f = nxt_jlong2ptr(headers_ptr);
 
-    if (pos >= size) {
-        return size;
-    }
-
-    if (pos > 0) {
-        while (pos < size
-               && f[pos].hash == f[pos - 1].hash
-               && f[pos].name_length == f[pos - 1].name_length)
-        {
-            pos++;
-        }
-    }
-
-    return pos;
+    return nxt_java_HeaderNames_next(f, size, pos);
 }
 
 
@@ -117,14 +106,7 @@ nxt_java_HeaderNamesEnumeration_nextElement(JNIEnv *env, jclass cls,
 
     f = nxt_jlong2ptr(headers_ptr);
 
-    if (pos > 0) {
-        while (pos < size
-               && f[pos].hash == f[pos - 1].hash
-               && f[pos].name_length == f[pos - 1].name_length)
-        {
-            pos++;
-        }
-    }
+    pos = nxt_java_HeaderNames_next(f, size, pos);
 
     if (pos >= size) {
         nxt_java_throw_NoSuchElementException(env, "pos >= size");
@@ -136,4 +118,33 @@ nxt_java_HeaderNamesEnumeration_nextElement(JNIEnv *env, jclass cls,
 
     return nxt_java_newString(env, nxt_unit_sptr_get(&f->name),
                               f->name_length);
+}
+
+
+/*
+ * Returns the position of the next name at "pos" or after it, or "size".
+ * Fields with the same name are adjacent and give one name.
+ */
+
+static jlong
+nxt_java_HeaderNames_next(nxt_unit_field_t *f, jlong size, jlong pos)
+{
+    nxt_unit_field_t  *prev;
+
+    while (pos > 0 && pos < size) {
+        prev = &f[pos - 1];
+
+        if (f[pos].hash != prev->hash
+            || f[pos].name_length != prev->name_length
+            || !nxt_java_strcaseeq(nxt_unit_sptr_get(&f[pos].name),
+                                   nxt_unit_sptr_get(&prev->name),
+                                   prev->name_length))
+        {
+            return pos;
+        }
+
+        pos++;
+    }
+
+    return pos < size ? pos : size;
 }

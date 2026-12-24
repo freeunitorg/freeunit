@@ -1057,6 +1057,29 @@ def test_java_application_get_header_names():
     ), 'get header names not equal'
 
 
+def test_java_application_get_header_names_each():
+    client.load('get_header_names')
+
+    def names(**kwargs):
+        headers = client.get(
+            headers={'Host': 'localhost', 'Connection': 'close', **kwargs}
+        )['headers']
+
+        return [
+            headers[f'X-Reply-{i}'].lower()
+            for i in range(len(headers))
+            if f'X-Reply-{i}' in headers
+        ]
+
+    base = ['host', 'connection']
+
+    assert names(**{'x-aba': '1', 'x-aar': '2'}) == base + ['x-aba', 'x-aar']
+    assert names(**{'x-aar': '1', 'x-aba': '2'}) == base + ['x-aar', 'x-aba']
+
+    # The same name gives one element, also when the case differs.
+    assert names(**{'X-Same': ['1', '2'], 'x-same': '3'}) == base + ['x-same']
+
+
 def test_java_application_header_int():
     client.load('header_int')
 
