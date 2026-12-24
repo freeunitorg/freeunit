@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from unit.unitd import TIMEOUT, free_port, nobody, raw, req, unitd
+from unit.unitd import has_ipv6, TIMEOUT, free_port, nobody, raw, req, unitd
 
 # NXT_CONTROLLER_STATUS_CONNS and NXT_CONTROLLER_STATUS_TIMEOUT (seconds).
 STATUS_CONNS = 16
@@ -475,15 +475,26 @@ def test_status_socket_no_file_names(unitd):
 
 
 @pytest.mark.parametrize(
-    'address, warned', [('127.0.0.1', False), ('*', True)]
+    'address, host, warned',
+    [
+        ('127.0.0.1', '127.0.0.1', False),
+        ('*', '127.0.0.1', True),
+        ('[::1]', '::1', False),
+        ('[::]', '::1', True),
+    ],
 )
-def test_status_socket_tcp_warning(unitd, address, warned):
+def test_status_socket_tcp_warning(unitd, address, host, warned):
+    if ':' in host and not has_ipv6():
+        pytest.skip('requires IPv6')
+
     port = free_port()
     unit = unitd('--status', f'{address}:{port}')
-    unit.wait(('127.0.0.1', port))
+    unit.wait((host, port))
 
-    resp = req('get', '/status', ('127.0.0.1', port))
-    assert resp['status'] == 200, 'GET /status over TCP'
+    assert raw(
+        (host, port),
+        b'GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+    ).startswith(b'HTTP/1.1 200 '), 'GET /status over TCP'
 
     assert (
         'has no access control and no TLS' in unit.read_log()

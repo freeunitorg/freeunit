@@ -39,6 +39,15 @@ def free_port():
         return sock.getsockname()[1]
 
 
+def has_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(('::1', 0))
+            return True
+    except OSError:
+        return False
+
+
 def nobody():
     try:
         return pwd.getpwnam('nobody')
@@ -66,7 +75,11 @@ def raw(addr, data=GET, peer=None):
     if peer is not None:
         return _as_peer(peer, addr, data)
 
-    family = socket.AF_INET if isinstance(addr, tuple) else socket.AF_UNIX
+    if not isinstance(addr, tuple):
+        family = socket.AF_UNIX
+    else:
+        family = socket.AF_INET6 if ':' in addr[0] else socket.AF_INET
+
     resp = b''
 
     with socket.socket(family, socket.SOCK_STREAM) as sock:
