@@ -643,7 +643,7 @@ public class Request implements HttpServletRequest, DynamicPathRequest
     @Override
     public void login(String username, String password) throws ServletException
     {
-        log("login: " + username + "," + password);
+        log("login: " + username);
     }
 
     @Override
