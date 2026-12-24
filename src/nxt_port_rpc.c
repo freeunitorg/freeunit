@@ -631,6 +631,9 @@ nxt_port_rpc_error_msg(nxt_task_t *task, nxt_port_t *port, uint32_t stream)
 {
     nxt_port_recv_msg_t  msg;
 
+    /* A handler can read any field: the reply port, too. */
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
     msg.fd[0] = -1;
     msg.fd[1] = -1;
     msg.buf = &nxt_port_close_dummy_buf;
@@ -639,12 +642,6 @@ nxt_port_rpc_error_msg(nxt_task_t *task, nxt_port_t *port, uint32_t stream)
     msg.port_msg.pid = nxt_pid;
     msg.port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
     msg.port_msg.last = 1;
-    msg.port_msg.mmap = 0;
-    msg.port_msg.nf = 0;
-    msg.port_msg.mf = 0;
-    msg.size = 0;
-    msg.cancelled = 0;
-    msg.u.data = NULL;
 
     nxt_port_rpc_handler(task, &msg);
 }

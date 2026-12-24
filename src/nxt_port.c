@@ -13,6 +13,8 @@
 #include <nxt_span.h>
 
 
+static void nxt_port_release_work_handler(nxt_task_t *task, void *obj,
+    void *data);
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 static void nxt_port_queue_unmap(nxt_port_t *port);
 #if (NXT_USE_CMSG_PID)
@@ -156,9 +158,19 @@ nxt_port_new(nxt_task_t *task, nxt_port_id_t id, nxt_pid_t pid,
 }
 
 
+/* nxt_port_post() holds the port until its engine has come to this. */
+
+static void
+nxt_port_close_post_handler(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+}
+
+
 void
 nxt_port_close(nxt_task_t *task, nxt_port_t *port)
 {
+    nxt_bool_t  queued;
+
     nxt_debug(task, "port %p %d:%d close, type %d", port, port->pid,
               port->id, port->type);
 
@@ -206,7 +218,47 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
         }
     }
 
+    /*
+     * The write event can have come together with the reason of this close, a
+     * SIGCHLD.  Its handler is in the work queue then and has no reference, so
+     * the port has to stay until that handler has run.  nxt_port_write_close()
+     * can have closed the descriptor before.  nxt_port_release() has no
+     * reference to give.  Another engine gets the work in its locked queue,
+     * and without memory for it the port is left in place.
+     */
+
+#if (NXT_HAVE_EVENTPORT)
+    /*
+     * The eventport engine makes the event inactive as soon as it has queued
+     * the handler, so the state of the event does not tell.
+     */
+    queued = 1;
+#else
+    queued = nxt_fd_event_is_active(port->socket.write);
+#endif
+
+    if (port->engine != NULL && nxt_atomic_load(&port->use_count) != 0
+        && queued)
+    {
+        if (port->engine == task->thread->engine) {
+            nxt_port_inc_use(port);
+
+            nxt_work_queue_add(&port->engine->fast_work_queue,
+                               nxt_port_release_work_handler,
+                               &port->engine->task, port, NULL);
+
+        } else if (nxt_port_post(task, port, nxt_port_close_post_handler, NULL)
+                   != NXT_OK)
+        {
+            nxt_port_inc_use(port);
+        }
+    }
+
+    /* The port can be released with its last static message. */
+
     nxt_port_queue_unmap(port);
+
+    nxt_port_release_reserved_msgs(task, port);
 }
 
 
@@ -1634,6 +1686,11 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
 
         port = nxt_process_port_first(p);
 
+        /* A process that has exited, see nxt_port_send_new_port(). */
+        if (port->pair[1] == -1) {
+            continue;
+        }
+
         if (nxt_proc_remove_notify_matrix[ptype][port->type] == 0) {
             continue;
         }
@@ -1642,6 +1699,12 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
                                    sizeof(pid));
 
         if (nxt_slow_path(buf == NULL)) {
+            if (process->stream != 0 && port->type == NXT_PROCESS_ROUTER) {
+                (void) nxt_port_socket_write(task, port,
+                                             NXT_PORT_MSG_RPC_ERROR, -1,
+                                             process->stream, 0, NULL);
+            }
+
             continue;
         }
 
@@ -1657,6 +1720,12 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
             nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                                buf->completion_handler, task, buf,
                                buf->parent);
+
+            if (process->stream != 0 && port->type == NXT_PROCESS_ROUTER) {
+                (void) nxt_port_socket_write(task, port,
+                                             NXT_PORT_MSG_RPC_ERROR, -1,
+                                             process->stream, 0, NULL);
+            }
         }
 
     } nxt_runtime_process_loop;

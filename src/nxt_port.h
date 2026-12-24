@@ -705,6 +705,7 @@ nxt_int_t nxt_port_socket_init(nxt_task_t *task, nxt_port_t *port,
 void nxt_port_close(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_write_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_write_close(nxt_port_t *port);
+void nxt_port_release_reserved_msgs(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_read_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_read_close(nxt_port_t *port);
 void nxt_port_read_pending(nxt_task_t *task, nxt_port_t *port);
