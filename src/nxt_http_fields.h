@@ -133,11 +133,11 @@ nxt_http_fields_next(nxt_http_fields_iter_t *iter)
     } while (0)
 
 
-NXT_H1_API nxt_int_t nxt_http_fields_hash(nxt_lvlhsh_t *hash,
+NXT_HTTP_API nxt_int_t nxt_http_fields_hash(nxt_lvlhsh_t *hash,
     nxt_http_field_proc_t items[], nxt_uint_t count);
 nxt_uint_t nxt_http_fields_hash_collisions(nxt_lvlhsh_t *hash,
     nxt_http_field_proc_t items[], nxt_uint_t count, nxt_bool_t level);
-NXT_H1_API nxt_int_t nxt_http_fields_process(nxt_http_field_t *inline_fields,
+NXT_HTTP_API nxt_int_t nxt_http_fields_process(nxt_http_field_t *inline_fields,
     uint8_t num_inline_fields, nxt_list_t *fields, nxt_lvlhsh_t *hash,
     void *ctx);
 

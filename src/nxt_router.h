@@ -560,12 +560,12 @@ void nxt_router_process_http_request(nxt_task_t *task, nxt_http_request_t *r,
 void nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port);
 nxt_int_t nxt_router_application_init(nxt_router_conf_t *rtcf, nxt_mp_t *mp,
     nxt_str_t *name, nxt_str_t *target, nxt_http_action_t *action);
-void nxt_router_listen_event_release(nxt_task_t *task, nxt_listen_event_t *lev,
-    nxt_socket_conf_joint_t *joint);
+NXT_HTTP_API void nxt_router_listen_event_release(nxt_task_t *task,
+    nxt_listen_event_t *lev, nxt_socket_conf_joint_t *joint);
 
 void nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data);
 void nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf);
-NXT_H1_API void nxt_router_conf_release(nxt_task_t *task,
+NXT_HTTP_API void nxt_router_conf_release(nxt_task_t *task,
     nxt_socket_conf_joint_t *joint);
 
 nxt_int_t nxt_router_access_log_create(nxt_task_t *task,

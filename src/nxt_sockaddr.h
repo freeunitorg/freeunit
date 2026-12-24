@@ -60,7 +60,8 @@ struct nxt_sockaddr_s {
 
 nxt_sockaddr_t *nxt_sockaddr_cache_alloc(nxt_event_engine_t *engine,
     nxt_listen_socket_t *ls);
-void nxt_sockaddr_cache_free(nxt_event_engine_t *engine, nxt_conn_t *c);
+NXT_HTTP_API void nxt_sockaddr_cache_free(nxt_event_engine_t *engine,
+    nxt_conn_t *c);
 
 NXT_EXPORT nxt_sockaddr_t *nxt_sockaddr_alloc(nxt_mp_t *mp, socklen_t socklen,
     size_t address_length)

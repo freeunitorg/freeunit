@@ -131,6 +131,10 @@ static nxt_int_t nxt_openssl_bundle_hash_test(nxt_lvlhsh_query_t *lhq,
 static nxt_int_t nxt_openssl_bundle_hash_insert(nxt_task_t *task,
     nxt_lvlhsh_t *lvlhsh, nxt_tls_bundle_hash_item_t *item, nxt_mp_t * mp);
 static nxt_int_t nxt_openssl_servername(SSL *s, int *ad, void *arg);
+static int nxt_openssl_alpn_select(SSL *s, const unsigned char **out,
+    unsigned char *outlen, const unsigned char *in, unsigned int inlen,
+    void *arg);
+static nxt_bool_t nxt_openssl_conn_alpn(nxt_conn_t *c, nxt_str_t *name);
 static nxt_tls_bundle_conf_t *nxt_openssl_find_ctx(nxt_tls_conf_t *conf,
     nxt_str_t *sn);
 static void nxt_openssl_server_free(nxt_task_t *task, nxt_tls_conf_t *conf);
@@ -167,6 +171,7 @@ const nxt_tls_lib_t  nxt_openssl_lib = {
     .server_free = nxt_openssl_server_free,
 
     .conn_init = nxt_openssl_conn_init,
+    .conn_alpn = nxt_openssl_conn_alpn,
 
     .cert_mem = nxt_openssl_cert_mem,
     .cert_fd = nxt_openssl_cert_fd,
@@ -393,6 +398,14 @@ nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
         ERR_clear_error();
 
         SSL_CTX_set_client_CA_list(ctx, list);
+    }
+
+    /*
+     * Every bundle has its own context, and the SNI callback replaces the
+     * context of a connection, so each of them needs the ALPN callback.
+     */
+    if (conf->alpn.length != 0) {
+        SSL_CTX_set_alpn_select_cb(ctx, nxt_openssl_alpn_select, conf);
     }
 
     if (last) {
@@ -1169,6 +1182,49 @@ nxt_openssl_servername(SSL *s, int *ad, void *arg)
 done:
 
     return SSL_TLSEXT_ERR_OK;
+}
+
+
+static int
+nxt_openssl_alpn_select(SSL *s, const unsigned char **out,
+    unsigned char *outlen, const unsigned char *in, unsigned int inlen,
+    void *arg)
+{
+    int             ret;
+    nxt_tls_conf_t  *conf;
+
+    conf = arg;
+
+    ret = SSL_select_next_proto((unsigned char **) out, outlen,
+                                conf->alpn.start, conf->alpn.length,
+                                in, inlen);
+
+    /* Without a common protocol the answer has no ALPN: HTTP/1 follows. */
+
+    return (ret == OPENSSL_NPN_NEGOTIATED) ? SSL_TLSEXT_ERR_OK
+                                           : SSL_TLSEXT_ERR_NOACK;
+}
+
+
+static nxt_bool_t
+nxt_openssl_conn_alpn(nxt_conn_t *c, nxt_str_t *name)
+{
+    unsigned int         length;
+    nxt_openssl_conn_t   *tls;
+    const unsigned char  *start;
+
+    tls = c->u.tls;
+
+    if (tls->session == NULL) {
+        return 0;
+    }
+
+    SSL_get0_alpn_selected(tls->session, &start, &length);
+
+    name->start = (u_char *) start;
+    name->length = length;
+
+    return (length != 0);
 }
 
 

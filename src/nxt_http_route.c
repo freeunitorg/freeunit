@@ -1729,7 +1729,7 @@ nxt_http_route_match(nxt_task_t *task, nxt_http_request_t *r,
             break;
         case NXT_HTTP_ROUTE_DESTINATION:
             if (r->local == NULL && nxt_fast_path(r->proto.any != NULL)) {
-                nxt_http_proto[r->protocol].local_addr(task, r);
+                nxt_http_proto[r->protocol]->local_addr(task, r);
             }
 
             ret = nxt_http_route_addr_rule(r, test->addr_rule, r->local);

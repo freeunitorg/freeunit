@@ -12,10 +12,9 @@
 
 static const uint32_t  nxt_http_module_compat[] = NXT_HTTP_PROTO_LIB_COMPAT;
 
+/* The kind and the prefix are different for every protocol. */
 static const nxt_core_module_type_t  nxt_http_module_type = {
-    .kind = "HTTP/1 module",
     .symbol = "nxt_http_proto_module",
-    .prefix = "http1",
     .suffix = ".proto.so",
     .hint = "",
     .version = NXT_HTTP_PROTO_LIB_VERSION,
@@ -27,7 +26,13 @@ nxt_core_module_table_assert(nxt_http_proto_lib_t);
 
 
 const nxt_http_proto_lib_t *
-nxt_http_module_load(nxt_task_t *task)
+nxt_http_module_load(nxt_task_t *task, const char *file, const char *kind)
 {
-    return nxt_core_module_load(task, &nxt_http_module_type, NULL);
+    nxt_core_module_type_t  type;
+
+    type = nxt_http_module_type;
+    type.kind = kind;
+    type.prefix = file;
+
+    return nxt_core_module_load(task, &type, NULL);
 }

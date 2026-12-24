@@ -80,7 +80,9 @@ typedef struct nxt_http_set_headers_ctx_s  nxt_http_set_headers_ctx_t;
 typedef enum {
     NXT_HTTP_PROTO_H1 = 0,
     NXT_HTTP_PROTO_H2,
+    NXT_HTTP_PROTO_H3,
     NXT_HTTP_PROTO_DEVNULL,
+    NXT_HTTP_PROTO_MAX,
 } nxt_http_protocol_t;
 
 
@@ -91,10 +93,13 @@ typedef struct {
 
 
 typedef struct nxt_h1proto_s        nxt_h1proto_t;
+struct nxt_http_stream_s;
 
 typedef union {
     void                            *any;
     nxt_h1proto_t                   *h1;
+    /* The protocols with many requests in a connection. */
+    struct nxt_http_stream_s        *stream;
 } nxt_http_proto_t;
 
 
@@ -410,7 +415,13 @@ struct nxt_http_action_s {
 };
 
 
+#include <nxt_http_stream.h>
+
+
 typedef struct {
+    /* The ALPN name. */
+    nxt_str_t  alpn;
+
     /*
      * The connection preface is over.  c->read is NULL or an empty buffer
      * for the first read.  The protocol sets c->read_state and queues its
@@ -423,6 +434,15 @@ typedef struct {
      * closes.  The protocol can send a last response, and closes.
      */
     void (*conn_idle_close)(nxt_task_t *task, nxt_conn_t *c);
+    /*
+     * A listener has got a new configuration or closes, or the engine stops.
+     * The protocol tells its clients to leave the connections that have to
+     * go.  It runs on the thread of the engine.  NULL if the protocol sees
+     * the change at its next read.
+     */
+    void (*conns_drain)(nxt_task_t *task, nxt_event_engine_t *engine);
+    /* The client connection that carries the request. */
+    nxt_conn_t *(*request_conn)(nxt_http_proto_t proto);
 
     void (*body_read)(nxt_task_t *task, nxt_http_request_t *r);
     void (*local_addr)(nxt_task_t *task, nxt_http_request_t *r);
@@ -455,7 +475,7 @@ typedef struct {
 
 
 /* Change the version when nxt_http_proto_lib_t or the table changes. */
-#define NXT_HTTP_PROTO_LIB_VERSION  1
+#define NXT_HTTP_PROTO_LIB_VERSION  2
 
 /*
  * The initializer of a uint32_t array that must be equal in a backend and
@@ -476,6 +496,7 @@ typedef struct {
         sizeof(nxt_http_peer_t),                                              \
         sizeof(nxt_http_field_t),                                             \
         sizeof(nxt_http_field_proc_t),                                        \
+        sizeof(nxt_http_stream_t),                                            \
         sizeof(nxt_upstream_server_t),                                        \
         sizeof(nxt_socket_conf_t),                                            \
         sizeof(nxt_socket_conf_joint_t),                                      \
@@ -598,43 +619,72 @@ nxt_http_date(u_char *buf, struct tm *tm)
 }
 
 
+/*
+ * The request fields that have a meaning for the core in every protocol:
+ * the common part of the field table of a protocol.
+ */
+#define NXT_HTTP_REQUEST_FIELDS                                               \
+    { nxt_string("Host"),              &nxt_http_request_host, 0 },           \
+    { nxt_string("Cookie"),            &nxt_http_request_field,               \
+        offsetof(nxt_http_request_t, cookie) },                               \
+    { nxt_string("Referer"),           &nxt_http_request_field,               \
+        offsetof(nxt_http_request_t, referer) },                              \
+    { nxt_string("User-Agent"),        &nxt_http_request_field,               \
+        offsetof(nxt_http_request_t, user_agent) },                           \
+    { nxt_string("Content-Type"),      &nxt_http_request_field,               \
+        offsetof(nxt_http_request_t, content_type) },                         \
+    { nxt_string("Content-Length"),    &nxt_http_request_content_length, 0 }, \
+    { nxt_string("Authorization"),     &nxt_http_request_field,               \
+        offsetof(nxt_http_request_t, authorization) },                        \
+    NXT_HTTP_REQUEST_OTEL_FIELDS
+
+#if (NXT_HAVE_OTEL)
+#define NXT_HTTP_REQUEST_OTEL_FIELDS                                          \
+    { nxt_string("Traceparent"),       &nxt_otel_parse_traceparent, 0 },      \
+    { nxt_string("Tracestate"),        &nxt_otel_parse_tracestate,  0 },
+#else
+#define NXT_HTTP_REQUEST_OTEL_FIELDS
+#endif
+
+
 nxt_int_t nxt_http_init(nxt_task_t *task);
-nxt_int_t nxt_h1p_init(nxt_task_t *task);
 nxt_int_t nxt_http_response_hash_init(nxt_task_t *task);
 
 void nxt_http_conn_init(nxt_task_t *task, void *obj, void *data);
-NXT_H1_API void nxt_http_conn_closing(nxt_task_t *task, nxt_conn_t *c);
-NXT_H1_API nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c, uintptr_t data);
+NXT_HTTP_API void nxt_http_conn_closing(nxt_task_t *task, nxt_conn_t *c);
+NXT_HTTP_API nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c,
+    uintptr_t data);
 
-NXT_H1_API nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
-NXT_H1_API void nxt_http_request_error(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_http_status_t status);
+NXT_HTTP_API nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
+NXT_HTTP_API void nxt_http_request_error(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_http_status_t status);
 void nxt_http_request_read_body(nxt_task_t *task, nxt_http_request_t *r);
-NXT_H1_API nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task,
+NXT_HTTP_API nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task,
     nxt_http_request_t *r, size_t body_length);
 void nxt_http_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_work_handler_t body_handler, void *data);
-NXT_H1_API void nxt_http_request_ws_frame_start(nxt_task_t *task,
+NXT_HTTP_API void nxt_http_request_ws_frame_start(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *ws_frame);
 void nxt_http_websocket_app_frame(nxt_http_request_t *r, nxt_buf_t *b);
-NXT_H1_API void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
+NXT_HTTP_API void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
-NXT_H1_API nxt_bool_t nxt_http_request_is_bodyless_final(nxt_http_request_t *r,
-    nxt_http_status_t status);
+NXT_HTTP_API nxt_bool_t nxt_http_request_is_bodyless_final(
+    nxt_http_request_t *r, nxt_http_status_t status);
 nxt_bool_t nxt_http_status_no_representation(nxt_http_status_t status);
-NXT_H1_API nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
-    size_t size);
-NXT_H1_API nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
-NXT_H1_API void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
+NXT_HTTP_API nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task,
+    nxt_http_request_t *r, size_t size);
+NXT_HTTP_API nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
+NXT_HTTP_API void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
     void *data);
-void nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data);
+NXT_HTTP_API void nxt_http_request_close_handler(nxt_task_t *task, void *obj,
+    void *data);
 
-NXT_H1_API nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
+NXT_HTTP_API nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
 nxt_int_t nxt_http_validate_host(nxt_str_t *host, nxt_mp_t *mp);
-NXT_H1_API nxt_int_t nxt_http_request_field(void *ctx, nxt_http_field_t *field,
-    uintptr_t offset);
-NXT_H1_API nxt_int_t nxt_http_request_content_length(void *ctx,
+NXT_HTTP_API nxt_int_t nxt_http_request_field(void *ctx,
+    nxt_http_field_t *field, uintptr_t offset);
+NXT_HTTP_API nxt_int_t nxt_http_request_content_length(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
 
 nxt_array_t *nxt_http_arguments_parse(nxt_http_request_t *r);
@@ -724,51 +774,61 @@ nxt_http_action_t *nxt_upstream_proxy_handler(nxt_task_t *task,
 
 nxt_int_t nxt_http_proxy_init(nxt_mp_t *mp, nxt_http_action_t *action,
     nxt_http_action_conf_t *acf);
-NXT_H1_API nxt_int_t nxt_http_proxy_date(void *ctx, nxt_http_field_t *field,
+NXT_HTTP_API nxt_int_t nxt_http_proxy_date(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
-NXT_H1_API nxt_int_t nxt_http_proxy_content_length(void *ctx,
+NXT_HTTP_API nxt_int_t nxt_http_proxy_content_length(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
-NXT_H1_API nxt_int_t nxt_http_proxy_skip(void *ctx, nxt_http_field_t *field,
+NXT_HTTP_API nxt_int_t nxt_http_proxy_skip(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
-NXT_H1_API nxt_buf_t *nxt_http_proxy_buf_mem_alloc(nxt_task_t *task,
+NXT_HTTP_API nxt_buf_t *nxt_http_proxy_buf_mem_alloc(nxt_task_t *task,
     nxt_http_request_t *r, size_t size);
-NXT_H1_API nxt_int_t nxt_http_proxy_buf_mem_hold(nxt_task_t *task,
+NXT_HTTP_API nxt_int_t nxt_http_proxy_buf_mem_hold(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *b);
-NXT_H1_API void nxt_http_proxy_buf_mem_free(nxt_task_t *task,
+NXT_HTTP_API void nxt_http_proxy_buf_mem_free(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *b);
 
-NXT_H1_API extern nxt_time_string_t  nxt_http_date_cache;
+NXT_HTTP_API extern nxt_time_string_t  nxt_http_date_cache;
 
 extern nxt_lvlhsh_t                        nxt_response_fields_hash;
 
-#if (NXT_HAVE_HTTP1_MODULE)
-
-/* Indexed by nxt_http_protocol_t.  nxt_http_init() fills it. */
-extern nxt_http_proto_table_t  nxt_http_proto[];
-
-#if (NXT_HTTP1_MODULE_BUILD)
-/* The loader finds the table of the module by this name. */
-#define nxt_h1p_lib  nxt_http_proto_module
-NXT_EXPORT extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+/*
+ * Indexed by nxt_http_protocol_t, NULL for a protocol that is not there.
+ * Only nxt_http_init() of a build with a protocol in a module file writes to
+ * it; without such modules it is read-only while the process runs.
+ */
+#if (NXT_HAVE_HTTP_MODULE)
+#define NXT_HTTP_PROTO_CONST
 #else
-/* The HTTP/1 backend of the C tests, in nxt_h1proto.c. */
-extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+#define NXT_HTTP_PROTO_CONST  const
 #endif
 
+NXT_HTTP_API extern const nxt_http_proto_table_t *NXT_HTTP_PROTO_CONST
+    nxt_http_proto[];
+
+void nxt_http_conns_drain(nxt_task_t *task, nxt_event_engine_t *engine);
+
+#if (NXT_HTTP_MODULE_BUILD)
 /*
- * Loads the HTTP/1 backend from a module file in the modules directory.
- * Returns NULL, with an alert that says why, if there is no usable one.
+ * One file of a protocol has one table, and the loader finds it by this name.
  */
-const nxt_http_proto_lib_t *nxt_http_module_load(nxt_task_t *task);
+#define nxt_h1p_lib  nxt_http_proto_module
+#define nxt_h2p_lib  nxt_http_proto_module
+NXT_EXPORT extern const nxt_http_proto_lib_t  nxt_http_proto_module;
 
 #else
+/* The table of a protocol that is linked into unitd. */
+extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+extern const nxt_http_proto_lib_t  nxt_h2p_lib;
+#endif
 
+#if (NXT_HAVE_HTTP_MODULE)
 /*
- * Indexed by nxt_http_protocol_t.  HTTP/1 is built in, and the table is
- * constant data of nxt_h1proto.c: it is read-only while the process runs.
+ * Loads the backend of a protocol from the only file "<file>*.proto.so" in
+ * the modules directory.  Returns NULL, with an alert that says why, if there
+ * is no usable one.  "kind" is for the log, such as "HTTP/1 module".
  */
-extern const nxt_http_proto_table_t  nxt_http_proto[];
-
+const nxt_http_proto_lib_t *nxt_http_module_load(nxt_task_t *task,
+    const char *file, const char *kind);
 #endif
 
 int nxt_http_cond_value(nxt_task_t *task, nxt_http_request_t *r,

@@ -81,6 +81,7 @@ NXT_LIB_SRCS=" \
     src/nxt_router.c \
     src/nxt_router_access_log.c \
     src/nxt_http_conn.c \
+    src/nxt_http_stream.c \
     src/nxt_status.c \
     src/nxt_http_request.c \
     src/nxt_http_response.c \
@@ -130,7 +131,7 @@ NXT_LIB_HTTP1_SRCS=" \
     src/nxt_websocket_accept.c \
     src/nxt_sha1.c \
 "
-NXT_LIB_HTTP1_MODULE_SRCS="src/nxt_http_module.c"
+NXT_LIB_HTTP_MODULE_SRCS="src/nxt_http_module.c"
 
 NXT_LIB_CORE_MODULE_SRCS="src/nxt_core_module.c"
 
@@ -301,7 +302,6 @@ NXT_LIB_TEST_SRCS=
 
 if [ $NXT_HTTP1_MODULE = YES ]; then
     nxt_have=NXT_HAVE_HTTP1_MODULE . auto/have
-    NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_HTTP1_MODULE_SRCS"
     NXT_LIB_TEST_SRCS=$NXT_LIB_HTTP1_SRCS
 
 else
@@ -309,7 +309,21 @@ else
 fi
 
 
-if [ $NXT_TLS_MODULE = YES ] || [ $NXT_HTTP1_MODULE = YES ]; then
+if [ $NXT_HTTP_MODULE = YES ]; then
+    nxt_have=NXT_HAVE_HTTP_MODULE . auto/have
+    NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_HTTP_MODULE_SRCS"
+fi
+
+
+if [ $NXT_H2_MODULE = YES ]; then
+    nxt_have=NXT_HAVE_H2_MODULE . auto/have
+
+elif [ $NXT_HAVE_NGHTTP2 = YES ]; then
+    NXT_LIB_SRCS="$NXT_LIB_SRCS src/nxt_h2proto.c"
+fi
+
+
+if [ $NXT_TLS_MODULE = YES ] || [ $NXT_HTTP_MODULE = YES ]; then
     NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_CORE_MODULE_SRCS"
 fi
 

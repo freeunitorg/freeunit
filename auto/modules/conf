@@ -9,8 +9,8 @@ case "$nxt_module" in
        . auto/modules/openssl
    ;;
 
-   http1)
-       . auto/modules/http1
+   http1 | http2)
+       . auto/modules/http_proto
    ;;
 
    python)

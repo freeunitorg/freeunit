@@ -20,7 +20,9 @@
  * nxt_h1p_request_ prefix is used for HTTP/1 protocol request methods.
  */
 
+static nxt_int_t nxt_h1p_init(nxt_task_t *task);
 static void nxt_h1p_conn_start(nxt_task_t *task, nxt_conn_t *c);
+static nxt_conn_t *nxt_h1p_request_conn(nxt_http_proto_t proto);
 static ssize_t nxt_h1p_idle_io_read_handler(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_proto_init(nxt_task_t *task, void *obj, void *data);
 static void nxt_h1p_conn_request_init(nxt_task_t *task, void *obj, void *data);
@@ -141,10 +143,6 @@ static const nxt_conn_state_t  nxt_h1p_peer_read_state;
 static const nxt_conn_state_t  nxt_h1p_peer_close_state;
 
 
-#if (NXT_HAVE_HTTP1_MODULE)
-
-/* The module, and the C tests of a build with the module. */
-
 static const uint32_t  nxt_h1p_compat[] = NXT_HTTP_PROTO_LIB_COMPAT;
 
 
@@ -157,18 +155,11 @@ const nxt_http_proto_lib_t  nxt_h1p_lib = {
     .init = nxt_h1p_init,
 
     .table = {
+        .alpn             = nxt_string("http/1.1"),
 
-#else
-
-/* HTTP/1 is built in: the table of the core is this constant data. */
-
-const nxt_http_proto_table_t  nxt_http_proto[3] = {
-    /* NXT_HTTP_PROTO_H1 */
-    {
-
-#endif
         .conn_start       = nxt_h1p_conn_start,
         .conn_idle_close  = nxt_h1p_idle_response,
+        .request_conn     = nxt_h1p_request_conn,
 
         .body_read        = nxt_h1p_request_body_read,
         .local_addr       = nxt_h1p_request_local_addr,
@@ -204,22 +195,7 @@ static nxt_http_field_proc_t           nxt_h1p_fields[] = {
     { nxt_string("Transfer-Encoding"), &nxt_h1p_transfer_encoding, 0 },
     { nxt_string("Expect"),            &nxt_h1p_expect, 0 },
 
-    { nxt_string("Host"),              &nxt_http_request_host, 0 },
-    { nxt_string("Cookie"),            &nxt_http_request_field,
-        offsetof(nxt_http_request_t, cookie) },
-    { nxt_string("Referer"),           &nxt_http_request_field,
-        offsetof(nxt_http_request_t, referer) },
-    { nxt_string("User-Agent"),        &nxt_http_request_field,
-        offsetof(nxt_http_request_t, user_agent) },
-    { nxt_string("Content-Type"),      &nxt_http_request_field,
-        offsetof(nxt_http_request_t, content_type) },
-    { nxt_string("Content-Length"),    &nxt_http_request_content_length, 0 },
-    { nxt_string("Authorization"),     &nxt_http_request_field,
-        offsetof(nxt_http_request_t, authorization) },
-#if (NXT_HAVE_OTEL)
-    { nxt_string("Traceparent"),       &nxt_otel_parse_traceparent, 0 },
-    { nxt_string("Tracestate"),        &nxt_otel_parse_tracestate,  0 },
-#endif
+    NXT_HTTP_REQUEST_FIELDS
 };
 
 
@@ -234,7 +210,7 @@ static nxt_http_field_proc_t           nxt_h1p_peer_fields[] = {
 };
 
 
-nxt_int_t
+static nxt_int_t
 nxt_h1p_init(nxt_task_t *task)
 {
     nxt_int_t  ret;
@@ -258,6 +234,13 @@ nxt_h1p_conn_start(nxt_task_t *task, nxt_conn_t *c)
     c->read_state = &nxt_h1p_idle_state;
 
     nxt_conn_read(task->thread->engine, c);
+}
+
+
+static nxt_conn_t *
+nxt_h1p_request_conn(nxt_http_proto_t proto)
+{
+    return proto.h1->conn;
 }
 
 
@@ -2947,10 +2930,8 @@ nxt_h1p_peer_connect(nxt_task_t *task, nxt_http_peer_t *peer)
     c->socket.write_ready = 1;
     c->write_state = &nxt_h1p_peer_connect_state;
 
-    /*
-     * TODO: queues should be implemented via client proto interface.
-     */
-    client = r->proto.h1->conn;
+    /* The upstream connection uses the work queues of the client one. */
+    client = nxt_http_proto[r->protocol]->request_conn(r->proto);
 
     socket = &client->socket;
     wq = socket->read_work_queue;
@@ -2962,7 +2943,6 @@ nxt_h1p_peer_connect(nxt_task_t *task, nxt_http_peer_t *peer)
     c->write_work_queue = wq;
     c->socket.write_work_queue = wq;
     c->write_timer.work_queue = wq;
-    /* TODO END */
 
     nxt_conn_connect(task->thread->engine, c);
 

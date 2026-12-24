@@ -3556,6 +3556,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     static const nxt_str_t  conf_timeout_path =
                                 nxt_string("/tls/session/timeout");
     static const nxt_str_t  conf_tickets = nxt_string("/tls/session/tickets");
+    static const nxt_str_t  conf_http2 = nxt_string("/tls/http2");
 #endif
 #if (NXT_HAVE_NJS)
     static const nxt_str_t  js_module_path = nxt_string("/settings/js_module");
@@ -4093,6 +4094,10 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
                 tls_init->tickets_conf = nxt_conf_get_path(listener,
                                                            &conf_tickets);
+
+                value = nxt_conf_get_path(listener, &conf_http2);
+                tls_init->http2 = (value != NULL
+                                   && nxt_conf_get_boolean(value));
 
                 n = nxt_conf_array_elements_count_or_1(certificate);
 
@@ -5057,6 +5062,7 @@ nxt_router_tls_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_router_tlssock_t    *tls;
     nxt_tls_bundle_conf_t   *bundle;
     nxt_router_temp_conf_t  *tmcf;
+    static const nxt_str_t  alpn = nxt_string("\x02h2\x08http/1.1");
 
     nxt_debug(task, "tls rpc handler");
 
@@ -5090,6 +5096,11 @@ nxt_router_tls_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     }
 
     tls->tls_init->conf = tlscf;
+
+    /* A protocol whose module is not loaded is not offered. */
+    if (tls->tls_init->http2 && nxt_http_proto[NXT_HTTP_PROTO_H2] != NULL) {
+        tlscf->alpn = alpn;
+    }
 
     /*
      * The error path frees bundle->ctx of every bundle in the chain, so
@@ -6194,6 +6205,8 @@ nxt_router_listen_socket_update(nxt_task_t *task, void *obj, void *data)
     lev->socket.data = joint;
     lev->listen = joint->socket_conf->listen;
 
+    nxt_http_conns_drain(&engine->task, engine);
+
     nxt_router_conf_wait_post(job);
 
     /*
@@ -6350,6 +6363,8 @@ nxt_router_worker_thread_quit(nxt_task_t *task, void *obj, void *data)
 
     engine->shutdown = 1;
 
+    nxt_http_conns_drain(&engine->task, engine);
+
     /*
      * Give the reference nxt_router_engine_quit() took back.  The task this
      * handler was called with is allocated from the same pool as the job, so
@@ -6442,6 +6457,8 @@ nxt_router_listen_socket_close(nxt_task_t *task, void *obj, void *data)
         if (nxt_fd_event_is_active(lev->socket.read)) {
             nxt_fd_event_disable_read(engine, &lev->socket);
         }
+
+        nxt_http_conns_drain(&engine->task, engine);
     }
 
     /*
@@ -7242,7 +7259,7 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
              */
             nxt_timer_disable(task->thread->engine, &r->timer);
 
-            nxt_http_proto[r->protocol].ws_start(task, r);
+            nxt_http_proto[r->protocol]->ws_start(task, r);
 
         } else {
             r->state = &nxt_http_request_send_state;

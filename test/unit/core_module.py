@@ -39,11 +39,11 @@ def makefile_var(name):
 
 def module_cflags():
     """The flags of the libraries whose headers the headers of unitd
-    include, such as njs: configure saves them for the HTTP/1 module."""
+    include, such as njs: configure saves them for the protocol modules."""
     text = Path(f'{option.current_dir}/build/autoconf.data').read_text(
         encoding='utf-8'
     )
-    match = re.search(r"^NXT_HTTP1_CFLAGS='(.*)'$", text, re.M)
+    match = re.search(r"^NXT_HTTP_PROTO_CFLAGS='(.*)'$", text, re.M)
 
     return shlex.split(match.group(1)) if match is not None else []
 

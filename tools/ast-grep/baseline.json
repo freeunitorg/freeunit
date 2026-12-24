@@ -43,6 +43,18 @@
   },
   {
     "ruleId": "len-add-to-checked",
+    "file": "src/nxt_http_stream.c",
+    "function": "nxt_http_stream_resp_fields",
+    "text": "size += f->name_length;"
+  },
+  {
+    "ruleId": "len-add-to-checked",
+    "file": "src/nxt_http_stream.c",
+    "function": "nxt_http_stream_resp_fields",
+    "text": "p += f->name_length;"
+  },
+  {
+    "ruleId": "len-add-to-checked",
     "file": "src/nxt_php_sapi.c",
     "function": "nxt_php_send_headers",
     "text": "resp_size += h->header_len;"
