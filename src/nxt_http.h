@@ -92,13 +92,6 @@ typedef struct {
 
 typedef struct nxt_h1proto_s        nxt_h1proto_t;
 
-struct nxt_h1p_websocket_timer_s {
-    nxt_timer_t                     timer;
-    nxt_h1proto_t                   *h1p;
-    nxt_msec_t                      keepalive_interval;
-};
-
-
 typedef union {
     void                            *any;
     nxt_h1proto_t                   *h1;
@@ -418,6 +411,19 @@ struct nxt_http_action_s {
 
 
 typedef struct {
+    /*
+     * The connection preface is over.  c->read is NULL or an empty buffer
+     * for the first read.  The protocol sets c->read_state and queues its
+     * read before it returns: a step of the preface that was limited by the
+     * read timer arms the timer again after this call.
+     */
+    void (*conn_start)(nxt_task_t *task, nxt_conn_t *c);
+    /*
+     * The wait for the first byte is over: a timeout, or the listener
+     * closes.  The protocol can send a last response, and closes.
+     */
+    void (*conn_idle_close)(nxt_task_t *task, nxt_conn_t *c);
+
     void (*body_read)(nxt_task_t *task, nxt_http_request_t *r);
     void (*local_addr)(nxt_task_t *task, nxt_http_request_t *r);
     void (*header_send)(nxt_task_t *task, nxt_http_request_t *r,
@@ -434,9 +440,106 @@ typedef struct {
     void (*peer_read)(nxt_task_t *task, nxt_http_peer_t *peer);
     void (*peer_close)(nxt_task_t *task, nxt_http_peer_t *peer);
 
+    void (*ws_start)(nxt_task_t *task, nxt_http_request_t *r);
+    /* A part of a message of the application is in the output chain. */
+    void (*ws_app_sent)(nxt_task_t *task, nxt_http_request_t *r);
     void (*ws_frame_start)(nxt_task_t *task, nxt_http_request_t *r,
         nxt_buf_t *ws_frame);
+
+    /*
+     * The response fields that the protocol adds, for the variables.
+     * resp_connection() returns 0 for "close", 1 for "keep-alive", and
+     * -1 if the response has no "Connection" field.
+     */
+    nxt_int_t (*resp_connection)(nxt_task_t *task, nxt_http_proto_t proto);
+    nxt_bool_t (*resp_chunked)(nxt_task_t *task, nxt_http_proto_t proto);
 } nxt_http_proto_table_t;
+
+
+/* Change the version when nxt_http_proto_lib_t or the table changes. */
+#define NXT_HTTP_PROTO_LIB_VERSION  1
+
+/*
+ * The initializer of a uint32_t array that must be equal in a backend and
+ * in the core: the release, the debug build, the configuration options that
+ * change a type, and the sizes of the types that both of them access.
+ * Include nxt_router.h and nxt_upstream.h before the use.
+ */
+#define NXT_HTTP_PROTO_LIB_COMPAT                                             \
+    {                                                                         \
+        NXT_VERNUM,                                                           \
+        NXT_DEBUG,                                                            \
+        NXT_HTTP_PROTO_LIB_OPTIONS,                                           \
+        sizeof(nxt_http_proto_lib_t),                                         \
+        sizeof(nxt_http_proto_table_t),                                       \
+        sizeof(nxt_http_request_t),                                           \
+        sizeof(nxt_http_request_state_t),                                     \
+        sizeof(nxt_http_response_t),                                          \
+        sizeof(nxt_http_peer_t),                                              \
+        sizeof(nxt_http_field_t),                                             \
+        sizeof(nxt_http_field_proc_t),                                        \
+        sizeof(nxt_upstream_server_t),                                        \
+        sizeof(nxt_socket_conf_t),                                            \
+        sizeof(nxt_socket_conf_joint_t),                                      \
+        sizeof(nxt_router_conf_t),                                            \
+        sizeof(nxt_conn_t),                                                   \
+        sizeof(nxt_conn_io_t),                                                \
+        sizeof(nxt_conn_state_t),                                             \
+        sizeof(nxt_listen_event_t),                                           \
+        sizeof(nxt_sockaddr_t),                                               \
+        sizeof(nxt_buf_t),                                                    \
+        sizeof(nxt_buf_mem_t),                                                \
+        sizeof(nxt_list_t),                                                   \
+        sizeof(nxt_lvlhsh_proto_t),                                           \
+        sizeof(nxt_lvlhsh_query_t),                                           \
+        sizeof(nxt_event_engine_t),                                           \
+        sizeof(nxt_timer_t),                                                  \
+        sizeof(nxt_task_t),                                                   \
+        sizeof(nxt_work_queue_t),                                             \
+        sizeof(nxt_thread_t),                                                 \
+        sizeof(nxt_runtime_t),                                                \
+        sizeof(nxt_log_t),                                                    \
+        sizeof(nxt_time_string_t),                                            \
+        NXT_HTTP_PROTO_LIB_OTEL_SIZE,                                         \
+    }
+
+#define NXT_HTTP_PROTO_LIB_OPTIONS                                            \
+    (NXT_HTTP_PROTO_LIB_TLS                                                   \
+     | NXT_HTTP_PROTO_LIB_OTEL                                                \
+     | NXT_HTTP_PROTO_LIB_OPENAT2)
+
+#if (NXT_TLS)
+#define NXT_HTTP_PROTO_LIB_TLS      1
+#else
+#define NXT_HTTP_PROTO_LIB_TLS      0
+#endif
+
+#if (NXT_HAVE_OTEL)
+#define NXT_HTTP_PROTO_LIB_OTEL     2
+#define NXT_HTTP_PROTO_LIB_OTEL_SIZE  sizeof(nxt_otel_state_t)
+#else
+#define NXT_HTTP_PROTO_LIB_OTEL     0
+#define NXT_HTTP_PROTO_LIB_OTEL_SIZE  0
+#endif
+
+#if (NXT_HAVE_OPENAT2)
+#define NXT_HTTP_PROTO_LIB_OPENAT2  4
+#else
+#define NXT_HTTP_PROTO_LIB_OPENAT2  0
+#endif
+
+
+/* It starts with nxt_core_module_head_t. */
+typedef struct {
+    uint32_t                    version;  /* Must stay the first member. */
+    uint32_t                    compat_length;  /* In bytes. */
+    const uint32_t              *compat;
+
+    nxt_http_protocol_t         protocol;
+    nxt_int_t                   (*init)(nxt_task_t *task);
+
+    nxt_http_proto_table_t      table;
+} nxt_http_proto_lib_t;
 
 
 typedef struct {
@@ -502,37 +605,41 @@ nxt_int_t nxt_h1p_init(nxt_task_t *task);
 nxt_int_t nxt_http_response_hash_init(nxt_task_t *task);
 
 void nxt_http_conn_init(nxt_task_t *task, void *obj, void *data);
-nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
-void nxt_http_request_error(nxt_task_t *task, nxt_http_request_t *r,
+NXT_H1_API void nxt_http_conn_closing(nxt_task_t *task, nxt_conn_t *c);
+NXT_H1_API nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c, uintptr_t data);
+
+NXT_H1_API nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
+NXT_H1_API void nxt_http_request_error(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_status_t status);
 void nxt_http_request_read_body(nxt_task_t *task, nxt_http_request_t *r);
-nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task, nxt_http_request_t *r,
-    size_t body_length);
+NXT_H1_API nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task,
+    nxt_http_request_t *r, size_t body_length);
 void nxt_http_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_work_handler_t body_handler, void *data);
-void nxt_http_request_ws_frame_start(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_buf_t *ws_frame);
+NXT_H1_API void nxt_http_request_ws_frame_start(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_buf_t *ws_frame);
 void nxt_http_websocket_app_frame(nxt_http_request_t *r, nxt_buf_t *b);
-void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
+NXT_H1_API void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
-nxt_bool_t nxt_http_request_is_bodyless_final(nxt_http_request_t *r,
+NXT_H1_API nxt_bool_t nxt_http_request_is_bodyless_final(nxt_http_request_t *r,
     nxt_http_status_t status);
 nxt_bool_t nxt_http_status_no_representation(nxt_http_status_t status);
-nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
+NXT_H1_API nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
     size_t size);
-nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
-void nxt_http_request_error_handler(nxt_task_t *task, void *obj, void *data);
+NXT_H1_API nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
+NXT_H1_API void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
+    void *data);
 void nxt_http_request_body_cancel(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
 void nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data);
 
-nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
 nxt_int_t nxt_http_validate_host(nxt_str_t *host, nxt_mp_t *mp);
-nxt_int_t nxt_http_request_field(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_request_field(void *ctx, nxt_http_field_t *field,
     uintptr_t offset);
-nxt_int_t nxt_http_request_content_length(void *ctx, nxt_http_field_t *field,
-    uintptr_t data);
+NXT_H1_API nxt_int_t nxt_http_request_content_length(void *ctx,
+    nxt_http_field_t *field, uintptr_t data);
 
 nxt_array_t *nxt_http_arguments_parse(nxt_http_request_t *r);
 nxt_array_t *nxt_http_cookies_parse(nxt_http_request_t *r);
@@ -621,38 +728,54 @@ nxt_http_action_t *nxt_upstream_proxy_handler(nxt_task_t *task,
 
 nxt_int_t nxt_http_proxy_init(nxt_mp_t *mp, nxt_http_action_t *action,
     nxt_http_action_conf_t *acf);
-nxt_int_t nxt_http_proxy_date(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_proxy_date(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
-nxt_int_t nxt_http_proxy_content_length(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_proxy_content_length(void *ctx,
+    nxt_http_field_t *field, uintptr_t data);
+NXT_H1_API nxt_int_t nxt_http_proxy_skip(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
-nxt_int_t nxt_http_proxy_skip(void *ctx, nxt_http_field_t *field,
-    uintptr_t data);
-nxt_buf_t *nxt_http_proxy_buf_mem_alloc(nxt_task_t *task, nxt_http_request_t *r,
-    size_t size);
-nxt_int_t nxt_http_proxy_buf_mem_hold(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_buf_t *b);
-void nxt_http_proxy_buf_mem_free(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_buf_t *b);
+NXT_H1_API nxt_buf_t *nxt_http_proxy_buf_mem_alloc(nxt_task_t *task,
+    nxt_http_request_t *r, size_t size);
+NXT_H1_API nxt_int_t nxt_http_proxy_buf_mem_hold(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_buf_t *b);
+NXT_H1_API void nxt_http_proxy_buf_mem_free(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_buf_t *b);
 
-extern nxt_time_string_t  nxt_http_date_cache;
+NXT_H1_API extern nxt_time_string_t  nxt_http_date_cache;
 
 extern nxt_lvlhsh_t                        nxt_response_fields_hash;
 
+#if (NXT_HAVE_HTTP1_MODULE)
+
+/* Indexed by nxt_http_protocol_t.  nxt_http_init() fills it. */
+extern nxt_http_proto_table_t  nxt_http_proto[];
+
+#if (NXT_HTTP1_MODULE_BUILD)
+/* The loader finds the table of the module by this name. */
+#define nxt_h1p_lib  nxt_http_proto_module
+NXT_EXPORT extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+#else
+/* The HTTP/1 backend of the C tests, in nxt_h1proto.c. */
+extern const nxt_http_proto_lib_t  nxt_h1p_lib;
+#endif
+
+/*
+ * Loads the HTTP/1 backend from a module file in the modules directory.
+ * Returns NULL, with an alert that says why, if there is no usable one.
+ */
+const nxt_http_proto_lib_t *nxt_http_module_load(nxt_task_t *task);
+
+#else
+
+/*
+ * Indexed by nxt_http_protocol_t.  HTTP/1 is built in, and the table is
+ * constant data of nxt_h1proto.c: it is read-only while the process runs.
+ */
 extern const nxt_http_proto_table_t  nxt_http_proto[];
 
-void nxt_h1p_websocket_first_frame_start(nxt_task_t *task,
-    nxt_http_request_t *r, nxt_buf_t *ws_frame);
-void nxt_h1p_websocket_frame_start(nxt_task_t *task, nxt_http_request_t *r,
-    nxt_buf_t *ws_frame);
-void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
-void nxt_h1p_websocket_pong_next(nxt_task_t *task, nxt_http_request_t *r);
-void nxt_h1p_complete_buffers(nxt_task_t *task, nxt_h1proto_t *h1p,
-    nxt_bool_t all);
-nxt_msec_t nxt_h1p_conn_request_timer_value(nxt_conn_t *c, uintptr_t data);
+#endif
 
 int nxt_http_cond_value(nxt_task_t *task, nxt_http_request_t *r,
     nxt_tstr_cond_t *cond);
-
-extern const nxt_conn_state_t  nxt_h1p_idle_close_state;
 
 #endif  /* _NXT_HTTP_H_INCLUDED_ */

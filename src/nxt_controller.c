@@ -14,6 +14,7 @@
 #include <nxt_cert.h>
 #include <nxt_script.h>
 #include <nxt_checked.h>
+#include <nxt_http_parse.h>
 
 
 typedef struct {
@@ -781,6 +782,11 @@ nxt_controller_router_ready_handler(nxt_task_t *task,
     router_port = rt->port_by_type[NXT_PROCESS_ROUTER];
 
     nxt_controller_router_ready = 1;
+
+#if (NXT_HAVE_HTTP1_MODULE)
+    /* See nxt_router_greet_controller(). */
+    rt->http1_missing = (nxt_buf_mem_used_size(&msg->buf->mem) != 0);
+#endif
 
     if (router_port != NULL) {
         nxt_controller_send_current_conf(task);

@@ -15,17 +15,12 @@
 
 
 /*
- * nxt_http_conn_ and nxt_h1p_conn_ prefixes are used for connection handlers.
+ * nxt_h1p_conn_ prefix is used for connection handlers.
  * nxt_h1p_idle_ prefix is used for idle connection handlers.
  * nxt_h1p_request_ prefix is used for HTTP/1 protocol request methods.
  */
 
-#if (NXT_TLS)
-static ssize_t nxt_http_idle_io_read_handler(nxt_task_t *task, nxt_conn_t *c);
-static void nxt_http_conn_test(nxt_task_t *task, void *obj, void *data);
-static void nxt_http_conn_tls_conf_release(nxt_task_t *task, void *obj,
-    void *data);
-#endif
+static void nxt_h1p_conn_start(nxt_task_t *task, nxt_conn_t *c);
 static ssize_t nxt_h1p_idle_io_read_handler(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_proto_init(nxt_task_t *task, void *obj, void *data);
 static void nxt_h1p_conn_request_init(nxt_task_t *task, void *obj, void *data);
@@ -57,11 +52,16 @@ static void nxt_h1p_conn_request_body_read(nxt_task_t *task, void *obj,
 static void nxt_h1p_request_local_addr(nxt_task_t *task, nxt_http_request_t *r);
 static void nxt_h1p_request_header_send(nxt_task_t *task,
     nxt_http_request_t *r, nxt_work_handler_t body_handler, void *data);
+static void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
 static void nxt_h1p_request_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
 static nxt_buf_t *nxt_h1p_chunk_create(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
 static nxt_off_t nxt_h1p_request_body_bytes_sent(nxt_task_t *task,
+    nxt_http_proto_t proto);
+static nxt_int_t nxt_h1p_resp_connection(nxt_task_t *task,
+    nxt_http_proto_t proto);
+static nxt_bool_t nxt_h1p_resp_chunked(nxt_task_t *task,
     nxt_http_proto_t proto);
 static void nxt_h1p_request_discard(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *last);
@@ -84,7 +84,6 @@ static void nxt_h1p_request_unsent(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_sent(nxt_task_t *task, void *obj, void *data);
 static void nxt_h1p_conn_close(nxt_task_t *task, void *obj, void *data);
 static void nxt_h1p_conn_error(nxt_task_t *task, void *obj, void *data);
-static nxt_msec_t nxt_h1p_conn_timer_value(nxt_conn_t *c, uintptr_t data);
 static void nxt_h1p_keepalive(nxt_task_t *task, nxt_h1proto_t *h1p,
     nxt_conn_t *c);
 static void nxt_h1p_idle_close(nxt_task_t *task, void *obj, void *data);
@@ -97,11 +96,7 @@ static void nxt_h1p_idle_response_timeout(nxt_task_t *task, void *obj,
     void *data);
 static nxt_msec_t nxt_h1p_idle_response_timer_value(nxt_conn_t *c,
     uintptr_t data);
-void nxt_h1p_shutdown(nxt_task_t *task, nxt_conn_t *c);
-static void nxt_h1p_closing(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_ws_shutdown(nxt_task_t *task, void *obj, void *data);
-static void nxt_h1p_conn_closing(nxt_task_t *task, void *obj, void *data);
-static void nxt_h1p_conn_free(nxt_task_t *task, void *obj, void *data);
 
 static void nxt_h1p_peer_connect(nxt_task_t *task, nxt_http_peer_t *peer);
 static void nxt_h1p_peer_connected(nxt_task_t *task, void *obj, void *data);
@@ -129,10 +124,6 @@ static void nxt_h1p_peer_free(nxt_task_t *task, void *obj, void *data);
 static nxt_int_t nxt_h1p_peer_transfer_encoding(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
 
-#if (NXT_TLS)
-static const nxt_conn_state_t  nxt_http_idle_state;
-static const nxt_conn_state_t  nxt_h1p_shutdown_state;
-#endif
 static const nxt_conn_state_t  nxt_h1p_idle_state;
 static const nxt_conn_state_t  nxt_h1p_header_parse_state;
 static const nxt_conn_state_t  nxt_h1p_continue_state;
@@ -140,7 +131,7 @@ static const nxt_conn_state_t  nxt_h1p_read_body_state;
 static const nxt_conn_state_t  nxt_h1p_request_send_state;
 static const nxt_conn_state_t  nxt_h1p_timeout_response_state;
 static const nxt_conn_state_t  nxt_h1p_keepalive_state;
-static const nxt_conn_state_t  nxt_h1p_close_state;
+static const nxt_conn_state_t  nxt_h1p_idle_close_state;
 static const nxt_conn_state_t  nxt_h1p_peer_connect_state;
 static const nxt_conn_state_t  nxt_h1p_peer_header_send_state;
 static const nxt_conn_state_t  nxt_h1p_peer_header_body_send_state;
@@ -150,9 +141,35 @@ static const nxt_conn_state_t  nxt_h1p_peer_read_state;
 static const nxt_conn_state_t  nxt_h1p_peer_close_state;
 
 
+#if (NXT_HAVE_HTTP1_MODULE)
+
+/* The module, and the C tests of a build with the module. */
+
+static const uint32_t  nxt_h1p_compat[] = NXT_HTTP_PROTO_LIB_COMPAT;
+
+
+const nxt_http_proto_lib_t  nxt_h1p_lib = {
+    .version = NXT_HTTP_PROTO_LIB_VERSION,
+    .compat_length = sizeof(nxt_h1p_compat),
+    .compat = nxt_h1p_compat,
+
+    .protocol = NXT_HTTP_PROTO_H1,
+    .init = nxt_h1p_init,
+
+    .table = {
+
+#else
+
+/* HTTP/1 is built in: the table of the core is this constant data. */
+
 const nxt_http_proto_table_t  nxt_http_proto[3] = {
     /* NXT_HTTP_PROTO_H1 */
     {
+
+#endif
+        .conn_start       = nxt_h1p_conn_start,
+        .conn_idle_close  = nxt_h1p_idle_response,
+
         .body_read        = nxt_h1p_request_body_read,
         .local_addr       = nxt_h1p_request_local_addr,
         .header_send      = nxt_h1p_request_header_send,
@@ -167,10 +184,13 @@ const nxt_http_proto_table_t  nxt_http_proto[3] = {
         .peer_read        = nxt_h1p_peer_read,
         .peer_close       = nxt_h1p_peer_close,
 
+        .ws_start         = nxt_h1p_websocket_start,
+        .ws_app_sent      = nxt_h1p_websocket_pong_next,
         .ws_frame_start   = nxt_h1p_websocket_frame_start,
+
+        .resp_connection  = nxt_h1p_resp_connection,
+        .resp_chunked     = nxt_h1p_resp_chunked,
     },
-    /* NXT_HTTP_PROTO_H2      */
-    /* NXT_HTTP_PROTO_DEVNULL */
 };
 
 
@@ -233,219 +253,13 @@ nxt_h1p_init(nxt_task_t *task)
 }
 
 
-void
-nxt_http_conn_init(nxt_task_t *task, void *obj, void *data)
+static void
+nxt_h1p_conn_start(nxt_task_t *task, nxt_conn_t *c)
 {
-    nxt_conn_t               *c;
-    nxt_event_engine_t       *engine;
-#if (NXT_TLS)
-    nxt_listen_event_t       *lev;
-    nxt_socket_conf_joint_t  *joint;
-#endif
-
-    c = obj;
-
-    nxt_debug(task, "http conn init");
-
-    engine = task->thread->engine;
-    c->read_work_queue = &engine->fast_work_queue;
-    c->write_work_queue = &engine->fast_work_queue;
-
     c->read_state = &nxt_h1p_idle_state;
 
-#if (NXT_TLS)
-    lev = data;
-    joint = lev->socket.data;
-
-    if (joint->socket_conf->tls != NULL) {
-        c->read_state = &nxt_http_idle_state;
-    }
-#endif
-
-    nxt_conn_read(engine, c);
+    nxt_conn_read(task->thread->engine, c);
 }
-
-
-#if (NXT_TLS)
-
-static const nxt_conn_state_t  nxt_http_idle_state
-    nxt_aligned(64) =
-{
-    .ready_handler = nxt_http_conn_test,
-    .close_handler = nxt_h1p_conn_close,
-    .error_handler = nxt_h1p_conn_error,
-
-    .io_read_handler = nxt_http_idle_io_read_handler,
-
-    .timer_handler = nxt_h1p_idle_timeout,
-    .timer_value = nxt_h1p_conn_timer_value,
-    .timer_data = offsetof(nxt_socket_conf_t, idle_timeout),
-};
-
-
-static ssize_t
-nxt_http_idle_io_read_handler(nxt_task_t *task, nxt_conn_t *c)
-{
-    size_t                   size;
-    ssize_t                  n;
-    nxt_buf_t                *b;
-    nxt_socket_conf_joint_t  *joint;
-
-    joint = c->listen->socket.data;
-
-    if (nxt_slow_path(joint == NULL || c->listen->draining)) {
-        /*
-         * Listening socket had been closed or is draining while
-         * connection is still idle.
-         */
-        c->read_state = &nxt_h1p_idle_close_state;
-        return 0;
-    }
-
-    size = joint->socket_conf->header_buffer_size;
-
-    b = nxt_event_engine_buf_mem_alloc(task->thread->engine, size);
-    if (nxt_slow_path(b == NULL)) {
-        c->socket.error = NXT_ENOMEM;
-        return NXT_ERROR;
-    }
-
-    /*
-     * 1 byte is enough to distinguish between SSLv3/TLS and plain HTTP.
-     * 11 bytes are enough to log supported SSLv3/TLS version.
-     * 16 bytes are just for more optimized kernel copy-out operation.
-     */
-    n = c->io->recv(c, b->mem.pos, 16, MSG_PEEK);
-
-    if (n > 0) {
-        c->read = b;
-
-    } else {
-        c->read = NULL;
-        nxt_event_engine_buf_mem_free(task->thread->engine, b);
-    }
-
-    return n;
-}
-
-
-static void
-nxt_http_conn_test(nxt_task_t *task, void *obj, void *data)
-{
-    u_char                   *p;
-    nxt_buf_t                *b;
-    nxt_conn_t               *c;
-    nxt_tls_conf_t           *tls;
-    nxt_event_engine_t       *engine;
-    nxt_socket_conf_joint_t  *joint;
-
-    c = obj;
-
-    nxt_debug(task, "h1p conn https test");
-
-    engine = task->thread->engine;
-    b = c->read;
-    p = b->mem.pos;
-
-    c->read_state = &nxt_h1p_idle_state;
-
-    if (p[0] != 0x16) {
-        b->mem.free = b->mem.pos;
-
-        nxt_conn_read(engine, c);
-        return;
-    }
-
-    /* SSLv3/TLS ClientHello message. */
-
-#if (NXT_DEBUG)
-    if (nxt_buf_mem_used_size(&b->mem) >= 11) {
-        u_char      major, minor;
-        const char  *protocol;
-
-        major = p[9];
-        minor = p[10];
-
-        if (major == 3) {
-            if (minor == 0) {
-                protocol = "SSLv";
-
-            } else {
-                protocol = "TLSv";
-                major -= 2;
-                minor -= 1;
-            }
-
-            nxt_debug(task, "SSL/TLS: %s%ud.%ud", protocol, major, minor);
-        }
-    }
-#endif
-
-    c->read = NULL;
-    nxt_event_engine_buf_mem_free(engine, b);
-
-    joint = c->listen->socket.data;
-
-    if (nxt_slow_path(joint == NULL || c->listen->draining)) {
-        /*
-         * Listening socket had been closed or is draining while
-         * connection is still idle.
-         */
-        nxt_h1p_closing(task, c);
-        return;
-    }
-
-    tls = joint->socket_conf->tls;
-
-    if (nxt_slow_path(tls == NULL)) {
-        /*
-         * A reconfiguration removed "tls" from the listener while the
-         * connection was idle.  nxt_http_conn_init() chose this handler
-         * from the configuration of that time, and the listener has no
-         * TLS configuration to start a handshake with now.
-         */
-        nxt_h1p_closing(task, c);
-        return;
-    }
-
-    /*
-     * The connection holds the listener configuration until it is freed.
-     * The TLS connection reads its nxt_tls_conf_t, which lives in the memory
-     * pool of the router configuration, in the handshake callbacks and in
-     * the TLS shutdown.  Only a request references the configuration, so
-     * without this reference a reconfiguration would destroy it under a
-     * connection in the handshake, and under a keep-alive connection that
-     * is closed after its last request has released its own reference.
-     * The cleanup runs in nxt_conn_free(), after the TLS shutdown.
-     */
-    if (nxt_slow_path(nxt_mp_cleanup(c->mem_pool,
-                                     nxt_http_conn_tls_conf_release,
-                                     &engine->task, joint, NULL)
-                      != NXT_OK))
-    {
-        nxt_h1p_closing(task, c);
-        return;
-    }
-
-    joint->count++;
-
-    tls->lib->conn_init(task, tls, c);
-}
-
-
-static void
-nxt_http_conn_tls_conf_release(nxt_task_t *task, void *obj, void *data)
-{
-    nxt_socket_conf_joint_t  *joint;
-
-    joint = obj;
-
-    nxt_debug(task, "http conn tls conf release");
-
-    nxt_router_conf_release(task, joint);
-}
-
-#endif
 
 
 static const nxt_conn_state_t  nxt_h1p_idle_state
@@ -458,7 +272,7 @@ static const nxt_conn_state_t  nxt_h1p_idle_state
     .io_read_handler = nxt_h1p_idle_io_read_handler,
 
     .timer_handler = nxt_h1p_idle_timeout,
-    .timer_value = nxt_h1p_conn_timer_value,
+    .timer_value = nxt_http_conn_timer_value,
     .timer_data = offsetof(nxt_socket_conf_t, idle_timeout),
     .timer_autoreset = 1,
 };
@@ -526,7 +340,7 @@ nxt_h1p_conn_proto_init(nxt_task_t *task, void *obj, void *data)
 
     slot = nxt_mp_zget(c->mem_pool, sizeof(*slot));
     if (nxt_slow_path(slot == NULL)) {
-        nxt_h1p_closing(task, c);
+        nxt_http_conn_closing(task, c);
         return;
     }
 
@@ -637,7 +451,7 @@ nxt_h1p_conn_request_init(nxt_task_t *task, void *obj, void *data)
         nxt_mp_release(r->mem_pool);
     }
 
-    nxt_h1p_closing(task, c);
+    nxt_http_conn_closing(task, c);
 }
 
 
@@ -2075,7 +1889,7 @@ nxt_h1p_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
  * client pipelined with the handshake, and those bytes are dispatched through
  * r->state, so the state has to be final here.
  */
-void
+static void
 nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r)
 {
     nxt_h1proto_t  *h1p;
@@ -2318,6 +2132,26 @@ nxt_h1p_request_body_bytes_sent(nxt_task_t *task, nxt_http_proto_t proto)
     sent = h1p->conn->sent - h1p->sent_before_body;
 
     return (sent > 0) ? sent : 0;
+}
+
+
+static nxt_int_t
+nxt_h1p_resp_connection(nxt_task_t *task, nxt_http_proto_t proto)
+{
+    nxt_bool_t     http11;
+    nxt_h1proto_t  *h1p;
+
+    h1p = proto.h1;
+    http11 = nxt_h1p_is_http11(h1p);
+
+    return (http11 ^ h1p->keepalive) ? h1p->keepalive : -1;
+}
+
+
+static nxt_bool_t
+nxt_h1p_resp_chunked(nxt_task_t *task, nxt_http_proto_t proto)
+{
+    return proto.h1->chunked;
 }
 
 
@@ -2814,25 +2648,6 @@ nxt_h1p_conn_error(nxt_task_t *task, void *obj, void *data)
 }
 
 
-static nxt_msec_t
-nxt_h1p_conn_timer_value(nxt_conn_t *c, uintptr_t data)
-{
-    nxt_socket_conf_joint_t  *joint;
-
-    joint = c->listen->socket.data;
-
-    if (nxt_fast_path(joint != NULL)) {
-        return nxt_value_at(nxt_msec_t, joint->socket_conf, data);
-    }
-
-    /*
-     * Listening socket had been closed while
-     * connection was in keep-alive state.
-     */
-    return 1;
-}
-
-
 static void
 nxt_h1p_keepalive(nxt_task_t *task, nxt_h1proto_t *h1p, nxt_conn_t *c)
 {
@@ -2888,13 +2703,13 @@ static const nxt_conn_state_t  nxt_h1p_keepalive_state
     .io_read_handler = nxt_h1p_idle_io_read_handler,
 
     .timer_handler = nxt_h1p_idle_timeout,
-    .timer_value = nxt_h1p_conn_timer_value,
+    .timer_value = nxt_http_conn_timer_value,
     .timer_data = offsetof(nxt_socket_conf_t, idle_timeout),
     .timer_autoreset = 1,
 };
 
 
-const nxt_conn_state_t  nxt_h1p_idle_close_state
+static const nxt_conn_state_t  nxt_h1p_idle_close_state
     nxt_aligned(64) =
 {
     .close_handler = nxt_h1p_idle_close,
@@ -2909,8 +2724,6 @@ nxt_h1p_idle_close(nxt_task_t *task, void *obj, void *data)
     c = obj;
 
     nxt_debug(task, "h1p idle close");
-
-    nxt_conn_active(task->thread->engine, c);
 
     nxt_h1p_idle_response(task, c);
 }
@@ -2928,8 +2741,6 @@ nxt_h1p_idle_timeout(nxt_task_t *task, void *obj, void *data)
 
     c = nxt_read_timer_conn(timer);
     c->block_read = 1;
-
-    nxt_conn_active(task->thread->engine, c);
 
     nxt_h1p_idle_response(task, c);
 }
@@ -2949,6 +2760,8 @@ nxt_h1p_idle_response(nxt_task_t *task, nxt_conn_t *c)
     u_char     *p;
     size_t     size;
     nxt_buf_t  *out, *last;
+
+    nxt_conn_active(task->thread->engine, c);
 
     size = nxt_length(NXT_H1P_IDLE_TIMEOUT)
            + nxt_http_date_cache.size
@@ -3090,7 +2903,7 @@ nxt_h1p_shutdown(nxt_task_t *task, nxt_conn_t *c)
         }
     }
 
-    nxt_h1p_closing(task, c);
+    nxt_http_conn_closing(task, c);
 }
 
 
@@ -3105,93 +2918,7 @@ nxt_h1p_conn_ws_shutdown(nxt_task_t *task, void *obj, void *data)
     timer = obj;
     ws_timer = nxt_timer_data(timer, nxt_h1p_websocket_timer_t, timer);
 
-    nxt_h1p_closing(task, ws_timer->h1p->conn);
-}
-
-
-static void
-nxt_h1p_closing(nxt_task_t *task, nxt_conn_t *c)
-{
-    nxt_debug(task, "h1p closing");
-
-    c->socket.data = NULL;
-
-#if (NXT_TLS)
-
-    if (c->u.tls != NULL) {
-        c->write_state = &nxt_h1p_shutdown_state;
-
-        /*
-         * The TLS shutdown clears c->read_state and can wait for the
-         * socket.  A read that is already queued must not run then.
-         */
-        c->block_read = 1;
-
-        c->io->shutdown(task, c, NULL);
-        return;
-    }
-
-#endif
-
-    nxt_h1p_conn_closing(task, c, NULL);
-}
-
-
-#if (NXT_TLS)
-
-static const nxt_conn_state_t  nxt_h1p_shutdown_state
-    nxt_aligned(64) =
-{
-    .ready_handler = nxt_h1p_conn_closing,
-    .close_handler = nxt_h1p_conn_closing,
-    .error_handler = nxt_h1p_conn_closing,
-};
-
-#endif
-
-
-static void
-nxt_h1p_conn_closing(nxt_task_t *task, void *obj, void *data)
-{
-    nxt_conn_t  *c;
-
-    c = obj;
-
-    nxt_debug(task, "h1p conn closing");
-
-    c->write_state = &nxt_h1p_close_state;
-
-    nxt_conn_close(task->thread->engine, c);
-}
-
-
-static const nxt_conn_state_t  nxt_h1p_close_state
-    nxt_aligned(64) =
-{
-    .ready_handler = nxt_h1p_conn_free,
-};
-
-
-static void
-nxt_h1p_conn_free(nxt_task_t *task, void *obj, void *data)
-{
-    nxt_conn_t          *c;
-    nxt_listen_event_t  *lev;
-    nxt_event_engine_t  *engine;
-
-    c = obj;
-
-    nxt_debug(task, "h1p conn free");
-
-    engine = task->thread->engine;
-
-    nxt_sockaddr_cache_free(engine, c);
-
-    lev = c->listen;
-
-    nxt_conn_free(task, c);
-
-    nxt_router_listen_event_release(&engine->task, lev, NULL);
+    nxt_http_conn_closing(task, ws_timer->h1p->conn);
 }
 
 

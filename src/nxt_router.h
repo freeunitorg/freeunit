@@ -565,7 +565,8 @@ void nxt_router_listen_event_release(nxt_task_t *task, nxt_listen_event_t *lev,
 
 void nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data);
 void nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf);
-void nxt_router_conf_release(nxt_task_t *task, nxt_socket_conf_joint_t *joint);
+NXT_H1_API void nxt_router_conf_release(nxt_task_t *task,
+    nxt_socket_conf_joint_t *joint);
 
 nxt_int_t nxt_router_access_log_create(nxt_task_t *task,
     nxt_router_conf_t *rtcf, nxt_conf_value_t *value);

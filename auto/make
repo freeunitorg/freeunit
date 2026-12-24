@@ -274,7 +274,7 @@ if [ $NXT_TESTS = YES ]; then
 
     $echo "NXT_LIB_TEST_OBJS = \\" >> $NXT_MAKEFILE
 
-    for nxt_src in $NXT_LIB_SRCS
+    for nxt_src in $NXT_LIB_SRCS $NXT_LIB_TEST_SRCS
     do
         nxt_obj=${nxt_src%.c}.test.o
         $echo "	$NXT_BUILD_DIR/$nxt_obj \\" >> $NXT_MAKEFILE
@@ -296,7 +296,7 @@ if [ $NXT_TESTS = YES ]; then
 
     $echo >> $NXT_MAKEFILE
 
-    for nxt_src in $NXT_LIB_SRCS $NXT_LIB_UNIT_SRCS
+    for nxt_src in $NXT_LIB_SRCS $NXT_LIB_TEST_SRCS $NXT_LIB_UNIT_SRCS
     do
         nxt_obj=${nxt_src%.c}.test.o
         nxt_dep=${nxt_src%.c}.test.dep

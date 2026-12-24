@@ -214,14 +214,15 @@ struct nxt_otel_state_s {
 };
 
 
-nxt_int_t nxt_otel_parse_traceparent(void *ctx, nxt_http_field_t *field,
-    uintptr_t data);
-nxt_int_t nxt_otel_parse_tracestate(void *ctx, nxt_http_field_t *field,
-    uintptr_t data);
+NXT_H1_API nxt_int_t nxt_otel_parse_traceparent(void *ctx,
+    nxt_http_field_t *field, uintptr_t data);
+NXT_H1_API nxt_int_t nxt_otel_parse_tracestate(void *ctx,
+    nxt_http_field_t *field, uintptr_t data);
 void nxt_otel_log_callback(nxt_uint_t log_level, const char *arg);
 
 
-void nxt_otel_test_and_call_state(nxt_task_t *task, nxt_http_request_t *r);
+NXT_H1_API void nxt_otel_test_and_call_state(nxt_task_t *task,
+    nxt_http_request_t *r);
 void nxt_otel_request_error_path(nxt_task_t *task, nxt_http_request_t *r);
 void nxt_otel_shutdown(nxt_task_t *task);
 

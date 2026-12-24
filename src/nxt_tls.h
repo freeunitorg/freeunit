@@ -69,6 +69,7 @@ typedef struct nxt_tls_tickets_s      nxt_tls_tickets_t;
     }
 
 
+/* It starts with nxt_core_module_head_t. */
 typedef struct {
     uint32_t                      version;  /* Must stay the first member. */
     uint32_t                      compat_length;  /* In bytes. */

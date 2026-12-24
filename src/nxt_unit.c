@@ -2813,7 +2813,7 @@ nxt_unit_field_hash(const char *name, size_t name_length)
     uint32_t    hash;
     const char  *p, *end;
 
-    hash = 159406; /* Magic value copied from nxt_http_parse.c */
+    hash = 159406; /* Magic value copied from nxt_http_fields.h */
     end = name + name_length;
 
     for (p = name; p < end; p++) {
