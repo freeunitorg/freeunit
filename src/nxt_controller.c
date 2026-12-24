@@ -123,6 +123,8 @@ static void nxt_controller_conn_free(nxt_task_t *task, void *obj, void *data);
 static nxt_int_t nxt_controller_request_content_length(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
 
+static void nxt_controller_request_body(nxt_task_t *task,
+    nxt_controller_request_t *r);
 static void nxt_controller_process_request(nxt_task_t *task,
     nxt_controller_request_t *req);
 static void nxt_controller_process_config(nxt_task_t *task,
@@ -1477,7 +1479,7 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
          */
         nxt_timer_disable(task->thread->engine, &c->read_timer);
 
-        nxt_controller_process_request(task, r);
+        nxt_controller_request_body(task, r);
         return;
     }
 
@@ -1569,7 +1571,7 @@ nxt_controller_conn_body_read(nxt_task_t *task, void *obj, void *data)
               read, r->length);
 
     if (read >= r->length) {
-        nxt_controller_process_request(task, r);
+        nxt_controller_request_body(task, r);
         return;
     }
 
@@ -1736,6 +1738,32 @@ nxt_controller_request_content_length(void *ctx, nxt_http_field_t *field,
     nxt_log_error(NXT_LOG_ERR, &r->conn->log, "Content-Length is invalid");
 
     return NXT_ERROR;
+}
+
+
+/*
+ * The body ends where Content-Length says, and without this field there is no
+ * body.  The buffer can have more: the headers and the bytes after them come
+ * in one read.
+ */
+
+static void
+nxt_controller_request_body(nxt_task_t *task, nxt_controller_request_t *r)
+{
+    size_t     rest;
+    nxt_buf_t  *b;
+
+    b = r->conn->read;
+    rest = nxt_buf_mem_used_size(&b->mem) - r->length;
+
+    if (nxt_slow_path(rest != 0)) {
+        nxt_log(task, NXT_LOG_WARN, "%uz bytes after the end of a control "
+                "request are ignored, its body length is %uz", rest, r->length);
+
+        b->mem.free -= rest;
+    }
+
+    nxt_controller_process_request(task, r);
 }
 
 
