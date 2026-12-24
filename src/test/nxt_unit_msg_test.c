@@ -141,6 +141,9 @@ static int  nxt_unit_msg_test_wake_cb;
 static int  nxt_unit_msg_test_wake_dropped;
 static int  nxt_unit_msg_test_quit_dropped;
 static int  nxt_unit_msg_test_read_fds[2] = { -1, -1 };
+
+/* The shared application queue: libunit closes the descriptor it gets. */
+static int  nxt_unit_msg_test_shared_queue_fd = -1;
 static int nxt_unit_msg_test_send_records_to(nxt_unit_ctx_t *ctx,
     const nxt_port_mmap_msg_t *records, size_t nrecords, size_t tail);
 
@@ -518,11 +521,20 @@ nxt_unit_msg_test_send(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
 }
 
 
+/* What the read port gives to the next read of its socket, if set. */
+static ssize_t  (*nxt_unit_msg_test_recv_hook)(nxt_unit_port_t *port,
+                    void *buf, size_t buf_size);
+
+
 static ssize_t
 nxt_unit_msg_test_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *buf,
     size_t buf_size, void *oob, size_t *oob_size)
 {
     *oob_size = 0;
+
+    if (nxt_unit_msg_test_recv_hook != NULL) {
+        return nxt_unit_msg_test_recv_hook(port, buf, buf_size);
+    }
 
     return 0;
 }
@@ -1686,6 +1698,166 @@ nxt_unit_msg_test_plain_body_case(void *data)
     {
         printf("unit msg test: plain body rc %d, handler %d, ok %d\n",
                rc, nxt_unit_msg_test_handler_calls,
+               nxt_unit_msg_test_handler_ok);
+        fflush(stdout);
+
+        return 3;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
+ * A datagram that libunit reads from the socket before its READ_SOCKET
+ * mark waits in socket_rbuf.  Two threads of the router can leave a small
+ * message and then that mark in the queue with no READ_QUEUE datagram: the
+ * first puts its message into the queue, the second puts the mark and
+ * counts it, and then the first counts its message and sees a queue that
+ * is not empty.  A reader that waits in recvmsg() gets the datagram, keeps
+ * it, and returns the small message.
+ *
+ * nxt_unit_read_buf() then took the mark and waited in poll() for a
+ * datagram that was already read.  The message stayed in socket_rbuf until
+ * the next datagram for this port.  alarm() turns that wait into a failure.
+ */
+
+static u_char  nxt_unit_msg_test_ahead_dgram[sizeof(nxt_port_msg_t)
+                                            + sizeof(nxt_port_mmap_msg_t)];
+
+
+static ssize_t
+nxt_unit_msg_test_ahead_recv(nxt_unit_port_t *port, void *buf,
+    size_t buf_size)
+{
+    int             notify;
+    void            *queue;
+    uint8_t         type;
+    nxt_port_msg_t  msg;
+
+    /* One datagram only. */
+    nxt_unit_msg_test_recv_hook = NULL;
+
+    queue = nxt_unit_test_port_queue(port);
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.type = _NXT_PORT_MSG_RPC_READY;
+
+    type = _NXT_PORT_MSG_READ_SOCKET;
+
+    /* The senders, while the reader waits for the datagram. */
+
+    if (queue == NULL
+        || nxt_port_queue_send(queue, &msg, sizeof(msg), &notify) != NXT_OK
+        || nxt_port_queue_send(queue, &type, 1, &notify) != NXT_OK
+        || buf_size < sizeof(nxt_unit_msg_test_ahead_dgram))
+    {
+        return -1;
+    }
+
+    memcpy(buf, nxt_unit_msg_test_ahead_dgram,
+           sizeof(nxt_unit_msg_test_ahead_dgram));
+
+    return sizeof(nxt_unit_msg_test_ahead_dgram);
+}
+
+
+static int
+nxt_unit_msg_test_ahead_of_mark_case(void *data)
+{
+    int                  rc;
+    void                 *queue, *shared;
+    u_char               *p;
+    uint8_t              qmsg[NXT_PORT_QUEUE_MSG_SIZE];
+    nxt_port_msg_t       msg;
+    nxt_port_mmap_msg_t  rec;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_BODY;
+
+    /* An empty shared queue, as the router leaves it. */
+
+    shared = mmap(NULL, sizeof(nxt_app_queue_t), PROT_READ | PROT_WRITE,
+                  MAP_SHARED, nxt_unit_msg_test_shared_queue_fd, 0);
+    if (shared == MAP_FAILED) {
+        return 1;
+    }
+
+    nxt_app_queue_init(shared);
+
+    /* The reader must find the queue of its port empty. */
+
+    queue = nxt_unit_test_port_queue(
+                nxt_unit_test_ctx_read_port(nxt_unit_msg_test_ctx));
+
+    if (queue == NULL) {
+        return 1;
+    }
+
+    while (nxt_port_queue_recv(queue, qmsg) != -1) {
+        /* void */
+    }
+
+    /* The datagram: a request in chunk 2 of the segment. */
+
+    p = nxt_port_mmap_chunk_start(nxt_unit_msg_test_seg0, 2);
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = nxt_unit_msg_test_stream;
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.reply_port = nxt_unit_msg_test_reply_port;
+    msg.type = _NXT_PORT_MSG_REQ_HEADERS;
+    msg.last = 1;
+    msg.mmap = 1;
+
+    rec.mmap_id = 0;
+    rec.chunk_id = 2;
+    rec.size = nxt_unit_msg_test_write_request(p);
+
+    memcpy(nxt_unit_msg_test_ahead_dgram, &msg, sizeof(msg));
+    memcpy(nxt_unit_msg_test_ahead_dgram + sizeof(msg), &rec, sizeof(rec));
+
+    nxt_unit_msg_test_handler_calls = 0;
+    nxt_unit_msg_test_handler_ok = 0;
+
+    /*
+     * A context that is not ready reads its port with no poll(): it finds
+     * the queue empty and waits for a datagram.
+     */
+
+    nxt_unit_msg_test_recv_hook = nxt_unit_msg_test_ahead_recv;
+    nxt_unit_test_ctx_set_ready(nxt_unit_msg_test_ctx, 0);
+
+    rc = nxt_unit_run_once(nxt_unit_msg_test_ctx);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0
+        || nxt_unit_msg_test_recv_hook != NULL)
+    {
+        printf("unit msg test: ahead of mark: the small message: rc %d, "
+               "handler %d, read %d\n", rc, nxt_unit_msg_test_handler_calls,
+               nxt_unit_msg_test_recv_hook == NULL);
+        fflush(stdout);
+
+        return 2;
+    }
+
+    /* The next read goes through poll(), and the socket has no datagram. */
+
+    nxt_unit_test_ctx_set_ready(nxt_unit_msg_test_ctx, 1);
+
+    alarm(5);
+
+    rc = nxt_unit_run_once(nxt_unit_msg_test_ctx);
+
+    alarm(0);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        printf("unit msg test: ahead of mark: the datagram: rc %d, "
+               "handler %d, ok %d\n", rc, nxt_unit_msg_test_handler_calls,
                nxt_unit_msg_test_handler_ok);
         fflush(stdout);
 
@@ -4796,6 +4968,8 @@ main(void)
         return 1;
     }
 
+    nxt_unit_msg_test_shared_queue_fd = dup(init.shared_queue_fd);
+
     nxt_unit_msg_test_ctx = nxt_unit_init(&init);
     if (nxt_unit_msg_test_ctx == NULL) {
         printf("unit msg test: nxt_unit_init() failed\n");
@@ -4915,6 +5089,11 @@ main(void)
 
     nxt_unit_msg_test_in_child("a body part in a plain message is read",
                                nxt_unit_msg_test_plain_body_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a datagram read before its mark is not "
+                               "left in the port",
+                               nxt_unit_msg_test_ahead_of_mark_case, NULL,
                                NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a content_fd read error after preread bytes "
