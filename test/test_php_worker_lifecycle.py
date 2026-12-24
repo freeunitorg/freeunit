@@ -825,3 +825,49 @@ def test_php_worker_opcache_restart(wait_for_record):
 
     _, third = _json('/?do=opcache')
     assert third['pid'] == second['pid'], 'the new process stays'
+
+
+def test_php_worker_opcache_restart_keeps_bodies():
+    """A worker that leaves for OPcache serves the requests that it has.
+
+    A big body reaches the process after the request, and the process can
+    serve another request in between.
+    """
+
+    _load(
+        processes=2,
+        options={'admin': {'opcache.enable': '1'}},
+    )
+
+    _, first = _json('/?do=opcache')
+
+    if not first['enabled'] or first['php'] < 80400:
+        pytest.skip('requires OPcache and PHP 8.4 or later')
+
+    stop = time.time() + 2
+    statuses = []
+
+    def post():
+        while time.time() < stop:
+            resp = client.post(url='/', body='x' * 100000)
+            statuses.append(resp.get('status'))
+
+    def get():
+        while time.time() < stop:
+            client.get(url='/')
+
+    threads = [threading.Thread(target=post) for _ in range(8)]
+    threads += [threading.Thread(target=get) for _ in range(4)]
+
+    for thread in threads:
+        thread.start()
+
+    while time.time() < stop:
+        client.get(url='/?do=opcache&reset=1')
+        time.sleep(0.2)
+
+    for thread in threads:
+        thread.join()
+
+    assert statuses.count(200) > 100, 'requests are served'
+    assert statuses.count(503) == 0, 'no request is dropped'

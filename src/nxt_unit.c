@@ -6896,6 +6896,17 @@ nxt_unit_run_once(nxt_unit_ctx_t *ctx)
 }
 
 
+void
+nxt_unit_ctx_quit(nxt_unit_ctx_t *ctx)
+{
+    nxt_unit_ctx_use(ctx);
+
+    nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
+
+    nxt_unit_ctx_release(ctx);
+}
+
+
 static int
 nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx)
 {

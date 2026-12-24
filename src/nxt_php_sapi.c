@@ -2968,8 +2968,8 @@ static const nxt_str_t  nxt_php_worker_ini[NXT_PHP_WORKER_INI] = {
 
 /*
  * libunit calls this when it takes the context offline: a QUIT from the
- * router (a reconfiguration, the idle timer, "limits.requests"), or an
- * error.  nxt_unit_run_once() then returns without a request.  libunit's
+ * router (a reconfiguration, the idle timer, "limits.requests"), an OPcache
+ * restart, or an error.  nxt_unit_run_once() then returns without a request.  libunit's
  * "online" flag is not visible to the module, hence the copy.
  */
 static void
@@ -4140,7 +4140,11 @@ PHP_FUNCTION(unit_handle_request)
         && w->restarts != __atomic_load_n(nxt_php_opcache_restarts,
                                           __ATOMIC_RELAXED))
     {
-        w->ended = 1;
+        /*
+         * libunit can hold requests that wait for their bodies.  They are
+         * served first: the quit handler runs after the last of them.
+         */
+        nxt_unit_ctx_quit(nxt_php_unit_ctx);
     }
 #endif
 

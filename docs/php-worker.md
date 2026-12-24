@@ -339,6 +339,7 @@ more than `opcache.max_wasted_percentage`) only when no PHP request uses it,
 and a worker is one PHP request until its process ends.  So, with PHP 8.4 or
 later, each worker leaves its loop after its next request when a restart is
 waiting: `unit_handle_request()` returns `false` and a new process follows.
+A worker that already has requests that wait for their bodies serves them first.
 An idle worker still holds the cache until it gets a request.  Until the last
 worker has left, new processes run without OPcache and serve one request each.
 
