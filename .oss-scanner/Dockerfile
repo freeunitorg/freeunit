@@ -14,7 +14,8 @@
 #               the C tests, and the Python and PHP modules.
 #   /src-fuzz   the libFuzzer targets of fuzzing/, built with clang.
 #
-# .oss-scanner/threat_model.md says how to use them.
+# .oss-scanner/threat_model.md says how to use them.  The WebAssembly modules
+# and OpenTelemetry need a Rust toolchain and are not in the image.
 #
 # The two core builds must work: a failure there stops the image.  A language
 # module, njs or the fuzz build that fails prints a WARNING line and does not
@@ -140,6 +141,7 @@ RUN (./build/tests > build/smoke-c-tests.log 2>&1; \
      echo "C tests with sanitizers: exit $?"); \
     (timeout 900 pytest --print-log test/test_configuration.py \
        test/test_static.py test/test_routing.py test/test_njs.py \
+       test/test_config_file.py test/test_unitd_options.py \
        > build/smoke-pytest.log 2>&1; \
      echo "test suite, core subset: exit $?"; \
      tail -n 1 build/smoke-pytest.log); \
@@ -147,6 +149,7 @@ RUN (./build/tests > build/smoke-c-tests.log 2>&1; \
        test/test_php_basic.py test/test_perl_application.py \
        test/test_ruby_application.py test/test_go_application.py \
        test/test_node_application.py \
+       test/test_java_application.py::test_java_application_cookies \
        > build/smoke-pytest-modules.log 2>&1; \
      echo "test suite, module subset: exit $?"; \
      tail -n 1 build/smoke-pytest-modules.log); \
