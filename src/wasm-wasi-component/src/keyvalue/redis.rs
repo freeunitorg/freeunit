@@ -10,7 +10,7 @@
 //! keys.
 
 use super::{KvBackend, KvError};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -20,10 +20,21 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 /// The largest reply that is read.
 const MAX_REPLY: usize = 64 * 1024 * 1024;
 
-trait Stream: std::io::Read + Write + Send {}
+trait Stream: std::io::Read + Write + Send {
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()>;
+}
 
-impl Stream for TcpStream {}
-impl Stream for UnixStream {}
+impl Stream for TcpStream {
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
+        TcpStream::set_nonblocking(self, on)
+    }
+}
+
+impl Stream for UnixStream {
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
+        UnixStream::set_nonblocking(self, on)
+    }
+}
 
 type Conn = BufReader<Box<dyn Stream>>;
 
@@ -42,6 +53,23 @@ enum Reply {
 
 fn invalid(what: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string())
+}
+
+/// Whether a kept connection can take the next command.  A server that was
+/// restarted or that drops idle clients has closed its end, and that shows
+/// here without sending anything.  No reply is due, so bytes to read mean
+/// the connection is out of step.
+fn usable(conn: &mut Conn) -> bool {
+    if !conn.buffer().is_empty()
+        || conn.get_ref().set_nonblocking(true).is_err()
+    {
+        return false;
+    }
+    let idle = matches!(
+        conn.get_mut().read(&mut [0]),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    );
+    idle && conn.get_ref().set_nonblocking(false).is_ok()
 }
 
 /// Write one command and read its reply.
@@ -77,7 +105,7 @@ fn read_reply(r: &mut Conn, depth: u8) -> std::io::Result<Reply> {
             Err(_) => Reply::Nil,
             Ok(n) if n <= MAX_REPLY => {
                 let mut v = vec![0; n + 2];
-                std::io::Read::read_exact(r, &mut v)?;
+                r.read_exact(&mut v)?;
                 v.truncate(n);
                 Reply::Simple(v)
             }
@@ -136,19 +164,21 @@ impl RedisStore {
         Ok(conn)
     }
 
-    /// Send one command.  A failed connection is dropped and the next call
-    /// makes a new one; the command is not sent twice, as INCRBY must not
-    /// count twice.
+    /// Send one command.  A kept connection that the server has closed is
+    /// replaced first.  A connection that fails during a command is dropped
+    /// and the next call makes a new one; the command is not sent twice, as
+    /// INCRBY must not count twice.
     fn call(&self, args: &[&[u8]]) -> Result<Reply, KvError> {
         let mut guard = match self.conn.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
         let io = |e: std::io::Error| KvError::Other(format!("redis: {e}"));
-        let mut conn = match guard.take() {
-            Some(c) => c,
-            None => self.connect().map_err(io)?,
-        };
+        let mut conn =
+            match guard.take().and_then(|mut c| usable(&mut c).then_some(c)) {
+                Some(c) => c,
+                None => self.connect().map_err(io)?,
+            };
         let reply = exchange(&mut conn, args).map_err(io)?;
         *guard = Some(conn);
         match reply {
@@ -271,6 +301,38 @@ impl KvBackend for RedisStore {
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(unexpected),
             _ => Err(unexpected()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A server that answers one command on each connection, then closes it,
+    /// as a restart or an idle timeout does.
+    #[test]
+    fn a_connection_closed_between_commands_is_not_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (closed, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0; 256];
+                if conn.read(&mut buf).unwrap() > 0 {
+                    conn.write_all(b":1\r\n").unwrap();
+                }
+                drop(conn);
+                closed.send(()).unwrap();
+            }
+        });
+
+        let store = RedisStore::new(addr, None);
+        for _ in 0..3 {
+            assert!(matches!(store.increment("k", 1), Ok(1)));
+            wait.recv().unwrap();
         }
     }
 }
