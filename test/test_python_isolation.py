@@ -669,7 +669,11 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
             '/control/applications/empty/restart'
         ), 'restart'
         assert client.get()['status'] == 200, 'restarted'
-        assert host_mounts(workdir) == mounts, 'the same mounts'
+        # The new prototype can mount at the same directories before unitd
+        # has unmounted the mounts of the old one.
+        assert waitfor(lambda: host_mounts(workdir) == mounts), (
+            'the same mounts'
+        )
 
         assert 'success' in client.conf(
             {"mount": True}, 'applications/empty/isolation/namespaces'
@@ -685,7 +689,9 @@ def test_python_isolation_rootfs_mount_ns_refused_stored(
         client.conf({"listeners": {}, "applications": {}})
 
         assert waitfor(lambda: app_gone('empty')), 'application exited'
-        assert not host_mounts(workdir), 'no mount left at the end'
+        assert waitfor(lambda: not host_mounts(workdir)), (
+            'no mount left at the end'
+        )
 
         # The start fails at "proc".  "tmp" leads to a mount of the host.
         rootfs = workdir / 's'
