@@ -187,6 +187,10 @@ static nxt_int_t nxt_conf_vldt_match_patterns(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_match_pattern(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
+#if (NXT_HAVE_REGEX && NXT_HAVE_PCRE2)
+static void nxt_conf_vldt_regex_bytes(nxt_str_t *pattern);
+static size_t nxt_conf_vldt_byte_escape(nxt_str_t *pattern);
+#endif
 static nxt_int_t nxt_conf_vldt_match_patterns_sets(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_match_patterns_set(nxt_conf_validation_t *vldt,
@@ -3381,6 +3385,10 @@ nxt_conf_vldt_match_pattern(nxt_conf_validation_t *vldt,
                                        err.msg);
         }
 
+#if (NXT_HAVE_PCRE2)
+        nxt_conf_vldt_regex_bytes(&pattern);
+#endif
+
         return NXT_OK;
 #else
         return nxt_conf_vldt_error(vldt, "Unit is built without support of "
@@ -3455,6 +3463,138 @@ nxt_conf_vldt_match_pattern(nxt_conf_validation_t *vldt,
 
     return NXT_OK;
 }
+
+
+#if (NXT_HAVE_REGEX && NXT_HAVE_PCRE2)
+
+/*
+ * Unit 1.38 matches route regexes in UTF-8 mode, where "\x80" is the
+ * character U+0080 and not the byte 80.  A pattern written for bytes then
+ * stops matching, with no error, so it is reported one release before.
+ * PCRE 1 matches bytes in 1.38 too, as does a pattern that is not valid
+ * UTF-8.  A pattern with "(*UTF)" among the "(*...)" items at its start is in
+ * UTF-8 mode already.
+ */
+
+static void
+nxt_conf_vldt_regex_bytes(nxt_str_t *pattern)
+{
+    u_char     *end;
+    size_t     offset;
+    nxt_str_t  rest, escape;
+
+    if (!nxt_utf8_is_valid(pattern->start, pattern->length)) {
+        return;
+    }
+
+    rest = *pattern;
+
+    while (nxt_str_start(&rest, "(*", 2)) {
+
+        if (nxt_str_start(&rest, "(*UTF)", 6)) {
+            return;
+        }
+
+        end = memchr(rest.start, ')', rest.length);
+        if (end == NULL) {
+            break;
+        }
+
+        end++;
+        rest.length -= end - rest.start;
+        rest.start = end;
+    }
+
+    offset = nxt_conf_vldt_byte_escape(pattern);
+
+    if (offset == pattern->length) {
+        return;
+    }
+
+    escape.start = pattern->start + offset;
+    escape.length = 4;
+
+    if (escape.start[2] == '{') {
+        while (escape.start[escape.length - 1] != '}') {
+            escape.length++;
+        }
+    }
+
+    /* The pattern goes last: a long log line is cut at its end. */
+
+    nxt_thread_log_error(NXT_LOG_WARN, "\"%V\" in a route regex matches a "
+                         "byte.  This is deprecated: Unit 1.38 matches "
+                         "regexes in UTF-8 mode, where it is a character, so "
+                         "the regex will match other requests.  If it stands "
+                         "for a part of a UTF-8 character, write the "
+                         "character itself, or \"[^\\x00-\\x7f]+\" for any "
+                         "that are not ASCII.  The regex is \"%V\".",
+                         &escape, pattern);
+}
+
+
+/*
+ * Returns the offset of the first escape for a byte from 80 to FF: "\xHH",
+ * "\x{HH}" or the octal "\2OO" and "\3OO".  Returns the pattern length if
+ * there is none.  An escaped backslash is skipped.
+ */
+
+static size_t
+nxt_conf_vldt_byte_escape(nxt_str_t *pattern)
+{
+    u_char      *p, *q, *end;
+    nxt_int_t   digit;
+    nxt_uint_t  value;
+
+    p = pattern->start;
+    end = p + pattern->length;
+
+    while (end - p >= 4) {
+
+        if (p[0] != '\\') {
+            p++;
+            continue;
+        }
+
+        if (p[1] == 'x' && p[2] == '{') {
+            value = 0;
+
+            for (q = p + 3; q < end; q++) {
+                digit = nxt_hex2int[*q];
+
+                if (digit >= 16) {
+                    break;
+                }
+
+                /* A value above FF stays above FF and does not overflow. */
+                value = nxt_min(value * 16 + digit, 0x100);
+            }
+
+            if (q < end && *q == '}' && value >= 0x80 && value <= 0xff) {
+                return p - pattern->start;
+            }
+
+        } else if (p[1] == 'x') {
+            if (nxt_hex2int[p[2]] >= 8 && nxt_hex2int[p[2]] < 16
+                && nxt_hex2int[p[3]] < 16)
+            {
+                return p - pattern->start;
+            }
+
+        } else if ((p[1] == '2' || p[1] == '3')
+                   && p[2] >= '0' && p[2] <= '7'
+                   && p[3] >= '0' && p[3] <= '7')
+        {
+            return p - pattern->start;
+        }
+
+        p += 2;
+    }
+
+    return pattern->length;
+}
+
+#endif
 
 
 static nxt_int_t nxt_conf_vldt_match_encoded_patterns_sets(

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
+import re
 import shutil
 import socket
 import tempfile
@@ -404,6 +405,104 @@ def test_routes_regex_match_limit_reuse(require, wait_for_record, findall):
     assert (
         len(findall(r'reached the match limit on 1500 bytes')) == 1
     ), 'warn once per pattern'
+
+
+def require_pcre2():
+    # PCRE 1 matches bytes in 1.38 too, so there is no warning.
+    config = Path(option.current_dir) / 'build/include/nxt_auto_config.h'
+
+    if 'NXT_HAVE_PCRE2' not in config.read_text(encoding='utf-8'):
+        pytest.skip('requires PCRE2')
+
+
+def test_routes_regex_byte_escape(require, wait_for_record, findall):
+    """1.38 matches a regex in UTF-8 mode.  A pattern with an escape for a
+    byte from 80 to FF still matches bytes, with a warning."""
+
+    require({'modules': {'regex': True}})
+    require_pcre2()
+
+    def load(pattern):
+        route_match({"uri": f'~{pattern}'})
+
+    def warnings():
+        return findall(r'\[warn\].+in a route regex matches a byte')
+
+    # The same requests match in 1.37 and, without the escape, in 1.38.
+
+    for pattern in (
+        '^/[^\\x00-\\x7f]+$',
+        '^/\u0430$',
+        '^/\\\\x80|\u0430$',
+        '^/(\\x7f|\u0430)$',
+        '^/(\\177|\u0430)$',
+        '^/(\\x{7f}|\\x{0007f}|\u0430)$',
+        '(*UTF)^/(\\x{80}|\u0430)$',
+        '(*CRLF)(*UTF)^/(\\x80|\u0430)$',
+    ):
+        load(pattern)
+        assert client.get(url='/%D0%B0')['status'] == 200, pattern
+
+    assert not warnings(), 'no byte escape'
+
+    for pattern, escape in (
+        ('^/[\\x80-\\xff]+$', '\\x80'),
+        ('^/\\xD0\\xb0$', '\\xD0'),
+        ('^/[\\x{80}-\\x{0ff}]+$', '\\x{80}'),
+        ('^/\\320\\260$', '\\320'),
+        ('(*CRLF)^/\\xd0\\xb0$', '\\xd0'),
+    ):
+        load(pattern)
+
+        assert client.get(url='/%D0%B0')['status'] == 200, pattern
+        assert client.get(url='/a')['status'] == 404, pattern
+        assert wait_for_record(
+            rf'\[warn\].+"{re.escape(escape)}" in a route regex matches a byte'
+        ), pattern
+
+    # A long regex does not cut off the explanation.
+
+    load('^/(\\xd0\\xb0|' + 'a' * 3000 + ')$')
+    assert wait_for_record(r'"\\xd0" in a route regex.+that are not ASCII')
+
+    count = len(warnings())
+
+    assert client.get(url='/%D0%B0')['status'] == 200
+    assert len(warnings()) == count, 'no warning for a request'
+
+
+def test_routes_regex_byte_escape_stored(
+    require, requires_restart, wait_for_record, findall
+):
+    """A stored configuration with such a pattern loads and works as before,
+    with one warning at start."""
+
+    require({'modules': {'regex': True}})
+    require_pcre2()
+
+    conf = client.conf_get()
+    conf['routes'] = [
+        {"match": {"uri": "~[\\x80-\\xff]"}, "action": {"return": 403}},
+        {"action": {"return": 200}},
+    ]
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.get(url='/%D0%B0')['status'] == 403, 'denied'
+        assert client.get()['status'] == 200, 'served'
+
+        assert wait_for_record(r'\[warn\].+in a route regex matches a byte')
+        assert len(findall(r'\[warn\].+in a route regex matches a byte')) == 1, 'once'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
 
 
 def test_routes_match_regex_captures(require):
