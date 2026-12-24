@@ -500,6 +500,8 @@ nxt_unit_port_t  *nxt_unit_test_ctx_read_port(nxt_unit_ctx_t *ctx);
 void     *nxt_unit_test_port_queue(nxt_unit_port_t *port);
 int      nxt_unit_test_wait_shm_ack(nxt_unit_ctx_t *ctx, size_t *held);
 size_t   nxt_unit_test_parked_rbufs(nxt_unit_ctx_t *ctx);
+int      nxt_unit_test_port_awaited(nxt_unit_ctx_t *ctx, pid_t pid,
+    uint16_t id);
 uint64_t nxt_unit_test_detached_now(void);
 uint8_t  nxt_unit_test_ctx_online(nxt_unit_ctx_t *ctx);
 void     nxt_unit_test_ctx_set_quit_pending(nxt_unit_ctx_t *ctx,
@@ -512,6 +514,8 @@ int      nxt_unit_test_add_queue_port(nxt_unit_ctx_t *ctx, pid_t pid,
 void     nxt_unit_test_new_mmap_failures(unsigned int failures);
 void     nxt_unit_test_shm_probe_failures(unsigned int failures);
 void     nxt_unit_test_read_buf_failures(unsigned int failures);
+void     nxt_unit_test_passcred_failure(unsigned int n);
+void     nxt_unit_test_passcred_sockets(int fds[2]);
 int      nxt_unit_test_memcasecmp(const void *p1, const void *p2,
     size_t length);
 #endif

@@ -11,6 +11,7 @@ controller is the only access control, and the last two tests are about it.
 Each test starts a unitd of its own, as test_control_socket_peer.py does.
 """
 
+import errno
 import os
 import platform
 import pwd
@@ -238,6 +239,15 @@ def test_control_socket_abstract(unitd, args):
     assert _alerts(tmp) == [], 'no alerts'
 
 
+def test_control_socket_abstract_title(unitd):
+    name, proc, _ = unitd()
+
+    # unitctl finds the control socket in the title of the main process.
+    title = Path(f'/proc/{proc.pid}/cmdline').read_bytes().rstrip(b'\0')
+
+    assert f'--control unix:@{name}'.encode() in title, title
+
+
 def test_control_socket_abstract_in_use(unitd):
     name, _, _ = unitd()
 
@@ -250,7 +260,9 @@ def test_control_socket_abstract_in_use(unitd):
     alerts = _alerts(tmp)
 
     assert len(alerts) == 1, 'one alert'
-    assert 'Address already in use' in alerts[0], 'reason'
+    # The text of strerror() differs between libcs: glibc says "Address
+    # already in use", musl says "Address in use".
+    assert os.strerror(errno.EADDRINUSE) in alerts[0], 'reason'
 
     assert _get(name).startswith('HTTP/1.1 200'), 'first unitd'
 

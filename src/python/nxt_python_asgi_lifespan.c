@@ -19,6 +19,7 @@ typedef struct  {
     PyObject_HEAD
     nxt_py_asgi_ctx_data_t  *ctx_data;
     int                     disabled;
+    int                     finished;
     int                     startup_received;
     int                     startup_sent;
     int                     shutdown_received;
@@ -158,6 +159,7 @@ nxt_py_asgi_lifespan_target_startup(nxt_py_asgi_ctx_data_t *ctx_data,
      */
     lifespan->ctx_data = ctx_data;
     lifespan->disabled = 0;
+    lifespan->finished = 0;
     lifespan->startup_received = 0;
     lifespan->startup_sent = 0;
     lifespan->shutdown_received = 0;
@@ -355,7 +357,9 @@ nxt_py_asgi_lifespan_target_shutdown(nxt_py_asgi_lifespan_t *lifespan)
     PyObject                *msg, *future, *res;
     nxt_py_asgi_ctx_data_t  *ctx_data;
 
-    if (nxt_slow_path(lifespan == NULL || lifespan->disabled)) {
+    if (nxt_slow_path(lifespan == NULL || lifespan->disabled
+                      || lifespan->finished))
+    {
         return NXT_UNIT_OK;
     }
 
@@ -478,6 +482,9 @@ nxt_py_asgi_lifespan_send(PyObject *self, PyObject *dict)
     }
 
     type_str = PyUnicode_AsUTF8AndSize(type, &type_len);
+    if (nxt_slow_path(type_str == NULL)) {
+        return NULL;
+    }
 
     nxt_unit_debug(NULL, "asgi_lifespan_send type is '%.*s'",
                    (int) type_len, type_str);
@@ -525,7 +532,12 @@ nxt_py_asgi_lifespan_send_startup(nxt_py_asgi_lifespan_t *lifespan, int v,
         if (nxt_fast_path(message != NULL && PyUnicode_Check(message))) {
             message_str = PyUnicode_AsUTF8AndSize(message, &message_len);
 
-            nxt_unit_error(NULL, "%.*s", (int) message_len, message_str);
+            if (nxt_fast_path(message_str != NULL)) {
+                nxt_unit_error(NULL, "%.*s", (int) message_len, message_str);
+
+            } else {
+                nxt_python_print_exception();
+            }
         }
     }
 
@@ -601,6 +613,12 @@ nxt_py_asgi_lifespan_done(PyObject *self, PyObject *future)
     nxt_unit_debug(NULL, "asgi_lifespan_done");
 
     lifespan = (nxt_py_asgi_lifespan_t *) self;
+
+    /*
+     * The application has returned, so nothing can answer a later
+     * "lifespan.shutdown".  A wait for the answer would not end.
+     */
+    lifespan->finished = 1;
 
     if (lifespan->startup_sent == 0) {
         lifespan->disabled = 1;

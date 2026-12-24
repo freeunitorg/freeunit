@@ -48,6 +48,8 @@ mmap
 mprotect
 munmap
 open
+pipe2
+poll
 prctl
 pread64
 prlimit64

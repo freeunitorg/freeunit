@@ -759,6 +759,7 @@ nxt_port_ctrunc_test_queue(nxt_thread_t *thr)
     nxt_mp_t                  *mp;
     int                        notify;
     nxt_int_t                  ret;
+    nxt_uint_t                 i;
     nxt_port_t                *port;
     nxt_task_t                *task;
     nxt_runtime_t             *rt, *saved_rt;
@@ -909,6 +910,29 @@ nxt_port_ctrunc_test_queue(nxt_thread_t *thr)
     }
 
     /*
+     * A refused wake-up has no marker.  Counted as a message, it took the
+     * marker of the next one.
+     */
+    port_msg.type = _NXT_PORT_MSG_READ_QUEUE;
+
+    if (nxt_slow_path(nxt_port_ctrunc_test_send_bad(thr, port->pair[1],
+                                                    &port_msg) != NXT_OK))
+    {
+        goto done;
+    }
+
+    port_msg.type = _NXT_PORT_MSG_QUIT;
+
+    port->socket.read_ready = 1;
+    port->socket.read_handler(task, &port->socket, NULL);
+
+    if (port->from_socket != 0) {
+        nxt_log_alert(thr->log, "port ctrunc test: a refused wake-up set "
+                      "from_socket to %d", (int) port->from_socket);
+        goto done;
+    }
+
+    /*
      * The point of the counter: the very next message still has to arrive.
      */
     if (nxt_slow_path(nxt_port_ctrunc_test_send_good(thr, port->pair[1],
@@ -1000,6 +1024,37 @@ nxt_port_ctrunc_test_queue(nxt_thread_t *thr)
                       "message left queue->nitems at %uD, was %uD",
                       (uint32_t) nxt_atomic_load(&queue->nitems),
                       (uint32_t) nitems);
+        goto done;
+    }
+
+    /*
+     * Two messages with no marker, then two with one.  The second message
+     * read ahead was dropped, and after it every second message of the port.
+     * Now all are delivered but the last, which waits for a marker.
+     */
+    nxt_port_ctrunc_test_delivered = 0;
+
+    for (i = 0; i < 4; i++) {
+        if (nxt_slow_path(nxt_port_ctrunc_test_send_good(thr, port->pair[1],
+                                                         &port_msg) != NXT_OK))
+        {
+            goto done;
+        }
+
+        if (i >= 2
+            && nxt_slow_path(nxt_port_ctrunc_test_notify(thr, queue) != NXT_OK))
+        {
+            goto done;
+        }
+
+        port->socket.read_ready = 1;
+        port->socket.read_handler(task, &port->socket, NULL);
+    }
+
+    if (nxt_port_ctrunc_test_delivered != 3) {
+        nxt_log_alert(thr->log, "port ctrunc test: %ui of 3 messages "
+                      "delivered after two with no marker",
+                      nxt_port_ctrunc_test_delivered);
         goto done;
     }
 

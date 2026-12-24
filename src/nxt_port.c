@@ -16,6 +16,7 @@
 static void nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_pid_t pid);
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+static void nxt_port_queue_unmap(nxt_port_t *port);
 
 static nxt_atomic_uint_t nxt_port_last_id = 1;
 
@@ -156,10 +157,36 @@ nxt_port_new(nxt_task_t *task, nxt_port_id_t id, nxt_pid_t pid,
 void
 nxt_port_close(nxt_task_t *task, nxt_port_t *port)
 {
-    size_t  size;
-
     nxt_debug(task, "port %p %d:%d close, type %d", port, port->pid,
               port->id, port->type);
+
+    if (port->queue_fd != -1) {
+        nxt_fd_close(port->queue_fd);
+        port->queue_fd = -1;
+    }
+
+    if (port->main_app_port != NULL) {
+        /*
+         * A port of an application process in the router.  A request on
+         * another engine holds a reference to the port and can be inside
+         * nxt_port_socket_write2() now, with no lock.  So the queue stays
+         * mapped, and the descriptor stays open and its number cannot be
+         * reused, until nxt_port_release() drops them.  The port is closed
+         * for everybody else: pair[1] is -1.  The router never has the read
+         * end of such a port, so pair[0] keeps the descriptor.
+         */
+
+        if (port->pair[1] != -1) {
+            port->pair[0] = port->pair[1];
+            port->pair[1] = -1;
+
+            if (port->app != NULL) {
+                nxt_router_app_port_close(task, port);
+            }
+        }
+
+        return;
+    }
 
     if (port->pair[0] != -1) {
         nxt_port_rpc_close(task, port);
@@ -177,13 +204,17 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
         }
     }
 
-    if (port->queue_fd != -1) {
-        nxt_fd_close(port->queue_fd);
-        port->queue_fd = -1;
-    }
+    nxt_port_queue_unmap(port);
+}
+
+
+static void
+nxt_port_queue_unmap(nxt_port_t *port)
+{
+    size_t  size;
 
     if (port->queue != NULL) {
-        size = (port->id == (nxt_port_id_t) -1) ? sizeof(nxt_app_queue_t)
+        size = (port->id == NXT_SHARED_PORT_ID) ? sizeof(nxt_app_queue_t)
                                                 : sizeof(nxt_port_queue_t);
         nxt_mem_munmap(port->queue, size);
 
@@ -236,6 +267,24 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
               port->id, port->type);
 
     port->app = NULL;
+
+    /* Still open if nxt_router_app_restart_handler() replaced it. */
+
+    if (port->id == NXT_SHARED_PORT_ID && port->pair[1] != -1) {
+        nxt_port_close(task, port);
+    }
+
+    /* Left by nxt_port_close() for the engines that held the port. */
+
+    if (port->main_app_port != NULL) {
+
+        if (port->pair[0] != -1) {
+            nxt_fd_close(port->pair[0]);
+            port->pair[0] = -1;
+        }
+
+        nxt_port_queue_unmap(port);
+    }
 
     /*
      * port->socket is embedded in the port, so it dies with the memory pool
@@ -313,6 +362,12 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
             nxt_alert(task, "port %p %d:%d was linked to a process without "
                       "a process reference", port, port->pid, port->id);
         }
+    }
+
+    /* See nxt_router_new_port_handler(). */
+
+    if (port->main_app_port != NULL && port->main_app_port != port) {
+        nxt_port_use(task, port->main_app_port, -1);
     }
 
     nxt_mp_release(port->mem_pool);

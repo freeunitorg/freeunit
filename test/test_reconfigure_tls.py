@@ -111,6 +111,30 @@ def test_reconfigure_tls_2():
         pytest.fail('Connection is not closed.')
 
 
+def test_reconfigure_tls_removed_idle():
+    # A connection to a TLS listener that has sent nothing yet waits for its
+    # first bytes.  The reconfiguration keeps the listener and removes "tls"
+    # from it, and then the ClientHello arrives.  The router read the TLS
+    # configuration of the listener again, found none and called through a
+    # null pointer: the router process exited on SIGSEGV, which the fixture
+    # reports as a changed router pid.
+    ssl_sock = create_socket()
+
+    # Waiting for connection completion.
+    # Delay should be more than TCP_DEFER_ACCEPT.
+    time.sleep(1.5)
+
+    assert 'success' in client.conf({"pass": "routes"}, 'listeners/*:8080')
+
+    # The router closes the connection: an EOF or a reset for the client.
+    with pytest.raises(OSError):
+        ssl_sock.do_handshake()
+
+    ssl_sock.close()
+
+    assert client.get()['status'] == 200, 'plain listener'
+
+
 def test_reconfigure_tls_3():
     if option.configure_flag['asan']:
         pytest.skip('not yet, router crash')
