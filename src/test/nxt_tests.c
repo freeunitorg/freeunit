@@ -684,6 +684,26 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_event_oneshot_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_select_engine_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_file_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_sockaddr_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_time_formats_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_port_use_unless_zero_test(thr) != NXT_OK) {
         return 1;
     }
