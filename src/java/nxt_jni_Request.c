@@ -666,7 +666,10 @@ nxt_java_Request_log(JNIEnv *env, jclass cls, jlong req_info_ptr, jstring msg,
         return;
     }
 
-    nxt_unit_req_log(req, NXT_UNIT_LOG_INFO, "%.*s", msg_len, msg_str);
+    /* "msg_len" is in UTF-16 units, and "msg_str" can be longer. */
+    msg_len = (*env)->GetStringUTFLength(env, msg);
+
+    nxt_unit_req_log(req, NXT_UNIT_LOG_INFO, "%.*s", (int) msg_len, msg_str);
 
     (*env)->ReleaseStringUTFChars(env, msg, msg_str);
 }
@@ -687,7 +690,10 @@ nxt_java_Request_trace(JNIEnv *env, jclass cls, jlong req_info_ptr, jstring msg,
         return;
     }
 
-    nxt_unit_req_debug(req, "%.*s", msg_len, msg_str);
+    /* "msg_len" is in UTF-16 units, and "msg_str" can be longer. */
+    msg_len = (*env)->GetStringUTFLength(env, msg);
+
+    nxt_unit_req_debug(req, "%.*s", (int) msg_len, msg_str);
 
     (*env)->ReleaseStringUTFChars(env, msg, msg_str);
 #endif
