@@ -1199,7 +1199,6 @@ void
 nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
     nxt_fd_t fd)
 {
-    nxt_buf_t      *b;
     nxt_port_t     *port;
     nxt_process_t  *process;
 
@@ -1215,25 +1214,48 @@ nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
 
         port = nxt_process_port_first(process);
 
-        b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
-                              sizeof(nxt_uint_t), 0);
-        if (nxt_slow_path(b == NULL)) {
+        if (port->type == NXT_PROCESS_APP && port->queue == NULL) {
+            /*
+             * An application process that is starting: the queue of its port
+             * comes with its NEW_PORT.  A message written now goes to the
+             * bare socket, with no READ_SOCKET mark, and libunit suspends
+             * it until it reads the mark of a later message.  It then takes
+             * each message on the socket one mark late, so the first request
+             * waits for a shared memory segment that has arrived already.
+             * nxt_main_new_port_handler() sends the files instead.
+             */
             continue;
         }
 
-        b->mem.free = nxt_cpymem(b->mem.free, &slot, sizeof(nxt_uint_t));
-
-        if (nxt_slow_path(nxt_port_socket_write(task, port,
-                                                NXT_PORT_MSG_CHANGE_FILE,
-                                                fd, 0, 0, b) != NXT_OK))
-        {
-            /* Still ours: the port layer takes the buffer only on NXT_OK. */
-
-            nxt_work_queue_add(&task->thread->engine->fast_work_queue,
-                               b->completion_handler, task, b, b->parent);
-        }
+        nxt_port_send_log_file(task, port, slot, fd);
 
     } nxt_runtime_process_loop;
+}
+
+
+void
+nxt_port_send_log_file(nxt_task_t *task, nxt_port_t *port, nxt_uint_t slot,
+    nxt_fd_t fd)
+{
+    nxt_buf_t  *b;
+
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
+                          sizeof(nxt_uint_t), 0);
+    if (nxt_slow_path(b == NULL)) {
+        return;
+    }
+
+    b->mem.free = nxt_cpymem(b->mem.free, &slot, sizeof(nxt_uint_t));
+
+    if (nxt_slow_path(nxt_port_socket_write(task, port,
+                                            NXT_PORT_MSG_CHANGE_FILE,
+                                            fd, 0, 0, b) != NXT_OK))
+    {
+        /* Still ours: the port layer takes the buffer only on NXT_OK. */
+
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           b->completion_handler, task, b, b->parent);
+    }
 }
 
 
