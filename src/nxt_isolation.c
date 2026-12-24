@@ -49,7 +49,15 @@ static nxt_int_t nxt_isolation_set_lang_mounts(nxt_task_t *task,
     nxt_process_t *process, nxt_array_t *syspaths);
 static int nxt_cdecl nxt_isolation_mount_compare(const void *v1,
     const void *v2);
+#if (NXT_HAVE_CLONE_NEWNS)
+static nxt_bool_t nxt_isolation_has_mounts(nxt_process_t *process);
+static nxt_err_t nxt_isolation_test_mount_ns(nxt_task_t *task);
+#endif
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
+static void nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
+    const u_char *dst, const u_char *rel);
+static nxt_int_t nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
+    const u_char *dst, const u_char *rel, nxt_bool_t create, int *fdp);
 
 #if (NXT_HAVE_LINUX_PIVOT_ROOT) && (NXT_HAVE_CLONE_NEWNS)
 static nxt_int_t nxt_isolation_pivot_root(nxt_task_t *task, const char *rootfs);
@@ -129,6 +137,7 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 
 #if (NXT_HAVE_ISOLATION_ROOTFS)
     if (process->isolation.rootfs != NULL) {
+        nxt_uid_t  uid;
         nxt_int_t  has_mnt;
 
         ret = nxt_isolation_set_mounts(task, process, &app_conf->type);
@@ -137,12 +146,17 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
         }
 
 #if (NXT_HAVE_CLONE_NEWNS)
-        has_mnt = nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS);
+        has_mnt = nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+                  && !process->isolation.automount_ns;
 #else
         has_mnt = 0;
 #endif
 
-        if (process->user_cred->uid == 0 && !has_mnt) {
+        /* Without CAP_SETUID the application keeps the user of unitd. */
+        uid = (process->user_cred != NULL) ? process->user_cred->uid
+                                           : nxt_euid;
+
+        if (uid == 0 && !has_mnt) {
             nxt_log(task, NXT_LOG_WARN,
                     "setting user \"root\" with \"rootfs\" is unsafe without "
                     "\"mount\" namespace isolation");
@@ -632,6 +646,9 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
     nxt_int_t              ret, cap_chroot;
     nxt_runtime_t          *rt;
     nxt_app_lang_module_t  *lang;
+#if (NXT_HAVE_CLONE_NEWNS)
+    nxt_err_t              err;
+#endif
 
     rt = task->thread->runtime;
     cap_chroot = rt->capabilities.chroot;
@@ -657,8 +674,129 @@ nxt_isolation_set_mounts(nxt_task_t *task, nxt_process_t *process,
 
     process->isolation.cleanup = nxt_isolation_unmount_all;
 
+#if (NXT_HAVE_CLONE_NEWNS)
+    /*
+     * The mounts of a rootfs are always made in a mount namespace of the
+     * prototype, also when the configuration asks for none.  The kernel
+     * removes them when the last process of the application exits.  So the
+     * main process, which is root, never unmounts in a directory that the
+     * application user can write, and a new prototype never mounts over the
+     * mounts of an old one.
+     *
+     * Without "mount" in "namespaces" the root is still changed by chroot().
+     *
+     * The host can refuse the namespace and allow the mounts, for example
+     * with user.max_mnt_namespaces=0 or "RestrictNamespaces=" of systemd.
+     * Up to 1.37.3 the application started there, so the mounts are then
+     * made in the namespace of the main process, as before, with a warning.
+     * This is deprecated: 1.38 is to refuse the start.
+     *
+     * The main process follows no symlink when it unmounts them: the
+     * application user can point one at a mount of the host.  So a mount
+     * behind a symlink of the rootfs, such as "tmp -> var/tmp", stays then.
+     */
+    if (!nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+        && nxt_isolation_has_mounts(process))
+    {
+        err = nxt_isolation_test_mount_ns(task);
+
+        if (nxt_fast_path(err == 0)) {
+            process->isolation.clone.flags |= CLONE_NEWNS;
+            process->isolation.automount_ns = 1;
+
+        } else {
+            nxt_log(task, NXT_LOG_WARN, "the host refuses a mount namespace "
+                    "for %s %E.  Its mounts, such as /tmp, are made on the "
+                    "host, and applications with the same \"rootfs\" share "
+                    "them.  This is deprecated: Unit 1.38 will not start the "
+                    "application.  Allow unshare(CLONE_NEWNS), or turn off "
+                    "\"procfs\", \"tmpfs\" and \"language_deps\" in "
+                    "\"automount\"", process->name, err);
+        }
+    }
+#endif
+
     return NXT_OK;
 }
+
+
+#if (NXT_HAVE_CLONE_NEWNS)
+
+/*
+ * Whether nxt_isolation_prepare_rootfs() has a destination to mount.  Like
+ * that function, it skips a host path that does not exist: an application
+ * without mounts must start without the right to call unshare().
+ */
+
+static nxt_bool_t
+nxt_isolation_has_mounts(nxt_process_t *process)
+{
+    size_t          i, n;
+    struct stat     st;
+    nxt_fs_mount_t  *mnt;
+
+    n = process->isolation.mounts->nelts;
+    mnt = process->isolation.mounts->elts;
+
+    for (i = 0; i < n; i++) {
+        if (mnt[i].deps && !process->isolation.automount.language_deps) {
+            continue;
+        }
+
+        if (mnt[i].type == NXT_FS_BIND
+            && stat((const char *) mnt[i].src, &st) != 0)
+        {
+            continue;
+        }
+
+        return 1;
+    }
+
+    return 0;
+}
+
+
+/*
+ * Try the two calls that a mount namespace for the mounts needs, in a child
+ * process, so that the main process stays where it is.  Returns 0 or the
+ * error.  A seccomp filter can also kill the child.
+ */
+
+static nxt_err_t
+nxt_isolation_test_mount_ns(nxt_task_t *task)
+{
+    int        status;
+    nxt_pid_t  pid, ret;
+
+    pid = fork();
+
+    if (nxt_slow_path(pid == -1)) {
+        nxt_alert(task, "fork() failed %E", nxt_errno);
+        return 0;
+    }
+
+    if (pid == 0) {
+        if (unshare(CLONE_NEWNS) != 0
+            || mount("", "/", "", MS_REC | MS_SLAVE, "") != 0)
+        {
+            _exit(nxt_errno);
+        }
+
+        _exit(0);
+    }
+
+    do {
+        ret = waitpid(pid, &status, 0);
+    } while (ret == -1 && nxt_errno == EINTR);
+
+    if (nxt_slow_path(ret != pid || !WIFEXITED(status))) {
+        return EPERM;
+    }
+
+    return WEXITSTATUS(status);
+}
+
+#endif
 
 
 static nxt_int_t
@@ -799,35 +937,50 @@ nxt_isolation_mount_compare(const void *v1, const void *v2)
 void
 nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
 {
-    size_t                   n;
+    int                      rootfs_fd;
+    size_t                   n, rootfs_len;
     nxt_array_t              *mounts;
-    nxt_runtime_t            *rt;
+    const u_char             *rootfs_path;
     nxt_fs_mount_t           *mnt;
     nxt_process_automount_t  *automount;
-
-    rt = task->thread->runtime;
-
-    if (!rt->capabilities.setid) {
-        return;
-    }
 
     nxt_debug(task, "unmount all (%s)", process->name);
 
 #if (NXT_HAVE_CLONE_NEWNS)
     /*
-     * A worker that ran in its own mount namespace had all of its mounts
-     * reaped by the kernel when that namespace died on process exit.
-     * Unmounting the same host paths here is both pointless (the mounts are
-     * not present in the host namespace — this is the EINVAL we used to log)
-     * and unsafe: it races the next worker generation's prototype, which
-     * mounts the identical <rootfs>/proc path (freeunitorg/freeunit#83).
-     * The non-namespaced (chroot) path below still needs the host-side
-     * umount2, so only skip when CLONE_NEWNS was in effect.
+     * The mounts were made in the mount namespace of the prototype, see
+     * nxt_isolation_set_mounts().  The kernel removed them with the last
+     * process in that namespace, and they were never in the namespace of
+     * the main process.  The walk below is for systems without mount
+     * namespaces and for a host that refuses them.
      */
     if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
         return;
     }
 #endif
+
+    /*
+     * This runs as root in the main process, after the prototype exited,
+     * and the prototype may have failed before it mounted a destination
+     * because the path goes through a symlink.  The rootfs can be writable
+     * by the application user, so unmounting by path could detach a host
+     * mount the symlink points at.  Walk each destination as
+     * nxt_isolation_prepare_rootfs() did and unmount the directory found.
+     */
+    rootfs_path = process->isolation.rootfs;
+    rootfs_len = nxt_strlen(rootfs_path);
+
+#if defined(O_PATH)
+    rootfs_fd = open((const char *) rootfs_path,
+                     O_PATH | O_DIRECTORY | O_CLOEXEC);
+#else
+    rootfs_fd = open((const char *) rootfs_path,
+                     O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+    if (nxt_slow_path(rootfs_fd == -1)) {
+        nxt_alert(task, "open rootfs(%s) %E", rootfs_path, nxt_errno);
+        return;
+    }
 
     automount = &process->isolation.automount;
     mounts = process->isolation.mounts;
@@ -841,8 +994,44 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
             continue;
         }
 
-        nxt_fs_unmount(mnt[n].dst);
+        /* nxt_isolation_prepare_rootfs() refuses any other destination. */
+        if (nxt_slow_path(nxt_strlen(mnt[n].dst) <= rootfs_len
+                          || memcmp(mnt[n].dst, rootfs_path, rootfs_len) != 0
+                          || mnt[n].dst[rootfs_len] != '/'))
+        {
+            continue;
+        }
+
+        nxt_isolation_unmount_dst(task, rootfs_fd, mnt[n].dst,
+                                  mnt[n].dst + rootfs_len + 1);
     }
+
+    close(rootfs_fd);
+}
+
+
+/*
+ * Unmount the mount at the destination dst, relative path rel.  The walk
+ * follows no symlink and does not return the rootfs, so a symlink that the
+ * application user put in the rootfs cannot send the unmount to another
+ * mount or to the rootfs.
+ */
+
+static void
+nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd, const u_char *dst,
+    const u_char *rel)
+{
+    int        fd;
+    nxt_int_t  ret;
+
+    ret = nxt_isolation_mount_dst_open(task, rootfs_fd, dst, rel, 0, &fd);
+    if (ret != NXT_OK) {
+        return;
+    }
+
+    nxt_fs_unmount_fd(dst, fd);
+
+    close(fd);
 }
 
 
@@ -864,19 +1053,30 @@ static nxt_bool_t  nxt_isolation_no_openat2;
  * The returned O_PATH fd pins the directory inode, not its name: the
  * directory can still be renamed after resolution.  This is a known limit
  * of fd walks.
+ *
+ * Without "create" nothing is created, and a missing component returns
+ * NXT_DECLINED with no alert: nxt_isolation_unmount_dst() opens what may
+ * have been mounted.  Also, no symlink is followed, in the rootfs or out of
+ * it: the unmount runs as root, after the application user had time to
+ * change the rootfs.
+ *
+ * The result is never the rootfs.  A link such as "tmp -> ." gives a new
+ * fd for the rootfs, so the check compares st_dev and st_ino.
  */
 
 static nxt_int_t
 nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const u_char *dst, const u_char *rel, int *fdp)
+    const u_char *dst, const u_char *rel, nxt_bool_t create, int *fdp)
 {
     int        fd, parent, flags;
+    nxt_int_t  ret;
 #if (NXT_HAVE_OPENAT2)
     int        tries;
 #endif
-    char       *path, *p, *comp, save;
-    size_t     len;
-    nxt_err_t  err;
+    char         *path, *p, *comp, save;
+    size_t       len;
+    nxt_err_t    err;
+    struct stat  st, rootfs_st;
 #if (NXT_HAVE_OPENAT2)
     struct open_how  how;
 #endif
@@ -906,6 +1106,7 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 
     parent = rootfs_fd;
     p = path;
+    ret = NXT_ERROR;
 
     for ( ;; ) {
         while (*p == '/') {
@@ -937,7 +1138,10 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             goto fail;
         }
 
-        if (mkdirat(parent, comp, 0777) != 0 && nxt_errno != EEXIST) {
+        if (create
+            && mkdirat(parent, comp, 0777) != 0
+            && nxt_errno != EEXIST)
+        {
             nxt_alert(task, "mount destination %s: mkdirat(\"%s\") %E",
                       dst, comp, nxt_errno);
             goto fail;
@@ -950,6 +1154,10 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             nxt_memzero(&how, sizeof(how));
             how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
             how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+
+            if (!create) {
+                how.resolve |= RESOLVE_NO_SYMLINKS;
+            }
 
             /*
              * Resolve the full prefix from rootfs_fd, not comp from parent.
@@ -972,8 +1180,20 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
                 err = nxt_errno;
 
                 if (err == ENOENT) {
+                    if (!create) {
+                        ret = NXT_DECLINED;
+                        goto fail;
+                    }
+
                     nxt_alert(task, "mount destination %s: component \"%s\" "
                               "cannot be resolved beneath rootfs", dst, comp);
+                    goto fail;
+                }
+
+                /* RESOLVE_NO_SYMLINKS gives ELOOP for a symlink. */
+                if (!create && (err == ELOOP || err == ENOTDIR)) {
+                    nxt_alert(task, "mount destination %s: component \"%s\" "
+                              "is a symlink or not a directory", dst, comp);
                     goto fail;
                 }
 
@@ -1007,6 +1227,11 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
             if (fd == -1) {
                 err = nxt_errno;
 
+                if (err == ENOENT && !create) {
+                    ret = NXT_DECLINED;
+                    goto fail;
+                }
+
                 /*
                  * Linux returns ENOTDIR for a symlink opened with
                  * O_NOFOLLOW | O_DIRECTORY.  POSIX allows ELOOP, and
@@ -1036,9 +1261,18 @@ nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 
     nxt_free(path);
 
-    if (nxt_slow_path(parent == rootfs_fd)) {
+    if (nxt_slow_path(fstat(rootfs_fd, &rootfs_st) != 0
+                      || fstat(parent, &st) != 0))
+    {
+        nxt_alert(task, "mount destination %s: fstat() %E", dst, nxt_errno);
+        goto fail_rootfs;
+    }
+
+    if (nxt_slow_path(st.st_dev == rootfs_st.st_dev
+                      && st.st_ino == rootfs_st.st_ino))
+    {
         nxt_alert(task, "mount destination %s is the rootfs", dst);
-        return NXT_ERROR;
+        goto fail_rootfs;
     }
 
     *fdp = parent;
@@ -1053,6 +1287,14 @@ fail:
 
     nxt_free(path);
 
+    return ret;
+
+fail_rootfs:
+
+    if (parent != rootfs_fd) {
+        close(parent);
+    }
+
     return NXT_ERROR;
 }
 
@@ -1061,14 +1303,16 @@ fail:
 
 /*
  * Lets src/test/nxt_isolation_mount_dst_test.c run the walk above.  When
- * fallback is set, the walk does not call openat2().  It takes the
- * O_NOFOLLOW branch, as after ENOSYS, EPERM or EINVAL.  *openat2_used is
- * set when the walk did not switch to that branch.
+ * create is not set, the walk is the one of the unmount.  When fallback is
+ * set, the walk does not call openat2().  It takes the O_NOFOLLOW branch,
+ * as after ENOSYS, EPERM or EINVAL.  *openat2_used is set when the walk did
+ * not switch to that branch.
  */
 
 nxt_int_t
 nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
-    const char *rel, nxt_bool_t fallback, nxt_bool_t *openat2_used, int *fdp)
+    const char *rel, nxt_bool_t create, nxt_bool_t fallback,
+    nxt_bool_t *openat2_used, int *fdp)
 {
     nxt_int_t  ret;
 
@@ -1077,7 +1321,7 @@ nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
 #endif
 
     ret = nxt_isolation_mount_dst_open(task, rootfs_fd, (const u_char *) rel,
-                                       (const u_char *) rel, fdp);
+                                       (const u_char *) rel, create, fdp);
 
 #if (NXT_HAVE_OPENAT2)
     *openat2_used = !nxt_isolation_no_openat2;
@@ -1125,10 +1369,24 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
      * Detach the whole namespace from the host peer group *before* mounting.
      * MS_PRIVATE (not MS_SLAVE) is required: a slave still receives propagation
      * from its former master, so a host umount would propagate back in.
+     *
+     * A namespace that is only for the mounts (automount_ns) is a slave.
+     * The application is in a chroot() and saw, before it had a namespace,
+     * what the host mounted and unmounted later below the rootfs.  As a
+     * slave it still does, when the host mounts are shared.  A slave sends
+     * nothing to the host: no mount below, and no unmount of a copy of a
+     * host directory, reaches the host.
      */
     if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
-        if (nxt_slow_path(mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0)) {
-            nxt_alert(task, "mount(\"/\", MS_REC|MS_PRIVATE) %E", nxt_errno);
+        unsigned long  type;
+
+        type = process->isolation.automount_ns ? MS_SLAVE : MS_PRIVATE;
+
+        if (nxt_slow_path(mount("", "/", "", MS_REC | type, "") != 0)) {
+            nxt_alert(task, "mount(\"/\", MS_REC|%s) %E",
+                      process->isolation.automount_ns ? "MS_SLAVE"
+                                                      : "MS_PRIVATE",
+                      nxt_errno);
             return NXT_ERROR;
         }
     }
@@ -1197,7 +1455,8 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
         }
 
         ret = nxt_isolation_mount_dst_open(task, rootfs_fd, dst,
-                                           dst + rootfs_len + 1, &mnt_dst_fd);
+                                           dst + rootfs_len + 1, 1,
+                                           &mnt_dst_fd);
         if (nxt_slow_path(ret != NXT_OK)) {
             goto undo;
         }
@@ -1223,13 +1482,21 @@ undo:
     /*
      * Unmount only the destinations that this call mounted.  A skipped or
      * failed destination is not mounted, and its path can go through a
-     * symlink.
+     * symlink.  The walk is the one of nxt_isolation_unmount_all().
      */
     n = i;
 
+#if (NXT_HAVE_CLONE_NEWNS)
+    /* This process exits now, and the kernel removes its mount namespace. */
+    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
+        n = 0;
+    }
+#endif
+
     for (i = 0; i < n; i++) {
         if (mounted[i]) {
-            nxt_fs_unmount(mnt[i].dst);
+            nxt_isolation_unmount_dst(task, rootfs_fd, mnt[i].dst,
+                                      mnt[i].dst + rootfs_len + 1);
         }
     }
 
@@ -1252,7 +1519,9 @@ nxt_isolation_change_root(nxt_task_t *task, nxt_process_t *process)
 
     nxt_debug(task, "change root: %s", rootfs);
 
-    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)) {
+    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+        && !process->isolation.automount_ns)
+    {
         ret = nxt_isolation_pivot_root(task, rootfs);
 
     } else {

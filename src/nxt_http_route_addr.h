@@ -47,6 +47,7 @@ typedef struct {
 typedef struct {
     uint8_t       match_type:2;
     uint8_t       negative:1;
+    uint8_t       malformed:1;  /* A bad IPv4 address with a prefix. */
     uint8_t       addr_family;
 
     struct {

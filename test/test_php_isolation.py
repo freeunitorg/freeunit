@@ -96,10 +96,9 @@ def test_php_isolation_rootfs_credential_without_mount(is_su, require,
 
     client.load('phpinfo')
 
-    # A new user namespace without a new mount namespace cannot mount
-    # anything: the child stays in the parent's mount namespace, owned by
-    # the initial user namespace.  The automounts default to on, so this
-    # config could never start; it must be refused at configuration time.
+    # With "credential" the root must be changed with pivot_root(), so
+    # "mount" is needed, too.  The automounts default to on, so this config
+    # must be refused at configuration time.
     resp = client.conf(
         {'rootfs': temp_dir, 'namespaces': {'credential': True}},
         'applications/phpinfo/isolation',
@@ -119,6 +118,10 @@ def test_php_isolation_rootfs_credential_without_mount(is_su, require,
     # arms fire here whatever the module declares.
     assert '"procfs": false' in detail, 'detail names the procfs knob'
     assert '"tmpfs": false' in detail, 'detail names the tmpfs knob'
+
+    # The procfs of a new user namespace also needs a new PID namespace.
+    # test_php_isolation_rootfs_credential_with_mount() starts this config.
+    assert '{"mount": true, "pid": true}' in detail, 'detail names pid'
 
     # An explicit "mount": false is the same thing.
     resp = client.conf(

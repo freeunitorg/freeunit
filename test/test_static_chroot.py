@@ -137,6 +137,32 @@ def test_static_chroot_empty():
     assert client.get(url=test_path)['status'] == 200, 'empty relative'
 
 
+def test_static_chroot_variable_empty(temp_dir):
+    Path(f'{temp_dir}/assets/dir/link').symlink_to(
+        f'{temp_dir}/assets/index.html'
+    )
+
+    share = f'{temp_dir}/assets$uri'
+
+    assert 'success' in update_action('$arg_root', share)
+
+    # The link leads out of the chroot.
+    root = f'{temp_dir}/assets/dir'
+
+    assert client.get(url=f'/dir/file?root={root}')['status'] == 200
+    assert client.get(url=f'/dir/link?root={root}')['status'] == 404
+
+    # A template that gives an empty string must not remove the chroot.
+    assert client.get(url='/dir/link')['status'] == 404, 'empty chroot'
+    assert client.get(url='/dir/link?root=')['status'] == 404, 'empty chroot 2'
+
+    assert 'success' in client.conf(
+        {'share': share, 'chroot': '$arg_root', 'fallback': {'return': 204}},
+        'routes/0/action',
+    )
+    assert client.get(url='/dir/link')['status'] == 204, 'fallback'
+
+
 def test_static_chroot_relative(require):
     require({'privileged_user': False})
 

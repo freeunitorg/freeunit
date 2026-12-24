@@ -106,6 +106,9 @@ jobs:
     # *host* -- "make release" on Alpine -- is not built here.  The make rule
     # for that host is checked below instead, which is the part that can be
     # checked without a musl runner.
+    # Not on a pull request: it runs on the master push, a tag and the
+    # weekly run.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     defaults:
