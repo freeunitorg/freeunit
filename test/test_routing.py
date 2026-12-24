@@ -2380,6 +2380,11 @@ def test_routes_match_source():
         }
     )
     route_match({"source": ["2001::", "[2002::]:8000", "[2003::]:8080-8090"]})
+    route_match({"source": ["1:2:3:4:5:6:7::", "1:2:3:4:5:6:7::/112"]})
+
+    # Not valid, but a stored configuration can have it.
+    route_match({"source": ["fe80::1:", "[fe80::1:]:8080"]})
+
     route_match(
         {
             "source": [
