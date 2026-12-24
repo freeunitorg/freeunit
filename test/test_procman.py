@@ -1,9 +1,9 @@
 import shutil
-import subprocess
 import time
 
 import pytest
 
+from conftest import unit_ps
 from unit.applications.lang.python import ApplicationPython
 from unit.option import option
 
@@ -37,11 +37,11 @@ def pids_for_process(count=None, timeout=10, exits=False, most=None):
     while True:
         # Do not sleep past the deadline: the last "ps" starts about then.
         time.sleep(max(0, min(0.2, deadline - time.monotonic())))
-        output = subprocess.check_output(['ps', 'ax'], timeout=10)
+        output = unit_ps('ax')
 
         pids = {
             line.split(None, 1)[0]
-            for line in output.decode().splitlines()
+            for line in output.splitlines()
             if f'unit: "{client.app_name}" application' in line
         }
 
@@ -125,6 +125,7 @@ def test_python_prefork_same_processes():
     assert pids.issubset(pids_new), 'prefork same processes'
 
 
+@pytest.mark.slow
 def test_python_ondemand():
     conf_proc({"spare": 0, "max": 8, "idle_timeout": 4})
 
@@ -145,6 +146,7 @@ def test_python_ondemand():
     stop_all()
 
 
+@pytest.mark.slow
 def test_python_scale_updown():
     conf_proc({"spare": 2, "max": 8, "idle_timeout": 4})
 
@@ -195,6 +197,7 @@ def test_python_reconfigure():
     stop_all()
 
 
+@pytest.mark.slow
 def test_python_idle_timeout():
     conf_proc({"spare": 0, "max": 6, "idle_timeout": 6})
 
@@ -218,6 +221,7 @@ def test_python_idle_timeout():
     assert len(pids) == 0, 'idle timed out'
 
 
+@pytest.mark.slow
 def test_python_processes_connection_keepalive():
     conf_proc({"spare": 0, "max": 6, "idle_timeout": 5})
 
@@ -303,6 +307,7 @@ def test_python_restart(temp_dir):
     ), 'method incorrect'
 
 
+@pytest.mark.slow
 def test_python_restart_longstart():
     client.load(
         'restart',

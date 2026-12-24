@@ -25,13 +25,13 @@ A client that leaves makes its process idle, but the script still runs:
 import os
 import re
 import signal
-import subprocess
 import threading
 import time
 
 import pytest
 from packaging import version
 
+from conftest import unit_ps
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.websockets import ApplicationWebsocket
 from unit.option import option
@@ -45,9 +45,7 @@ READ_TIMEOUT = 10
 
 
 def _app_pids(name=NAME):
-    out = subprocess.check_output(
-        ['ps', '-ax', '-o', 'pid', '-o', 'command']
-    ).decode()
+    out = unit_ps('-ax', '-o', 'pid', '-o', 'command')
 
     return {
         int(line.split()[0])
@@ -255,6 +253,7 @@ def test_python_idle_reap_slow_exit(threads):
     assert pid in _app_pids(), 'the process exited before the request'
 
 
+@pytest.mark.slow
 def test_python_idle_reap_stuck_process(skip_alert, wait_for_record):
     """The process does not exit after the QUIT: a thread that is not a
     daemon keeps the interpreter alive.  Its slot must be given back, so
@@ -381,6 +380,7 @@ def test_python_idle_reap_abandoned_script(skip_alert):
         _kill(pid)
 
 
+@pytest.mark.slow
 def test_python_idle_reap_asgi_ignores_disconnect(skip_alert):
     """The graceful QUIT waits for a request that never ends.  The process
     must get a QUIT that does not wait.  One application has one thread, the
@@ -406,6 +406,7 @@ def test_python_idle_reap_asgi_ignores_disconnect(skip_alert):
             _kill(pid, name)
 
 
+@pytest.mark.slow
 def test_python_idle_reap_unread_message(skip_alert):
     """Shared memory is short, so the router sends SHM_ACK to each context.
     The one that has stopped never reads it.  The process must exit."""

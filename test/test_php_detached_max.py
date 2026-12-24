@@ -12,13 +12,13 @@ prototype must never exceed "max".
 
 import os
 import signal
-import subprocess
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
+from conftest import unit_ps
 from unit.applications.lang.php import ApplicationPHP
 from unit.control import Control
 from unit.option import option
@@ -44,9 +44,7 @@ def worker_pids(name='detached_worker'):
     point here -- it is still a live PHP process holding memory and a slot.
     """
 
-    output = subprocess.check_output(
-        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
-    ).decode()
+    output = unit_ps('ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=')
 
     rows = [p for p in (l.split(None, 2) for l in output.splitlines())
             if len(p) == 3]
@@ -161,6 +159,7 @@ def test_php_detached_response_overlaps_the_script(release):
     assert os.path.exists(done), 'the detached work ran to completion'
 
 
+@pytest.mark.slow
 def test_php_detached_work_does_not_exceed_max(release):
     """A parked request must not add a second live PHP child under max: 1.
 
@@ -285,6 +284,7 @@ def test_php_detached_parked_request_times_out(release):
     assert drain(), 'the count cleared again'
 
 
+@pytest.mark.slow
 def test_php_detached_start_after_the_worker_went_idle(release):
     """A detached start for a worker the router has already parked as idle.
 
@@ -374,6 +374,7 @@ def test_php_detached_start_after_the_worker_went_idle(release):
     assert os.path.exists(done), 'the detached work ran to completion'
 
 
+@pytest.mark.slow
 def test_php_timed_out_request_keeps_the_worker_busy(release):
     """A request the router gave up on must not free the worker running it.
 
@@ -455,6 +456,7 @@ def test_php_timed_out_request_keeps_the_worker_busy(release):
     assert client.get()['status'] == 200, 'the worker serves again'
 
 
+@pytest.mark.slow
 def test_php_detached_repeated_requests_hold_the_bound():
     """Repeated detached requests must not accumulate live workers.
 

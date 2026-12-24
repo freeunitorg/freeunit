@@ -348,6 +348,7 @@ def test_app_start_timeout_range_validated():
     assert client.conf_get(f'{path}/start_timeout') == 2147483
 
 
+@pytest.mark.slow
 def test_app_start_timeout_retry_leaks_nothing():
     """Rejecting the same configuration N times must cost N times nothing.
 
@@ -606,6 +607,7 @@ def test_app_start_timeout_prototype_death_frees_the_slot(victim):
     assert len(_stuck_pids()) == 1, 'the freed slot started a process'
 
 
+@pytest.mark.slow
 def test_app_start_timeout_slow_worker_adopted():
     """A worker that only just missed the deadline is kept, not thrown away.
 
@@ -661,6 +663,7 @@ def test_app_start_timeout_slow_worker_adopted():
     assert client.get(url='/')['status'] == 200, 'the adopted worker serves'
 
 
+@pytest.mark.slow
 def test_app_start_timeout_slow_worker_survives_a_quit(findall):
     """A worker that is merely slow must ride out a quit, not be signalled.
 
@@ -718,6 +721,7 @@ def test_app_start_timeout_slow_worker_survives_a_quit(findall):
     assert client.get(url='/')['status'] == 200, 'the restarted app serves'
 
 
+@pytest.mark.slow
 def test_app_start_timeout_reconfigure_collects_orphans():
     """Replacing the application must collect what its deadlines gave up on.
 

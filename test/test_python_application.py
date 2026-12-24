@@ -12,6 +12,7 @@ import venv
 import pytest
 from packaging import version
 
+from conftest import unit_ps
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
 from unit.option import option
@@ -1260,9 +1261,7 @@ def test_python_application_upload_multiple_files():
 
 
 def _ps_rows():
-    out = subprocess.check_output(
-        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
-    ).decode()
+    out = unit_ps('ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=')
 
     return [
         parts

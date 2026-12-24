@@ -51,6 +51,7 @@ import time
 
 import pytest
 
+from conftest import unit_ps
 from unit.applications.lang.php import ApplicationPHP
 from unit.log import Log
 
@@ -185,9 +186,7 @@ STALLERS = 3
 
 def _oosm_app_pids():
     """PIDs currently serving the application, via ps (as conftest does)."""
-    out = subprocess.check_output(
-        ['ps', '-ax', '-o', 'pid', '-o', 'command']
-    ).decode()
+    out = unit_ps('-ax', '-o', 'pid', '-o', 'command')
 
     marker = f'unit: "{APP}" application'
 

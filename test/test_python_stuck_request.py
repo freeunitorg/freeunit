@@ -72,6 +72,7 @@ def test_python_stuck_request_starts_process():
     assert procs['starting'] == 0, f'and no more than one: {procs}'
 
 
+@pytest.mark.slow
 def test_python_stuck_request_no_start_without_requests():
     _load({'max': 3})
 
@@ -93,6 +94,7 @@ def test_python_stuck_request_no_start_without_requests():
     assert procs['running'] + procs['starting'] == 1, f'no request: {procs}'
 
 
+@pytest.mark.slow
 def test_python_stuck_request_max():
     _load({'max': 1})
 

@@ -3,6 +3,7 @@ import signal
 import time
 from pathlib import Path
 
+import pytest
 from unit.applications.lang.python import ApplicationPython
 from unit.log import Log
 from unit.utils import waitforfiles
@@ -72,6 +73,7 @@ def test_usr1_access_log(search_in_file, temp_dir, unit_pid, wait_for_record):
     assert search_in_file(r'/usr1', log_new) is None, 'rename new 2'
 
 
+@pytest.mark.slow
 def test_usr1_access_log_not_current(temp_dir, unit_pid, wait_for_record):
     # A request of the old configuration keeps its log open, and the next
     # configuration with the same path uses that log again.

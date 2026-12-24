@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from conftest import unit_instance
+from conftest import unit_ps
 from conftest import unit_run
 from conftest import unit_stop
 from unit.applications.lang.python import ApplicationPython
@@ -30,9 +31,7 @@ client = ApplicationPython()
 
 
 def get_cgroup(app_name):
-    output = subprocess.check_output(
-        ['ps', 'ax', '-o', 'pid', '-o', 'cmd']
-    ).decode()
+    output = unit_ps('ax', '-o', 'pid', '-o', 'cmd')
 
     pid = re.search(fr'(\d+)\s*unit: "{app_name}" application', output).group(1)
 
