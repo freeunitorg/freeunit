@@ -37,6 +37,17 @@ def makefile_var(name):
     return shlex.split(match.group(1).replace('$(EXTRA_CFLAGS)', ''))
 
 
+def module_cflags():
+    """The flags of the libraries whose headers the headers of unitd
+    include, such as njs: configure saves them for the HTTP/1 module."""
+    text = Path(f'{option.current_dir}/build/autoconf.data').read_text(
+        encoding='utf-8'
+    )
+    match = re.search(r"^NXT_HTTP1_CFLAGS='(.*)'$", text, re.M)
+
+    return shlex.split(match.group(1)) if match is not None else []
+
+
 class Unit:
     """A unitd with a modules directory of its own."""
 
@@ -64,6 +75,7 @@ class Unit:
                 *makefile_var('CC'),
                 *flags,
                 *makefile_var('NXT_INCS'),
+                *module_cflags(),
                 '-shared',
                 '-fPIC',
                 '-o',
