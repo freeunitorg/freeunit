@@ -75,7 +75,7 @@ def test_usr1_access_log_not_current(temp_dir, unit_pid, wait_for_record):
             'Host': 'localhost',
             'Content-Length': '0',
             'X-Parts': '1',
-            'X-Delay': '4',
+            'X-Delay': '8',
             'Connection': 'close',
         },
         url='/long',

@@ -4734,9 +4734,11 @@ main(void)
     nxt_port_mmap_msg_t  rec[2];
 
     static const int  whole_frame = 1, short_frame = 0,
-                      retained_frame = 11,
-                      retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
+                      retained_frame = 11;
+#ifndef NXT_MMAP_TINY_CHUNK
+    static const int  retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
                       retained_kept = PORT_MMAP_CHUNK_SIZE / 4 + 1;
+#endif
     static const int  get_port_fails = 1, process_not_found = 0;
     static const int  ctx_freed = 0, ctx_quit = 1, ctx_stays = 2;
 
@@ -5043,6 +5045,9 @@ main(void)
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_frame, NXT_UNIT_OK);
 
+#ifndef NXT_MMAP_TINY_CHUNK
+    /* A quarter of a tiny chunk is less than the header of a frame. */
+
     nxt_unit_msg_test_in_child("the largest websocket frame that is copied",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_copied, NXT_UNIT_OK);
@@ -5051,6 +5056,7 @@ main(void)
                                "its chunk",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_kept, NXT_UNIT_OK);
+#endif
 
     nxt_unit_msg_test_in_child("truncated websocket frame is refused",
                                nxt_unit_msg_test_websocket_case,

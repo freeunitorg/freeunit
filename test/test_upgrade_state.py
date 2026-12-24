@@ -42,11 +42,6 @@ FIXTURES = {
     'python': {'python': 'any'},
 }
 
-# The control API of this version refuses a part of these configurations,
-# which unitd still loads: see test_routes_source_malformed_stored.
-NOT_UPDATED = ('addresses',)
-
-
 # Answers that are not the answers of the release: the release, the fixture,
 # the method and the URL of the probe, and the response headers that are not
 # sent any more.  Any other difference fails the test, and so does an entry
@@ -78,12 +73,11 @@ UNDECIDED_REASON = (
 )
 
 
-def fixtures(skip=()):
+def fixtures():
     return [
         pytest.param((release, name), id=f'{release}-{name}')
         for release in upgrade.releases()
         for name in FIXTURES
-        if name not in skip
     ]
 
 
@@ -241,7 +235,7 @@ def test_upgrade_state_loads(stored):
     stored.report()
 
 
-@pytest.mark.parametrize('stored', fixtures(skip=NOT_UPDATED), indirect=True)
+@pytest.mark.parametrize('stored', fixtures(), indirect=True)
 def test_upgrade_state_updates(stored):
     """The control API validates the whole configuration at each change, so
     a value that it no longer takes would make every update fail."""
