@@ -31,9 +31,6 @@ Applications linked with libunit must match the version. So ship matching
 packages and tell users to [rebuild those applications][rebuild]. Check
 that the binary loads, not only that the API declarations match.
 
-Deprecate an interface before you remove it. Name the replacement and the
-first minor release that can remove it.
-
 ## 2. Keep patch releases focused on fixes
 
 A patch release holds security, reliability and regression fixes. An
@@ -145,6 +142,27 @@ them and test both. The [PCRE2 interpreter fallback](docs/pcre2-jit.md)
 keeps patterns usable when JIT compilation is unavailable. For a temporary
 second path, say when it can be removed.
 
+## 11. Break a setup in two steps
+
+A change that can break a working setup takes two releases. In the current
+release line, keep the behaviour and write a warning to the log. Name the
+file or the setting, what to use instead and the release that will change
+it. In the next minor release, make the check strict, change the behaviour
+or remove the interface. Announce both steps in `CHANGES`, as the
+[support rules](EOL.md#rules) ask for a runtime.
+
+A configuration or an application that started before an update within a
+release line must still start after it. If a security fix cannot wait for
+the next minor release, say in `CHANGES` what stops working and what to do.
+
+## 12. Never fail silently
+
+When the server refuses something, drops a value or falls back to another
+way, the log says what, why and where: at start, or when it happens. A test
+checks that line. A missing line is a bug, even if the fallback works.
+Before the [compression configuration fix][compression], the server
+accepted a setting, left compression off and wrote nothing.
+
 ## Using these principles in review
 
 Ask three questions:
@@ -158,7 +176,7 @@ Before the merge, record an exception and the maintainer's explicit
 acceptance in the pull request or commit. During coordinated disclosure,
 keep that record private. An exception cannot override a rule.
 
-Review these principles at each minor release. Keep at most ten, each
+Review these principles at each minor release. Keep at most twelve, each
 linked to a real decision or release. Remove obsolete guidance. Add a
 principle only when the same decision has come up more than once.
 
