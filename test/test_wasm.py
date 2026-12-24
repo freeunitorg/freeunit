@@ -163,4 +163,6 @@ def test_wasm_request_init_ends_response(findall):
         assert resp['status'] == 200, 'status'
         assert resp['body'] == 'init\n', 'body'
 
-    assert findall(r'\[alert\]') == [], 'no late use'
+    # A build without --debug logs only the error of the request handler.
+    record = r'\[alert\]|WASMTIME ERROR'
+    assert findall(record) == [], 'no late use'
