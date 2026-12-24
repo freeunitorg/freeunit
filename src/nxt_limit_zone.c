@@ -26,9 +26,9 @@ static void nxt_limit_refill(nxt_limit_zone_t *zone, nxt_limit_entry_t *entry,
 /*
  * SipHash-2-4 with a random key for each zone.  The keys are client
  * addresses or texts, which a client can often choose (its own /64, a
- * trusted "client_ip", or a header), and every lookup walks a chain under the zone lock.  With
- * an unkeyed hash a client can send addresses that all go to one chain;
- * without the key it cannot know which addresses collide.
+ * trusted "client_ip", or a header), and every lookup walks a chain under
+ * the zone lock.  With an unkeyed hash a client can send addresses that all
+ * go to one chain; without the key it cannot know which addresses collide.
  */
 
 #define NXT_LIMIT_ROTL(x, b)  (((x) << (b)) | ((x) >> (64 - (b))))
