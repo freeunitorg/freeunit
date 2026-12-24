@@ -1826,6 +1826,20 @@ static const nxt_str_t  nxt_http_server_error[] = {
 };
 
 
+nxt_inline nxt_bool_t
+nxt_h1p_is_chunked_field(const nxt_http_field_t *field)
+{
+    static const nxt_str_t  name = nxt_string("Transfer-Encoding");
+    static const nxt_str_t  chunked = nxt_string("chunked");
+
+    return (field->name_length == name.length
+            && field->value_length == chunked.length
+            && nxt_memcasecmp(field->name, name.start, name.length) == 0
+            && nxt_memcasecmp(field->value, chunked.start, chunked.length)
+               == 0);
+}
+
+
 #define UNKNOWN_STATUS_LENGTH  nxt_length("HTTP/1.1 999 \r\n")
 
 static void
@@ -1953,6 +1967,15 @@ nxt_h1p_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_fields_each(field, r->resp.inline_fields, r->resp.num_inline_fields,
                          r->resp.fields)
     {
+        /*
+         * The router adds the same field, and a client may refuse a response
+         * that has it twice.  Only here: without the chunked coding of the
+         * router the field can belong to a body that the application has
+         * framed.  Another coding, as "gzip", describes the body: keep it.
+         */
+        if (h1p->chunked && nxt_h1p_is_chunked_field(field)) {
+            field->skip = 1;
+        }
 
         if (!field->skip) {
             size += field->name_length + field->value_length;
