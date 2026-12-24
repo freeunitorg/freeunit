@@ -253,6 +253,7 @@ static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
 static void nxt_router_conf_end(nxt_task_t *task);
 static void nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj,
     void *data);
+static void nxt_router_socket_confs_detach(nxt_queue_t *sockets);
 static void nxt_router_conf_ready(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf);
 static void nxt_router_conf_send(nxt_task_t *task,
@@ -373,6 +374,8 @@ static void nxt_router_req_headers_ack_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, nxt_request_rpc_data_t *req_rpc_data);
 static void nxt_router_listen_socket_release(nxt_task_t *task,
     nxt_socket_conf_t *skcf);
+static void nxt_router_listen_socket_unlink(nxt_task_t *task,
+    nxt_sockaddr_t *sa);
 
 static nxt_router_start_timer_t *nxt_router_start_timer_create(nxt_task_t *task,
     nxt_app_t *app, nxt_port_t *port, nxt_port_t *dport, nxt_buf_t *b);
@@ -2876,6 +2879,13 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     nxt_router_apps_hash_use(task, rtcf, 1);
 
+    /*
+     * This must be done before the jobs are posted: until then the listeners
+     * hold their joints, so no other thread releases a conf in these queues.
+     */
+    nxt_router_socket_confs_detach(&keeping_sockets);
+    nxt_router_socket_confs_detach(&deleting_sockets);
+
     nxt_router_engines_post(router, tmcf);
 
     nxt_queue_add(&router->sockets, &updating_sockets);
@@ -2898,6 +2908,27 @@ fail:
     nxt_router_conf_error(task, tmcf);
 
     return;
+}
+
+
+/*
+ * The replaced and deleted socket confs live until their last connection is
+ * closed.  A worker thread then removes the link in nxt_router_conf_release(),
+ * maybe during a later apply.  So the link must not point to the static queue
+ * heads: that apply uses them again.
+ */
+
+static void
+nxt_router_socket_confs_detach(nxt_queue_t *sockets)
+{
+    nxt_queue_link_t  *qlk;
+
+    while (!nxt_queue_is_empty(sockets)) {
+        qlk = nxt_queue_first(sockets);
+
+        nxt_queue_remove(qlk);
+        nxt_queue_self(qlk);
+    }
 }
 
 
@@ -3013,6 +3044,7 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
 
         if (s != -1) {
             nxt_socket_close(task, s);
+            nxt_router_listen_socket_unlink(task, skcf->listen->sockaddr);
         }
 
         nxt_free(skcf->listen);
@@ -4869,6 +4901,7 @@ nxt_router_listen_socket_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 fail:
 
     nxt_socket_close(task, s);
+    nxt_router_listen_socket_unlink(task, rpc->socket_conf->listen->sockaddr);
 
     nxt_router_conf_error(task, rpc->temp_conf);
 }
@@ -6451,13 +6484,6 @@ nxt_router_listen_socket_close_finish(nxt_task_t *task,
 static void
 nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
 {
-#if (NXT_HAVE_UNIX_DOMAIN)
-    size_t                 size;
-    nxt_buf_t              *b;
-    nxt_port_t             *main_port;
-    nxt_runtime_t          *rt;
-    nxt_sockaddr_t         *sa;
-#endif
     nxt_listen_socket_t    *ls;
     nxt_thread_spinlock_t  *lock;
 
@@ -6481,22 +6507,37 @@ nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
 
     nxt_socket_close(task, ls->socket);
 
+    nxt_router_listen_socket_unlink(task, ls->sockaddr);
+
+    nxt_free(ls);
+}
+
+
+/* Asks main to remove the file of a Unix domain listener. */
+
+static void
+nxt_router_listen_socket_unlink(nxt_task_t *task, nxt_sockaddr_t *sa)
+{
 #if (NXT_HAVE_UNIX_DOMAIN)
-    sa = ls->sockaddr;
+    size_t         size;
+    nxt_buf_t      *b;
+    nxt_port_t     *main_port;
+    nxt_runtime_t  *rt;
+
     if (sa->u.sockaddr.sa_family != AF_UNIX
         || sa->u.sockaddr_un.sun_path[0] == '\0')
     {
-        goto out_free_ls;
+        return;
     }
 
-    size = nxt_sockaddr_size(ls->sockaddr);
+    size = nxt_sockaddr_size(sa);
 
     b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, size, 0);
     if (b == NULL) {
-        goto out_free_ls;
+        return;
     }
 
-    b->mem.free = nxt_cpymem(b->mem.free, ls->sockaddr, size);
+    b->mem.free = nxt_cpymem(b->mem.free, sa, size);
 
     rt = task->thread->runtime;
     main_port = rt->port_by_type[NXT_PROCESS_MAIN];
@@ -6510,10 +6551,7 @@ nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            b->completion_handler, task, b, b->parent);
     }
-
-out_free_ls:
 #endif
-    nxt_free(ls);
 }
 
 
@@ -6594,24 +6632,32 @@ nxt_router_conf_release(nxt_task_t *task, nxt_socket_conf_joint_t *joint)
               rtcf, rtcf->count);
 
     if (--skcf->count != 0) {
-        skcf = NULL;
-        rtcf = NULL;
-
-    } else {
-        nxt_queue_remove(&skcf->link);
-
-        if (--rtcf->count != 0) {
-            rtcf = NULL;
-        }
+        nxt_thread_spin_unlock(lock);
+        return;
     }
+
+    nxt_queue_remove(&skcf->link);
 
     nxt_thread_spin_unlock(lock);
 
 #if (NXT_TLS)
-    if (skcf != NULL && skcf->tls != NULL) {
+    /*
+     * The TLS configuration is allocated from rtcf->mem_pool.  Free it
+     * before the reference to rtcf is dropped: after that another thread
+     * may destroy the pool.
+     */
+    if (skcf->tls != NULL) {
         task->thread->runtime->tls->server_free(task, skcf->tls);
     }
 #endif
+
+    nxt_thread_spin_lock(lock);
+
+    if (--rtcf->count != 0) {
+        rtcf = NULL;
+    }
+
+    nxt_thread_spin_unlock(lock);
 
     /* TODO remove engine->port */
 
@@ -6682,8 +6728,15 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
 /*
  * Decodes the nxt_unit_response_t that an application put into "b".  The
  * buffer is shared memory the application can still write, so every value
- * is read once, through volatile, into a local and checked before use: the
- * field count against the buffer, each sptr with nxt_unit_sptr_in_buf().
+ * is read once and checked before use: the field count against the buffer,
+ * each sptr with nxt_unit_sptr_in_buf().
+ *
+ * r->resp fields are read until the access log is written, long after "b" is
+ * completed and the application has reused its memory.  So the header part is
+ * copied to r->mem_pool first, and the fields point into the copy.  libunit
+ * puts the piggybacked content after the last field, so the header part ends
+ * there; the sptr offsets are relative and stay valid in the copy.
+ *
  * It is a separate function so that a test and the fuzz target
  * (fuzzing/nxt_router_app_response_fuzz.c) can call it with a bare request.
  */
@@ -6692,7 +6745,7 @@ static nxt_int_t
 nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *b)
 {
-    size_t                b_size, count;
+    size_t                b_size, size, count;
     u_char                *p;
     uint32_t              piggyback_length;
     nxt_int_t             ret;
@@ -6710,9 +6763,34 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
     }
 
     resp = (void *) b->mem.pos;
-    count = *(volatile uint32_t *) &resp->fields_count;
+    size = b_size;
+    p = NULL;
 
-    if (nxt_slow_path(count > (b_size - sizeof(nxt_unit_response_t))
+    piggyback_length = *(volatile uint32_t *) &resp->piggyback_content_length;
+
+    if (piggyback_length != 0) {
+        p = nxt_unit_sptr_in_buf(&resp->piggyback_content, piggyback_length,
+                                 b->mem.pos, b_size);
+        if (nxt_slow_path(p == NULL
+                          || p < b->mem.pos + sizeof(nxt_unit_response_t)))
+        {
+            nxt_alert(task, "response piggyback content out of bounds");
+            return NXT_ERROR;
+        }
+
+        size = p - b->mem.pos;
+    }
+
+    resp = nxt_mp_alloc(r->mem_pool, size);
+    if (nxt_slow_path(resp == NULL)) {
+        return NXT_ERROR;
+    }
+
+    nxt_memcpy(resp, b->mem.pos, size);
+
+    count = resp->fields_count;
+
+    if (nxt_slow_path(count > (size - sizeof(nxt_unit_response_t))
                               / sizeof(nxt_unit_field_t)))
     {
         nxt_alert(task, "response buffer too small for fields count: %uz",
@@ -6721,7 +6799,7 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
     }
 
     for (f = resp->fields; f < resp->fields + count; f++) {
-        uf = *(volatile nxt_unit_field_t *) f;
+        uf = *f;
 
         if (uf.skip) {
             continue;
@@ -6740,9 +6818,9 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
         field->name_length = uf.name_length;
         field->value_length = uf.value_length;
         field->name = nxt_unit_sptr_in_buf(&f->name, uf.name_length,
-                                           b->mem.pos, b_size);
+                                           resp, size);
         field->value = nxt_unit_sptr_in_buf(&f->value, uf.value_length,
-                                            b->mem.pos, b_size);
+                                            resp, size);
 
         if (nxt_slow_path(field->name == NULL || field->value == NULL)) {
             nxt_alert(task, "response field sptr out of bounds");
@@ -6770,18 +6848,9 @@ nxt_router_response_header_parse(nxt_task_t *task, nxt_http_request_t *r,
         }
     }
 
-    r->status = *(volatile uint16_t *) &resp->status;
+    r->status = resp->status;
 
-    piggyback_length = *(volatile uint32_t *) &resp->piggyback_content_length;
-
-    if (piggyback_length != 0) {
-        p = nxt_unit_sptr_in_buf(&resp->piggyback_content, piggyback_length,
-                                 b->mem.pos, b_size);
-        if (nxt_slow_path(p == NULL)) {
-            nxt_alert(task, "response piggyback content out of bounds");
-            return NXT_ERROR;
-        }
-
+    if (p != NULL) {
         b->mem.pos = p;
         b->mem.free = p + piggyback_length;
 
@@ -7145,11 +7214,9 @@ fail:
      * owned by r->last again, and completing it here would close the request
      * before the error response has been sent.
      *
-     * This runs after the error response has been built on purpose.  Fields
-     * already added to r->resp point straight into the application's shared
-     * memory chunk, and completing these buffers hands that chunk back to
-     * the application; releasing it any earlier would make the response
-     * depend on nxt_http_request_error() having reset the field store first.
+     * Completing these buffers hands their memory back to the application.
+     * Nothing refers to it: nxt_router_response_header_parse() copied the
+     * fields in r->resp.
      */
     while (owned_b != NULL && owned_b != last_b) {
         b = owned_b->next;
