@@ -214,54 +214,33 @@ def test_listener_unix_mode_other_file(
 
 @requires_preload
 @pytest.mark.parametrize('kind', ['file', 'socket'])
-def test_control_unix_mode_other_file(kind, tmp_path):
+def test_control_unix_mode_other_file(kind, monkeypatch, unitd):
     """The same for the control socket: it is made under a temporary name,
     and it can get an owner too."""
 
-    sock = tmp_path / 'control.sock'
-    other, lib = swap_env(tmp_path, f'{sock}.tmp', kind)
+    other, lib = swap_env(Path(unitd.dir), f'{unitd.control}.tmp', kind)
     before = other.stat()
 
-    args = [
-        f'{option.current_dir}/build/sbin/unitd',
-        '--no-daemon',
-        '--control',
-        f'unix:{sock}',
-        '--control-mode',
-        '0666',
-        '--pid',
-        str(tmp_path / 'unit.pid'),
-        '--log',
-        str(tmp_path / 'unit.log'),
-        '--statedir',
-        str(tmp_path),
-        '--tmpdir',
-        str(tmp_path),
-        '--modulesdir',
-        str(tmp_path),
-    ]
+    args = ['--control-mode', '0666']
 
     if os.geteuid() == 0:
         args += ['--control-user', 'nobody']
 
+    with monkeypatch.context() as context:
+        context.setenv('LD_PRELOAD', lib)
+        unitd.start(*args)
+
     # unitd does not start, because the file is not its socket any more.
 
     try:
-        res = subprocess.run(
-            args,
-            env=os.environ | {'LD_PRELOAD': lib},
-            stderr=subprocess.PIPE,
-            timeout=10,
-            check=False,
-        )
-        code, log = res.returncode, res.stderr
+        code = unitd.process.wait(timeout=10)
 
     except subprocess.TimeoutExpired:
-        code, log = None, b''
+        code = None
 
     after = other.stat()
 
     assert stat.S_IMODE(after.st_mode) == 0o600, 'the mode of the other file'
     assert after.st_uid == before.st_uid, 'the owner of the other file'
     assert code not in (0, None), 'unitd did not start'
-    assert b'is not the socket that was created' in log, 'the reason'
+    assert 'is not the socket that was created' in unitd.read_log(), 'reason'
