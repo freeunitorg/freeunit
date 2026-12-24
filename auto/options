@@ -27,6 +27,8 @@ NXT_TLS=NO
 NXT_OPENSSL=NO
 NXT_TLS_MODULE=NO
 NXT_HTTP1_MODULE=NO
+NXT_H2=NO
+NXT_H2_MODULE=NO
 
 NXT_ZLIB=NO
 NXT_ZSTD=NO
@@ -120,6 +122,8 @@ do
         --openssl)                       NXT_OPENSSL=YES                     ;;
         --tls-module)                    NXT_TLS_MODULE=YES                  ;;
         --http1-module)                  NXT_HTTP1_MODULE=YES                ;;
+        --h2)                            NXT_H2=YES                          ;;
+        --h2-module)                     NXT_H2=YES NXT_H2_MODULE=YES        ;;
 
         --zlib)                          NXT_ZLIB=YES                        ;;
         --zstd)                          NXT_ZSTD=YES                        ;;
@@ -187,6 +191,12 @@ fi
 if [ -n "$NXT_FUZZ" ] && [ $NXT_HTTP1_MODULE = YES ]; then
     $echo "$0: error: --fuzz and --http1-module cannot be used together."
     exit 1
+fi
+
+NXT_HTTP_MODULE=NO
+
+if [ $NXT_HTTP1_MODULE = YES ] || [ $NXT_H2_MODULE = YES ]; then
+    NXT_HTTP_MODULE=YES
 fi
 
 if [ $NXT_REGEX_JIT = YES ] && [ $NXT_REGEX = NO ]; then
