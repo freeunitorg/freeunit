@@ -86,6 +86,7 @@ def test_asgi_websockets_unsent_frames_released():
 @pytest.mark.parametrize(
     'text', ['36 262144', '3 3145728 close'], ids=['open', 'ended']
 )
+@pytest.mark.slow
 def test_asgi_websockets_unsent_frames_closed_request(text):
     """The default keep-alive interval: the router closes the connection
     one pass of the event loop after the request.  The client takes a part

@@ -516,6 +516,7 @@ def trace_fsync(unit_pid):
     return tracer
 
 
+@pytest.mark.slow
 def test_tls_certificate_upload_router_restart(
     skip_alert, skip_fds_check, unit_pid
 ):
@@ -602,6 +603,7 @@ def test_tls_certificate_upload_router_restart(
     assert client.conf_get('settings/http/idle_timeout') == 77
 
 
+@pytest.mark.slow
 def test_tls_certificate_update_router_restart(
     skip_alert, skip_fds_check, unit_pid
 ):
@@ -2067,6 +2069,7 @@ def test_tls_handshake_alert_err_log_level():
     check_alerts_level(dict.fromkeys(alerts, ''), 'error', 'info')
 
 
+@pytest.mark.slow
 def test_tls_handshake_stalled_past_idle_timeout(findall):
     # A client that sends a ClientHello and then stalls keeps the handshake
     # open.  After "idle_timeout", the router tries to send a 408.  The write

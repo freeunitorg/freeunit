@@ -127,6 +127,7 @@ def test_php_detached_response_overlaps_the_script():
     assert drain(), 'the detached work finished and the count cleared'
 
 
+@pytest.mark.slow
 def test_php_detached_work_does_not_exceed_max():
     """A parked request must not add a second live PHP child under max: 1.
 
@@ -265,6 +266,7 @@ def test_php_detached_parked_request_times_out():
     assert drain(), 'the detached work finished and the count cleared'
 
 
+@pytest.mark.slow
 def test_php_detached_start_after_the_worker_went_idle():
     """A detached start for a worker the router has already parked as idle.
 
@@ -356,6 +358,7 @@ def test_php_detached_start_after_the_worker_went_idle():
     assert os.path.exists(done), 'the detached work ran to completion'
 
 
+@pytest.mark.slow
 def test_php_timed_out_request_keeps_the_worker_busy():
     """A request the router gave up on must not free the worker running it.
 
@@ -441,6 +444,7 @@ def test_php_timed_out_request_keeps_the_worker_busy():
     assert client.get()['status'] == 200, 'the worker serves again'
 
 
+@pytest.mark.slow
 def test_php_detached_repeated_requests_hold_the_bound():
     """Repeated detached requests must not accumulate live workers.
 

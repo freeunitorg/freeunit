@@ -593,6 +593,7 @@ def shm_segments(pid):
     return segments
 
 
+@pytest.mark.slow
 def test_app_lifecycle_process_churn(app):
     """Scale the worker pool up and down with traffic in between.
 

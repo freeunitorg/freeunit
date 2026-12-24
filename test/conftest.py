@@ -1392,12 +1392,18 @@ def stop_processes():
 
 def pid_by_name(name):
     output = subprocess.check_output(['ps', 'ax', '-O', 'ppid']).decode()
-    m = re.search(fr'\s*(\d+)\s*{unit_instance["pid"]}.*{name}', output)
-    return None if m is None else m.group(1)
+    pids = find_proc(name, output)
+    return pids[0] if pids else None
 
 
 def find_proc(name, ps_output):
-    return re.findall(f'{unit_instance["pid"]}.*{name}', ps_output)
+    # The line starts with the PID and the PPID.  Match both as whole numbers:
+    # a short PPID, as in a new container, is also a part of other PIDs.
+    return re.findall(
+        fr'^\s*(\d+)\s+{unit_instance["pid"]}\s.*{name}',
+        ps_output,
+        re.MULTILINE,
+    )
 
 
 def pytest_sessionfinish():

@@ -247,6 +247,7 @@ def test_php_compression_large_random_body(encoding):
     ), 'round-trips byte for byte'
 
 
+@pytest.mark.slow
 def test_php_compression_shm_not_leaked():
     """
     Regression test for #177.

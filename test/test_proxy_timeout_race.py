@@ -17,6 +17,7 @@ import socket
 import threading
 import time
 
+import pytest
 from conftest import pid_by_name
 from unit.applications.proto import ApplicationProto
 
@@ -28,6 +29,7 @@ PROXY_TIMEOUT = 60
 EARLY = [0.04, 0.03, 0.025, 0.02, 0.01]
 
 
+@pytest.mark.slow
 def test_proxy_header_at_timeout(temp_dir):
     path = f'{temp_dir}/upstream.sock'
 
