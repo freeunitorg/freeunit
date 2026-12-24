@@ -142,8 +142,9 @@ nxt_http_limit_req_key(const nxt_sockaddr_t *sa, u_char *key)
  * A zone stays alive while an old configuration has requests, so the reuse
  * looks at all live zones, as the access log does.  The match is on the
  * name, the size and the key: a zone of the same name with another size or
- * another key is a new object, because its buckets are of other clients.  A new zone is not in /status until its configuration is
- * applied.  Only the router main thread adds a zone.
+ * another key is a new object, because its buckets are of other clients.  A
+ * new zone is not in /status until its configuration is applied.  Only the
+ * router main thread adds a zone.
  */
 
 static nxt_http_limit_zone_t *

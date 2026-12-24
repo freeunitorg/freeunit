@@ -12,9 +12,9 @@
 
 /*
  * "limit_req" of a route action: a request rate limit on the zone object
- * of nxt_limit_zone.c, keyed by the client address or by "key".  HTTP routing runs in
- * one process, the router, so the zone is in its heap under a spin lock;
- * every router thread takes the same lock and the same bucket.
+ * of nxt_limit_zone.c, keyed by the client address or by "key".  HTTP
+ * routing runs in one process, the router, so the zone is in its heap under
+ * a spin lock; every router thread takes the same lock and the same bucket.
  *
  * A zone is named by the actions that use it and is kept across a
  * reconfiguration by a count, as the access log is: with the same name,
