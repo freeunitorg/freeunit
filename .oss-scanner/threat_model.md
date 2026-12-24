@@ -4,7 +4,8 @@ FreeUnit is a web application server. It is the maintained continuation of
 NGINX Unit. One daemon, `unitd`, accepts HTTP and TLS connections, serves
 static files, proxies requests, and runs applications in PHP, Python, Perl,
 Ruby, Java, Go, Node.js and WebAssembly. A JSON control API changes the
-configuration at run time.
+configuration at run time. The configuration can also come from a file
+(`--config`), and the control API can be off (`--control none`).
 
 ## Processes
 
@@ -13,11 +14,15 @@ configuration at run time.
 - The **controller** serves the control API and stores the configuration.
 - The **router** owns every client connection: HTTP/1.1, TLS, WebSocket,
   routing, static files and the proxy. It has several threads.
-- The **discovery** process reads the language modules at start and exits.
+- The **discovery** process finds the language modules at start and exits.
+  It loads each module file in a child process of its own.
 - Each **application** has a prototype process and worker processes. They
   run with the user, the group and the isolation settings of the
   configuration. The language module and `libunit` (`src/nxt_unit.c`) run
-  in these processes.
+  in these processes. With `rootfs`, the prototype makes its mounts in a
+  mount namespace of its own. If the host refuses that namespace and the
+  configuration does not ask for it, the mounts are made in the namespace
+  of the main process, and the log has a warning.
 - The controller, the router and the discovery process run as the
   unprivileged user of `--user`.
 
@@ -51,6 +56,19 @@ socket. Whoever writes the configuration can run code as the configured
 users. That is the design, not a defect. See
 https://docs.freeunit.org/howto/security/#secure-socket-and-state.
 
+Three options of `unitd` change this boundary:
+
+- `--config FILE` loads the configuration from a file, which is trusted
+  too. The state directory is then neither read nor written. The control
+  API answers only `GET` requests, so no peer of the control socket can
+  change the configuration. A file that is not valid stops `unitd`.
+- `--control none` opens no control socket at all.
+- `--control unix:@name` uses an abstract socket (Linux only). It has no
+  file and no file permissions. Every process of the network namespace can
+  connect to it, so the check of the peer credentials is the only access
+  control. The check accepts root, the user that `unitd` runs as, and the
+  user and the group of `--control-user` and `--control-group`.
+
 ## How the router and an application talk
 
 This boundary has the most code of our own, and an application process
@@ -70,9 +88,11 @@ controls one side of it.
 - Parts of a request body and WebSocket frames (`src/nxt_unit_websocket.h`)
   cross the same boundary. WebSocket frames go in both directions.
 - A shared memory segment has 640 chunks of 16 KiB and a header with the
-  chunk maps (`src/nxt_port_memory_int.h`). Both sides map the segment for
-  reading and writing. When a segment has no free chunk, the writer waits
-  until the reader releases one (the `OOSM` and `SHM_ACK` messages).
+  chunk map (`src/nxt_port_memory_int.h`). Both sides map the segment for
+  reading and writing. When the segments have no free chunk, the writer
+  makes a new segment. An application process that is at its `shm` limit
+  waits until the router releases a chunk (the `OOSM` and `SHM_ACK`
+  messages).
 - A body part of at most 1024 bytes can travel inside a message, with no
   chunk.
 - A message of at most 31 bytes goes through a ring buffer in shared
@@ -101,7 +121,9 @@ judge.
    and the socket. No part reaches another request or another connection.
 2. **Process death.** An application process can die at any moment: a
    crash, a kill signal or a timeout. After that the router must not use
-   freed memory, a closed descriptor or a port of the dead process.
+   freed memory or a closed descriptor. A router thread that still serves a
+   request of the dead process can hold its port. The queue and the
+   descriptor of that port stay valid until the last holder releases it.
 3. **Conservation.** When a request ends, in any way, its shared memory
    chunks, buffers, descriptors and timers are released.
 4. **Progress.** Every accepted request ends with a response, an error
@@ -120,8 +142,8 @@ judge.
    it.
 
 A model of this boundary and of properties 1 to 6 is at
-https://github.com/andypost/freeunit-model. Of property 7 it has one
-case: a field name of more than 255 bytes.
+https://github.com/andypost/freeunit-model. Of property 7 it has some
+cases only, for example a field name of more than 255 bytes.
 
 ## Components that matter most
 
@@ -129,8 +151,9 @@ case: a field name of more than 255 bytes.
   `src/nxt_h1proto*.c`, `src/nxt_http_request.c`, `src/nxt_http_chunk_parse.c`,
   `src/nxt_websocket*.c`, `src/nxt_http_websocket.c`.
 - Routing and actions: `src/nxt_http_route*.c`, `src/nxt_http_static.c`,
-  `src/nxt_http_proxy.c`, `src/nxt_http_rewrite.c`, `src/nxt_http_return.c`,
-  variables and templates (`src/nxt_var.c`, `src/nxt_tstr.c`), response
+  `src/nxt_http_proxy.c`, `src/nxt_upstream*.c`, `src/nxt_http_rewrite.c`,
+  `src/nxt_http_return.c`, variables and templates (`src/nxt_var.c`,
+  `src/nxt_tstr.c`, `src/nxt_js.c`, `src/nxt_http_js.c`), response
   compression (`src/nxt_http_compression.c`), the access log
   (`src/nxt_router_access_log.c`).
 - A route decides access. A request that passes a `match` condition which
@@ -150,6 +173,8 @@ case: a field name of more than 255 bytes.
 - The controller: `src/nxt_controller.c`, `src/nxt_conf*.c`. Parsing and
   validation of the configuration matter less, because the input is
   trusted. Peer checks on the control socket matter.
+- OpenTelemetry, a build option (`--otel`): `src/nxt_otel.c` and
+  `src/otel/` (Rust). It reads trace headers of the client.
 - `tools/` and the entry point script of the images in `pkg/docker/`.
 
 Less important or out of scope:
@@ -175,6 +200,9 @@ The image has three builds of the same commit.
 - `/src-fuzz/build/fuzz_*` are the ten libFuzzer targets of `fuzzing/`,
   built with AddressSanitizer and UBSan.
 
+The image has no WebAssembly module and no OpenTelemetry support. Say in
+the report that a finding there comes from reading the code only.
+
 Start a daemon with its own directories and load a configuration:
 
 ```
@@ -194,6 +222,19 @@ curl -i http://127.0.0.1:8080/pytest.ini
 The router runs as an unprivileged user. It keeps a large request body in
 a file of `--tmpdir`, so that directory must be writable for it.
 
+The same with a configuration file and no control API. It needs no state
+directory. Stop the first daemon before you start this one:
+
+```
+cat > /tmp/u/config.json <<'EOF'
+{"listeners": {"127.0.0.1:8080": {"pass": "routes"}},
+ "routes": [{"action": {"share": "/src/test/$uri"}}]}
+EOF
+/src/build/sbin/unitd --no-daemon --log /tmp/u/unit.log \
+    --config /tmp/u/config.json --control none --pid none \
+    --tmpdir /tmp/u/tmp --modulesdir /src/build/lib/unit/modules &
+```
+
 For the sanitizer build use `/src-asan/build/sbin/unitd` and
 `/src-asan/build/lib/unit/modules`. A report of a sanitizer is in the file
 of `--log`.
@@ -204,7 +245,9 @@ The tests:
   test suite as root. `test/unit/applications/` shows how a test configures
   an application of each language. Small applications are in `test/python/`,
   `test/php/`, `test/java/` and the directories beside them.
-- `/src/build/tests` and `/src-asan/build/tests` run the C tests.
+- `/src/build/tests` and `/src-asan/build/tests` run the C tests. The
+  programs `unit_msg_test`, `unit_port_recv_test` and `unit_close_test` in
+  the same directories test `libunit`.
 - `cd /src-fuzz && sh fuzzing/run-ci.sh -t 60 fuzz_http_h1p` runs one fuzz
   target for 60 seconds with its seed corpus and its dictionary. With no
   target name it runs all ten. The script shows which corpus and which
@@ -288,5 +331,5 @@ vulnerability. Slow clients and many connections are examples.
 
 Report each root cause once, and name every way to reach it in the same
 report. If a defect is also in the tag of the newest release, say so: we
-then fix the release branch too. We backport security fixes to the 1.34
-line by hand; you do not need to check it.
+then fix the release branch too. Only the latest minor line gets security
+fixes, as `SECURITY.md` says. You do not need to check older lines.

@@ -6,6 +6,9 @@
   defect, fix the helper and check its other callers.
 - Keep the patch narrow all the same: no refactoring, no renames, no
   changes of style in lines that the fix does not need.
+- Keep documented behaviour: configuration, command-line options and
+  application interfaces (`PRINCIPLES.md`). If the fix must change it, say
+  so, and say what happens to a stored configuration.
 - One patch for one root cause. Make it apply to the `master` branch.
 
 ## Code style

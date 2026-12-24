@@ -10,7 +10,8 @@ in this order:
 2. **Attacker and configuration.** Say who the attacker is: a client of a
    listener, an upstream of a `proxy` action, an application process, a
    local user, or the administrator. Give the smallest configuration that
-   the defect needs, as JSON. Say whether that configuration is a default
+   the defect needs, as JSON, and each option of `unitd` that it needs, such
+   as `--config` or `--control`. Say whether that configuration is a default
    or documented form of the feature.
 3. **Affected code.** The commit that was scanned. The first commit or
    release that has the defect, if the bisection found it. Whether the tag
