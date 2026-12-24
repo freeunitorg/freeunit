@@ -95,6 +95,13 @@ export fails.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+a router thread that was busy with TLS connections could leave its other
+connections waiting for seconds.
+</para>
+</change>
+
 </changes>
 
 

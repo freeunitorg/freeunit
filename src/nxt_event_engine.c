@@ -552,6 +552,7 @@ nxt_event_engine_start(nxt_event_engine_t *engine)
         timeout = nxt_timer_find(engine);
 
         engine->event.poll(engine, timeout);
+        engine->written = 0;
 
         now = nxt_thread_monotonic_time(thr) / 1000000;
 
