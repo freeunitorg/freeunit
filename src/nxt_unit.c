@@ -27,6 +27,9 @@
 #endif
 #endif
 
+/* nxt_unit_websocket_retain() copies a frame of up to this size. */
+#define NXT_UNIT_WEBSOCKET_COPY_SIZE  (PORT_MMAP_CHUNK_SIZE / 4)
+
 #define NXT_UNIT_MAX_PLAIN_SIZE  1024
 #define NXT_UNIT_LOCAL_BUF_SIZE  \
     (NXT_UNIT_MAX_PLAIN_SIZE + sizeof(nxt_port_msg_t))
@@ -5262,55 +5265,69 @@ nxt_unit_websocket_read(nxt_unit_websocket_frame_t *ws, void *dst,
 }
 
 
+/*
+ * A frame in plain memory lies in the read buffer, so it is copied.  A frame
+ * in shared memory can stay there, but it holds whole chunks: a frame of a
+ * few bytes keeps PORT_MMAP_CHUNK_SIZE bytes in use for as long as the
+ * application retains it.  So a small frame is copied too, and its chunk is
+ * released at once.
+ */
+
 int
 nxt_unit_websocket_retain(nxt_unit_websocket_frame_t *ws)
 {
-    char                             *b;
-    size_t                           size, hsize;
+    char                             *b, *start;
+    size_t                           size;
+    nxt_unit_mmap_buf_t              *buf;
     nxt_unit_websocket_frame_impl_t  *ws_impl;
 
     ws_impl = nxt_container_of(ws, nxt_unit_websocket_frame_impl_t, ws);
 
-    if (ws_impl->buf->free_ptr != NULL || ws_impl->buf->hdr != NULL) {
+    buf = ws_impl->buf;
+
+    if (buf->free_ptr != NULL) {
         return NXT_UNIT_OK;
     }
 
-    size = ws_impl->buf->buf.end - ws_impl->buf->buf.start;
+    start = buf->buf.start;
+    size = buf->buf.end - start;
+
+    if (buf->hdr != NULL
+        && (buf->next != NULL || size > NXT_UNIT_WEBSOCKET_COPY_SIZE))
+    {
+        return NXT_UNIT_OK;
+    }
 
     b = nxt_unit_malloc(ws->req->ctx, size);
     if (nxt_slow_path(b == NULL)) {
-        return NXT_UNIT_ERROR;
+        /* A frame in shared memory stays valid without the copy. */
+        return (buf->hdr != NULL) ? NXT_UNIT_OK : NXT_UNIT_ERROR;
     }
 
-    memcpy(b, ws_impl->buf->buf.start, size);
+    memcpy(b, start, size);
 
-    if (nxt_slow_path(size < 2)) {
-        nxt_unit_free(ws->req->ctx, b);
-        return NXT_UNIT_ERROR;
+    /*
+     * nxt_unit_process_websocket() checked that the whole frame header is in
+     * this buffer.  The offsets are kept, so a payload that was read in part
+     * goes on from the same byte.
+     */
+
+    ws->header = (nxt_websocket_header_t *) b;
+
+    if (ws->mask != NULL) {
+        ws->mask = (uint8_t *) b + ((char *) ws->mask - start);
     }
 
-    hsize = nxt_websocket_frame_header_size(b);
+    buf->buf.start = b;
+    buf->buf.free = b + (buf->buf.free - start);
+    buf->buf.end = b + size;
 
-    /* Same OOB-read hazard as nxt_unit_process_websocket(). */
-    if (nxt_slow_path(hsize > size)) {
-        nxt_unit_free(ws->req->ctx, b);
-        return NXT_UNIT_ERROR;
+    if (buf->hdr != NULL) {
+        nxt_unit_mmap_release(ws->req->ctx, buf->hdr, start, size);
+        buf->hdr = NULL;
     }
 
-    ws_impl->buf->buf.start = b;
-    ws_impl->buf->buf.free = b + hsize;
-    ws_impl->buf->buf.end = b + size;
-
-    ws_impl->buf->free_ptr = b;
-
-    ws_impl->ws.header = (nxt_websocket_header_t *) b;
-
-    if (ws_impl->ws.header->mask) {
-        ws_impl->ws.mask = (uint8_t *) b + hsize - 4;
-
-    } else {
-        ws_impl->ws.mask = NULL;
-    }
+    buf->free_ptr = b;
 
     return NXT_UNIT_OK;
 }
