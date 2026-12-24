@@ -1,6 +1,7 @@
 import gzip
 import os
 import socket
+import sys
 import time
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
@@ -1125,6 +1126,28 @@ def test_static_svgz_date_validators(temp_dir):
     earlier = formatdate(mtime - 3600, usegmt=True)
     assert raw_request(**{'If-Unmodified-Since': earlier})[0] == 412
     assert raw_request(**{'If-Unmodified-Since': date})[0] == 200
+
+
+@pytest.mark.skipif(
+    sys.maxsize < 2**32, reason='time_t can be too narrow for these dates'
+)
+@pytest.mark.parametrize(
+    'date',
+    [
+        'Thu, 01 Jan 1970 00:00:00 GMT',
+        'Tue, 30 Dec 1969 23:59:59 GMT',
+        'Fri, 01 Jan 1960 00:00:00 GMT',
+        'Fri Jan  1 00:00:00 1960',
+        'Mon, 01 Jan 0001 00:00:00 GMT',
+    ],
+)
+def test_static_old_date(date):
+    # The file is newer than each of these dates.
+    status = raw_request(url='/index.html', **{'If-Modified-Since': date})[0]
+    assert status == 200
+
+    status = raw_request(url='/index.html', **{'If-Unmodified-Since': date})[0]
+    assert status == 412
 
 
 def test_static_svgz_range_not_satisfiable(temp_dir):
