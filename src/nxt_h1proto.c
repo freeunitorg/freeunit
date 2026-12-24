@@ -20,7 +20,6 @@
  * nxt_h1p_request_ prefix is used for HTTP/1 protocol request methods.
  */
 
-static nxt_int_t nxt_h1p_init(nxt_task_t *task);
 static void nxt_h1p_conn_start(nxt_task_t *task, nxt_conn_t *c);
 static ssize_t nxt_h1p_idle_io_read_handler(nxt_task_t *task, nxt_conn_t *c);
 static void nxt_h1p_conn_proto_init(nxt_task_t *task, void *obj, void *data);
@@ -142,6 +141,10 @@ static const nxt_conn_state_t  nxt_h1p_peer_read_state;
 static const nxt_conn_state_t  nxt_h1p_peer_close_state;
 
 
+#if (NXT_HAVE_HTTP1_MODULE)
+
+/* The module, and the C tests of a build with the module. */
+
 static const uint32_t  nxt_h1p_compat[] = NXT_HTTP_PROTO_LIB_COMPAT;
 
 
@@ -154,6 +157,16 @@ const nxt_http_proto_lib_t  nxt_h1p_lib = {
     .init = nxt_h1p_init,
 
     .table = {
+
+#else
+
+/* HTTP/1 is built in: the table of the core is this constant data. */
+
+const nxt_http_proto_table_t  nxt_http_proto[3] = {
+    /* NXT_HTTP_PROTO_H1 */
+    {
+
+#endif
         .conn_start       = nxt_h1p_conn_start,
         .conn_idle_close  = nxt_h1p_idle_response,
 
@@ -221,7 +234,7 @@ static nxt_http_field_proc_t           nxt_h1p_peer_fields[] = {
 };
 
 
-static nxt_int_t
+nxt_int_t
 nxt_h1p_init(nxt_task_t *task)
 {
     nxt_int_t  ret;

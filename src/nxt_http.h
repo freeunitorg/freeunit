@@ -599,6 +599,7 @@ nxt_http_date(u_char *buf, struct tm *tm)
 
 
 nxt_int_t nxt_http_init(nxt_task_t *task);
+nxt_int_t nxt_h1p_init(nxt_task_t *task);
 nxt_int_t nxt_http_response_hash_init(nxt_task_t *task);
 
 void nxt_http_conn_init(nxt_task_t *task, void *obj, void *data);
@@ -740,6 +741,8 @@ NXT_EXPORT extern nxt_time_string_t  nxt_http_date_cache;
 
 extern nxt_lvlhsh_t                        nxt_response_fields_hash;
 
+#if (NXT_HAVE_HTTP1_MODULE)
+
 /* Indexed by nxt_http_protocol_t.  nxt_http_init() fills it. */
 extern nxt_http_proto_table_t  nxt_http_proto[];
 
@@ -748,16 +751,24 @@ extern nxt_http_proto_table_t  nxt_http_proto[];
 #define nxt_h1p_lib  nxt_http_proto_module
 NXT_EXPORT extern const nxt_http_proto_lib_t  nxt_h1p_lib;
 #else
-/* The HTTP/1 backend, in nxt_h1proto.c. */
+/* The HTTP/1 backend of the C tests, in nxt_h1proto.c. */
 extern const nxt_http_proto_lib_t  nxt_h1p_lib;
 #endif
 
-#if (NXT_HAVE_HTTP1_MODULE)
 /*
  * Loads the HTTP/1 backend from a module file in the modules directory.
  * Returns NULL, with an alert that says why, if there is no usable one.
  */
 const nxt_http_proto_lib_t *nxt_http_module_load(nxt_task_t *task);
+
+#else
+
+/*
+ * Indexed by nxt_http_protocol_t.  HTTP/1 is built in, and the table is
+ * constant data of nxt_h1proto.c: it is read-only while the process runs.
+ */
+extern const nxt_http_proto_table_t  nxt_http_proto[];
+
 #endif
 
 int nxt_http_cond_value(nxt_task_t *task, nxt_http_request_t *r,
