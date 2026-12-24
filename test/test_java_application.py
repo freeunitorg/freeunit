@@ -1,7 +1,12 @@
 import io
+import os
 import re
+import signal
+import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 from unit.applications.lang.java import ApplicationJava
 from unit.option import option
@@ -1170,6 +1175,46 @@ def test_java_application_threads():
     assert len(socks) == len(threads), 'threads differs'
 
 
+def test_java_application_threads_stack():
+    # musl gives a thread 128K of stack, and the JVM keeps most of it as
+    # guard zones: a worker thread answered 500 with a StackOverflowError.
+
+    client.load('threads')
+
+    assert 'success' in client.conf(
+        '4', 'applications/threads/threads'
+    ), 'configure 4 threads'
+
+    socks = []
+
+    for _ in range(4):
+        sock = client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '2',
+                'X-Depth': '2000',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+
+        socks.append(sock)
+
+        time.sleep(0.25)  # required to avoid greedy request reading
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
+
+
 def test_java_input_readline_bounds():
     client.load('input_readline_bounds')
 
@@ -1191,6 +1236,146 @@ def test_java_input_readline_bounds():
         )['status']
         == 200
     ), 'worker survived'
+
+
+@pytest.mark.parametrize('buffer_size', [1024, 16])
+def test_java_input_skip(buffer_size):
+    # With the small buffer the body is in a file, not in shared memory.
+    client.load('input_skip')
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': buffer_size}}, 'settings'
+    )
+
+    body = '0123456789' * 8
+
+    def check(skip, skipped):
+        resp = client.post(
+            headers={
+                'Host': 'localhost',
+                'X-Skip': str(skip),
+                'Connection': 'close',
+            },
+            body=body,
+        )
+
+        assert resp['status'] == 200, f'status {skip}'
+        assert resp['headers']['X-Skipped'] == str(skipped), f'skipped {skip}'
+        assert resp['body'] == body[skipped:], f'body {skip}'
+
+    check(5, 5)
+    check(79, 79)
+    check(80, 80)
+    check(1000, 80)
+    check(0, 0)
+    check(-1, 0)
+
+
+def test_java_upgrade_error():
+    client.load('upgrade_error', processes=1)
+
+    # The service() call fails after the upgrade, and the client gets a 500.
+    # The request must end: the router sends no frames and no close for it.
+    resp = client.get(url='/error')
+    assert resp['status'] == 500, 'error status'
+    assert 'after upgrade' in resp['body'], 'error body'
+
+    for _ in range(50):
+        active = client.conf_get(
+            '/status/applications/upgrade_error/requests/active'
+        )
+        if active == 0:
+            break
+
+        time.sleep(0.1)
+
+    assert active == 0, 'no active requests'
+
+
+def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
+    # The application gets the headers of a request and then QUIT, but no body.
+    # libunit calls the close handler for the request, which the request
+    # handler has not seen.
+    skip_alert(r'.*')
+
+    client.load('threads', processes=1)
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': 16}}, 'settings'
+    )
+    assert client.get()['status'] == 200, 'init'
+
+    ps = subprocess.check_output(
+        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
+    ).decode()
+
+    def child(ppid, name):
+        m = re.search(fr'^\s*(\d+)\s+{ppid}\s+unit: {name}', ps, re.M)
+        assert m is not None, name
+        return int(m.group(1))
+
+    router = child(unit_pid, 'router')
+    prototype = child(unit_pid, '"threads" prototype')
+    app = child(prototype, '"threads" application')
+
+    # The router queues both requests while the application is stopped.
+    os.kill(app, signal.SIGSTOP)
+
+    try:
+        socks = [
+            client.post(
+                headers={'Host': 'localhost', 'Connection': 'close'},
+                body='0123456789' * 8,
+                no_recv=True,
+            )
+        ]
+
+        # Different threads of the router can serve the two connections, and
+        # the application must read this request first.
+        time.sleep(0.3)
+
+        socks.append(
+            client.get(
+                headers={
+                    'Host': 'localhost',
+                    'X-Delay': '2',
+                    'Connection': 'close',
+                },
+                no_recv=True,
+            )
+        )
+        time.sleep(0.3)
+
+        # The router does not run any more, so it does not send the body.
+        os.kill(router, signal.SIGSTOP)
+        os.kill(app, signal.SIGCONT)
+        time.sleep(0.7)
+
+        os.kill(prototype, signal.SIGTERM)
+
+        assert (
+            wait_for_record(r'active request on ctx quit') is not None
+        ), 'the request is active'
+
+        # The application exits after the slow request.
+        for _ in range(50):
+            if not Path(f'/proc/{app}').exists():
+                break
+
+            time.sleep(0.1)
+
+    finally:
+        os.kill(router, signal.SIGCONT)
+
+        if Path(f'/proc/{app}').exists():
+            os.kill(app, signal.SIGCONT)
+
+    for sock in socks:
+        sock.close()
+
+    assert (
+        wait_for_record(fr'process {app} exited on signal', wait=10) is None
+    ), 'the application did not crash'
 
 
 def test_java_cstring_nul():

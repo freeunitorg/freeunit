@@ -54,6 +54,11 @@ nxt_wasm_do_send_headers(nxt_wasm_ctx_t *ctx, uint32_t offset)
      * value_len) tuple arrive from the guest WASM module.  Bound them
      * against the linear-memory size before any dereference.
      */
+    if (nxt_slow_path(ctx->req == NULL)) {
+        nxt_unit_alert(NULL, "WASM send_headers after response_end");
+        return;
+    }
+
     if (offset > NXT_WASM_MEM_SIZE - sizeof(nxt_wasm_response_fields_t)) {
         nxt_unit_req_alert(ctx->req,
                            "WASM send_headers offset %u out of range", offset);
@@ -158,6 +163,12 @@ nxt_wasm_do_send_response(nxt_wasm_ctx_t *ctx, uint32_t offset)
 {
     nxt_wasm_response_t      *resp;
     nxt_unit_request_info_t  *req = ctx->req;
+
+    /* A guest may call this after response_end, which ended the request. */
+    if (nxt_slow_path(req == NULL)) {
+        nxt_unit_alert(NULL, "WASM send_response after response_end");
+        return;
+    }
 
     if (!nxt_unit_response_is_init(req)) {
         nxt_unit_response_init(req, ctx->status, 0, 0);
@@ -315,7 +326,12 @@ nxt_wasm_request_handler(nxt_unit_request_info_t *req)
         goto out_err_500;
     }
 
-    if (content_len == content_sent) {
+    /*
+     * The guest may end the response before it has the whole body:
+     * nxt_wasm_response_end() then released the request, and "req" must
+     * not be read again.
+     */
+    if (content_len == content_sent || nxt_wasm_ctx.req == NULL) {
         goto request_done;
     }
 
@@ -341,7 +357,7 @@ nxt_wasm_request_handler(nxt_unit_request_info_t *req)
         if (err) {
             goto out_err_500;
         }
-    } while (content_sent < content_len);
+    } while (content_sent < content_len && nxt_wasm_ctx.req != NULL);
 
     goto request_done;
 

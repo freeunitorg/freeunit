@@ -295,6 +295,7 @@ static void
 nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data)
 {
     nxt_buf_t           *out;
+    nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
@@ -302,20 +303,41 @@ nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data)
     peer = data;
     out = peer->body;
 
+    /*
+     * A failed send calls nxt_http_proxy_error(), which closes an open peer
+     * and releases its pool reference.  Do not do that here a second time.
+     */
+    closed = peer->closed;
+
     if (out != NULL) {
         peer->body = NULL;
         nxt_http_request_send(task, r, out);
     }
 
-    if (!peer->closed) {
-        nxt_http_proto[peer->protocol].peer_read(task, peer);
-
-    } else {
+    if (closed) {
         nxt_http_proto[peer->protocol].peer_close(task, peer);
 
         nxt_mp_release(r->mem_pool);
+
+    } else if (!peer->closed) {
+        nxt_http_proto[peer->protocol].peer_read(task, peer);
     }
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_http_proxy_send_test.c: the body handler and its state. */
+
+void
+nxt_http_proxy_test_send_body(nxt_task_t *task, nxt_http_request_t *r)
+{
+    r->state = &nxt_http_proxy_read_state;
+
+    nxt_http_proxy_send_body(task, r, r->peer);
+}
+
+#endif
 
 
 nxt_buf_t *
@@ -342,6 +364,7 @@ static void
 nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
 {
     nxt_buf_t           *b, *next;
+    nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
@@ -350,15 +373,27 @@ nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
 
     peer = r->peer;
 
+    /*
+     * With a closed peer, the last release can destroy the pool, and peer
+     * with it.  An open peer holds its own reference to the pool.
+     */
+    closed = peer->closed;
+
     do {
         next = b->next;
 
-        nxt_http_proxy_buf_mem_free(task, r, b);
+        if (b->retain == 0) {
+            nxt_http_proxy_buf_mem_free(task, r, b);
+
+        } else {
+            /* See nxt_http_proxy_buf_mem_hold(): the pool frees "b". */
+            nxt_mp_release(r->mem_pool);
+        }
 
         b = next;
     } while (b != NULL);
 
-    if (!peer->closed) {
+    if (!closed) {
         nxt_http_proto[peer->protocol].peer_read(task, peer);
     }
 }
@@ -397,11 +432,10 @@ nxt_http_proxy_buf_mem_cleanup(nxt_task_t *task, void *obj, void *data)
  * Keep an upstream read buffer alive for the rest of the request without
  * holding the request pool hostage.
  *
- * A buffer that is relayed downstream needs none of this: its completion
- * handler frees it and drops the retain.  One that is *not* relayed does --
- * an upstream header block with no body bytes behind it, and the header of a
- * response that RFC 9112 Sect. 6.3 gives no body at all.  Two things then have
- * to hold at once:
+ * A buffer that holds only body bytes needs none of this: its completion
+ * handler frees it and drops the retain.  The buffer with the upstream header
+ * block does, with or without body bytes behind the header.  Two things then
+ * have to hold at once:
  *
  *   - It must outlive the response.  peer->fields point their name/value into
  *     this buffer (nxt_http_parse_fields) and nxt_http_proxy_header_read()

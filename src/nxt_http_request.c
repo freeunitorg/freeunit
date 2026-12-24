@@ -44,6 +44,11 @@ static nxt_http_name_value_t *nxt_http_cookie(nxt_array_t *array, u_char *name,
     size_t name_length, u_char *start, const u_char *end);
 
 
+#if (NXT_TESTS)
+nxt_uint_t  nxt_http_test_buf_mem_failures;
+#endif
+
+
 #define NXT_HTTP_COOKIE_HASH                                                  \
     (nxt_http_field_hash_end(                                                 \
      nxt_http_field_hash_char(                                                \
@@ -658,35 +663,46 @@ void
 nxt_http_request_action(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_action_t *action)
 {
-    nxt_int_t  ret;
+    if (nxt_fast_path(action != NULL
+                      && nxt_http_rewrite(task, r) == NXT_OK))
+    {
+        nxt_http_request_action_run(task, r, action);
+        return;
+    }
 
-    if (nxt_fast_path(action != NULL)) {
+    nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
+}
 
-        do {
-            if (action->limit_req != NULL) {
-                ret = nxt_http_limit_req_check(task, r, action->limit_req);
-                if (ret != NXT_OK) {
-                    /* The 429 or the 500 is sent. */
-                    return;
-                }
-            }
 
-            ret = nxt_http_rewrite(task, r);
-            if (nxt_slow_path(ret != NXT_OK)) {
-                break;
-            }
+/*
+ * Run an action without the "rewrite" of r->action, which has run already.
+ * A "pass" with variables needs this: the action that it resolves to is not
+ * stored in r->action, so r->action is still the action with the "pass".
+ */
+void
+nxt_http_request_action_run(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_action_t *action)
+{
+    for ( ;; ) {
+        if (action->limit_req != NULL
+            && nxt_http_limit_req_check(task, r, action->limit_req) != NXT_OK)
+        {
+            /* The 429 or the 500 is sent. */
+            return;
+        }
 
-            action = action->handler(task, r, action);
+        action = action->handler(task, r, action);
 
-            if (action == NULL) {
-                return;
-            }
+        if (action == NULL) {
+            return;
+        }
 
-            if (action == NXT_HTTP_ACTION_ERROR) {
-                break;
-            }
-
-        } while (r->pass_count++ < 255);
+        if (nxt_slow_path(action == NXT_HTTP_ACTION_ERROR
+                          || r->pass_count++ >= 255
+                          || nxt_http_rewrite(task, r) != NXT_OK))
+        {
+            break;
+        }
     }
 
     nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
@@ -1176,6 +1192,14 @@ nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r, size_t size)
     nxt_buf_t  *b;
 
     b = nxt_buf_mem_alloc(r->mem_pool, size, 0);
+
+#if (NXT_TESTS)
+    if (nxt_http_test_buf_mem_failures > 0) {
+        nxt_http_test_buf_mem_failures--;
+        b = NULL;
+    }
+#endif
+
     if (nxt_fast_path(b != NULL)) {
         b->completion_handler = nxt_http_request_mem_buf_completion;
         b->parent = r;

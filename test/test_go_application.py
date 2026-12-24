@@ -1,6 +1,11 @@
+import os
 import re
+import socket
+
+import pytest
 
 from unit.applications.lang.go import ApplicationGo
+from unit import port as port_map
 
 prerequisites = {'modules': {'go': 'all'}}
 
@@ -256,3 +261,69 @@ def test_go_application_command_line_arguments_change():
     assert 'success' in client.conf('[]', args_path)
 
     assert client.get()['headers']['Content-Length'] == '0', 'arguments empty'
+
+
+def unit_threads(main_pid):
+    """The threads of the main process of unitd and of its children."""
+
+    pids = [main_pid]
+
+    for pid in pids:
+        for tid in os.listdir(f'/proc/{pid}/task'):
+            yield int(tid)
+
+            with open(
+                f'/proc/{pid}/task/{tid}/children', encoding='utf-8'
+            ) as f:
+                pids.extend(int(child) for child in f.read().split())
+
+
+@pytest.fixture()
+def one_cpu(unit_pid):
+    """Run unitd, and the applications that it starts, on one CPU."""
+
+    if not hasattr(os, 'sched_setaffinity') or not os.path.exists(
+        f'/proc/self/task/{os.getpid()}/children'
+    ):
+        pytest.skip('requires CPU affinity and the list of children')
+
+    cpus = os.sched_getaffinity(unit_pid)
+
+    for tid in unit_threads(unit_pid):
+        os.sched_setaffinity(tid, {min(cpus)})
+
+    yield
+
+    for tid in unit_threads(unit_pid):
+        os.sched_setaffinity(tid, cpus)
+
+
+def test_go_application_large_response(one_cpu):
+    """A response larger than the shared memory limit waits for the router to
+    free the memory.  The router can answer before the wait starts, most often
+    when both share a CPU.  That wake-up must not be lost: the response would
+    hang."""
+
+    client.load('large_response')
+
+    assert 'success' in client.conf(
+        {"shm": 10485760}, 'applications/large_response/limits'
+    )
+
+    size = 32 * 1024 * 1024
+
+    for _ in range(100):
+        received = 0
+
+        with socket.create_connection(
+            ('127.0.0.1', port_map.port(8080)), timeout=10
+        ) as sock:
+            sock.sendall(
+                b'GET / HTTP/1.1\r\nHost: localhost\r\n'
+                b'Connection: close\r\n\r\n'
+            )
+
+            while data := sock.recv(1024 * 1024):
+                received += len(data)
+
+        assert received > size, 'the whole response'

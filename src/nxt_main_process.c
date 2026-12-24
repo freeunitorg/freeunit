@@ -123,13 +123,20 @@ static void nxt_main_port_access_log_handler(nxt_task_t *task,
 #if (NXT_TESTS)
 static nxt_uint_t  nxt_main_test_process_new_failure_count;
 static nxt_msec_t  nxt_main_test_store_delay;
+static nxt_uint_t  nxt_main_test_store_fork_failure_count;
 static nxt_uint_t  nxt_main_test_whoami_ready_failure_count;
 
 
-void
+/* Returns the failures that were still armed. */
+nxt_uint_t
 nxt_main_test_process_new_failures(nxt_uint_t failures)
 {
+    nxt_uint_t  armed;
+
+    armed = nxt_main_test_process_new_failure_count;
     nxt_main_test_process_new_failure_count = failures;
+
+    return armed;
 }
 
 
@@ -591,6 +598,16 @@ nxt_main_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      */
     process = NULL;
 
+    /*
+     * Main sends QUIT to its processes once, when it starts to exit.  A
+     * prototype started after that gets no QUIT, and main waits for it for
+     * ever.  The router can send START_PROCESS before it reads its own QUIT.
+     */
+    if (nxt_slow_path(nxt_exiting)) {
+        nxt_debug(task, "main is exiting, start process refused");
+        goto failed;
+    }
+
     port = rt->port_by_type[NXT_PROCESS_ROUTER];
     if (nxt_slow_path(port == NULL)) {
         nxt_alert(task, "router port not found");
@@ -641,7 +658,16 @@ nxt_main_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     app_conf->name.start = start;
     app_conf->name.length = nxt_strlen(start);
 
-    init->name = (const char *) start;
+    /*
+     * The prototype uses the name until it exits.  The message is in a buffer
+     * of main's port, which the port reuses and frees, so take a copy.
+     */
+    init->name = nxt_str_cstrz(process->mem_pool, &app_conf->name);
+    if (nxt_slow_path(init->name == NULL)) {
+        goto failed;
+    }
+
+    app_conf->name.start = (u_char *) init->name;
 
     process->name = nxt_mp_alloc(process->mem_pool, app_conf->name.length
                                  + sizeof("\"\" prototype") + 1);
@@ -770,11 +796,13 @@ failed:
          * Nothing to answer on: the sender is gone, or never had the port it
          * named.  A dead sender's RPCs die with it, so this is only worth a
          * diagnostic -- but a silent drop here is exactly the shape of the
-         * defect above, so it is not left silent.
+         * defect above, so it is not left silent.  At exit it is expected:
+         * the router exits before main has read all its messages.
          */
-        nxt_alert(task, "cannot report a failed start back: reply port %d of "
-                  "process %PI not found", (int) msg->port_msg.reply_port,
-                  nxt_recv_msg_cmsg_pid(msg));
+        nxt_log(task, nxt_exiting ? NXT_LOG_INFO : NXT_LOG_ALERT,
+                "cannot report a failed start back: reply port %d of "
+                "process %PI not found", (int) msg->port_msg.reply_port,
+                nxt_recv_msg_cmsg_pid(msg));
     }
 
     nxt_fd_close(msg->fd[0]);
@@ -831,6 +859,14 @@ void
 nxt_main_test_store_set_delay(nxt_msec_t delay)
 {
     nxt_main_test_store_delay = delay;
+}
+
+
+/* Make the next "failures" calls of fork() for a store child fail. */
+void
+nxt_main_test_store_fork_failures(nxt_uint_t failures)
+{
+    nxt_main_test_store_fork_failure_count = failures;
 }
 
 
@@ -1894,6 +1930,16 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
             switch (err = nxt_errno) {
 
             case NXT_ECHILD:
+                /*
+                 * The count at the end of this loop can be too high.  When
+                 * a write to a process that has exited fails, its record
+                 * stays until the port error handler runs.  No other
+                 * SIGCHLD comes after the last child, so end the exit here.
+                 */
+                if (nxt_exiting) {
+                    nxt_runtime_quit(task, 0);
+                }
+
                 return;
 
             case NXT_EINTR:
@@ -1998,6 +2044,26 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
                 init = *(nxt_process_init_t *) nxt_process_init(process);
 
                 nxt_process_close_ports(task, process);
+
+                if (init.type == NXT_PROCESS_CONTROLLER
+                    && rt->config_file != NULL
+                    && WIFEXITED(status)
+                    && WEXITSTATUS(status) == NXT_CONTROLLER_EXIT_CONFIG)
+                {
+                    nxt_main_start_exit(task);
+                    nxt_runtime_quit(task, 1);
+                    continue;
+                }
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+                if (init.type == NXT_PROCESS_ROUTER) {
+                    /*
+                     * The dead router cannot ask for the removal of its
+                     * socket files, and the new one binds the same paths.
+                     */
+                    nxt_runtime_listen_sockets_unlink(task->thread->runtime);
+                }
+#endif
 
                 if (init.restart) {
                     if (init.type == NXT_PROCESS_CONTROLLER
@@ -2165,6 +2231,8 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 static nxt_int_t
 nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 {
+    int               ret;
+    mode_t            mask;
     nxt_err_t         err;
     nxt_socket_t      s;
 
@@ -2214,8 +2282,18 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
 #endif
 
-    if (bind(s, &sa->u.sockaddr, sa->socklen) != 0) {
-        err = nxt_errno;
+    /*
+     * bind() creates the file of a Unix socket with the mode 0666.  The
+     * mask has no effect on a socket of another family.
+     */
+    mask = umask(0111);
+
+    ret = bind(s, &sa->u.sockaddr, sa->socklen);
+    err = nxt_errno;
+
+    (void) umask(mask);
+
+    if (ret != 0) {
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
@@ -2261,17 +2339,13 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
     if (sa->u.sockaddr.sa_family == AF_UNIX
         && sa->u.sockaddr_un.sun_path[0] != '\0')
     {
-        char          *filename;
         nxt_thread_t  *thr;
 
-        filename = sa->u.sockaddr_un.sun_path;
+        /* The socket works without this too, so a failure is only logged. */
 
-        if (chmod(filename, 0666) != 0) {
-            ls->end = nxt_sprintf(ls->start, ls->end,
-                                  "chmod(\\\"%s\\\") failed %E",
-                                  filename, nxt_errno);
-            goto fail;
-        }
+        (void) nxt_file_socket_access((nxt_file_name_t *)
+                                          sa->u.sockaddr_un.sun_path,
+                                      0666, (uid_t) -1, (gid_t) -1);
 
         thr = nxt_thread();
         nxt_runtime_listen_socket_add(thr->runtime, sa);
@@ -2779,6 +2853,26 @@ nxt_main_start_exit(nxt_task_t *task)
 
 
 /*
+ * Whether the exit of main waits for nxt_main_process_sigchld_handler().
+ * The handler ends the exit when the registry holds no process but main
+ * and no store child runs.  This is the opposite of that test, and
+ * nxt_runtime_quit() leaves the end of the exit to the handler only when
+ * it is true.
+ *
+ * It is not a count of the children that main can reap.  rt->nprocesses
+ * counts every record of the registry: main itself once its port exists,
+ * the processes that main forks, and the application processes, which a
+ * prototype forks and main registers when their WHOAMI arrives.  The store
+ * child is not in the registry, so it is asked about separately.
+ */
+nxt_bool_t
+nxt_main_process_exit_waits(nxt_runtime_t *rt)
+{
+    return (rt->nprocesses > 1 || nxt_main_store.pid != 0);
+}
+
+
+/*
  * At exit, main waits for the store child and then for the pending store.
  * When a conf.json store is pending and a conf.json store child runs, that
  * child stores a configuration that is no longer the last one, so main
@@ -2981,7 +3075,17 @@ nxt_main_store_fork(nxt_task_t *task)
 {
     nxt_pid_t  pid;
 
-    pid = fork();
+#if (NXT_TESTS)
+    if (nxt_main_test_store_fork_failure_count != 0) {
+        nxt_main_test_store_fork_failure_count--;
+        nxt_errno = NXT_EAGAIN;
+        pid = -1;
+
+    } else
+#endif
+    {
+        pid = fork();
+    }
 
     if (nxt_slow_path(pid < 0)) {
         nxt_alert(task, "fork() failed for the state store %E", nxt_errno);
@@ -3014,6 +3118,7 @@ nxt_main_store_fork(nxt_task_t *task)
 static void
 nxt_main_store_start(nxt_task_t *task, u_char *p, size_t size)
 {
+    nxt_int_t   ret;
     nxt_pid_t   pid;
     nxt_bool_t  version;
 
@@ -3027,13 +3132,16 @@ nxt_main_store_start(nxt_task_t *task, u_char *p, size_t size)
 
     if (nxt_slow_path(pid < 0)) {
         /* Do not lose the store: do it in main, as before the child. */
-        if (nxt_main_store_files(task, p, size, version) == NXT_OK
-            && version)
-        {
+        ret = nxt_main_store_files(task, p, size, version);
+
+        if (ret == NXT_OK && version) {
             nxt_conf_ver = NXT_VERNUM;
         }
 
         nxt_mem_munmap(p, size);
+
+        /* No child exits, so answer the controller here. */
+        nxt_main_store_reply(task, ret);
         return;
     }
 

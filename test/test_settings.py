@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import unit_run, unit_stop
+from conftest import pid_by_name, unit_run, unit_stop
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.tls import ApplicationTLS
 from unit.option import option
@@ -1740,3 +1740,68 @@ def test_settings_log_route(findall, search_in_file, wait_for_record):
     assert len(findall(r'\[notice\].*http request line')) == 7
     assert len(findall(r'\[notice\].*selected')) == 10
     assert len(findall(r'\[info\].*discarded')) == 2
+
+
+def test_settings_listen_threads_failed_apply(skip_alert):
+    """More listen_threads than the router has descriptors for: the apply
+    fails part way through making the new engines and threads.  Before
+    nxt_router_engines_abort() the engines made so far stayed, with their
+    epoll, eventfd and port descriptors, so a few such requests left the
+    router unable to accept a connection.  The fd check of the test run
+    compares the router with its count before the test."""
+    resource = pytest.importorskip('resource')
+
+    if not hasattr(resource, 'prlimit'):
+        pytest.skip('requires prlimit')
+
+    skip_alert(
+        r'failed to apply new conf',
+        r'Too many open files',
+        r'socketpair.*failed',
+        r'memfd_create.*failed',
+        r'eventfd.*failed',
+        r'epoll_create.*failed',
+        r'pthread_create.*failed',
+    )
+
+    # One thread to start with: the default is one per CPU, and on a host
+    # with as many CPUs as asked for below the apply would add no engine.
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [{"action": {"return": 200}}],
+            "applications": {},
+            "settings": {"listen_threads": 1},
+        }
+    )
+
+    router = int(pid_by_name('unit: router'))
+    fds = len(list(Path(f'/proc/{router}/fd').iterdir()))
+
+    try:
+        limit = resource.prlimit(router, resource.RLIMIT_NOFILE)
+
+        # Room for some engines but not for all of them: depending on the
+        # count the apply fails in nxt_router_engines_create() or after
+        # nxt_router_threads_create() started some threads.
+        resource.prlimit(router, resource.RLIMIT_NOFILE, (fds + 150, limit[1]))
+
+    except (PermissionError, ValueError):
+        # The router runs as another user: this needs CAP_SYS_RESOURCE.
+        pytest.skip('cannot lower the router descriptor limit')
+
+    try:
+        for threads in [40, 200, 1000]:
+            assert 'error' in client.conf(
+                {
+                    "listeners": {"*:8080": {"pass": "routes"}},
+                    "routes": [{"action": {"return": 200}}],
+                    "applications": {},
+                    "settings": {"listen_threads": threads},
+                }
+            ), f'listen_threads {threads}'
+
+    finally:
+        resource.prlimit(router, resource.RLIMIT_NOFILE, limit)
+
+    assert client.get()['status'] == 200

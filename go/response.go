@@ -19,7 +19,6 @@ type response struct {
 	header     http.Header
 	header_sent bool
 	c_req      *C.nxt_unit_request_info_t
-	ch         chan int
 }
 
 func (r *response) Header() http.Header {
@@ -36,6 +35,9 @@ func (r *response) Write(p []byte) (n int, err error) {
 	br := buf_ref(p)
 
 	for written < l {
+		// Read before the write: the ack can come before the wait.
+		seen := observer_registry_.current()
+
 		res := C.nxt_cgo_response_write(r.c_req, br, C.uint32_t(l - written))
 		if res < 0 {
 			return written, io.ErrShortWrite
@@ -45,11 +47,7 @@ func (r *response) Write(p []byte) (n int, err error) {
 		br += C.uintptr_t(res)
 
 		if (written < l) {
-			if r.ch == nil {
-				r.ch = make(chan int, 2)
-			}
-
-			wait_shm_ack(r.ch)
+			observer_registry_.wait(seen)
 		}
 	}
 
@@ -105,13 +103,7 @@ func (r *response) Flush() {
 
 var observer_registry_ observable
 
-func wait_shm_ack(c chan int) {
-	observer_registry_.attach(c)
-
-	_ = <-c
-}
-
 //export nxt_go_shm_ack_handler
 func nxt_go_shm_ack_handler(ctx *C.nxt_unit_ctx_t) {
-	observer_registry_.notify(1)
+	observer_registry_.notify()
 }

@@ -86,6 +86,17 @@ if /bin/sh -c "${NXT_PHP_CONFIG} --version" >> $NXT_AUTOCONF_ERR 2>&1; then
         NXT_PHP_ADDITIONAL_FLAGS=-Wno-write-strings
     fi
 
+    # On x86_64 and aarch64, the PHP 8.6 headers put the "preserve_none"
+    # attribute on a function pointer type.  GCC 15 ignores it with a
+    # warning, and -Werror made that warning an error.
+
+    if [ $NXT_PHP_MAJOR_VERSION -gt 8 ] \
+       || [ $NXT_PHP_MAJOR_VERSION = 8 -a $NXT_PHP_MINOR_VERSION -ge 6 ]
+    then
+        NXT_PHP_ADDITIONAL_FLAGS="$NXT_PHP_ADDITIONAL_FLAGS -Wno-error=attributes"
+        NXT_TEST_CFLAGS="$NXT_TEST_CFLAGS -Wno-error=attributes"
+    fi
+
     NXT_PHP_INCLUDE="`${NXT_PHP_CONFIG} --includes`"
 
     if [ $NXT_PHP_LIB_STATIC = yes ]; then

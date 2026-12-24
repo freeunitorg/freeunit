@@ -92,6 +92,78 @@ and `"nts_base"` names the NTS base of the plain image. The script
 `php-<version>-zts` image that is not ZTS. The test workflow has a
 `php-<version>-zts` leg that tests the module with the ZTS build.
 
+## Initial configuration: `/docker-entrypoint.d/`
+
+When `/var/lib/unit/` is empty, the entrypoint starts a temporary `unitd`,
+applies the files in `/docker-entrypoint.d/`, stops it and then runs the
+`CMD` of the image:
+
+| File | What the entrypoint does |
+|------|--------------------------|
+| `*.pem` | PUT to `/certificates/<name>` |
+| `*.js` | PUT to `/js_modules/<name>` |
+| `*.json` | PUT to the whole `/config` |
+| `*.sh` | runs it after the uploads, while the temporary `unitd` listens on `/var/run/control.unit.sock`; it must be executable |
+
+What to know about it:
+
+- **Use one `.json` file.**  Each one replaces the whole configuration, so
+  with several only the last one stays.  The order is that of the
+  directory, not of the names, and can change with the file system.
+  Since 1.37.4 the entrypoint prints a warning that names the file that
+  stays.
+- **Change parts of the configuration from a `.sh` script**, not from a
+  wrapper around `unitd`.  The script sees the environment of the
+  container, so it can set the optional values:
+
+  ```sh
+  #!/bin/sh
+  set -e
+  sock=/var/run/control.unit.sock
+  if [ -n "$STATIC_ROOT" ]; then
+      curl -fsS -X PUT -d "\"$STATIC_ROOT\$uri\"" --unix-socket $sock \
+          http://localhost/config/routes/0/action/share
+  fi
+  if [ -n "$BODY_TMP" ]; then
+      curl -fsS -X PUT -d "{\"body_temp_path\": \"$BODY_TMP\"}" \
+          --unix-socket $sock http://localhost/config/settings/http
+  fi
+  ```
+
+  A PUT creates the last name of the path only: the second one needs
+  `"settings": {}` in the `.json` file.  Scripts run in the order of the
+  directory too, so use one script when the order matters.  A
+  script that fails stops the container, so use `curl -f`.
+- **It runs on an empty state only.**  After `docker restart`, or with
+  `/var/lib/unit/` on a volume, `unitd` loads the stored configuration and
+  no script runs, so a changed environment variable does not reach it.
+- **The applications start twice when `spare` is not 0.**  The temporary
+  `unitd` starts them as the final one does, so an ASGI `lifespan` startup
+  runs in both.  With `"spare": 0` neither starts a process before the
+  first request, so the startup runs once.
+- **The control socket answers one request per connection.**  Each answer
+  has `Connection: close` and the connection closes after it.  One `curl`
+  per request works; a client that keeps its connection open has to open
+  a new one for each request.
+
+### Start an ASGI application with the configuration
+
+The ASGI `lifespan` startup runs when an application process starts.
+`unitd` starts `spare` processes with the configuration and the others on
+requests.  Without `processes`, and with `"processes": N`, `spare` is the
+same as `max`, so the processes start at once.  With `"spare": 0` the
+first request starts the first process.  To run the startup at boot
+without a request, keep `"spare": 1`, or leave `processes` out.
+
+### Request bodies on a small tmpfs
+
+A request body larger than `body_buffer_size` (16 KiB by default) goes to
+an unlinked file in `settings.http.body_temp_path`, which is the `--tmpdir`
+of `unitd` when it is not set: `/var/tmp` in these images.  When that
+directory is a small tmpfs, or `/dev/shm`, large uploads fail when it is
+full.  Point `body_temp_path` to a volume of the right size; the user
+`unitd` runs as has to be able to write there.
+
 ## Security: CVE-2026-31431 (AF_ALG privilege escalation)
 
 CVE-2026-31431 is a **kernel bug** (CVSS 7.8) — local privilege escalation via
@@ -151,6 +223,94 @@ Host-level workaround (unpatched kernels):
 echo "install algif_aead /bin/false" | sudo tee /etc/modprobe.d/disable-algif.conf
 sudo rmmod algif_aead 2>/dev/null || true
 ```
+
+## Read-only root file system
+
+The images run with `docker run --read-only` (`read_only: true` in Compose)
+when the configuration is in the state directory.  No mount is needed.
+
+Under `--read-only` Docker keeps `/dev` and `/dev/shm` writable and nothing
+else.  `unitd` writes to four places:
+
+| Path | What | When it is read-only |
+|------|------|----------------------|
+| `/var/run/control.unit.sock` | control socket | `unitd` exits: `bind(...) failed (30: Read-only file system)` |
+| `/var/run/unit.pid` | pid file | `unitd` exits: `unable to create the pid file` |
+| `/var/lib/unit/` | state: `conf.json`, `certs/`, `scripts/` | the stored configuration loads; a change through the control API is applied, answers 500 `Failed to store the configuration.` and is lost at restart |
+| `/var/tmp/` | request bodies larger than `body_buffer_size` (16 KiB by default) | such a request gets a 500 |
+
+So put the configuration into the image as `conf.json`, and move the socket,
+the pid file and the temporary files to `/dev/shm`:
+
+```dockerfile
+FROM ghcr.io/freeunitorg/freeunit:latest-php-8.5
+COPY config.json /var/lib/unit/conf.json
+RUN mkdir -m 700 /var/lib/unit/certs /var/lib/unit/scripts
+CMD ["unitd", "--no-daemon", \
+     "--control", "unix:/dev/shm/control.unit.sock", \
+     "--pid", "/dev/shm/unit.pid", \
+     "--tmpdir", "/dev/shm"]
+```
+
+```bash
+docker run --read-only my-image
+docker exec <container> \
+    curl --unix-socket /dev/shm/control.unit.sock http://localhost/status
+```
+
+What to know about it:
+
+- **`conf.json` replaces `/docker-entrypoint.d/`.**  The entrypoint applies
+  the files in `/docker-entrypoint.d/` only when `/var/lib/unit/` is empty.
+  It does so through a temporary daemon, which has to store the result: with
+  a read-only state the PUT answers 500 and the container stops.  With
+  `conf.json` in the state the entrypoint starts `unitd` once.  The listeners
+  open one time, and no application starts twice.
+- **Certificates and njs modules go next to it.**  A PEM bundle (the
+  certificate chain and the key) is the file `/var/lib/unit/certs/<name>`, a
+  module is `/var/lib/unit/scripts/<name>`.  The configuration names them by
+  `<name>`, as it does after an upload through the control API.
+- **Create `certs/` and `scripts/` in your image.**  `unitd` creates them at
+  start.  On a read-only state it cannot, and logs four `[alert]` lines at
+  each start.  The base images do not ship the two directories: the
+  entrypoint takes any file in `/var/lib/unit/` as a stored state and would
+  skip `/docker-entrypoint.d/`.
+- **A `conf.json` that fails does not stop the container.**  After a syntax
+  error, a value that fails validation or a listener that cannot bind,
+  `unitd` runs with an empty configuration.  The log has one `[alert]` for a
+  syntax or validation error, and three for a listener that cannot bind: the
+  `bind()` error, `failed to apply new conf` and
+  `failed to apply previous configuration`.  Add a health check on the port
+  of the application.
+- **`/dev/shm` is memory.**  It holds 64 MB unless `--shm-size` (`shm_size:`
+  in Compose) sets another size, and it counts against the memory limit of
+  the container.  A request body that does not fit gets a 500.  For large
+  uploads mount a volume or a tmpfs of the right size and name it with
+  `--tmpdir`.
+- **A tmpfs does the same job.**  With `--tmpfs /var/run` the socket and the
+  pid file keep their default paths and the `CMD` of the image stays as it
+  is; add `--tmpfs /var/tmp` for the request bodies.
+- **Without root, give the state to that user.**  Add
+  `RUN chown -R unit:unit /var/lib/unit` and `USER unit` to the Dockerfile
+  above; `unit` is the 999:999 user of the image.  `unitd` has to read
+  `conf.json` and `certs/`, and the keys in `certs/` must stay unreadable
+  for others, so the directory keeps mode 700 and changes its owner.
+  `/dev/shm` is world-writable with the sticky bit: it needs no mount and no
+  `chown`.  A tmpfs is created root-owned; see
+  `test/security/docker/README.md` for the ownership a non-root container
+  needs there.
+- **The control socket can have no file at all** (1.37.4 and later, Linux):
+  `--control unix:@unit-control`, then
+  `curl --abstract-unix-socket unit-control http://localhost/`.  An abstract
+  socket has no file permissions.  The controller accepts root, the user
+  `unitd` runs as and the `--control-user` / `--control-group` peers only,
+  but every process in the network namespace can connect to the name, and
+  can bind it while `unitd` does not run.  With `--network host` the
+  namespace is the one of the host.
+
+`test/security/docker/test-hardening.sh` runs the recipe, with and without
+root, and the starts that have to fail: `/docker-entrypoint.d/` on a
+read-only state, and a pid file that cannot be created.
 
 ## Prerequisites (Ubuntu 24.04 LTS)
 

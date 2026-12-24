@@ -109,6 +109,46 @@ def test_rewrite_njs(require):
     assert client.get()['status'] == 200
 
 
+def test_rewrite_pass_variable():
+    """A "pass" with variables applies the "rewrite" of its action once."""
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes/main"}},
+            "routes": {
+                "main": [
+                    {"action": {"rewrite": "$uri/x", "pass": "routes/$host"}}
+                ],
+                "next": [
+                    {
+                        "match": {"uri": "/y/*"},
+                        "action": {"return": 200},
+                    },
+                    {
+                        "action": {
+                            "rewrite": "/y$uri",
+                            "pass": "routes/$host",
+                        }
+                    },
+                ],
+                "last": [
+                    {"action": {"return": 301, "location": "$uri"}},
+                ],
+            },
+        }
+    )
+
+    def location(uri, host):
+        return client.get(
+            url=uri, headers={'Host': host, 'Connection': 'close'}
+        )
+
+    assert location('/a', 'last')['headers']['Location'] == '/a/x'
+
+    # The rewrite of the action that the resolved routes select still runs.
+    assert location('/a', 'next')['status'] == 200
+
+
 def set_rewrite_any(rewrite):
     assert 'success' in client.conf(
         [
