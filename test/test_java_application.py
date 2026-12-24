@@ -1188,6 +1188,11 @@ def test_java_application_log(findall, wait_for_record):
     assert len(findall(r'Request.login: WARNING: .* is deprecated, in 1.38 ')) == 1
     assert len(findall(r'second-argument')) == 0
 
+    assert len(findall(r'failed to send redirect: .* at index 15$')) == 1
+
+    # A debug build traces the calls of the application.
+    assert len(findall(r'^(?!.*\[debug\]).*/link\?value=')) == 0
+
 
 def test_java_application_header_int():
     client.load('header_int')

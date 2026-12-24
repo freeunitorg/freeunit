@@ -290,7 +290,7 @@ public class Response implements HttpServletResponse {
     @Override
     public String encodeRedirectURL(String url)
     {
-        log("encodeRedirectURL: " + url);
+        trace("encodeRedirectURL: " + url);
 
         return url;
     }
@@ -305,7 +305,7 @@ public class Response implements HttpServletResponse {
     @Override
     public String encodeURL(String url)
     {
-        log("encodeURL: " + url);
+        trace("encodeURL: " + url);
 
         return url;
     }
@@ -452,7 +452,9 @@ public class Response implements HttpServletResponse {
                 location = uri.toString();
             }
         } catch (URISyntaxException e) {
-            log("sendRedirect: failed to send redirect: " + e);
+            /* The text of the exception holds the whole link. */
+            log("sendRedirect: failed to send redirect: " + e.getReason()
+                + " at index " + e.getIndex());
             return;
         }
 
