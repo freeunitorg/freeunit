@@ -195,6 +195,13 @@ jobs:
             # When the timing hits, the second free is a use after free.
             # ASan reports it each time; a release build does not always
             # crash.
+            #
+            # test_config_file is here because the old code logged the reason
+            # of an invalid "--config" file from two released pools.  A
+            # release build still finds the old bytes there, and the test
+            # passes.  With ASan the controller ends at that read, unitd
+            # does not exit as the test expects, and the report is in the
+            # log of the unitd of the test, which --save-log keeps.
             tests: >-
               test/test_graceful_reload.py
               test/test_state_store.py
@@ -216,6 +223,7 @@ jobs:
               test/test_asgi_websockets_unsent.py
               test/test_asgi_websockets_unsent_tls.py
               test/test_app_remove_respawn.py
+              test/test_config_file.py
           - runtime: php
             apt: ""
             configure: php
