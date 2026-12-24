@@ -66,6 +66,15 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        of applications, "GET /status" returned wrong names or the controller
        process crashed.
 
+    *) Bugfix: an application process could be counted as idle while it
+       still ran a request that the router had given up on, because the
+       client had closed the connection or because the router had refused
+       the response. idle_timeout could then stop the process during the
+       request. Now the process is not idle, and "/status" reports it as
+       "detached", until its last message for the request or until it exits.
+       A process that runs only such requests is stopped after idle_timeout,
+       unless a request ran past the "timeout" of "limits".
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

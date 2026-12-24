@@ -196,6 +196,17 @@ struct nxt_process_s {
      */
     nxt_work_t               free_work;
 
+    /*
+     * Only the router uses it, under app->mutex: how many requests counted
+     * in detached_router of the application port passed "limits":
+     * {"timeout"}.  While there is one, the idle timer leaves the process
+     * alone: a client can make as many of them as it likes, and a process
+     * that is blocked in the request does not read a QUIT.  To give back its
+     * slot would lift "processes": {"max"}.  It is not in nxt_port_t because
+     * modules are built with the layout of that struct.
+     */
+    uint32_t                 detached_deadline;
+
     nxt_process_data_t       data;
 
     nxt_process_isolation_t  isolation;
