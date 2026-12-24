@@ -901,6 +901,31 @@ def test_java_application_server_name():
     assert resp['headers']['X-Server-Name'] == 'localhost', 'no host name'
 
 
+def test_java_application_local_port(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    assert 'success' in client.conf(
+        {
+            "*:8080": {"pass": "applications/addresses"},
+            "*:8081": {"pass": "applications/addresses"},
+            f"unix:{sock}": {"pass": "applications/addresses"},
+        },
+        'listeners',
+    )
+
+    for port in (port_map.port(8080), port_map.port(8081)):
+        headers = client.get(port=port)['headers']
+        assert headers['X-Local-Port'] == headers['X-Server-Port']
+        assert headers['X-Local-Port'] == str(port)
+        assert headers['X-Local-Addr'] == '127.0.0.1'
+        assert headers['X-Local-Name'] == '127.0.0.1'
+
+    headers = client.get(sock_type='unix', addr=sock)['headers']
+    assert headers['X-Local-Port'] == '0'
+    assert headers['X-Local-Name'] == 'unix'
+
+
 def test_java_application_get_header():
     client.load('get_header')
 
