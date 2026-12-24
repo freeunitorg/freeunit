@@ -68,7 +68,8 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        register_shutdown_function() run when the script ends.
 
        A fatal error, a timeout or exit() in the callable ends the script:
-       the response is completed, the process exits, and the router starts a
+       the response is completed, the script runs once more if the process
+       holds other requests, then the process exits, and the router starts a
        new process when the application needs one. An uncaught exception is
        reported as PHP reports it, and the script keeps running. The new
        functions are unit_handle_request(), unit_is_worker(),

@@ -6,6 +6,8 @@
  *
  * WORKER_BOOT_SLEEP:        microseconds to sleep before the loop starts.
  * WORKER_MAX:               leave the loop after this many requests.
+ * WORKER_BOOT_ONCE:         a directory for marks: return at once when this
+ *                           process runs the script a second time.
  * WORKER_GAP:               run code between two requests.
  * WORKER_EXCEPTION_HANDLER: set an exception handler that logs.
  * WORKER_ERROR_HANDLER:     set an error handler that throws ("throw"),
@@ -67,6 +69,17 @@ case 'echo':
 
 $count = 0;
 $gap_throw = false;
+
+if (getenv('WORKER_BOOT_ONCE')) {
+    $mark = getenv('WORKER_BOOT_ONCE') . '/boot-' . getmypid();
+
+    if (file_exists($mark)) {
+        unlink($mark);
+        return;
+    }
+
+    touch($mark);
+}
 
 if (($d = (int) getenv('WORKER_BOOT_SLEEP')) > 0) {
     usleep($d);

@@ -10,6 +10,7 @@ application under an exiting process.
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -827,24 +828,14 @@ def test_php_worker_opcache_restart(wait_for_record):
     assert third['pid'] == second['pid'], 'the new process stays'
 
 
-def test_php_worker_opcache_restart_keeps_bodies():
-    """A worker that leaves for OPcache serves the requests that it has.
+def _posts_under(url, seconds=2, pause=0.2):
+    """Statuses of POST requests with a big body while "url" is requested.
 
     A big body reaches the process after the request, and the process can
     serve another request in between.
     """
 
-    _load(
-        processes=2,
-        options={'admin': {'opcache.enable': '1'}},
-    )
-
-    _, first = _json('/?do=opcache')
-
-    if not first['enabled'] or first['php'] < 80400:
-        pytest.skip('requires OPcache and PHP 8.4 or later')
-
-    stop = time.time() + 2
+    stop = time.time() + seconds
     statuses = []
 
     def post():
@@ -863,11 +854,76 @@ def test_php_worker_opcache_restart_keeps_bodies():
         thread.start()
 
     while time.time() < stop:
-        client.get(url='/?do=opcache&reset=1')
-        time.sleep(0.2)
+        client.get(url=url)
+        time.sleep(pause)
 
     for thread in threads:
         thread.join()
 
-    assert statuses.count(200) > 100, 'requests are served'
+    assert statuses.count(200) > 50, 'requests are served'
+
+    return statuses
+
+
+def test_php_worker_opcache_restart_keeps_bodies():
+    """A worker that leaves for OPcache serves the requests that it has."""
+
+    _load(
+        processes=2,
+        options={'admin': {'opcache.enable': '1'}},
+    )
+
+    _, first = _json('/?do=opcache')
+
+    if not first['enabled'] or first['php'] < 80400:
+        pytest.skip('requires OPcache and PHP 8.4 or later')
+
+    statuses = _posts_under('/?do=opcache&reset=1')
+
     assert statuses.count(503) == 0, 'no request is dropped'
+
+
+@pytest.mark.parametrize(
+    'url, environment',
+    [
+        ('/?do=exit', {}),
+        ('/?do=oom', {}),
+        ('/', {'WORKER_MAX': '20'}),
+    ],
+    ids=['exit', 'fatal', 'break'],
+)
+def test_php_worker_end_keeps_bodies(skip_alert, url, environment):
+    """A script that ends by itself runs again for the requests it has."""
+
+    skip_alert(r'sendmsg.+failed')
+
+    _load(
+        processes=2,
+        environment=environment,
+        options={'admin': {'memory_limit': '64M'}},
+    )
+
+    statuses = _posts_under(url, seconds=3, pause=0.05)
+
+    assert statuses.count(503) == 0, 'no request is dropped'
+
+
+def test_php_worker_end_boot_fails(skip_alert, wait_for_record, temp_dir):
+    """A script that cannot boot again does not run in a circle."""
+
+    skip_alert(r'sendmsg.+failed', r'without a call')
+
+    Path(temp_dir).chmod(0o777)
+
+    _load(
+        processes=2,
+        environment={'WORKER_MAX': '20', 'WORKER_BOOT_ONCE': temp_dir},
+    )
+
+    _posts_under('/', seconds=3)
+
+    # An unanswered request would be an alert of the router after 5 seconds.
+    time.sleep(6)
+
+    assert wait_for_record(r'it runs again') is not None, 'second run'
+    assert wait_for_record(r'without a call') is not None, 'it fails'

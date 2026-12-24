@@ -142,6 +142,7 @@ typedef struct {
     uint8_t                  in_call;       /* inside unit_handle_request() */
     uint8_t                  in_callback;   /* inside the libunit handler */
     uint8_t                  handled;       /* this call handled a request */
+    uint8_t                  served;        /* this run handled a request */
     uint8_t                  quit;          /* the libunit context is off */
     uint8_t                  ended;         /* the script has ended */
     uint8_t                  bailout;       /* a zend_try caught a bailout */
@@ -246,6 +247,7 @@ static void nxt_php_flush(void *server_context);
 
 #if (NXT_PHP_WORKER)
 static int nxt_php_worker_run(void);
+static int nxt_php_worker_script(void);
 static void nxt_php_worker_request_handler(nxt_unit_request_info_t *req);
 static void nxt_php_worker_close_handler(nxt_unit_request_info_t *req);
 static void nxt_php_worker_quit_handler(nxt_unit_ctx_t *ctx);
@@ -3955,6 +3957,7 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
     ctx = &w->ctx;
 
     w->handled = 1;
+    w->served = 1;
 
     /*
      * idle -> request.  As in nxt_php_execute(), the diagnostics of the
@@ -4540,23 +4543,121 @@ nxt_php_opcache_restart_pending(void)
 
 
 /*
- * Runs the worker script as one PHP request and returns the exit status of
- * the process.
+ * Runs the worker script and returns the exit status of the process.
+ *
+ * The script can end by itself: exit(), a fatal error, the end of its loop.
+ * libunit can hold requests then, parked ones and ones that wait for their
+ * bodies, and the router cannot give them to another process.  So the
+ * context stops gracefully, and the script runs again, as a new PHP request,
+ * for the requests that are left.  It does not run without a request to
+ * serve, nor again after a run that served none, so this ends.
  */
 static int
 nxt_php_worker_run(void)
 {
-    int                      status, err;
-    const char               *filename;
+    int                      ret, status;
     nxt_php_worker_t         *w;
-    zend_file_handle         file_handle;
-    nxt_php_run_ctx_t        *ctx;
     nxt_unit_request_info_t  *req;
+
+    w = &nxt_php_worker;
+    status = 0;
+
+    for ( ;; ) {
+        ret = nxt_php_worker_script();
+
+        if (w->quit) {
+            break;
+        }
+
+        /* The status of the first run that failed. */
+        if (status == 0) {
+            status = ret;
+        }
+
+        /* It has been reported. */
+        if (!w->called) {
+            break;
+        }
+
+        if (w->served) {
+            nxt_unit_ctx_quit(nxt_php_unit_ctx);
+
+            /* The request handler parks a request: no script runs. */
+            while (!w->quit && w->parked == NULL) {
+                if (nxt_unit_run_once(nxt_php_unit_ctx) == NXT_UNIT_ERROR) {
+                    w->quit = 1;
+                }
+            }
+        }
+
+        if (!w->served || w->parked == NULL) {
+            nxt_unit_log(nxt_php_unit_ctx,
+                         (ret == 0) ? NXT_UNIT_LOG_NOTICE : NXT_UNIT_LOG_WARN,
+                         "PHP worker script ended with status %d, the worker "
+                         "exits", ret);
+            break;
+        }
+
+        nxt_unit_log(nxt_php_unit_ctx,
+                     (ret == 0) ? NXT_UNIT_LOG_NOTICE : NXT_UNIT_LOG_WARN,
+                     "PHP worker script ended with status %d, it runs again "
+                     "for the requests that the worker holds", ret);
+    }
+
+    /*
+     * No script serves the requests that are left.  Each is read to its end
+     * and gets an error: if the process just exited, the router would miss
+     * one that has not been acknowledged for two deadlines.
+     */
+    nxt_unit_ctx_quit(nxt_php_unit_ctx);
+
+    for ( ;; ) {
+        while ((req = nxt_php_worker_unpark()) != NULL) {
+            nxt_unit_req_warn(req, "PHP worker script ended, the request is "
+                              "not processed");
+
+            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        }
+
+        if (w->quit) {
+            break;
+        }
+
+        if (nxt_unit_run_once(nxt_php_unit_ctx) == NXT_UNIT_ERROR) {
+            break;
+        }
+    }
+
+    return status;
+}
+
+
+/*
+ * Runs the worker script once, as one PHP request, and returns its exit
+ * status.
+ */
+static int
+nxt_php_worker_script(void)
+{
+    int                status, err;
+    const char         *filename;
+    nxt_php_worker_t   *w;
+    zend_file_handle   file_handle;
+    nxt_php_run_ctx_t  *ctx;
 
     w = &nxt_php_worker;
     ctx = &w->ctx;
 
     nxt_memzero(ctx, sizeof(nxt_php_run_ctx_t));
+
+    w->called = 0;
+    w->left = 0;
+    w->in_call = 0;
+    w->handled = 0;
+    w->served = 0;
+    w->ended = 0;
+    w->bailout = 0;
+    w->reports = 0;
 
     ctx->root = &w->target->root;
     ctx->index = &w->target->index;
@@ -4612,7 +4713,7 @@ nxt_php_worker_run(void)
     nxt_php_vcwd_chdir(NULL, ctx->script_dirname.start);
 
     /*
-     * The script is opened once for the process, so the OPcache gate of
+     * The script is opened once for each run, so the OPcache gate of
      * nxt_php_execute() would save nothing.
      */
     zend_stream_init_filename(&file_handle, filename);
@@ -4670,29 +4771,13 @@ nxt_php_worker_run(void)
         ctx->req = NULL;
     }
 
-    while ((req = nxt_php_worker_unpark()) != NULL) {
-        nxt_unit_req_warn(req, "PHP worker script ended, the request is not "
-                          "processed");
-
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
-    }
-
-    if (w->quit) {
-        return 0;
-    }
-
-    if (!w->called) {
+    if (!w->called && !w->quit) {
         nxt_unit_alert(nxt_php_unit_ctx, "PHP worker script \"%s\" ended "
                        "without a call to unit_handle_request(), "
                        "the worker exits", filename);
 
         return (status != 0) ? status : 1;
     }
-
-    nxt_unit_log(nxt_php_unit_ctx,
-                 (status == 0) ? NXT_UNIT_LOG_NOTICE : NXT_UNIT_LOG_WARN,
-                 "PHP worker script ended with status %d, the worker exits",
-                 status);
 
     return status;
 }

@@ -325,6 +325,14 @@ the N-th request returns `true`, the next call returns `false`.  A script
 can also leave the loop by its own counter; the router starts a new
 process when it needs one.
 
+A process can already hold other requests when its script ends, by a
+`break`, `exit()` or a fatal error: the body of a big request comes after the
+request itself.  Then the process takes no new request and runs the script
+once more, from the start, for the requests it holds, and Unit logs `PHP
+worker script ended with status <n>, it runs again for the requests that the
+worker holds`.  It is a new PHP request: classes, static variables and
+objects of the first run are gone, and changed files are read again.
+
 The script is opened once for each process, so the OPcache check of
 classic mode does not apply.  After a code change, restart the
 application:
@@ -380,7 +388,8 @@ example) and use `"limits": {"requests"}` against slow leaks in libraries.
   Only `exit()` ends the script.
 - **`exit()` in the handler.**  The script ends: the response is completed,
   shutdown functions and destructors run, and the process exits with the
-  `exit()` status.
+  `exit()` status.  Other requests that the process holds are served first,
+  see "The life of a process".
 - **Fatal error in the handler** (memory limit, `max_execution_time`, a
   function declared twice).  The script ends; shutdown functions run, so
   a framework's error page still reaches the client; the response has
@@ -402,7 +411,7 @@ example) and use `"limits": {"requests"}` against slow leaks in libraries.
   process exits with status 1, as in classic mode.  Each such request
   costs a new process and a full bootstrap, so keep `post_max_size` well
   below `memory_limit`: PHP then refuses a body that is too big before
-  it parses it.
+  it parses it.  Other requests that the process holds get 503 too.
 - **The script ends without calling `unit_handle_request()`** (a classic
   script marked as a worker, or a bootstrap that fails or returns): Unit
   logs the alert `PHP worker script "<path>" ended without a call to
@@ -410,7 +419,8 @@ example) and use `"limits": {"requests"}` against slow leaks in libraries.
   status 1 or with the script's own status.
 - **The script ends by itself after it served requests:** Unit logs `PHP
   worker script ended with status <n>, the worker exits` (notice level
-  for status 0, warning otherwise).
+  for status 0, warning otherwise).  When it still holds requests, the
+  script runs again first.
 
 A script that fails while it boots is started again whenever a request
 needs a process, and until
