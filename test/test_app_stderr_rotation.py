@@ -165,3 +165,12 @@ def test_app_stderr_rotation(daemon):
     assert 'own_before' in read(f'{tmp}/app.log')
     assert 'own_after' in read(f'{tmp}/app.log'), 'own file is kept'
     assert 'own_after' not in read(f'{tmp}/unit.log'), 'not in the main log'
+
+    # A process that starts after the rotation keeps the file too.
+    resp = client.get(url='/control/applications/own/restart', sock_type='unix',
+                      addr=f'{tmp}/control.unit.sock')
+    assert resp['status'] == 200
+    time.sleep(1)
+    post('own', 'own_late\n')
+    assert 'own_late' in read(f'{tmp}/app.log'), 'late: own file is kept'
+    assert 'own_late' not in read(f'{tmp}/unit.log'), 'late: not in main'

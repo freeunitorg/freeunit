@@ -69,6 +69,7 @@ static void nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj,
 static void nxt_main_process_signal_handler(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_main_process_cleanup(nxt_task_t *task, nxt_process_t *process);
+static void nxt_main_send_log_files(nxt_task_t *task, nxt_port_t *port);
 static void nxt_main_port_socket_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_main_port_socket_unlink_handler(nxt_task_t *task,
@@ -185,6 +186,9 @@ static nxt_main_store_t  nxt_main_store;
 #if (NXT_LINUX)
 static struct timespec  nxt_main_start_time;
 #endif
+
+/* SIGUSR1 has opened the log files again since main started. */
+static nxt_bool_t        nxt_main_log_files_changed;
 
 
 nxt_int_t
@@ -550,6 +554,10 @@ nxt_main_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         if (nxt_fast_path(mem != NULL)) {
             port->queue = mem;
 
+            if (nxt_main_log_files_changed && !port->process->own_stderr) {
+                nxt_main_send_log_files(task, port);
+            }
+
         } else {
             /*
              * Not a fallback to the socket: a libunit process delivers a
@@ -573,6 +581,31 @@ nxt_main_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * in the most privileged process of all.
      */
     nxt_port_recv_msg_close_fds(msg);
+}
+
+
+/*
+ * Gives the current log files to an application process that has just become
+ * ready.  nxt_port_change_log_file() left it out if SIGUSR1 came while it was
+ * starting, or did not see it if main had no WHOAMI from it yet.  Main cannot
+ * tell the second case, so after a SIGUSR1 every new process gets them.
+ */
+
+static void
+nxt_main_send_log_files(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_uint_t  n;
+    nxt_file_t  *file;
+
+    n = 0;
+
+    nxt_list_each(file, task->thread->runtime->log_files) {
+
+        nxt_port_send_log_file(task, port, n, file->fd);
+
+        n++;
+
+    } nxt_list_loop;
 }
 
 
@@ -1879,6 +1912,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
     ret = nxt_file_stderr(&new_file[0]);
 
     if (ret == NXT_OK) {
+        nxt_main_log_files_changed = 1;
+
         n = 0;
 
         nxt_list_each(file, rt->log_files) {
