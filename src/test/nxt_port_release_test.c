@@ -16,7 +16,8 @@
  * leave rt->ports, and the exit of the process does not release them again.
  *
  * nxt_port_post_cancel(): works posted to an engine whose thread has ended
- * release the port, and their handler does not run.
+ * release the port, and their handler does not run.  The cancel handler runs
+ * for each work of the handler that it is for, and for no other work.
  */
 
 #include <nxt_main.h>
@@ -252,6 +253,20 @@ nxt_port_release_test_posted(nxt_task_t *task, nxt_port_t *port, void *data)
 }
 
 
+static void
+nxt_port_release_test_counted(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    *(nxt_uint_t *) data += 10;
+}
+
+
+static void
+nxt_port_release_test_canceled(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    *(nxt_uint_t *) data += 100;
+}
+
+
 static int
 nxt_port_release_test_post_cancel(void *data)
 {
@@ -283,11 +298,16 @@ nxt_port_release_test_post_cancel(void *data)
     port->engine = &ended;
     runs = 0;
 
-    /* The thread has moved the first work, but not the second one. */
+    /*
+     * The thread has moved the first two works, but not the other two.  One
+     * work of each pair is counted.
+     */
 
     for (i = 0; i < 2; i++) {
         if (nxt_port_post(task, port, nxt_port_release_test_posted, &runs)
-            != NXT_OK)
+            != NXT_OK
+            || nxt_port_post(task, port, nxt_port_release_test_counted, &runs)
+               != NXT_OK)
         {
             return 2;
         }
@@ -298,7 +318,7 @@ nxt_port_release_test_post_cancel(void *data)
         }
     }
 
-    if (port->use_count != 3 || ended.fast_work_queue.head == NULL) {
+    if (port->use_count != 5 || ended.fast_work_queue.head == NULL) {
         return 3;
     }
 
@@ -310,9 +330,10 @@ nxt_port_release_test_post_cancel(void *data)
 
     port->engine = &engine;
 
-    nxt_port_post_cancel(task, &ended);
+    nxt_port_post_cancel(task, &ended, nxt_port_release_test_counted,
+                         nxt_port_release_test_canceled);
 
-    if (port->use_count != 1 || runs != 0) {
+    if (port->use_count != 1 || runs != 200) {
         return 4;
     }
 

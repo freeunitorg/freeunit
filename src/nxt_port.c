@@ -13,8 +13,6 @@
 #include <nxt_span.h>
 
 
-static void nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid);
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 static void nxt_port_queue_unmap(nxt_port_t *port);
 
@@ -1418,24 +1416,29 @@ nxt_port_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     nxt_memcpy(&pid, buf->mem.pos, sizeof(nxt_pid_t));
 
-    nxt_port_remove_pid(task, msg, pid);
+    msg->u.removed_pid = pid;
+
+    nxt_port_remove_pid(task, msg->port, pid);
 }
 
 
-static void
-nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid)
+/*
+ * "port" is the port the REMOVE_PID came in on.  The router calls this
+ * directly when it has delayed the message, see
+ * nxt_router_remove_pid_handler().
+ */
+
+void
+nxt_port_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid)
 {
     nxt_runtime_t  *rt;
     nxt_process_t  *process;
-
-    msg->u.removed_pid = pid;
 
     nxt_debug(task, "port remove pid %PI handler", pid);
 
     rt = task->thread->runtime;
 
-    nxt_port_rpc_remove_peer(task, msg->port, pid);
+    nxt_port_rpc_remove_peer(task, port, pid);
 
     /*
      * Referenced even though this only runs on main engines: the constraint
@@ -1519,38 +1522,49 @@ nxt_port_post(nxt_task_t *task, nxt_port_t *port,
 /*
  * Drops the works of nxt_port_post() that an engine has not run.  Its thread
  * must have ended, and its port must belong to the engine of the caller.
+ * If the sender counts the works of "handler", "cancel" is called for each of
+ * them that is dropped.
  */
 
 void
-nxt_port_post_cancel(nxt_task_t *task, nxt_event_engine_t *engine)
+nxt_port_post_cancel(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_port_post_handler_t handler, nxt_port_post_handler_t cancel)
 {
     void                *obj, *data;
+    nxt_bool_t          counted;
     nxt_task_t          *work_task;
     nxt_port_t          *port;
-    nxt_work_handler_t  handler;
+    nxt_port_work_t     *pw;
+    nxt_work_handler_t  work_handler;
 
     /* The queue belongs to the thread that has ended. */
     nxt_work_queue_thread_adopt(&engine->fast_work_queue);
 
     for ( ;; ) {
-        handler = nxt_locked_work_queue_pop(&engine->locked_work_queue,
-                                            &work_task, &obj, &data);
+        work_handler = nxt_locked_work_queue_pop(&engine->locked_work_queue,
+                                                 &work_task, &obj, &data);
 
-        if (handler == NULL) {
+        if (work_handler == NULL) {
             /* The thread has moved these from the locked queue. */
 
             if (engine->fast_work_queue.head == NULL) {
                 return;
             }
 
-            handler = nxt_work_queue_pop(&engine->fast_work_queue, &work_task,
-                                         &obj, &data);
+            work_handler = nxt_work_queue_pop(&engine->fast_work_queue,
+                                              &work_task, &obj, &data);
         }
 
-        if (handler == nxt_port_post_handler) {
-            port = ((nxt_port_work_t *) obj)->port;
+        if (work_handler == nxt_port_post_handler) {
+            pw = obj;
+            port = pw->port;
+            counted = (pw->handler == handler);
 
-            nxt_free(obj);
+            nxt_free(pw);
+
+            if (counted) {
+                cancel(task, port, data);
+            }
 
             nxt_port_use(task, port, -1);
         }
