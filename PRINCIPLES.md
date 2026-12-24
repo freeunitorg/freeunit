@@ -82,6 +82,12 @@ has never failed proves nothing. For a change with nothing to run, say why
 and show the check you did. A `src/` change without a test uses the
 [test exemption](CONTRIBUTING.md#code-style).
 
+Feature work goes on beside bug fixing, because it uncovers old defects. Fix
+such a defect in a change of its own, with its test, and do not leave it for
+later inside the feature. When the same kind of defect comes up again, propose
+a principle for it. Report a vulnerability
+[privately](SECURITY.md) first.
+
 ## 6. Support each claim
 
 A performance claim names the metric, the workload and the one change under
