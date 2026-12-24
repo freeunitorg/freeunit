@@ -97,6 +97,7 @@ static void nxt_controller_remove_pid_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_controller_conf_release(void);
 static nxt_int_t nxt_controller_conf_default(void);
+static void nxt_controller_stored_refused(nxt_task_t *task);
 static void nxt_controller_conf_init_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_controller_flush_requests(nxt_task_t *task);
@@ -444,7 +445,9 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     nxt_mp_t               *mp;
     nxt_int_t              ret;
     nxt_str_t              *json;
+    nxt_uint_t             line, column;
     nxt_conf_value_t       *conf;
+    nxt_conf_json_error_t  error;
     nxt_conf_validation_t  vldt;
     nxt_controller_init_t  *init;
 
@@ -489,10 +492,25 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
         return NXT_ERROR;
     }
 
-    conf = nxt_conf_json_parse_str(mp, json);
+    nxt_memzero(&error, sizeof(nxt_conf_json_error_t));
+
+    conf = nxt_conf_json_parse(mp, json->start, json->start + json->length,
+                               &error);
     if (nxt_slow_path(conf == NULL)) {
-        nxt_alert(task, "failed to restore previous configuration: "
-                  "file is corrupted or not enough memory");
+        if (error.pos != NULL) {
+            line = 0;
+            column = 0;
+
+            nxt_conf_json_position(json->start, error.pos, &line, &column);
+
+            nxt_alert(task, "failed to restore previous configuration: "
+                      "invalid JSON at line %ui, column %ui: %s",
+                      line, column, error.detail);
+
+        } else {
+            nxt_alert(task, "failed to restore previous configuration: "
+                      "not enough memory");
+        }
 
         nxt_controller_stored_refused(task);
 
@@ -547,8 +565,8 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     if (nxt_slow_path(ret != NXT_OK)) {
 
         if (ret == NXT_DECLINED) {
-            nxt_alert(task, "the previous configuration is invalid: %V",
-                      &vldt.error);
+            nxt_alert(task, "the previous configuration is invalid at \"%V\": "
+                      "%V", &vldt.pointer, &vldt.error);
 
             nxt_controller_stored_refused(task);
 

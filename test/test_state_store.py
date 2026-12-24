@@ -704,6 +704,12 @@ def test_state_store_refused_not_stored(requires_restart, skip_alert):
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+# What unitd runs after it refused the stored file, and where the file goes.
+REFUSED = (
+    r'\[warn\].+runs with an empty configuration, because the stored one was '
+    r'not applied, .+; ".+conf\.json" is .+ kept as ".+conf\.json\.rejected"'
+)
+
 REJECTED_CONF = {
     "listeners": {
         "*:8080": {"pass": "routes"},
@@ -758,12 +764,15 @@ def test_state_store_rejected_kept(
             # An address for documentation (RFC 5737): bind() fails.
             content = '{"listeners": {"192.0.2.1:8080": {"pass": "routes"}}, '
             content += '"routes": []}'
+            why = r'bind\(.+\) failed'
 
         elif reason == 'invalid':
             content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+            why = r'the previous configuration is invalid at "/listeners.+": .'
 
         else:
             content = '{"listeners": {"*:8080": {"pass": "rou'
+            why = r'invalid JSON at line 1, column \d+: .'
 
         conf_json.write_text(content)
         conf_json.chmod(0o640)
@@ -774,6 +783,8 @@ def test_state_store_rejected_kept(
         assert client.conf_get('listeners') == {}, 'nothing restored'
         assert conf_json.read_text() == content, 'the start keeps the file'
         assert rejected.read_text() == 'an older copy', 'no copy yet'
+        assert Log.wait_for_record(rf'\[alert\].+{why}'), 'the log says why'
+        assert Log.wait_for_record(REFUSED), 'the log names the file'
 
         # A store that fails must not use up the copy.
         (statedir / 'conf.json.tmp').mkdir()
@@ -798,6 +809,71 @@ def test_state_store_rejected_kept(
 
         assert 'success' in client.conf({}, 'settings'), 'store after a restart'
         assert rejected.read_text() == content, 'a good start keeps no copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_symlink(requires_restart, skip_alert):
+    """The copy of a conf.json that is a symlink holds what it points to."""
+
+    skip_alert(r'the previous configuration is invalid')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    target = statedir / 'target'
+    rejected = statedir / 'conf.json.rejected'
+    content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+
+    try:
+        target.write_text(content)
+        (statedir / 'conf.json').symlink_to(target)
+
+        unit_run(state_dir=str(statedir))
+
+        assert 'success' in client.conf('[]', 'routes'), 'store'
+        assert not rejected.is_symlink(), 'a file'
+        assert rejected.read_text() == content, 'copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_not_kept(requires_restart, skip_alert):
+    """A refused file that cannot be kept is not replaced, and the log says
+    so."""
+
+    skip_alert(
+        r'the previous configuration is invalid',
+        r'rename\(.+\) failed',
+        r'cannot be kept as',
+        r'failed to store current configuration',
+        r'state store child \d+ failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+
+    try:
+        conf_json.write_text(content)
+        (statedir / 'conf.json.rejected').mkdir()
+
+        unit_run(state_dir=str(statedir))
+
+        assert 'error' in client.conf('[]', 'routes'), 'store'
+        assert conf_json.read_text() == content, 'the file is still there'
+        assert not (statedir / 'conf.json.tmp').exists(), 'no temporary'
+        assert not (statedir / 'version').exists(), 'no version'
+        assert Log.wait_for_record(
+            r'\[alert\].+conf\.json" cannot be kept as '
+            r'".+conf\.json\.rejected", so it is not replaced'
+        ), 'the log says so'
 
     finally:
         unit_stop()
@@ -834,6 +910,14 @@ def test_state_store_rejected_tls_listener(
         assert client.conf_get('listeners') == conf['listeners'], 'conf stays'
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(('127.0.0.1', port_map.port(8081)))
+
+        # The test wrote this conf.json over the one of unitd, and the log is
+        # the only sign for the one who did it.
+        assert Log.wait_for_record(
+            r'\[alert\].+failed to set up TLS for the listener '
+            rf'"[^"]*:{port_map.port(8081)}" .+ the listener is not opened'
+        ), 'the log names the listener'
+        assert Log.wait_for_record(r'NoSuchCommand'), 'the log says why'
 
         # A change from a client is still all or nothing.
         assert 'error' in client.conf('[]', 'routes'), 'refused change'
@@ -886,6 +970,7 @@ def test_state_store_rejected_tls_listener_foreign(
         assert Log.wait_for_record(
             r'failed to apply previous configuration'
         ), 'refused'
+        assert Log.wait_for_record(REFUSED), 'the log names the file'
         assert client.conf_get('listeners') == {}, 'no listener'
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(('127.0.0.1', port_map.port(8080)))

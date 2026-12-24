@@ -3690,6 +3690,9 @@ nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt)
     }
 
     if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_alert(task, "\"%s\" cannot be kept as \"%s\", so it is not "
+                  "replaced",
+                  rt->conf, rt->conf_rejected);
         return NXT_ERROR;
     }
 
@@ -3738,6 +3741,8 @@ nxt_main_store_copy(nxt_task_t *task, nxt_runtime_t *rt)
 
     n = nxt_file_read(&file, buf, size, 0);
     if (nxt_slow_path(n != (ssize_t) size)) {
+        nxt_alert(task, "read(\"%s\") returned %z of %uz bytes", rt->conf, n,
+                  size);
         goto done;
     }
 

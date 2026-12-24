@@ -5386,7 +5386,8 @@ nxt_router_tls_listener_drop(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     }
 
     nxt_alert(task, "failed to set up TLS for the listener \"%*s\" of the "
-              "restored configuration: the listener is not opened",
+              "restored configuration: the listener is not opened, "
+              "the rest of the configuration runs",
               (size_t) skcf->listen->sockaddr->length,
               nxt_sockaddr_start(skcf->listen->sockaddr));
 
