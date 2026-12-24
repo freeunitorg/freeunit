@@ -197,6 +197,7 @@ static nxt_unit_process_t *nxt_unit_process_find(nxt_unit_impl_t *lib,
     pid_t pid, int remove);
 static nxt_unit_process_t *nxt_unit_process_pop_first(nxt_unit_impl_t *lib);
 static int nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx);
+static nxt_bool_t nxt_unit_port_socket_ready(nxt_unit_port_t *port);
 static int nxt_unit_read_buf(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf);
 static int nxt_unit_chk_ready(nxt_unit_ctx_t *ctx);
 static int nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx);
@@ -7021,6 +7022,28 @@ nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx)
 }
 
 
+/* True if a read of the port socket returns a message at once. */
+
+static nxt_bool_t
+nxt_unit_port_socket_ready(nxt_unit_port_t *port)
+{
+    struct pollfd         pfd;
+    nxt_unit_port_impl_t  *port_impl;
+
+    port_impl = nxt_container_of(port, nxt_unit_port_impl_t, port);
+
+    if (port_impl->socket_rbuf != NULL && port_impl->socket_rbuf->size > 0) {
+        return 1;
+    }
+
+    pfd.fd = port->in_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0;
+}
+
+
 static int
 nxt_unit_read_buf(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
 {
@@ -7097,6 +7120,24 @@ retry:
                 return NXT_UNIT_OK;
             }
         }
+    }
+
+    /*
+     * The READ_SOCKET marker says that a message is in the socket of the
+     * context, for example a request body.  Take it before a new request:
+     * while the shared queue is never empty, the poll() below is not
+     * reached, and the request would wait for its body for ever.  Do not
+     * wait for the message here: the router can still be about to send it.
+     */
+    if (port_impl->from_socket > 0
+        && nxt_unit_port_socket_ready(ctx_impl->read_port))
+    {
+        res = nxt_unit_ctx_port_recv(ctx, ctx_impl->read_port, rbuf);
+        if (res == NXT_UNIT_AGAIN) {
+            goto retry;
+        }
+
+        return res;
     }
 
     if (nxt_fast_path(nxt_unit_chk_ready(ctx))) {
