@@ -298,6 +298,18 @@ nxt_cert_bio(nxt_task_t *task, BIO *bio)
             goto done;
         }
 
+        if (nxt_strcmp(type, PEM_STRING_ECPARAMETERS) == 0) {
+            /*
+             * "openssl ecparam -genkey" writes the curve before the key.
+             * The key names its curve itself, so the block is not needed.
+             */
+            OPENSSL_free(data);
+            OPENSSL_free(header);
+            OPENSSL_free(type);
+
+            continue;
+        }
+
         nxt_alert(task, "unsupported PEM type: \"%s\"", type);
 
     done:
