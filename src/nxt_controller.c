@@ -2327,19 +2327,46 @@ static void
 nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
 {
+    u_char                     *p;
+    nxt_buf_t                  *b;
     nxt_conf_value_t           *status;
+    nxt_status_report_t        *report, *copy;
     nxt_controller_request_t   *req;
     nxt_controller_response_t  resp;
 
     nxt_debug(task, "controller status handler");
 
     req = data;
+    status = NULL;
 
     if (msg->port_msg.type == NXT_PORT_MSG_RPC_READY) {
-        status = nxt_status_get((nxt_status_report_t *) msg->buf->mem.pos,
-                                req->conn->mem_pool);
-    } else {
-        status = NULL;
+        b = msg->buf;
+        report = (nxt_status_report_t *) b->mem.pos;
+        copy = NULL;
+
+        /*
+         * The port layer splits a large message into a chain of buffers, and
+         * the report has offsets from its start to the names at its end.
+         */
+        if (b->next != NULL) {
+            copy = nxt_malloc(nxt_buf_chain_length(b));
+            report = copy;
+
+            if (nxt_fast_path(copy != NULL)) {
+                p = (u_char *) copy;
+
+                for ( /* void */ ; b != NULL; b = b->next) {
+                    p = nxt_cpymem(p, b->mem.pos,
+                                   nxt_buf_mem_used_size(&b->mem));
+                }
+            }
+        }
+
+        if (nxt_fast_path(report != NULL)) {
+            status = nxt_status_get(report, req->conn->mem_pool);
+        }
+
+        nxt_free(copy);
     }
 
     if (status == NULL) {
