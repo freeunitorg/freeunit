@@ -893,9 +893,10 @@ nxt_controller_stored_refused(nxt_task_t *task)
     nxt_controller_stored_lost = 1;
 
     nxt_log(task, NXT_LOG_WARN, "unitd runs with an empty configuration, "
-            "because the stored one was refused; the next change of the "
-            "configuration replaces \"%s\", so correct this file and restart "
-            "unitd, or save a copy first (FreeUnit 1.38 will keep a copy)",
+            "because the stored one was not applied, the reason is above; the "
+            "next change of the configuration replaces \"%s\", so correct the "
+            "cause and restart unitd, or save a copy first (FreeUnit 1.38 "
+            "will keep a copy)",
             task->thread->runtime->conf);
 }
 
@@ -2424,8 +2425,10 @@ nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
                 p = (u_char *) copy;
 
                 for ( /* void */ ; b != NULL; b = b->next) {
-                    p = nxt_cpymem(p, b->mem.pos,
-                                   nxt_buf_mem_used_size(&b->mem));
+                    if (!nxt_buf_is_sync(b)) {
+                        p = nxt_cpymem(p, b->mem.pos,
+                                       nxt_buf_mem_used_size(&b->mem));
+                    }
                 }
             }
         }
@@ -3521,7 +3524,7 @@ nxt_controller_process_conf_store(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             nxt_controller_stored_lost = 0;
 
             nxt_log(task, NXT_LOG_WARN, "a change of the configuration has "
-                    "replaced \"%s\", which was refused before",
+                    "replaced \"%s\", which was not applied before",
                     task->thread->runtime->conf);
         }
 

@@ -1457,10 +1457,12 @@ def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
 
         for _ in range(100):
             try:
-                if all(
-                    stat.read_text().rpartition(')')[2].split()[0] == 'T'
+                states = {
+                    stat.read_text().rpartition(')')[2].split()[0]
                     for stat in Path(f'/proc/{pid}/task').glob('*/stat')
-                ):
+                }
+
+                if states == {'T'}:
                     return
 
             except (FileNotFoundError, ProcessLookupError):

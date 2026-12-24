@@ -600,7 +600,7 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
         '"routes": []}',
     }[reason]
 
-    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was refused'
+    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was not applied'
 
     try:
         conf_json.write_text(content)
@@ -713,7 +713,7 @@ def test_state_store_refused_not_stored(requires_restart, skip_alert):
                 r'the last one, which was not stored, was refused'
             ), 'the log says what was refused'
 
-        assert not Log.findall(r'correct this file'), 'conf.json is not named'
+        assert not Log.findall(r'correct the cause'), 'conf.json is not named'
 
     finally:
         unit_stop()
