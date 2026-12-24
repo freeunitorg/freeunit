@@ -45,6 +45,12 @@ enum nxt_http_comp_scheme_e {
 };
 #define NXT_NR_COMPRESSORS  NXT_HTTP_COMP_SCHEME_UNKNOWN
 
+/*
+ * Not an index of the enabled array.  A scheme value cannot say this: the
+ * array can be longer than the list of schemes.
+ */
+#define NXT_HTTP_COMP_NOT_ENABLED  ((nxt_uint_t) -1)
+
 struct nxt_http_comp_type_s {
     nxt_str_t                         token;
     nxt_http_comp_scheme_t            scheme;
@@ -697,7 +703,7 @@ nxt_http_comp_compressor_lookup_enabled(const nxt_http_comp_conf_t *conf,
     /* With compression off, there is no enabled array to search. */
 
     if (conf == NULL) {
-        return NXT_HTTP_COMP_SCHEME_UNKNOWN;
+        return NXT_HTTP_COMP_NOT_ENABLED;
     }
 
     /*
@@ -713,7 +719,7 @@ nxt_http_comp_compressor_lookup_enabled(const nxt_http_comp_conf_t *conf,
         }
     }
 
-    return NXT_HTTP_COMP_SCHEME_UNKNOWN;
+    return NXT_HTTP_COMP_NOT_ENABLED;
 }
 
 /*
@@ -1090,7 +1096,7 @@ nxt_http_comp_negotiate(const nxt_http_comp_conf_t *conf,
 
         } else {
             ecidx = nxt_http_comp_compressor_lookup_enabled(conf, &enc);
-            if (ecidx == NXT_HTTP_COMP_SCHEME_UNKNOWN) {
+            if (ecidx == NXT_HTTP_COMP_NOT_ENABLED) {
                 continue;
             }
 
@@ -1624,18 +1630,16 @@ nxt_http_comp_check_acceptable(nxt_task_t *task, nxt_http_request_t *r)
      * A Content-Encoding on the response means the application coded the
      * body itself.  Unit does not code it again.
      *
-     * The length test only skips names that cannot match.  libunit and the
-     * static handler put a NUL at name_length, and nxt_strcasecmp() stops
-     * at the first NUL.  The router does not check that NUL.  The compare
-     * is kept, so a name with a NUL inside gives the same result as before.
+     * Only name_length bytes belong to the name: nothing guarantees a NUL
+     * after them.
      */
 
     nxt_http_fields_each(f, r->resp.inline_fields, r->resp.num_inline_fields,
                          r->resp.fields)
     {
-        if (f->name_length >= nxt_length("Content-Encoding")
-            && nxt_strcasecmp(f->name, (const u_char *) "Content-Encoding")
-               == 0)
+        if (f->name_length == nxt_length("Content-Encoding")
+            && nxt_memcasecmp(f->name, "Content-Encoding",
+                              nxt_length("Content-Encoding")) == 0)
         {
             return NXT_OK;
         }

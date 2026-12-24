@@ -564,3 +564,157 @@ def test_state_store_version_invalid(requires_restart, skip_alert, version):
     finally:
         unit_stop()
         shutil.rmtree(statedir, ignore_errors=True)
+
+
+@pytest.mark.parametrize('reason', ['json', 'invalid', 'version', 'bind'])
+def test_state_store_refused_logged(requires_restart, skip_alert, reason):
+    """The log says that unitd runs an empty configuration, and that a change
+    replaces the refused file."""
+
+    if reason == 'bind':
+        try:
+            with open('/proc/sys/net/ipv4/ip_nonlocal_bind') as f:
+                if f.read().strip() != '0':
+                    pytest.skip('ip_nonlocal_bind lets 192.0.2.1 be bound')
+        except OSError:
+            pass
+
+    skip_alert(
+        r'failed to restore previous configuration',
+        r'the previous configuration is invalid',
+        r'failed to apply previous configuration',
+        r'failed to apply new conf',
+        r'bind\(.+\) failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    content = {
+        'json': '{"listeners": {"*:8080": {"pass": "rou',
+        'invalid': '{"listeners": {"*:8080": {"pass": "blah"}}}',
+        'version': '{"listeners": {}}',
+        # An address for documentation (RFC 5737): bind() fails.
+        'bind': '{"listeners": {"192.0.2.1:8080": {"pass": "routes"}}, '
+        '"routes": []}',
+    }[reason]
+
+    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was refused'
+
+    try:
+        conf_json.write_text(content)
+
+        if reason == 'version':
+            (statedir / 'version').write_text('13700x')
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(
+            r'\[warn\].+unitd runs with an empty configuration, .+ '
+            r'replaces ".+conf\.json"'
+        ), 'the log says what runs'
+        assert conf_json.read_text() == content, 'the start keeps the file'
+        assert not Log.findall(replaced), 'nothing replaced yet'
+
+        assert 'success' in client.conf('[]', 'routes'), 'change'
+        assert Log.wait_for_record(replaced), 'the log says so'
+
+        assert 'success' in client.conf('[]', 'routes'), 'second change'
+        assert len(Log.findall(replaced)) == 1, 'said once'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+@pytest.mark.parametrize('name', ['conf.json', 'version'])
+def test_state_store_unreadable_logged(requires_restart, skip_alert, name):
+    """A state file that unitd cannot read does not pass in silence."""
+
+    skip_alert(r'cannot read ')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        (statedir / 'conf.json').write_text(
+            json.dumps(port_map.expected(SMALL_CONF))
+        )
+        (statedir / name).unlink(missing_ok=True)
+        (statedir / name).mkdir()
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(
+            rf'\[alert\] .+cannot read ".+{name}": it is not a regular file'
+        ), 'the log names the file'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_refused_not_stored(requires_restart, skip_alert):
+    """A new router can refuse a configuration that runs but was never stored.
+    The log must not name the older conf.json as the refused one."""
+
+    skip_alert(
+        r'failed to store current configuration',
+        r'unlink\(.+conf\.json\.tmp.+ failed',
+        r'state store child \d+ failed',
+        r'bind\(.+\) failed',
+        r'failed to apply new conf',
+        r'failed to apply previous configuration',
+        r'process \d+ exited on signal 9',
+        r'sendmsg.+failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    port = port_map.port(8080)
+
+    try:
+        (statedir / 'conf.json.tmp').mkdir()
+
+        main = int(unit_run(state_dir=str(statedir))['pid'])
+
+        assert 'error' in client.conf(SMALL_CONF), 'not stored'
+        assert client.get()['status'] == 200, 'runs'
+
+        router = subprocess.check_output(
+            ['pgrep', '-P', str(main), '-f', 'unit: router']
+        )
+
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+            # Take the port while main cannot start a new router.
+            os.kill(main, signal.SIGSTOP)
+            try:
+                os.kill(int(router), signal.SIGKILL)
+
+                for _ in range(100):
+                    try:
+                        sock.bind(('0.0.0.0', port))
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+
+                sock.listen()
+
+            finally:
+                os.kill(main, signal.SIGCONT)
+
+            assert Log.wait_for_record(
+                r'\[warn\].+unitd runs with an empty configuration, because '
+                r'the last one, which was not stored, was refused'
+            ), 'the log says what was refused'
+
+        assert not Log.findall(r'correct this file'), 'conf.json is not named'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)

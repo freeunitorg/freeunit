@@ -80,6 +80,9 @@ static nxt_int_t nxt_controller_file_read(nxt_task_t *task, const char *name,
     nxt_str_t *str, nxt_mp_t *mp);
 static nxt_int_t nxt_controller_start(nxt_task_t *task,
     nxt_process_data_t *data);
+static nxt_int_t nxt_controller_config_file_start(nxt_task_t *task,
+    nxt_str_t *json);
+static void nxt_controller_listen(nxt_task_t *task);
 static void nxt_controller_process_new_port_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_controller_send_current_conf(nxt_task_t *task);
@@ -162,6 +165,7 @@ static void nxt_controller_app_restart_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_controller_conf_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static void nxt_controller_stored_refused(nxt_task_t *task);
 static void nxt_controller_process_conf_store(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static nxt_int_t nxt_controller_conf_store(nxt_task_t *task,
@@ -180,7 +184,10 @@ static nxt_http_field_proc_t  nxt_controller_request_fields[] = {
 static nxt_lvlhsh_t            nxt_controller_fields_hash;
 
 static nxt_uint_t              nxt_controller_listening;
+static nxt_uint_t              nxt_controller_conf_rejected;
 static nxt_uint_t              nxt_controller_router_ready;
+/* conf.json holds a refused configuration that the next store replaces. */
+static nxt_bool_t              nxt_controller_stored_lost;
 static nxt_controller_conf_t   nxt_controller_conf;
 /*
  * The configuration on the disk while it differs from the running one: while
@@ -252,10 +259,27 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
     nxt_memzero(&ctrl_init, sizeof(nxt_controller_init_t));
 
     /*
+     * nxt_controller_config_load() has read the "--config" file; no state
+     * is loaded, so a certificate or a JavaScript module it names does not
+     * validate.
+     */
+
+    if (rt->config_file != NULL) {
+        nxt_conf_ver = NXT_VERNUM;
+
+        ctrl_init.conf = rt->config_text;
+        process->data.controller = ctrl_init;
+
+        return NXT_OK;
+    }
+
+    /*
      * Since configuration version has only been introduced in 1.26,
      * set the default version to 1.25.
     */
     nxt_conf_ver = 12500;
+
+    nxt_controller_stored_lost = 0;
 
     ret = nxt_controller_file_read(task, rt->conf, &ctrl_init.conf, mp);
     if (nxt_slow_path(ret == NXT_ERROR)) {
@@ -277,6 +301,8 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
             if (nxt_slow_path(num < 0)) {
                 nxt_alert(task, "failed to restore previous configuration: "
                           "invalid version string \"%V\"", &ver);
+
+                nxt_controller_stored_refused(task);
 
                 nxt_str_null(&ctrl_init.conf);
 
@@ -344,6 +370,12 @@ nxt_controller_file_read(nxt_task_t *task, const char *name, nxt_str_t *str,
         }
 
         nxt_file_close(task, &file);
+
+        nxt_alert(task, "cannot read \"%s\": it is not a regular file", name);
+
+    } else if (file.error != NXT_ENOENT) {
+        nxt_alert(task, "cannot read \"%s\": open() failed %E", name,
+                  file.error);
     }
 
     return NXT_DECLINED;
@@ -416,6 +448,10 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
 
     json = &init->conf;
 
+    if (task->thread->runtime->config_file != NULL) {
+        return nxt_controller_config_file_start(task, json);
+    }
+
     if (json->start == NULL) {
         return NXT_OK;
     }
@@ -429,6 +465,8 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     if (nxt_slow_path(conf == NULL)) {
         nxt_alert(task, "failed to restore previous configuration: "
                   "file is corrupted or not enough memory");
+
+        nxt_controller_stored_refused(task);
 
         nxt_mp_destroy(mp);
         return NXT_OK;
@@ -484,6 +522,8 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
             nxt_alert(task, "the previous configuration is invalid: %V",
                       &vldt.error);
 
+            nxt_controller_stored_refused(task);
+
             nxt_mp_destroy(vldt.pool);
             nxt_mp_destroy(mp);
 
@@ -499,6 +539,147 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
 
     nxt_controller_conf.root = conf;
     nxt_controller_conf.pool = mp;
+
+    return NXT_OK;
+}
+
+
+/*
+ * Validates the "--config" file as the control API validates a PUT, with
+ * none of the allowances made for a stored conf.json.  A file that does not
+ * validate is not a reason to restart the controller, which would read the
+ * same file: the controller exits with NXT_CONTROLLER_EXIT_CONFIG once the
+ * router is ready, and main ends unitd.
+ */
+
+static nxt_int_t
+nxt_controller_config_file_start(nxt_task_t *task, nxt_str_t *json)
+{
+    nxt_mp_t               *mp;
+    nxt_int_t              ret;
+    nxt_runtime_t          *rt;
+    nxt_conf_value_t       *conf;
+    nxt_conf_validation_t  vldt;
+
+    rt = task->thread->runtime;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(mp == NULL)) {
+        return NXT_ERROR;
+    }
+
+    conf = nxt_conf_json_parse_str(mp, json);
+    if (nxt_slow_path(conf == NULL)) {
+        nxt_mp_destroy(mp);
+        return NXT_ERROR;
+    }
+
+    nxt_memzero(&vldt, sizeof(nxt_conf_validation_t));
+
+    vldt.pool = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(vldt.pool == NULL)) {
+        nxt_mp_destroy(mp);
+        return NXT_ERROR;
+    }
+
+    vldt.conf = conf;
+    vldt.conf_pool = mp;
+    vldt.ver = NXT_VERNUM;
+
+    ret = nxt_conf_validate_encoding(&vldt);
+
+    if (ret == NXT_OK) {
+        ret = nxt_conf_validate(&vldt);
+    }
+
+    if (ret == NXT_OK) {
+        nxt_mp_destroy(vldt.pool);
+
+        nxt_controller_conf.root = conf;
+        nxt_controller_conf.pool = mp;
+
+        return NXT_OK;
+    }
+
+    if (ret == NXT_DECLINED) {
+        /* vldt.pointer and vldt.error live in vldt.pool: log before freeing. */
+        nxt_alert(task, "the configuration file \"%s\" is invalid at \"%V\": "
+                  "%V", rt->config_file, &vldt.pointer, &vldt.error);
+
+        nxt_mp_destroy(vldt.pool);
+        nxt_mp_destroy(mp);
+
+        nxt_controller_conf_rejected = 1;
+
+        return NXT_OK;
+    }
+
+    nxt_mp_destroy(vldt.pool);
+    nxt_mp_destroy(mp);
+
+    return NXT_ERROR;
+}
+
+
+/*
+ * Reads the "--config" file into rt->config_text and checks that it is JSON.
+ * It runs before unitd becomes a daemon, so an unreadable file or a syntax
+ * error ends even a daemon with status 1; the rest of the validation needs
+ * the modules that discovery finds later, and runs in the controller.
+ */
+
+nxt_int_t
+nxt_controller_config_load(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    u_char                 *start;
+    nxt_mp_t               *mp;
+    nxt_int_t              ret;
+    nxt_str_t              text;
+    nxt_uint_t             line, column;
+    nxt_conf_value_t       *conf;
+    nxt_conf_json_error_t  error;
+
+    ret = nxt_controller_file_read(task, rt->config_file, &text, rt->mem_pool);
+    if (ret != NXT_OK) {
+        nxt_alert(task, "cannot read the configuration file \"%s\"",
+                  rt->config_file);
+        return NXT_ERROR;
+    }
+
+    /* Skip UTF-8 BOM, as the control API does. */
+    if (text.length >= 3 && memcmp(text.start, "\xEF\xBB\xBF", 3) == 0) {
+        text.start += 3;
+        text.length -= 3;
+    }
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(mp == NULL)) {
+        return NXT_ERROR;
+    }
+
+    start = text.start;
+
+    nxt_memzero(&error, sizeof(nxt_conf_json_error_t));
+
+    conf = nxt_conf_json_parse(mp, start, start + text.length, &error);
+
+    nxt_mp_destroy(mp);
+
+    if (conf == NULL) {
+        if (error.pos == NULL) {
+            return NXT_ERROR;
+        }
+
+        nxt_conf_json_position(start, error.pos, &line, &column);
+
+        nxt_alert(task, "the configuration file \"%s\" is not valid JSON at "
+                  "line %ui, column %ui: %s",
+                  rt->config_file, line, column, error.detail);
+
+        return NXT_ERROR;
+    }
+
+    rt->config_text = text;
 
     return NXT_OK;
 }
@@ -535,8 +716,12 @@ static void
 nxt_controller_send_current_conf(nxt_task_t *task)
 {
     nxt_int_t         rc;
-    nxt_runtime_t     *rt;
     nxt_conf_value_t  *conf;
+
+    if (nxt_controller_conf_rejected) {
+        nxt_process_quit(task, NXT_CONTROLLER_EXIT_CONFIG);
+        return;
+    }
 
     conf = nxt_controller_conf.root;
 
@@ -550,7 +735,20 @@ nxt_controller_send_current_conf(nxt_task_t *task)
             return;
         }
 
+        nxt_alert(task, "failed to send the configuration to the router");
+
+        if (task->thread->runtime->config_file == NULL) {
+            nxt_controller_stored_refused(task);
+        }
+
         nxt_controller_conf_release();
+
+        /* A --config file that cannot be sent is not replaced by a default. */
+
+        if (task->thread->runtime->config_file != NULL) {
+            nxt_process_quit(task, NXT_CONTROLLER_EXIT_CONFIG);
+            return;
+        }
 
         if (nxt_slow_path(nxt_controller_conf_default() != NXT_OK)) {
             nxt_abort();
@@ -561,15 +759,29 @@ nxt_controller_send_current_conf(nxt_task_t *task)
         nxt_abort();
     }
 
+    nxt_controller_listen(task);
+
+    nxt_controller_flush_requests(task);
+}
+
+
+/* With "--control none" there is no socket to listen on. */
+
+static void
+nxt_controller_listen(nxt_task_t *task)
+{
+    nxt_runtime_t  *rt;
+
     rt = task->thread->runtime;
 
-    if (nxt_slow_path(nxt_listen_event(task, rt->controller_socket) == NULL)) {
+    if (rt->controller_socket != NULL
+        && nxt_slow_path(nxt_listen_event(task, rt->controller_socket)
+                         == NULL))
+    {
         nxt_abort();
     }
 
     nxt_controller_listening = 1;
-
-    nxt_controller_flush_requests(task);
 }
 
 
@@ -661,6 +873,27 @@ nxt_controller_conf_default(void)
 }
 
 
+/* The reason is in the log already; say what runs and what to do. */
+static void
+nxt_controller_stored_refused(nxt_task_t *task)
+{
+    if (nxt_controller_stored_conf.pool != NULL) {
+        /* A router restart; conf.json is older than what was refused. */
+        nxt_log(task, NXT_LOG_WARN, "unitd runs with an empty configuration, "
+                "because the last one, which was not stored, was refused");
+        return;
+    }
+
+    nxt_controller_stored_lost = 1;
+
+    nxt_log(task, NXT_LOG_WARN, "unitd runs with an empty configuration, "
+            "because the stored one was refused; the next change of the "
+            "configuration replaces \"%s\", so correct this file and restart "
+            "unitd, or save a copy first (FreeUnit 1.38 will keep a copy)",
+            task->thread->runtime->conf);
+}
+
+
 static void
 nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
@@ -673,7 +906,21 @@ nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_controller_waiting_init_conf = 0;
 
     if (msg->port_msg.type != NXT_PORT_MSG_RPC_READY) {
+        rt = task->thread->runtime;
+
+        /* The read-only API could not correct it, so unitd ends. */
+
+        if (rt->config_file != NULL) {
+            nxt_alert(task, "failed to apply the configuration file \"%s\"",
+                      rt->config_file);
+
+            nxt_process_quit(task, NXT_CONTROLLER_EXIT_CONFIG);
+            return;
+        }
+
         nxt_alert(task, "failed to apply previous configuration");
+
+        nxt_controller_stored_refused(task);
 
         nxt_controller_conf_release();
 
@@ -683,15 +930,7 @@ nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     }
 
     if (nxt_controller_listening == 0) {
-        rt = task->thread->runtime;
-
-        if (nxt_slow_path(nxt_listen_event(task, rt->controller_socket)
-                          == NULL))
-        {
-            nxt_abort();
-        }
-
-        nxt_controller_listening = 1;
+        nxt_controller_listen(task);
     }
 
 #if (NXT_TLS)
@@ -1507,6 +1746,26 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
     c = req->conn;
     path = req->parser.path;
 
+    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
+
+    /*
+     * The "--config" file is the configuration: a change made through the
+     * API would be lost on restart, so only reads are served.
+     */
+
+    if (task->thread->runtime->config_file != NULL
+        && !nxt_str_eq(&req->parser.method, "GET", 3))
+    {
+        resp.status = 405;
+        resp.title = (u_char *) "The configuration is read-only.";
+        nxt_str_set(&resp.detail, "unitd runs with \"--config\"; change the "
+                    "file and restart unitd.");
+        resp.offset = -1;
+
+        nxt_controller_response(task, req, &resp);
+        return;
+    }
+
     if (path.length > 1 && path.start[path.length - 1] == '/') {
         path.length--;
     }
@@ -1525,8 +1784,6 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         nxt_controller_process_config(task, req, &path);
         return;
     }
-
-    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
 
     if (nxt_str_start(&path, "/status", 7)
         && (path.length == 7 || path.start[7] == '/'))
@@ -2116,19 +2373,46 @@ static void
 nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
 {
+    u_char                     *p;
+    nxt_buf_t                  *b;
     nxt_conf_value_t           *status;
+    nxt_status_report_t        *report, *copy;
     nxt_controller_request_t   *req;
     nxt_controller_response_t  resp;
 
     nxt_debug(task, "controller status handler");
 
     req = data;
+    status = NULL;
 
     if (msg->port_msg.type == NXT_PORT_MSG_RPC_READY) {
-        status = nxt_status_get((nxt_status_report_t *) msg->buf->mem.pos,
-                                req->conn->mem_pool);
-    } else {
-        status = NULL;
+        b = msg->buf;
+        report = (nxt_status_report_t *) b->mem.pos;
+        copy = NULL;
+
+        /*
+         * The port layer splits a large message into a chain of buffers, and
+         * the report has offsets from its start to the names at its end.
+         */
+        if (b->next != NULL) {
+            copy = nxt_malloc(nxt_buf_chain_length(b));
+            report = copy;
+
+            if (nxt_fast_path(copy != NULL)) {
+                p = (u_char *) copy;
+
+                for ( /* void */ ; b != NULL; b = b->next) {
+                    p = nxt_cpymem(p, b->mem.pos,
+                                   nxt_buf_mem_used_size(&b->mem));
+                }
+            }
+        }
+
+        if (nxt_fast_path(report != NULL)) {
+            status = nxt_status_get(report, req->conn->mem_pool);
+        }
+
+        nxt_free(copy);
     }
 
     if (status == NULL) {
@@ -3210,6 +3494,14 @@ nxt_controller_process_conf_store(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         nxt_mp_destroy(nxt_controller_stored_conf.pool);
         nxt_controller_stored_conf.root = NULL;
         nxt_controller_stored_conf.pool = NULL;
+
+        if (nxt_controller_stored_lost) {
+            nxt_controller_stored_lost = 0;
+
+            nxt_log(task, NXT_LOG_WARN, "a change of the configuration has "
+                    "replaced \"%s\", which was refused before",
+                    task->thread->runtime->conf);
+        }
 
         resp.status = 200;
         resp.title = (u_char *) "Reconfiguration done.";

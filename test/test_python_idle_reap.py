@@ -221,6 +221,41 @@ def test_python_idle_reap_no_503():
 
 
 @pytest.mark.parametrize('threads', [1, 4])
+def test_python_idle_reap_slow_exit(threads):
+    """A process that the idle timer stopped has read the QUIT and takes long
+    to exit, in an atexit handler here.  It takes no request any more, so a
+    request that comes then must get a new process at once, as before the
+    process kept its slot.  With "limits": {"timeout": 1} the request was
+    answered 503 while it waited for the exit."""
+
+    client.load(
+        'idle_slow_exit',
+        name=NAME,
+        threads=threads,
+        processes={"max": 1, "spare": 0, "idle_timeout": 1},
+        limits={"timeout": 1},
+    )
+
+    pid = _start_one()
+
+    _wait_stopped()
+
+    # The process reads the QUIT and sleeps in its atexit handler.
+    time.sleep(0.5)
+
+    assert pid in _app_pids(), 'the process has exited already'
+
+    start = time.time()
+    status = client.get()['status']
+    elapsed = time.time() - start
+
+    assert status == 200, f'answered {status} after {elapsed:.2f} s'
+    assert elapsed < 0.9, f'the request waited {elapsed:.2f} s'
+
+    assert pid in _app_pids(), 'the process exited before the request'
+
+
+@pytest.mark.parametrize('threads', [1, 4])
 def test_python_idle_reap_stuck_process(threads, skip_alert, wait_for_record):
     """The process does not exit after the QUIT: a thread that is not a
     daemon keeps the interpreter alive.  Its slot must be given back, so

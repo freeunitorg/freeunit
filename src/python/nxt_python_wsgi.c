@@ -1463,9 +1463,9 @@ nxt_py_input_next(PyObject *self)
 static int
 nxt_python_write(nxt_python_ctx_t *pctx, PyObject *bytes)
 {
-    int       rc;
-    char      *str_buf;
-    uint32_t  str_length;
+    int     rc;
+    char    *str_buf;
+    size_t  str_length;
 
     str_buf = PyBytes_AS_STRING(bytes);
     str_length = PyBytes_GET_SIZE(bytes);

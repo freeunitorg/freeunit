@@ -1002,7 +1002,8 @@ nxt_python_join_daemon_threads(void)
         "if _threading is not None:\n"
         "    _cur = _threading.current_thread()\n"
         "    for _t in list(_threading.enumerate()):\n"
-        "        if _t is not _cur and _t.daemon and _t.is_alive():\n"
+        "        if (_t is not _cur and _t.daemon and _t.is_alive()\n"
+        "                and not isinstance(_t, _threading._DummyThread)):\n"
         "            _t.join(timeout=1.0)\n"
     );
 

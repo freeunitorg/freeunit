@@ -13,9 +13,8 @@
 #include <nxt_span.h>
 
 
-static void nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid);
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+static void nxt_port_queue_unmap(nxt_port_t *port);
 
 static nxt_atomic_uint_t nxt_port_last_id = 1;
 
@@ -156,10 +155,36 @@ nxt_port_new(nxt_task_t *task, nxt_port_id_t id, nxt_pid_t pid,
 void
 nxt_port_close(nxt_task_t *task, nxt_port_t *port)
 {
-    size_t  size;
-
     nxt_debug(task, "port %p %d:%d close, type %d", port, port->pid,
               port->id, port->type);
+
+    if (port->queue_fd != -1) {
+        nxt_fd_close(port->queue_fd);
+        port->queue_fd = -1;
+    }
+
+    if (port->main_app_port != NULL) {
+        /*
+         * A port of an application process in the router.  A request on
+         * another engine holds a reference to the port and can be inside
+         * nxt_port_socket_write2() now, with no lock.  So the queue stays
+         * mapped, and the descriptor stays open and its number cannot be
+         * reused, until nxt_port_release() drops them.  The port is closed
+         * for everybody else: pair[1] is -1.  The router never has the read
+         * end of such a port, so pair[0] keeps the descriptor.
+         */
+
+        if (port->pair[1] != -1) {
+            port->pair[0] = port->pair[1];
+            port->pair[1] = -1;
+
+            if (port->app != NULL) {
+                nxt_router_app_port_close(task, port);
+            }
+        }
+
+        return;
+    }
 
     if (port->pair[0] != -1) {
         nxt_port_rpc_close(task, port);
@@ -177,13 +202,17 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
         }
     }
 
-    if (port->queue_fd != -1) {
-        nxt_fd_close(port->queue_fd);
-        port->queue_fd = -1;
-    }
+    nxt_port_queue_unmap(port);
+}
+
+
+static void
+nxt_port_queue_unmap(nxt_port_t *port)
+{
+    size_t  size;
 
     if (port->queue != NULL) {
-        size = (port->id == (nxt_port_id_t) -1) ? sizeof(nxt_app_queue_t)
+        size = (port->id == NXT_SHARED_PORT_ID) ? sizeof(nxt_app_queue_t)
                                                 : sizeof(nxt_port_queue_t);
         nxt_mem_munmap(port->queue, size);
 
@@ -241,6 +270,18 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
 
     if (port->id == NXT_SHARED_PORT_ID && port->pair[1] != -1) {
         nxt_port_close(task, port);
+    }
+
+    /* Left by nxt_port_close() for the engines that held the port. */
+
+    if (port->main_app_port != NULL) {
+
+        if (port->pair[0] != -1) {
+            nxt_fd_close(port->pair[0]);
+            port->pair[0] = -1;
+        }
+
+        nxt_port_queue_unmap(port);
     }
 
     /*
@@ -1156,7 +1197,6 @@ void
 nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
     nxt_fd_t fd)
 {
-    nxt_buf_t      *b;
     nxt_port_t     *port;
     nxt_process_t  *process;
 
@@ -1164,31 +1204,56 @@ nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
 
     nxt_runtime_process_each(rt, process) {
 
-        if (nxt_pid == process->pid) {
+        /* A new main log must not replace the file of an application. */
+
+        if (nxt_pid == process->pid || process->own_stderr) {
             continue;
         }
 
         port = nxt_process_port_first(process);
 
-        b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
-                              sizeof(nxt_uint_t), 0);
-        if (nxt_slow_path(b == NULL)) {
+        if (port->type == NXT_PROCESS_APP && port->queue == NULL) {
+            /*
+             * An application process that is starting: the queue of its port
+             * comes with its NEW_PORT.  A message written now goes to the
+             * bare socket, with no READ_SOCKET mark, and libunit suspends
+             * it until it reads the mark of a later message.  It then takes
+             * each message on the socket one mark late, so the first request
+             * waits for a shared memory segment that has arrived already.
+             * nxt_main_new_port_handler() sends the files instead.
+             */
             continue;
         }
 
-        b->mem.free = nxt_cpymem(b->mem.free, &slot, sizeof(nxt_uint_t));
-
-        if (nxt_slow_path(nxt_port_socket_write(task, port,
-                                                NXT_PORT_MSG_CHANGE_FILE,
-                                                fd, 0, 0, b) != NXT_OK))
-        {
-            /* Still ours: the port layer takes the buffer only on NXT_OK. */
-
-            nxt_work_queue_add(&task->thread->engine->fast_work_queue,
-                               b->completion_handler, task, b, b->parent);
-        }
+        nxt_port_send_log_file(task, port, slot, fd);
 
     } nxt_runtime_process_loop;
+}
+
+
+void
+nxt_port_send_log_file(nxt_task_t *task, nxt_port_t *port, nxt_uint_t slot,
+    nxt_fd_t fd)
+{
+    nxt_buf_t  *b;
+
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
+                          sizeof(nxt_uint_t), 0);
+    if (nxt_slow_path(b == NULL)) {
+        return;
+    }
+
+    b->mem.free = nxt_cpymem(b->mem.free, &slot, sizeof(nxt_uint_t));
+
+    if (nxt_slow_path(nxt_port_socket_write(task, port,
+                                            NXT_PORT_MSG_CHANGE_FILE,
+                                            fd, 0, 0, b) != NXT_OK))
+    {
+        /* Still ours: the port layer takes the buffer only on NXT_OK. */
+
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           b->completion_handler, task, b, b->parent);
+    }
 }
 
 
@@ -1373,24 +1438,29 @@ nxt_port_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     nxt_memcpy(&pid, buf->mem.pos, sizeof(nxt_pid_t));
 
-    nxt_port_remove_pid(task, msg, pid);
+    msg->u.removed_pid = pid;
+
+    nxt_port_remove_pid(task, msg->port, pid);
 }
 
 
-static void
-nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid)
+/*
+ * "port" is the port the REMOVE_PID came in on.  The router calls this
+ * directly when it has delayed the message, see
+ * nxt_router_remove_pid_handler().
+ */
+
+void
+nxt_port_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid)
 {
     nxt_runtime_t  *rt;
     nxt_process_t  *process;
-
-    msg->u.removed_pid = pid;
 
     nxt_debug(task, "port remove pid %PI handler", pid);
 
     rt = task->thread->runtime;
 
-    nxt_port_rpc_remove_peer(task, msg->port, pid);
+    nxt_port_rpc_remove_peer(task, port, pid);
 
     /*
      * Referenced even though this only runs on main engines: the constraint
@@ -1468,6 +1538,59 @@ nxt_port_post(nxt_task_t *task, nxt_port_t *port,
     nxt_event_engine_post(port->engine, &pw->work);
 
     return NXT_OK;
+}
+
+
+/*
+ * Drops the works of nxt_port_post() that an engine has not run.  Its thread
+ * must have ended, and its port must belong to the engine of the caller.
+ * If the sender counts the works of "handler", "cancel" is called for each of
+ * them that is dropped.
+ */
+
+void
+nxt_port_post_cancel(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_port_post_handler_t handler, nxt_port_post_handler_t cancel)
+{
+    void                *obj, *data;
+    nxt_bool_t          counted;
+    nxt_task_t          *work_task;
+    nxt_port_t          *port;
+    nxt_port_work_t     *pw;
+    nxt_work_handler_t  work_handler;
+
+    /* The queue belongs to the thread that has ended. */
+    nxt_work_queue_thread_adopt(&engine->fast_work_queue);
+
+    for ( ;; ) {
+        work_handler = nxt_locked_work_queue_pop(&engine->locked_work_queue,
+                                                 &work_task, &obj, &data);
+
+        if (work_handler == NULL) {
+            /* The thread has moved these from the locked queue. */
+
+            if (engine->fast_work_queue.head == NULL) {
+                return;
+            }
+
+            work_handler = nxt_work_queue_pop(&engine->fast_work_queue,
+                                              &work_task, &obj, &data);
+        }
+
+        if (work_handler == nxt_port_post_handler) {
+            pw = obj;
+            port = pw->port;
+            counted = (pw->handler == handler);
+
+            nxt_free(pw);
+
+            if (counted) {
+                cancel(task, port, data);
+            }
+
+            nxt_port_use(task, port, -1);
+        }
+    }
 }
 
 

@@ -217,6 +217,13 @@ jobs:
             # walk their process lists to kill what is left of an exit, while
             # the SIGCHLD handler frees the records of the processes that
             # have exited.  No other test of this list runs that code.
+            #
+            # test_config_file is here because the old code logged the reason
+            # of an invalid "--config" file from two released pools.  A
+            # release build still finds the old bytes there, and the test
+            # passes.  With ASan the controller ends at that read, unitd
+            # does not exit as the test expects, and the report is in the
+            # log of the unitd of the test, which --save-log keeps.
             tests: >-
               test/test_graceful_reload.py
               test/test_state_store.py
@@ -239,6 +246,7 @@ jobs:
               test/test_asgi_websockets_unsent_tls.py
               test/test_app_remove_respawn.py
               test/test_second_stop_signal.py
+              test/test_config_file.py
           - runtime: php
             apt: ""
             configure: php

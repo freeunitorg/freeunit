@@ -3592,22 +3592,22 @@ nxt_conf_vldt_match_addr(nxt_conf_validation_t *vldt,
             return NXT_OK;
         }
 
-        if (!vldt->restored) {
-            return nxt_conf_vldt_error(vldt, "The \"address\" format is "
-                                             "invalid.");
-        }
-
-        /* Refusing it would leave unitd with no configuration. */
+        /*
+         * Earlier versions accepted such a pattern.  Refusing it in the
+         * stored configuration would leave unitd with no configuration.
+         * Refusing it in the control API stops a container that applies its
+         * configuration at each start, and every update of a stored
+         * configuration that has one.  So it is accepted with a warning.
+         */
 
         nxt_conf_get_string(value, &str);
 
-        nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has "
-                             "the address pattern \"%V\", which is not a "
-                             "valid IPv4 address with a prefix.  The control "
-                             "API now refuses it.  It is kept, and it matches "
-                             "the same addresses as before, not the ones it "
-                             "seems to name.  Correct it to be able to update "
-                             "the configuration.", &str);
+        nxt_thread_log_error(NXT_LOG_WARN, "the %sconfiguration has the "
+                             "address pattern \"%V\", which is not a valid "
+                             "IPv4 address with a prefix.  It is accepted, and "
+                             "it matches the same addresses as before, not "
+                             "the ones it seems to name.  Correct it.",
+                             vldt->restored ? "restored " : "", &str);
 
         return NXT_OK;
 
