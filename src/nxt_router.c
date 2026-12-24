@@ -240,6 +240,10 @@ static void nxt_router_quit_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_quit_drain_engine(nxt_task_t *task, void *obj,
     void *data);
+static void nxt_router_quit_drain_listener(nxt_event_engine_t *engine,
+    nxt_listen_event_t *lev);
+static void nxt_router_quit_shutdown_listener(nxt_task_t *task,
+    nxt_listen_socket_t *ls);
 static void nxt_router_quit_close_listeners(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_quit_drain_timer(nxt_task_t *task, void *obj,
@@ -2179,14 +2183,7 @@ nxt_router_quit_drain_engine(nxt_task_t *task, void *obj, void *data)
     nxt_queue_each(lev, &engine->listen_connections, nxt_listen_event_t,
                    link)
     {
-        if (nxt_fd_event_is_active(lev->socket.read)) {
-            nxt_fd_event_disable_read(engine, &lev->socket);
-        }
-
-        /* No further accept of the current batch is queued. */
-        lev->socket.read_ready = 0;
-
-        nxt_timer_delete(engine, &lev->timer);
+        nxt_router_quit_drain_listener(engine, lev);
 
     } nxt_queue_loop;
 
@@ -2214,11 +2211,67 @@ nxt_router_quit_close_listeners(nxt_task_t *task, void *obj, void *data)
 
     nxt_queue_each(skcf, &nxt_router->sockets, nxt_socket_conf_t, link) {
 
-        if (skcf->listen != NULL && skcf->listen->socket != -1) {
-            nxt_socket_shutdown(task, skcf->listen->socket, SHUT_RD);
+        if (skcf->listen != NULL) {
+            nxt_router_quit_shutdown_listener(task, skcf->listen);
         }
 
     } nxt_queue_loop;
+}
+
+
+/* Stop accepting on a listener of this engine, also from its retry timer. */
+
+static void
+nxt_router_quit_drain_listener(nxt_event_engine_t *engine,
+    nxt_listen_event_t *lev)
+{
+    if (nxt_fd_event_is_active(lev->socket.read)) {
+        nxt_fd_event_disable_read(engine, &lev->socket);
+    }
+
+    /* No further accept of the current batch is queued. */
+    lev->socket.read_ready = 0;
+
+    nxt_timer_delete(engine, &lev->timer);
+}
+
+
+/*
+ * shutdown(SHUT_RD) refuses new connections.  On a TCP socket it also resets
+ * the connections in the backlog.  On a Unix domain socket the backlog stays
+ * until the descriptor is closed, so its connections are accepted and closed
+ * here: their clients get an end of file now and do not wait for the drain.
+ */
+
+static void
+nxt_router_quit_shutdown_listener(nxt_task_t *task, nxt_listen_socket_t *ls)
+{
+#if (NXT_HAVE_UNIX_DOMAIN)
+    nxt_socket_t  s;
+#endif
+
+    if (ls->socket == -1) {
+        return;
+    }
+
+    nxt_socket_shutdown(task, ls->socket, SHUT_RD);
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    if (ls->sockaddr == NULL || ls->sockaddr->u.sockaddr.sa_family != AF_UNIX)
+    {
+        return;
+    }
+
+    for ( ;; ) {
+        s = accept(ls->socket, NULL, NULL);
+
+        if (s == -1) {
+            break;
+        }
+
+        nxt_socket_close(task, s);
+    }
+#endif
 }
 
 
@@ -6262,6 +6315,17 @@ nxt_router_listen_socket_create(nxt_task_t *task, void *obj, void *data)
     }
 
     lev->socket.data = joint;
+
+    if (nxt_slow_path(nxt_router_draining())) {
+        /*
+         * A configuration that was being applied when the graceful quit
+         * came adds this listener after nxt_router_quit_drain_engine() ran
+         * on the engine, or after nxt_router_quit_close_listeners() walked
+         * the sockets.  It must not accept during the drain either.
+         */
+        nxt_router_quit_drain_listener(task->thread->engine, lev);
+        nxt_router_quit_shutdown_listener(task, ls);
+    }
 
     nxt_router_conf_wait_post(job);
 }

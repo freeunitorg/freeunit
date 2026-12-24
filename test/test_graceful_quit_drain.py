@@ -25,6 +25,7 @@ import pytest
 from conftest import unit_instance
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
+from unit.option import option
 
 prerequisites = {'modules': {'python': 'any'}}
 
@@ -319,3 +320,75 @@ def test_sigquit_drain_timeout(unit_pid, skip_alert, wait_for_record):
     assert resp == b'', resp
     assert 7 < elapsed < 11, f'drain ended after {elapsed:.1f} s'
     assert wait_for_record(r'still busy after 8000 ms') is not None
+
+
+
+def _put_raw(path, body):
+    # Send the request and do not wait: the answer may never come, because
+    # the controller exits on the QUIT that follows.
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(f'{option.temp_dir}/control.unit.sock')
+    body = port_map.remap_body(body)
+    sock.sendall(
+        (
+            f'PUT {port_map.remap(path)} HTTP/1.1\r\n'
+            'Host: localhost\r\n'
+            f'Content-Length: {len(body)}\r\n'
+            'Connection: close\r\n'
+            '\r\n'
+            f'{body}'
+        ).encode()
+    )
+    return sock
+
+
+def test_sigquit_listener_added_during_drain(unit_pid, skip_alert):
+    # A configuration that is being applied when the graceful quit comes
+    # adds its listener after the existing ones were shut down.  It must not
+    # accept either: the drain lasts while a client connection is left, and
+    # such a listener would serve new clients until then.
+    _load()
+
+    busy = _connect()
+    _send(busy, 'busy', delay=DELAY, close=True)
+
+    time.sleep(1)
+
+    ctl = _put_raw(
+        '/config/listeners/*:8081',
+        '{"pass": "applications/requeue_count"}',
+    )
+    os.kill(unit_pid, signal.SIGQUIT)
+
+    served = []
+
+    for _ in range(40):
+        try:
+            sock = socket.create_connection(
+                ('127.0.0.1', port_map.port(8081)), timeout=1
+            )
+        except OSError:
+            time.sleep(0.05)
+            continue
+
+        try:
+            _send(sock, 'late', close=True)
+            late = _recv_until_eof(sock, timeout=1)
+        except OSError:
+            late = b''
+
+        sock.close()
+
+        if late.startswith(b'HTTP/1.1 200'):
+            served.append(late)
+            break
+
+        time.sleep(0.05)
+
+    ctl.close()
+
+    assert not served, f'a listener added during the drain served: {served}'
+
+    resp = _recv_until_eof(busy)
+    busy.close()
+    assert resp.startswith(b'HTTP/1.1 200'), resp
