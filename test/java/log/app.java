@@ -20,6 +20,11 @@ public class app extends HttpServlet
         /* The server logs the user name only. */
         request.login("user-name", "second-argument");
 
+        /* A link can hold a value that is not for the log. */
+        response.encodeURL("/link?value=first");
+        response.encodeRedirectURL("/link?value=second");
+        response.sendRedirect("/link?value=not valid");
+
         /* The server logs this call with its argument. */
         request.isUserInRole("роль, конец");
     }
