@@ -1282,6 +1282,7 @@ jobs:
             test/test_config_validation_errors.py::test_access_log_credential_header_stored \
             test/test_configuration.py::test_applications_python_name_stored \
             test/test_python_isolation_stored.py \
+            test/test_listener_unix_mode.py::test_listener_unix_mode_other_file \
             test/test_conf_compressors_object.py::test_compressors_level_stored \
             test/test_conf_compressors_object.py::test_compressors_missing_stored \
             test/test_response_headers.py::test_response_headers_name_reserved_stored \
