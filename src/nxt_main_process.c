@@ -2462,7 +2462,7 @@ static void
 nxt_main_port_socket_unlink_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
 #if (NXT_HAVE_UNIX_DOMAIN)
-    size_t               i;
+    size_t               i, size;
     nxt_buf_t            *b;
     const char           *filename;
     nxt_port_t           *router_port;
@@ -2488,11 +2488,24 @@ nxt_main_port_socket_unlink_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    b = msg->buf;
-    sa = (nxt_sockaddr_t *) b->mem.pos;
+    /* The path is in the message with its trailing null character. */
 
-    filename = sa->u.sockaddr_un.sun_path;
-    unlink(filename);
+    size = offsetof(nxt_sockaddr_t, u) + offsetof(struct sockaddr_un, sun_path);
+
+    b = msg->buf;
+
+    if (nxt_slow_path(b == NULL || (size_t) nxt_buf_used_size(b) <= size
+                      || memchr(b->mem.pos + size, '\0',
+                                nxt_buf_used_size(b) - size) == NULL))
+    {
+        nxt_alert(task, "incorrect message to unlink a listener socket");
+        nxt_port_recv_msg_close_fds(msg);
+        return;
+    }
+
+    filename = (const char *) b->mem.pos + size;
+
+    /* Only a file of a listener that main has bound is removed. */
 
     for (i = 0; i < rt->listen_sockets->nelts; i++) {
         const char  *name;
@@ -2511,9 +2524,14 @@ nxt_main_port_socket_unlink_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             continue;
         }
 
+        (void) unlink(name);
+
         nxt_array_remove(rt->listen_sockets, ls);
-        break;
+        return;
     }
+
+    nxt_log(task, NXT_LOG_WARN, "socket file \"%s\" is not of a listener, "
+            "it is not removed", filename);
 #endif
 }
 
