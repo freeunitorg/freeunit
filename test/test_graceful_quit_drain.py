@@ -13,6 +13,7 @@ and exits when no client connection is left (or a drain timeout passes).
 A request that waits for a process gets 503.  SIGTERM stays the fast exit.
 """
 
+import json
 import os
 import signal
 import socket
@@ -215,6 +216,29 @@ def test_sigquit_answers_waiting_request(unit_pid, skip_alert):
     assert time.monotonic() - start < DELAY + 2, 'answered late'
 
 
+def _slow_start_app(temp_dir, start, processes):
+    """An application that takes "start" seconds to import."""
+    app_dir = f'{temp_dir}/slow_start'
+    os.mkdir(app_dir)
+
+    with open(f'{app_dir}/wsgi.py', 'w', encoding='utf-8') as f:
+        f.write(
+            'import time\n'
+            f'time.sleep({start})\n'
+            'def application(environ, start_response):\n'
+            "    start_response('200', [('Content-Length', '7')])\n"
+            "    return [b'started']\n"
+        )
+
+    return {
+        'type': client.get_application_type(),
+        'path': app_dir,
+        'working_directory': app_dir,
+        'module': 'wsgi',
+        'processes': processes,
+    }
+
+
 def test_sigquit_while_process_starts(unit_pid, skip_alert, temp_dir):
     """
     SIGQUIT comes while the processes that waiting requests need are starting.
@@ -225,30 +249,14 @@ def test_sigquit_while_process_starts(unit_pid, skip_alert, temp_dir):
     the segment for ever, and unitd did not exit.  Four processes, because one
     of them often reads the QUIT first.
     """
-    app_dir = f'{temp_dir}/slow_start'
-    os.mkdir(app_dir)
-
-    with open(f'{app_dir}/wsgi.py', 'w', encoding='utf-8') as f:
-        f.write(
-            'import time\n'
-            f'time.sleep({START})\n'
-            'def application(environ, start_response):\n'
-            "    start_response('200', [('Content-Length', '7')])\n"
-            "    return [b'started']\n"
-        )
+    app = _slow_start_app(
+        temp_dir, START, {'max': 4, 'spare': 0, 'idle_timeout': 20}
+    )
 
     assert 'success' in client.conf(
         {
             'listeners': {'*:8080': {'pass': 'applications/slow_start'}},
-            'applications': {
-                'slow_start': {
-                    'type': client.get_application_type(),
-                    'path': app_dir,
-                    'working_directory': app_dir,
-                    'module': 'wsgi',
-                    'processes': {'max': 4, 'spare': 0, 'idle_timeout': 20},
-                }
-            },
+            'applications': {'slow_start': app},
         }
     )
 
@@ -322,7 +330,6 @@ def test_sigquit_drain_timeout(unit_pid, skip_alert, wait_for_record):
     assert wait_for_record(r'still busy after 8000 ms') is not None
 
 
-
 def _put_raw(path, body):
     # Send the request and do not wait: the answer may never come, because
     # the controller exits on the QUIT that follows.
@@ -392,3 +399,48 @@ def test_sigquit_listener_added_during_drain(unit_pid, skip_alert):
     resp = _recv_until_eof(busy)
     busy.close()
     assert resp.startswith(b'HTTP/1.1 200'), resp
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith('linux'),
+    reason='shutdown() of a listening socket refuses connections on Linux',
+)
+def test_sigquit_while_configuration_waits(
+    unit_pid, skip_alert, temp_dir, search_in_file
+):
+    # A configuration that waits for an application to start holds the
+    # listeners of the current one.  SIGQUIT must shut them down too: clients
+    # connected to the port and got no answer until the drain ended.
+    _load()
+
+    busy = _connect()
+    _send(busy, 'busy', delay=DELAY, close=True)
+
+    ctl = _put_raw(
+        '/config/applications/slow_start',
+        json.dumps(_slow_start_app(temp_dir, DELAY + 1, 1)),
+    )
+
+    time.sleep(1)
+
+    os.kill(unit_pid, signal.SIGQUIT)
+
+    refused = time.monotonic() + 1
+
+    while time.monotonic() < refused:
+        try:
+            _connect().close()
+        except ConnectionRefusedError:
+            break
+        time.sleep(0.05)
+
+    else:
+        assert False, 'connections are still accepted'
+
+    resp = _recv_until_eof(busy)
+    busy.close()
+    ctl.close()
+    assert resp.startswith(b'HTTP/1.1 200'), resp
+
+    # The start of the application was cancelled, it did not fail.
+    assert search_in_file(r'produced no process') is None

@@ -664,12 +664,33 @@ nxt_runtime_stop_app_processes(nxt_task_t *task, nxt_runtime_t *rt)
 void
 nxt_runtime_stop_all_processes(nxt_task_t *task, nxt_runtime_t *rt)
 {
-    nxt_port_t     *port;
+    nxt_port_t     *port, *router;
     nxt_process_t  *process;
+
+    /*
+     * On a graceful quit the router gets the QUIT first.  An idle application
+     * process exits at once, and its prototype reports that to the router.
+     * That REMOVE_PID then comes after the QUIT, and the router, which drains
+     * already, starts no other process instead.
+     */
+
+    router = NULL;
+
+    if (rt->quit_mode == NXT_PORT_QUIT_GRACEFUL) {
+        router = rt->port_by_type[NXT_PROCESS_ROUTER];
+
+        if (router != NULL) {
+            nxt_runtime_port_send_quit(task, rt, router);
+        }
+    }
 
     nxt_runtime_process_each(rt, process) {
 
         nxt_process_port_each(process, port) {
+
+            if (port == router) {
+                continue;
+            }
 
             nxt_debug(task, "%d sending quit to %PI", rt->type, port->pid);
 

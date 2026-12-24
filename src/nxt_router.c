@@ -246,6 +246,8 @@ static void nxt_router_quit_shutdown_listener(nxt_task_t *task,
     nxt_listen_socket_t *ls);
 static void nxt_router_quit_close_listeners(nxt_task_t *task, void *obj,
     void *data);
+static void nxt_router_quit_shutdown_sockets(nxt_task_t *task,
+    nxt_queue_t *sockets);
 static void nxt_router_quit_drain_timer(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_conf_data_handler(nxt_task_t *task,
@@ -2207,9 +2209,24 @@ nxt_router_quit_drain_engine(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_router_quit_close_listeners(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_router_quit_shutdown_sockets(task, &nxt_router->sockets);
+
+    if (nxt_router_conf_applying) {
+        /* An apply that waits, for example for an application to start. */
+
+        nxt_router_quit_shutdown_sockets(task, &keeping_sockets);
+        nxt_router_quit_shutdown_sockets(task, &deleting_sockets);
+        nxt_router_quit_shutdown_sockets(task, &creating_sockets);
+    }
+}
+
+
+static void
+nxt_router_quit_shutdown_sockets(nxt_task_t *task, nxt_queue_t *sockets)
+{
     nxt_socket_conf_t  *skcf;
 
-    nxt_queue_each(skcf, &nxt_router->sockets, nxt_socket_conf_t, link) {
+    nxt_queue_each(skcf, sockets, nxt_socket_conf_t, link) {
 
         if (skcf->listen != NULL) {
             nxt_router_quit_shutdown_listener(task, skcf->listen);
@@ -3071,6 +3088,19 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     tmcf = obj;
 
+    if (nxt_slow_path(nxt_router_draining())) {
+        /*
+         * A graceful quit came while this apply waited.  The controller has
+         * exited, and the router exits after the drain, so leave the apply
+         * as it is: no new listener, application or answer.  A socket that
+         * main has opened since nxt_router_quit_close_listeners() is shut
+         * down here.
+         */
+        nxt_router_quit_shutdown_sockets(task, &creating_sockets);
+
+        return;
+    }
+
     qlk = nxt_queue_first(&pending_sockets);
 
     if (qlk != nxt_queue_tail(&pending_sockets)) {
@@ -3164,6 +3194,9 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     nxt_queue_add(&router->sockets, &updating_sockets);
     nxt_queue_add(&router->sockets, &creating_sockets);
+
+    /* The apply goes on; see nxt_router_quit_close_listeners(). */
+    nxt_queue_init(&creating_sockets);
 
     if (router->access_log != rtcf->access_log) {
         nxt_router_access_log_use(&router->lock, rtcf->access_log);
@@ -3304,6 +3337,14 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
     nxt_queue_link_t   *qlk;
     nxt_socket_conf_t  *skcf;
     nxt_router_conf_t  *rtcf;
+
+    if (nxt_slow_path(nxt_router_draining())) {
+        /*
+         * The process that the apply waited for has quit.  See
+         * nxt_router_conf_apply().
+         */
+        return;
+    }
 
     nxt_alert(task, "failed to apply new conf");
 
@@ -8089,7 +8130,9 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
      * there is something to go and look for.
      */
 
-    if (nxt_slow_path(restarted || task->thread->engine->shutdown)) {
+    if (nxt_slow_path(restarted || task->thread->engine->shutdown
+                      || nxt_router_draining()))
+    {
         nxt_debug(task, "app '%V' start attempt cancelled", &app->name);
 
     } else if (expired) {
