@@ -23,7 +23,8 @@
  * the receiver uses the type as an index.
  *
  * SOCKET_UNLINK from the router removes only the file of a listener that
- * main has bound.
+ * main has bound.  ACCESS_LOG must have a path that ends with a null
+ * character.
  */
 
 #include <nxt_main.h>
@@ -559,6 +560,9 @@ nxt_main_gate_router_msg(nxt_main_gate_ctx_t *ctx, nxt_uint_t type,
     msg.port_msg.type = type;
     msg.port_msg.pid = nxt_main_gate_pid(NXT_MAIN_GATE_ROUTER);
 
+    /* No such port: an answer would stay in the queue of the router port. */
+    msg.port_msg.reply_port = 1;
+
 #if (NXT_USE_CMSG_PID)
     msg.cmsg_pid = msg.port_msg.pid;
 #endif
@@ -566,6 +570,37 @@ nxt_main_gate_router_msg(nxt_main_gate_ctx_t *ctx, nxt_uint_t type,
     nxt_main_test_run_port_handler(ctx->task, &msg);
 
     nxt_mp_free(ctx->mp, buf);
+
+    return NXT_OK;
+}
+
+
+/*
+ * Main refuses an empty message and a path without the null character.  It
+ * takes a path with it: open() fails and logs, but not as an alert.
+ */
+
+static nxt_int_t
+nxt_main_gate_access_log(nxt_main_gate_ctx_t *ctx)
+{
+    nxt_int_t   ret;
+    nxt_uint_t  i, alerts;
+
+    static const char    path[] = "/nonexistent/access.log";
+    static const size_t  sizes[] = { 0, sizeof(path) - 1, sizeof(path) };
+
+    for (i = 0; i < nxt_nitems(sizes); i++) {
+        alerts = nxt_main_gate_alerts;
+
+        ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_ACCESS_LOG, path,
+                                       sizes[i]);
+
+        NXT_TEST_CHECK(ctx->thr->log,
+                       ret == NXT_OK && nxt_main_gate_alerts - alerts
+                                        == (sizes[i] != sizeof(path)),
+                       "main port gate test: ACCESS_LOG of %uz bytes got %ui "
+                       "alerts", sizes[i], nxt_main_gate_alerts - alerts);
+    }
 
     return NXT_OK;
 }
@@ -766,12 +801,14 @@ nxt_main_port_gate_test(nxt_thread_t *thr)
         }
     }
 
-#if (NXT_HAVE_UNIX_DOMAIN)
     rt->port_by_type[NXT_PROCESS_ROUTER] = router_port;
 
-    res = nxt_main_gate_unlink(&ctx);
-#else
-    res = NXT_OK;
+    res = nxt_main_gate_access_log(&ctx);
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    if (res == NXT_OK) {
+        res = nxt_main_gate_unlink(&ctx);
+    }
 #endif
 
     ctx.task->log->handler = nxt_main_gate_next_handler;
