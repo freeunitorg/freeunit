@@ -1432,14 +1432,44 @@ def stop_processes():
         return 'Fail to stop process(es)'
 
 
+def unit_ps(*args):
+    """The lines of "ps" for the processes of this unitd only.
+
+    Another run of the tests on this host can have processes with the same
+    titles.  All processes of a unitd are in its process group.  The first
+    column of the output must be the PID.
+    """
+
+    lines = []
+
+    for line in subprocess.check_output(['ps', *args]).decode().splitlines():
+        pid = line.split(None, 1)[0]
+
+        try:
+            if os.getpgid(int(pid)) != unit_instance['pgid']:
+                continue
+        except (ValueError, ProcessLookupError):
+            continue
+
+        lines.append(line)
+
+    return '\n'.join(lines)
+
+
 def pid_by_name(name):
     output = subprocess.check_output(['ps', 'ax', '-O', 'ppid']).decode()
-    m = re.search(fr'\s*(\d+)\s*{unit_instance["pid"]}.*{name}', output)
-    return None if m is None else m.group(1)
+    pids = find_proc(name, output)
+    return pids[0] if pids else None
 
 
 def find_proc(name, ps_output):
-    return re.findall(f'{unit_instance["pid"]}.*{name}', ps_output)
+    # The line starts with the PID and the PPID.  Match both as whole numbers:
+    # a short PPID, as in a new container, is also a part of other PIDs.
+    return re.findall(
+        fr'^\s*(\d+)\s+{unit_instance["pid"]}\s.*{name}',
+        ps_output,
+        re.MULTILINE,
+    )
 
 
 def pytest_sessionfinish():
