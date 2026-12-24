@@ -53,6 +53,8 @@ nxt_script_new(nxt_task_t *task, nxt_str_t *name, u_char *data, size_t size,
     njs_vm_opt_t  opts;
     nxt_script_t  *script;
 
+    error[0] = '\0';
+
     njs_vm_opt_init(&opts);
 
     opts.backtrace = 1;
