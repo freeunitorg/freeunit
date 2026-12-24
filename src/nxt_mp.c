@@ -84,6 +84,12 @@ typedef enum {
      * The block is allocated just after of the allocation.
      */
     NXT_MP_EMBEDDED_BLOCK,
+    /*
+     * Block of large allocation, NXT_MP_LARGE_CACHE_SIZE bytes in total.
+     * The block is allocated as above, and the memory goes to the cache
+     * of the thread that frees it.
+     */
+    NXT_MP_CACHED_BLOCK,
 } nxt_mp_block_type_t;
 
 
@@ -154,6 +160,7 @@ static nxt_mp_block_t *nxt_mp_alloc_cluster(nxt_mp_t *mp);
 #endif
 static void *nxt_mp_alloc_large(nxt_mp_t *mp, size_t alignment, size_t size,
     nxt_bool_t freeable);
+static void nxt_mp_free_large(nxt_mp_t *mp, nxt_mp_block_t *block);
 static intptr_t nxt_mp_rbtree_compare(nxt_rbtree_node_t *node1,
     nxt_rbtree_node_t *node2);
 static nxt_mp_block_t *nxt_mp_find_block(nxt_rbtree_t *tree, const u_char *p);
@@ -248,7 +255,7 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  * again: mmap(), munmap() and page faults.
  *
  * The cache holds up to NXT_MP_CLUSTER_CACHE_MAX clusters of at most
- * NXT_MP_CLUSTER_CACHE_SIZE bytes, so a thread keeps at most 128 KiB.  It
+ * NXT_MP_CLUSTER_CACHE_SIZE bytes, so a thread keeps at most 192 KiB.  It
  * holds up to NXT_MP_CLUSTER_CACHE_SAME clusters of one size and alignment,
  * so the 1024-byte clusters of closed connections leave room for the
  * 4096-byte clusters of request pools, and the other way round.  A pool
@@ -276,6 +283,15 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  * NXT_MP_NO_CLUSTER_CACHE (nxt_mp.h).
  *
  * NXT_MP_CLUSTER_CACHE in nxt_mp.h says whether the cache is compiled in.
+ *
+ * The cache also keeps the memory of large allocations of more than
+ * NXT_MP_LARGE_CACHE_MIN and at most NXT_MP_LARGE_CACHE_SIZE bytes with the
+ * block descriptor, except a size that is a power of two or an alignment
+ * over NXT_MAX_ALIGNMENT.  Every request has at least one:
+ * nxt_http_request_t is larger than a page of the request pool, and it is
+ * about 1000 bytes in a 32-bit build and 1700 bytes in a 64-bit one.  Such
+ * an allocation always takes NXT_MP_LARGE_CACHE_SIZE bytes, so any of them
+ * can reuse the memory.
  */
 
 
@@ -293,15 +309,19 @@ static nxt_atomic_t  nxt_mp_test_cluster_drains;
 #if (NXT_MP_CLUSTER_CACHE)
 
 /*
- * The limits fit the two cluster sizes of today: 16 connection clusters of
- * 1024 bytes and 16 request clusters of 4096 bytes fill the 32 slots.  The
- * cache removes nothing to make room.  A cluster that finds no room is
- * freed, so a third size gets a slot only when the other two leave one.
+ * The limits fit the three sizes of today: 16 connection clusters of 1024
+ * bytes, 16 request clusters of 4096 bytes and 16 large allocations of 2048
+ * bytes fill the 48 slots.  The cache removes nothing to make room.  Memory
+ * that finds no room is freed, so a fourth size gets a slot only when the
+ * other three leave one.
  */
 
-#define NXT_MP_CLUSTER_CACHE_MAX   32
+#define NXT_MP_CLUSTER_CACHE_MAX   48
 #define NXT_MP_CLUSTER_CACHE_SAME  16
 #define NXT_MP_CLUSTER_CACHE_SIZE  4096
+
+#define NXT_MP_LARGE_CACHE_MIN     768
+#define NXT_MP_LARGE_CACHE_SIZE    2048
 
 
 typedef struct {
@@ -320,10 +340,10 @@ typedef struct {
 static nxt_thread_declare_data(nxt_mp_cluster_cache_t, nxt_mp_cluster_cache);
 
 
-/* Returns NULL if the cache has no cluster of the pool's size. */
+/* Returns NULL if the cache has no memory of this size and alignment. */
 
 static void *
-nxt_mp_cluster_get(nxt_mp_t *mp)
+nxt_mp_cluster_get(uint32_t size, uint32_t alignment)
 {
     void                     *p;
     nxt_uint_t               i;
@@ -335,9 +355,7 @@ nxt_mp_cluster_get(nxt_mp_t *mp)
     for (i = 0; i < cache->count; i++) {
         c = &cache->clusters[i];
 
-        if (c->size == mp->cluster_size
-            && c->alignment == mp->page_alignment)
-        {
+        if (c->size == size && c->alignment == alignment) {
             p = c->start;
 
             cache->count--;
@@ -357,13 +375,13 @@ nxt_mp_cluster_get(nxt_mp_t *mp)
  */
 
 static void
-nxt_mp_cluster_put(nxt_mp_t *mp, void *p)
+nxt_mp_cluster_put(nxt_mp_t *mp, void *p, uint32_t size, uint32_t alignment)
 {
     nxt_uint_t               i, same;
     nxt_mp_cluster_cache_t   *cache;
     nxt_mp_cached_cluster_t  *c;
 
-    if (mp->cluster_size > NXT_MP_CLUSTER_CACHE_SIZE) {
+    if (size > NXT_MP_CLUSTER_CACHE_SIZE) {
         nxt_free(p);
         return;
     }
@@ -387,9 +405,7 @@ nxt_mp_cluster_put(nxt_mp_t *mp, void *p)
             return;
         }
 
-        if (c->size == mp->cluster_size
-            && c->alignment == mp->page_alignment)
-        {
+        if (c->size == size && c->alignment == alignment) {
             same++;
         }
     }
@@ -400,8 +416,8 @@ nxt_mp_cluster_put(nxt_mp_t *mp, void *p)
         c = &cache->clusters[cache->count++];
 
         c->start = p;
-        c->size = mp->cluster_size;
-        c->alignment = mp->page_alignment;
+        c->size = size;
+        c->alignment = alignment;
 
         return;
     }
@@ -435,8 +451,8 @@ nxt_mp_cluster_cache_drain(void)
 
 #else
 
-#define nxt_mp_cluster_get(mp)     NULL
-#define nxt_mp_cluster_put(mp, p)  nxt_free(p)
+#define nxt_mp_cluster_get(size, alignment)         NULL
+#define nxt_mp_cluster_put(mp, p, size, alignment)  nxt_free(p)
 
 
 void
@@ -542,8 +558,8 @@ nxt_mp_test_cluster_drain_count(void)
 void
 nxt_mp_test_cluster_put_twice(nxt_mp_t *mp, void *p)
 {
-    nxt_mp_cluster_put(mp, p);
-    nxt_mp_cluster_put(mp, p);
+    nxt_mp_cluster_put(mp, p, mp->cluster_size, mp->page_alignment);
+    nxt_mp_cluster_put(mp, p, mp->cluster_size, mp->page_alignment);
 }
 
 
@@ -594,15 +610,11 @@ nxt_mp_destroy(nxt_mp_t *mp)
 
         if (block->type == NXT_MP_CLUSTER_BLOCK) {
             nxt_free(block);
-            nxt_mp_cluster_put(mp, p);
+            nxt_mp_cluster_put(mp, p, mp->cluster_size, mp->page_alignment);
             continue;
         }
 
-        if (block->type != NXT_MP_EMBEDDED_BLOCK) {
-            nxt_free(block);
-        }
-
-        nxt_free(p);
+        nxt_mp_free_large(mp, block);
     }
 
     nxt_free(mp);
@@ -945,7 +957,7 @@ nxt_mp_alloc_cluster(nxt_mp_t *mp)
 
     cluster->size = mp->cluster_size;
 
-    cluster->start = nxt_mp_cluster_get(mp);
+    cluster->start = nxt_mp_cluster_get(mp->cluster_size, mp->page_alignment);
 
     if (cluster->start == NULL) {
 #if (NXT_TESTS)
@@ -1030,13 +1042,30 @@ nxt_mp_alloc_large(nxt_mp_t *mp, size_t alignment, size_t size,
             return NULL;
         }
 
-        p = nxt_memalign(alignment, alloc_size);
-        if (nxt_slow_path(p == NULL)) {
-            return NULL;
+        type = NXT_MP_EMBEDDED_BLOCK;
+        p = NULL;
+
+#if (NXT_MP_CLUSTER_CACHE)
+        if (alloc_size > NXT_MP_LARGE_CACHE_MIN
+            && alloc_size <= NXT_MP_LARGE_CACHE_SIZE
+            && alignment <= NXT_MAX_ALIGNMENT)
+        {
+            type = NXT_MP_CACHED_BLOCK;
+            alloc_size = NXT_MP_LARGE_CACHE_SIZE;
+            alignment = NXT_MAX_ALIGNMENT;
+
+            p = nxt_mp_cluster_get(alloc_size, alignment);
+        }
+#endif
+
+        if (p == NULL) {
+            p = nxt_memalign(alignment, alloc_size);
+            if (nxt_slow_path(p == NULL)) {
+                return NULL;
+            }
         }
 
         block = (nxt_mp_block_t *) (p + aligned_size);
-        type = NXT_MP_EMBEDDED_BLOCK;
     }
 
     block->type = type;
@@ -1047,6 +1076,33 @@ nxt_mp_alloc_large(nxt_mp_t *mp, size_t alignment, size_t size,
     nxt_rbtree_insert(&mp->blocks, &block->node);
 
     return p;
+}
+
+
+static void
+nxt_mp_free_large(nxt_mp_t *mp, nxt_mp_block_t *block)
+{
+    void  *p;
+
+    p = block->start;
+
+    switch (block->type) {
+
+#if (NXT_MP_CLUSTER_CACHE)
+    case NXT_MP_CACHED_BLOCK:
+        nxt_mp_cluster_put(mp, p, NXT_MP_LARGE_CACHE_SIZE, NXT_MAX_ALIGNMENT);
+        return;
+#endif
+
+    case NXT_MP_DISCRETE_BLOCK:
+        nxt_free(block);
+        break;
+
+    default:
+        break;
+    }
+
+    nxt_free(p);
 }
 
 
@@ -1096,11 +1152,7 @@ nxt_mp_free(nxt_mp_t *mp, void *p)
             if (block->freeable) {
                 nxt_rbtree_delete(&mp->blocks, &block->node);
 
-                if (block->type == NXT_MP_DISCRETE_BLOCK) {
-                    nxt_free(block);
-                }
-
-                nxt_free(p);
+                nxt_mp_free_large(mp, block);
 
                 return;
             }
@@ -1253,7 +1305,7 @@ nxt_mp_chunk_free(nxt_mp_t *mp, nxt_mp_block_t *cluster, u_char *p)
     p = cluster->start;
 
     nxt_free(cluster);
-    nxt_mp_cluster_put(mp, p);
+    nxt_mp_cluster_put(mp, p, mp->cluster_size, mp->page_alignment);
 
     return NULL;
 }
