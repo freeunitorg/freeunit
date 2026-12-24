@@ -29,6 +29,7 @@ from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.websockets import ApplicationWebsocket
 from unit.option import option
+from unit.utils import public_dir
 
 prerequisites = {'modules': {'python': 'any'}}
 
@@ -463,6 +464,9 @@ def test_sigquit_open_websocket(unit_pid, skip_alert, temp_dir):
 
     app_dir = f'{temp_dir}/ws_quit'
     os.mkdir(app_dir)
+
+    # The application writes its log here; as root it runs as nobody.
+    public_dir(app_dir)
 
     with open(f'{app_dir}/asgi.py', 'w', encoding='utf-8') as f:
         f.write(
