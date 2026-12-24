@@ -4959,7 +4959,8 @@ nxt_conf_vldt_boolean_member(nxt_conf_value_t *object, const nxt_str_t *name,
 
 
 /*
- * A rootfs with "namespaces": {"credential": true} needs "mount": true, too.
+ * A rootfs with "namespaces": {"credential": true} needs "mount": true, too,
+ * when it has an automount.
  *
  * Without it the prototype still gets a mount namespace for its mounts, see
  * nxt_isolation_set_mounts(), but the root is changed with chroot() only.  An
@@ -4969,9 +4970,13 @@ nxt_conf_vldt_boolean_member(nxt_conf_value_t *object, const nxt_str_t *name,
  *
  * The procfs also needs "pid": true: mount() checks CAP_SYS_ADMIN in the user
  * namespace that owns the PID namespace, and only a new PID namespace belongs
- * to the new user namespace.
+ * to the new user namespace.  This function names "pid" only in its error: with
+ * "mount": true, a procfs automount and no "pid" the application fails to
+ * start, and the log says so.
  *
- * A configuration without automounts was always accepted and stays valid.
+ * A configuration without automounts was always accepted and stays valid, so
+ * that an update does not stop an application.  Its root is changed with
+ * chroot() only, so an application that runs as root can leave it.
  * "language_deps" counts when the module declares language dependency mounts.
  * Whether the host paths exist is not checked here: the controller runs as
  * the unitd user, while the prototype mounts as root.

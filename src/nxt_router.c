@@ -10683,7 +10683,9 @@ nxt_router_app_queue_send(nxt_task_t *task,
      * one NEW_PORT each) with no "threads" setting to say so.
      * ->port_hash_count counts each process's main port and each context
      * port the router registered, so it is the number of queue readers
-     * whenever it exceeds processes * threads.
+     * whenever it exceeds processes * threads.  A process whose slot
+     * nxt_router_app_quit_slot_free() gave back counts there only with the
+     * requests that it runs.
      *
      * The counter is loaded atomically: a prefork updates it without
      * app->mutex, so taking the lock would not serialize the read anyway.
