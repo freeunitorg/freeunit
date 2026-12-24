@@ -926,6 +926,52 @@ def test_java_application_local_port(temp_dir):
     assert headers['X-Local-Name'] == 'unix'
 
 
+def test_java_application_remote_host(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    listener = {
+        "pass": "applications/addresses",
+        "forwarded": {
+            "client_ip": "X-Forwarded-For",
+            "source": ["127.0.0.1", "unix"],
+        },
+    }
+    assert 'success' in client.conf(
+        {"*:8080": listener, f"unix:{sock}": listener}, 'listeners'
+    )
+
+    def remote(xff=None, **kwargs):
+        headers = {'Host': 'localhost', 'Connection': 'close'}
+        if xff is not None:
+            headers['X-Forwarded-For'] = xff
+
+        headers = client.get(headers=headers, **kwargs)['headers']
+        return headers['X-Remote-Addr'], headers['X-Remote-Host']
+
+    assert remote() == ('127.0.0.1', '127.0.0.1')
+
+    for addr in ('192.0.2.7', '2001:db8::7', '::1', '1:2:3:4:5:6:7:8'):
+        assert remote(addr) == (addr, addr)
+
+    assert remote(sock_type='unix', addr=sock) == ('unix:', 'unix')
+
+
+def test_java_application_local_name_ipv6():
+    client.load('addresses')
+
+    assert 'success' in client.conf(
+        {"[::1]:8080": {"pass": "applications/addresses"}}, 'listeners'
+    )
+
+    headers = client.get(sock_type='ipv6')['headers']
+
+    assert headers['X-Local-Addr'] == '::1'
+    assert headers['X-Local-Name'] == '::1'
+    assert headers['X-Remote-Host'] == '::1'
+    assert headers['X-Local-Port'] == str(port_map.port(8080))
+
+
 def test_java_application_get_header():
     client.load('get_header')
 

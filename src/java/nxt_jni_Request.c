@@ -38,6 +38,7 @@ static jstring JNICALL nxt_java_Request_getContentType(JNIEnv *env, jclass cls,
     jlong req_ptr);
 static jstring JNICALL nxt_java_Request_getLocalAddr(JNIEnv *env, jclass cls,
     jlong req_ptr);
+static jstring nxt_java_newHost(JNIEnv *env, const char *addr, uint32_t len);
 static jstring JNICALL nxt_java_Request_getLocalName(JNIEnv *env, jclass cls,
     jlong req_ptr);
 static jint JNICALL nxt_java_Request_getLocalPort(JNIEnv *env, jclass cls,
@@ -469,22 +470,31 @@ nxt_java_Request_getLocalAddr(JNIEnv *env, jclass cls, jlong req_ptr)
 }
 
 
+/*
+ * The address is an IPv4 or IPv6 address without a port, or "unix:" and
+ * a path.  The host name of a UNIX domain socket is "unix".
+ */
+
+static jstring
+nxt_java_newHost(JNIEnv *env, const char *addr, uint32_t len)
+{
+    if (len >= 5 && memcmp(addr, "unix:", 5) == 0) {
+        len = 4;
+    }
+
+    return nxt_java_newString(env, addr, len);
+}
+
+
 static jstring JNICALL
 nxt_java_Request_getLocalName(JNIEnv *env, jclass cls, jlong req_ptr)
 {
-    char                *local, *colon;
     nxt_unit_request_t  *r;
 
     r = nxt_jlong2ptr(req_ptr);
 
-    local = nxt_unit_sptr_get(&r->local_addr);
-    colon = memchr(local, ':', r->local_addr_length);
-
-    if (colon == NULL) {
-        colon = local + r->local_addr_length;
-    }
-
-    return nxt_java_newString(env, local, colon - local);
+    return nxt_java_newHost(env, nxt_unit_sptr_get(&r->local_addr),
+                            r->local_addr_length);
 }
 
 
@@ -531,19 +541,12 @@ nxt_java_Request_getRemoteAddr(JNIEnv *env, jclass cls, jlong req_ptr)
 static jstring JNICALL
 nxt_java_Request_getRemoteHost(JNIEnv *env, jclass cls, jlong req_ptr)
 {
-    char                *remote, *colon;
     nxt_unit_request_t  *r;
 
     r = nxt_jlong2ptr(req_ptr);
 
-    remote = nxt_unit_sptr_get(&r->remote);
-    colon = memchr(remote, ':', r->remote_length);
-
-    if (colon == NULL) {
-        colon = remote + r->remote_length;
-    }
-
-    return nxt_java_newString(env, remote, colon - remote);
+    return nxt_java_newHost(env, nxt_unit_sptr_get(&r->remote),
+                            r->remote_length);
 }
 
 
