@@ -348,6 +348,8 @@ nxt_js_test(nxt_js_conf_t *jcf, nxt_str_t *str, u_char *error)
     njs_vm_t   *vm;
     njs_int_t  ret;
 
+    error[0] = '\0';
+
     vm = nxt_js_vm_create(jcf);
     if (nxt_slow_path(vm == NULL)) {
         return NXT_ERROR;
@@ -490,6 +492,7 @@ nxt_js_release(nxt_js_cache_t *cache)
 nxt_int_t
 nxt_js_error(njs_vm_t *vm, u_char *error)
 {
+    u_char     *p;
     njs_int_t  ret;
     njs_str_t  res;
     nxt_str_t  err;
@@ -502,7 +505,9 @@ nxt_js_error(njs_vm_t *vm, u_char *error)
     err.start = res.start;
     err.length = res.length;
 
-    nxt_sprintf(error, error + NXT_MAX_ERROR_STR, "\"%V\"%Z", &err);
+    /* nxt_sprintf() drops a "%Z" that does not fit. */
+    p = nxt_sprintf(error, error + NXT_MAX_ERROR_STR - 1, "\"%V\"", &err);
+    *p = '\0';
 
     return NXT_OK;
 }
