@@ -10,6 +10,7 @@ application under an exiting process.
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -798,3 +799,131 @@ def test_php_worker_concurrent_start():
 
     pids = {_header(resp, 'X-Pid') for resp in results}
     assert len(pids) == 1, 'one worker'
+
+
+def test_php_worker_opcache_restart(wait_for_record):
+    """OPcache restarts only when no process is inside a PHP request."""
+
+    _load(options={'admin': {'opcache.enable': '1'}})
+
+    _, first = _json('/?do=opcache')
+
+    if not first['enabled']:
+        pytest.skip('requires OPcache')
+
+    if first['php'] < 80400:
+        pytest.skip('requires PHP 8.4 or later')
+
+    _, reset = _json('/?do=opcache&reset=1')
+    assert reset['pid'] == first['pid'], 'the request itself is served'
+
+    assert _exited(wait_for_record, first['pid'], 0), 'the worker leaves'
+
+    _, second = _json('/?do=opcache')
+    assert second['pid'] != first['pid'], 'new process'
+    assert second['pending'] is False, 'the restart is done'
+    assert second['restarts'] == first['restarts'] + 1, 'one restart'
+
+    _, third = _json('/?do=opcache')
+    assert third['pid'] == second['pid'], 'the new process stays'
+
+
+def _posts_under(url, seconds=2, pause=0.2):
+    """Statuses of POST requests with a big body while "url" is requested.
+
+    A big body reaches the process after the request, and the process can
+    serve another request in between.
+    """
+
+    stop = time.time() + seconds
+    statuses = []
+
+    def post():
+        while time.time() < stop:
+            resp = client.post(url='/', body='x' * 100000)
+            statuses.append(resp.get('status'))
+
+    def get():
+        while time.time() < stop:
+            client.get(url='/')
+
+    threads = [threading.Thread(target=post) for _ in range(8)]
+    threads += [threading.Thread(target=get) for _ in range(4)]
+
+    for thread in threads:
+        thread.start()
+
+    while time.time() < stop:
+        client.get(url=url)
+        time.sleep(pause)
+
+    for thread in threads:
+        thread.join()
+
+    assert statuses.count(200) > 50, 'requests are served'
+
+    return statuses
+
+
+def test_php_worker_opcache_restart_keeps_bodies():
+    """A worker that leaves for OPcache serves the requests that it has."""
+
+    _load(
+        processes=2,
+        options={'admin': {'opcache.enable': '1'}},
+    )
+
+    _, first = _json('/?do=opcache')
+
+    if not first['enabled'] or first['php'] < 80400:
+        pytest.skip('requires OPcache and PHP 8.4 or later')
+
+    statuses = _posts_under('/?do=opcache&reset=1')
+
+    assert statuses.count(503) == 0, 'no request is dropped'
+
+
+@pytest.mark.parametrize(
+    'url, environment',
+    [
+        ('/?do=exit', {}),
+        ('/?do=oom', {}),
+        ('/', {'WORKER_MAX': '20'}),
+    ],
+    ids=['exit', 'fatal', 'break'],
+)
+def test_php_worker_end_keeps_bodies(skip_alert, url, environment):
+    """A script that ends by itself runs again for the requests it has."""
+
+    skip_alert(r'sendmsg.+failed')
+
+    _load(
+        processes=2,
+        environment=environment,
+        options={'admin': {'memory_limit': '64M'}},
+    )
+
+    statuses = _posts_under(url, seconds=3, pause=0.05)
+
+    assert statuses.count(503) == 0, 'no request is dropped'
+
+
+def test_php_worker_end_boot_fails(skip_alert, wait_for_record, temp_dir):
+    """A script that cannot boot again does not run in a circle."""
+
+    skip_alert(r'sendmsg.+failed', r'without a call')
+
+    Path(temp_dir).chmod(0o777)
+
+    _load(
+        processes=2,
+        environment={'WORKER_MAX': '20', 'WORKER_BOOT_ONCE': temp_dir},
+    )
+
+    _posts_under('/', seconds=3)
+
+    # An unanswered request would be an alert of the router after 5 seconds.
+    time.sleep(6)
+
+    assert wait_for_record(r'it runs again') is not None, 'second run'
+    assert wait_for_record(r'without a call') is not None, 'it fails'
