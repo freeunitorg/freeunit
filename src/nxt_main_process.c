@@ -3757,7 +3757,8 @@ nxt_main_file_store_inherit(nxt_task_t *task, nxt_file_t *tmp,
 static void
 nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    u_char               *path;
+    nxt_mp_t             *mp;
+    nxt_buf_t            *b;
     nxt_int_t            ret;
     nxt_file_t           file;
     nxt_port_t           *port, *router_port;
@@ -3785,15 +3786,35 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    path = msg->buf->mem.pos;
+    nxt_port_recv_msg_close_fds(msg);
 
     nxt_memzero(&file, sizeof(nxt_file_t));
 
-    file.name = (nxt_file_name_t *) path;
+    file.fd = -1;
     file.log_level = NXT_LOG_ERR;
 
-    ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
-                        NXT_FILE_OWNER_ACCESS);
+    /* A long path comes in several buffers. */
+
+    mp = task->thread->engine->mem_pool;
+    b = nxt_buf_chk_make_plain(mp, msg->buf, msg->size);
+
+    /*
+     * The path has a trailing null character.  The router waits for an answer
+     * to a wrong message too.
+     */
+
+    if (nxt_fast_path(b != NULL && nxt_buf_used_size(b) != 0
+                      && b->mem.free[-1] == '\0'))
+    {
+        file.name = (nxt_file_name_t *) b->mem.pos;
+
+        ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
+                            NXT_FILE_OWNER_ACCESS);
+
+    } else {
+        nxt_alert(task, "incorrect message to open an access log");
+        ret = NXT_ERROR;
+    }
 
     type = (ret == NXT_OK) ? NXT_PORT_MSG_RPC_READY_LAST | NXT_PORT_MSG_CLOSE_FD
                            : NXT_PORT_MSG_RPC_ERROR;
@@ -3816,7 +3837,11 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             nxt_file_close(task, &file);
         }
 
-    } else {
+    } else if (file.fd != -1) {
         nxt_file_close(task, &file);
+    }
+
+    if (b != msg->buf && b != NULL) {
+        nxt_buf_free(mp, b);
     }
 }
