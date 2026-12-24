@@ -329,3 +329,18 @@ def test_status_proxy():
     assert client.get()['status'] == 200
     check_connections(2, 0, 0, 2)
     assert Status.get('/requests/total') == 2, 'proxy'
+
+
+def test_status_applications_many():
+    # A report of more than 16 KB comes to the controller in parts.  The
+    # names of the applications are at its end.
+    names = [f'{i:03}' + 'x' * 200 for i in range(120)]
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {},
+            "applications": {name: app_default() for name in names},
+        }
+    )
+
+    assert sorted(Status.control.conf_get('/status/applications')) == names
