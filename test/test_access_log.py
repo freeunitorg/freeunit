@@ -288,6 +288,24 @@ def test_access_log_change(temp_dir, wait_for_record):
     ), 'change'
 
 
+def test_access_log_long_path(skip_alert, temp_dir, wait_for_record):
+    skip_alert(r'File name too long', r'failed to apply new conf')
+
+    load('empty')
+
+    # Main gets such a path in several buffers.
+    assert 'error' in client.conf(
+        f'"{temp_dir}/{"a" * 20000}"', 'access_log'
+    )
+
+    # The next change is applied.
+    assert 'success' in client.conf(f'"{temp_dir}/new.log"', 'access_log')
+
+    client.get()
+
+    assert wait_for_record(r'"GET / HTTP/1.1" 200', 'new.log')
+
+
 def test_access_log_format(wait_for_record):
     load('empty')
 
