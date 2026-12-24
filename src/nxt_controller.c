@@ -17,6 +17,8 @@
 
 /* The first configuration is given up when this many routers died in it. */
 #define NXT_CONTROLLER_ROUTER_DEATHS  3
+/* The size of the request line with the headers. */
+#define NXT_CONTROLLER_HEADERS_SIZE  8192
 
 
 typedef struct {
@@ -106,6 +108,8 @@ static void nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data);
 static void nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data);
 static nxt_msec_t nxt_controller_conn_timeout_value(nxt_conn_t *c,
     uintptr_t data);
+static void nxt_controller_request_error(nxt_task_t *task,
+    nxt_controller_request_t *r, nxt_uint_t status, const char *title);
 static void nxt_controller_conn_read_error(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_controller_conn_read_timeout(nxt_task_t *task, void *obj,
@@ -1372,7 +1376,7 @@ nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data)
 
     r->parser.encoded_slashes = 1;
 
-    b = nxt_buf_mem_alloc(c->mem_pool, 1024, 0);
+    b = nxt_buf_mem_alloc(c->mem_pool, NXT_CONTROLLER_HEADERS_SIZE, 0);
     if (nxt_slow_path(b == NULL)) {
         nxt_controller_conn_close(task, c, NULL);
         return;
@@ -1437,7 +1441,8 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
         if (rc == NXT_AGAIN) {
             if (nxt_buf_mem_free_size(&b->mem) == 0) {
                 nxt_log(task, NXT_LOG_ERR, "too long request headers");
-                nxt_controller_conn_close(task, c, r);
+                nxt_controller_request_error(task, r, 431,
+                                             "Request headers are too long.");
                 return;
             }
 
@@ -1449,7 +1454,7 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
 
         nxt_log(task, NXT_LOG_ERR, "parsing error");
 
-        nxt_controller_conn_close(task, c, r);
+        nxt_controller_request_error(task, r, 400, "Invalid HTTP request.");
         return;
     }
 
@@ -1459,7 +1464,7 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
                                  &nxt_controller_fields_hash, r);
 
     if (nxt_slow_path(rc != NXT_OK)) {
-        nxt_controller_conn_close(task, c, r);
+        nxt_controller_request_error(task, r, 400, "Invalid Content-Length.");
         return;
     }
 
@@ -1498,6 +1503,27 @@ nxt_controller_conn_read(nxt_task_t *task, void *obj, void *data)
     c->read_state = &nxt_controller_conn_body_read_state;
 
     nxt_conn_read(task->thread->engine, c);
+}
+
+
+/* Answers a request that is not processed. */
+
+static void
+nxt_controller_request_error(nxt_task_t *task, nxt_controller_request_t *r,
+    nxt_uint_t status, const char *title)
+{
+    nxt_controller_response_t  resp;
+
+    /* See nxt_controller_conn_read(). */
+    nxt_timer_disable(task->thread->engine, &r->conn->read_timer);
+
+    nxt_memzero(&resp, sizeof(nxt_controller_response_t));
+
+    resp.status = status;
+    resp.title = (u_char *) title;
+    resp.offset = -1;
+
+    nxt_controller_response(task, r, &resp);
 }
 
 
@@ -3856,6 +3882,10 @@ nxt_controller_response(nxt_task_t *task, nxt_controller_request_t *req,
 
     case 413:
         nxt_str_set(&status_line, "413 Payload Too Large");
+        break;
+
+    case 431:
+        nxt_str_set(&status_line, "431 Request Header Fields Too Large");
         break;
 
     default:
