@@ -285,7 +285,11 @@ Nothing else is reset.  This stays from one request to the next:
   sets no `Content-Type` gets none;
 - the working directory (`chdir()`), `setlocale()`, `umask()`, `putenv()`,
   `date_default_timezone_set()`;
-- `error_get_last()` and `memory_get_peak_usage()`;
+- `error_get_last()`, `libxml_get_errors()` with the
+  `libxml_use_internal_errors()` setting, `http_get_last_response_headers()`
+  and `memory_get_peak_usage()`;
+- the string of `strtok()` and the seed of `mt_srand()`: after a fixed seed,
+  `mt_rand()` can be predicted in every later request of the process;
 - open files, streams, sockets and database connections;
 - `$_ENV`;
 - functions registered with `register_shutdown_function()`: they run when
