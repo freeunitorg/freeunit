@@ -81,6 +81,9 @@ static int nxt_h2p_on_stream_close(nghttp2_session *session,
     int32_t stream_id, uint32_t error_code, void *user_data);
 static int nxt_h2p_on_frame_send(nghttp2_session *session,
     const nghttp2_frame *frame, void *user_data);
+static ssize_t nxt_h2p_data_length(nghttp2_session *session,
+    uint8_t frame_type, int32_t stream_id, int32_t session_window,
+    int32_t stream_window, uint32_t max_frame_size, void *user_data);
 static ssize_t nxt_h2p_data_read(nghttp2_session *session, int32_t stream_id,
     uint8_t *buf, size_t length, uint32_t *data_flags,
     nghttp2_data_source *source, void *user_data);
@@ -282,6 +285,8 @@ nxt_h2p_session_create(nxt_task_t *task, nxt_h2proto_t *h2c,
                                                 nxt_h2p_on_stream_close);
     nghttp2_session_callbacks_set_on_frame_send_callback(cbs,
                                                 nxt_h2p_on_frame_send);
+    nghttp2_session_callbacks_set_data_source_read_length_callback(cbs,
+                                                nxt_h2p_data_length);
 
     rc = nghttp2_option_new(&opt);
     if (nxt_slow_path(rc != 0)) {
@@ -1966,6 +1971,21 @@ nxt_h2p_request_send(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
     }
 
     nxt_h2p_conn_post(h2c);
+}
+
+
+/*
+ * One DATA frame with its header takes one TLS record.  A frame of 16384 bytes
+ * would need a second record and a second write() for its last nine bytes.
+ * nghttp2 applies the windows and the client's frame size to this value.
+ */
+
+static ssize_t
+nxt_h2p_data_length(nghttp2_session *session, uint8_t frame_type,
+    int32_t stream_id, int32_t session_window, int32_t stream_window,
+    uint32_t max_frame_size, void *user_data)
+{
+    return NXT_H2P_DATA_SIZE;
 }
 
 

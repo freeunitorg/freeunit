@@ -51,8 +51,12 @@
 
 #define NXT_H2P_READ_BUFFER_SIZE        16384
 
-/* One frame (SETTINGS_MAX_FRAME_SIZE 16384 plus the 9-byte header) fits. */
-#define NXT_H2P_WRITE_BUFFER_SIZE       (16384 + 9)
+/*
+ * A buffer is written as one TLS record, which holds 16384 bytes.  A DATA
+ * frame with its 9-byte header fits.
+ */
+#define NXT_H2P_WRITE_BUFFER_SIZE       16384
+#define NXT_H2P_DATA_SIZE               (NXT_H2P_WRITE_BUFFER_SIZE - 9)
 
 /* Frames are not pulled from nghttp2 while this many bytes wait in c->write. */
 #define NXT_H2P_WRITE_LIMIT             (64 * 1024)

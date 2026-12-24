@@ -1677,6 +1677,21 @@ def load_big(settings):
         return f.read()
 
 
+def test_http2_data_frame_size():
+    need_h2()
+    load_big({})
+
+    # A DATA frame with its 9-byte header fits in one TLS record; 16384 bytes
+    # of data would take a second record for the last nine bytes.
+    c = RawH2()
+    c.request(1, path='/big.txt')
+    assert c.wait(lambda: len(c.data.get(1, b'')) == 65535)
+    c.close()
+
+    sizes = [len(f.data) for f in c.frames if isinstance(f, DataFrame)]
+    assert max(sizes) == 16384 - 9
+
+
 def test_http2_window_stall_stream():
     need_h2()
     big = load_big({'send_timeout': 2})
