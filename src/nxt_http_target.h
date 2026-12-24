@@ -30,7 +30,7 @@ typedef struct {
  * Decodes the path and removes "." and ".." segments, repeated slashes and
  * the fragment.  Returns NXT_DECLINED if the target is not valid.
  */
-NXT_EXPORT nxt_int_t nxt_http_parse_complex_target(nxt_http_target_t *target);
+NXT_H1_API nxt_int_t nxt_http_parse_complex_target(nxt_http_target_t *target);
 
 
 #endif /* _NXT_HTTP_TARGET_H_INCLUDED_ */

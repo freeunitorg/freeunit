@@ -603,38 +603,38 @@ nxt_int_t nxt_h1p_init(nxt_task_t *task);
 nxt_int_t nxt_http_response_hash_init(nxt_task_t *task);
 
 void nxt_http_conn_init(nxt_task_t *task, void *obj, void *data);
-NXT_EXPORT void nxt_http_conn_closing(nxt_task_t *task, nxt_conn_t *c);
-NXT_EXPORT nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c, uintptr_t data);
+NXT_H1_API void nxt_http_conn_closing(nxt_task_t *task, nxt_conn_t *c);
+NXT_H1_API nxt_msec_t nxt_http_conn_timer_value(nxt_conn_t *c, uintptr_t data);
 
-NXT_EXPORT nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
-NXT_EXPORT void nxt_http_request_error(nxt_task_t *task, nxt_http_request_t *r,
+NXT_H1_API nxt_http_request_t *nxt_http_request_create(nxt_task_t *task);
+NXT_H1_API void nxt_http_request_error(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_status_t status);
 void nxt_http_request_read_body(nxt_task_t *task, nxt_http_request_t *r);
-NXT_EXPORT nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task,
+NXT_H1_API nxt_int_t nxt_http_request_body_alloc(nxt_task_t *task,
     nxt_http_request_t *r, size_t body_length);
 void nxt_http_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_work_handler_t body_handler, void *data);
-NXT_EXPORT void nxt_http_request_ws_frame_start(nxt_task_t *task,
+NXT_H1_API void nxt_http_request_ws_frame_start(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *ws_frame);
 void nxt_http_websocket_app_frame(nxt_http_request_t *r, nxt_buf_t *b);
-NXT_EXPORT void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
+NXT_H1_API void nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *out);
-NXT_EXPORT nxt_bool_t nxt_http_request_is_bodyless_final(nxt_http_request_t *r,
+NXT_H1_API nxt_bool_t nxt_http_request_is_bodyless_final(nxt_http_request_t *r,
     nxt_http_status_t status);
 nxt_bool_t nxt_http_status_no_representation(nxt_http_status_t status);
-NXT_EXPORT nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
+NXT_H1_API nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
     size_t size);
-NXT_EXPORT nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
-NXT_EXPORT void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
+NXT_H1_API nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
+NXT_H1_API void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
     void *data);
 void nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data);
 
-NXT_EXPORT nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
 nxt_int_t nxt_http_validate_host(nxt_str_t *host, nxt_mp_t *mp);
-NXT_EXPORT nxt_int_t nxt_http_request_field(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_request_field(void *ctx, nxt_http_field_t *field,
     uintptr_t offset);
-NXT_EXPORT nxt_int_t nxt_http_request_content_length(void *ctx,
+NXT_H1_API nxt_int_t nxt_http_request_content_length(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
 
 nxt_array_t *nxt_http_arguments_parse(nxt_http_request_t *r);
@@ -724,20 +724,20 @@ nxt_http_action_t *nxt_upstream_proxy_handler(nxt_task_t *task,
 
 nxt_int_t nxt_http_proxy_init(nxt_mp_t *mp, nxt_http_action_t *action,
     nxt_http_action_conf_t *acf);
-NXT_EXPORT nxt_int_t nxt_http_proxy_date(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_proxy_date(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
-NXT_EXPORT nxt_int_t nxt_http_proxy_content_length(void *ctx,
+NXT_H1_API nxt_int_t nxt_http_proxy_content_length(void *ctx,
     nxt_http_field_t *field, uintptr_t data);
-NXT_EXPORT nxt_int_t nxt_http_proxy_skip(void *ctx, nxt_http_field_t *field,
+NXT_H1_API nxt_int_t nxt_http_proxy_skip(void *ctx, nxt_http_field_t *field,
     uintptr_t data);
-NXT_EXPORT nxt_buf_t *nxt_http_proxy_buf_mem_alloc(nxt_task_t *task,
+NXT_H1_API nxt_buf_t *nxt_http_proxy_buf_mem_alloc(nxt_task_t *task,
     nxt_http_request_t *r, size_t size);
-NXT_EXPORT nxt_int_t nxt_http_proxy_buf_mem_hold(nxt_task_t *task,
+NXT_H1_API nxt_int_t nxt_http_proxy_buf_mem_hold(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *b);
-NXT_EXPORT void nxt_http_proxy_buf_mem_free(nxt_task_t *task,
+NXT_H1_API void nxt_http_proxy_buf_mem_free(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t *b);
 
-NXT_EXPORT extern nxt_time_string_t  nxt_http_date_cache;
+NXT_H1_API extern nxt_time_string_t  nxt_http_date_cache;
 
 extern nxt_lvlhsh_t                        nxt_response_fields_hash;
 
