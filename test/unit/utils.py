@@ -58,7 +58,7 @@ def waitforglob(pattern, count=1, timeout=50):
 
 
 def waitforsocket(port):
-    for _ in range(50):
+    for _ in range(500):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
                 sock.settimeout(5)
@@ -66,7 +66,7 @@ def waitforsocket(port):
                 return
 
             except ConnectionRefusedError:
-                time.sleep(0.1)
+                time.sleep(0.01)
 
             except KeyboardInterrupt:
                 raise
