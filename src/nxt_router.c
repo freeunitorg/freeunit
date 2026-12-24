@@ -5239,6 +5239,15 @@ nxt_router_listen_socket_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_debug(task, "%*s", out->mem.free - out->mem.pos, out->mem.pos);
 #endif
 
+    /*
+     * An error of main has a message.  Without one, the socket was made but
+     * its descriptor did not arrive: remove its file.
+     */
+    if (msg->size == 0) {
+        nxt_router_listen_socket_unlink(task,
+                                        rpc->socket_conf->listen->sockaddr);
+    }
+
     nxt_router_conf_error(task, tmcf);
 }
 

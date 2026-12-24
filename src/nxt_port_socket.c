@@ -1996,6 +1996,75 @@ nxt_port_oob_error_alert(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+/*
+ * Ends the RPC of a message that is dropped because its descriptors did not
+ * fit in the descriptor table of this process.  Otherwise the RPC never ends,
+ * and an operation that waits for it blocks all the operations after it.
+ *
+ * A lost reply is handled as an error reply.  A lost request is answered with
+ * an error.  The kernel delivers the credentials before the descriptors, so
+ * the sender is known.
+ */
+
+static void
+nxt_port_truncated_msg_error(nxt_task_t *task, nxt_port_t *port,
+    nxt_recv_oob_t *oob, nxt_port_recv_msg_t *msg, ssize_t n)
+{
+    nxt_buf_t            buf;
+    nxt_port_t           *reply_port;
+    nxt_port_recv_msg_t  err;
+
+    if (!oob->truncated || n < (ssize_t) sizeof(nxt_port_msg_t)) {
+        return;
+    }
+
+    switch (msg->port_msg.type) {
+
+    case _NXT_PORT_MSG_RPC_READY:
+        nxt_memzero(&buf, sizeof(nxt_buf_t));
+
+        err = *msg;
+
+        err.fd[0] = -1;
+        err.fd[1] = -1;
+        err.buf = &buf;
+        err.size = 0;
+        err.cancelled = 0;
+        err.u.data = NULL;
+
+        err.port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
+        err.port_msg.last = 1;
+        err.port_msg.mmap = 0;
+        err.port_msg.nf = 0;
+        err.port_msg.mf = 0;
+
+        port->handler(task, &err);
+
+        break;
+
+    case _NXT_PORT_MSG_DATA:
+    case _NXT_PORT_MSG_START_PROCESS:
+    case _NXT_PORT_MSG_CONF_STORE:
+    case _NXT_PORT_MSG_CERT_STORE:
+    case _NXT_PORT_MSG_SCRIPT_STORE:
+        reply_port = nxt_runtime_port_find(task->thread->runtime,
+                                           nxt_recv_msg_cmsg_pid(msg),
+                                           msg->port_msg.reply_port);
+
+        if (nxt_fast_path(reply_port != NULL)) {
+            (void) nxt_port_socket_write(task, reply_port,
+                                         NXT_PORT_MSG_RPC_ERROR, -1,
+                                         msg->port_msg.stream, 0, NULL);
+        }
+
+        break;
+
+    default:
+        break;
+    }
+}
+
+
 static void
 nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
 {
@@ -2058,6 +2127,7 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
                                          nxt_recv_msg_cmsg_pid_ref(&msg));
             if (nxt_slow_path(ret != NXT_OK)) {
                 nxt_port_oob_error_alert(task, port, &oob, &msg, n);
+                nxt_port_truncated_msg_error(task, port, &oob, &msg, n);
 
                 /*
                  * Whatever part of the SCM_RIGHTS did arrive is in msg.fd;
@@ -2301,6 +2371,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                              nxt_recv_msg_cmsg_pid_ref(&msg));
                 if (nxt_slow_path(ret != NXT_OK)) {
                     nxt_port_oob_error_alert(task, port, &oob, &msg, n);
+                    nxt_port_truncated_msg_error(task, port, &oob, &msg, n);
 
                     /* See nxt_port_read_handler(). */
                     nxt_port_close_fds(msg.fd);
