@@ -1185,6 +1185,7 @@ def test_java_application_log(findall, wait_for_record):
     assert wait_for_record(r'Request.isUserInRole: роль, конец') is not None
 
     assert len(findall(r'Request.login: user-name$')) == 1
+    assert len(findall(r'Request.login: WARNING: .* is deprecated, in 1.38 ')) == 1
     assert len(findall(r'second-argument')) == 0
 
 
