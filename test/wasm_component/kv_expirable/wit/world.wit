@@ -1,0 +1,6 @@
+package component:kv-expirable;
+
+world kv {
+  import wasi:keyvalue/store@0.2.0-draft;
+  import unit:keyvalue/expirable@0.1.0;
+}

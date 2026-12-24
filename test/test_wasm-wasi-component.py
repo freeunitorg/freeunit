@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -8,6 +9,7 @@ import time
 import pytest
 from unit.applications.lang.wasm_component import ApplicationWasmComponent
 from unit.log import Log
+from unit.option import option
 
 prerequisites = {
     'modules': {'wasm-wasi-component': 'any'},
@@ -437,3 +439,110 @@ def test_wasm_component_keyvalue_process_no_atomics(skip_alert):
 
     assert client.get()['status'] != 200, 'not started'
     assert Log.findall(r'wasi:keyvalue/atomics') != [], 'missing import'
+
+
+class Redis:
+    """A redis-server on a unix socket, without persistence."""
+
+    def __init__(self):
+        self.path = f'{option.temp_dir}/redis.sock'
+        self.proc = None
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [
+                'redis-server',
+                '--port',
+                '0',
+                '--unixsocket',
+                self.path,
+                '--unixsocketperm',
+                '777',
+                '--save',
+                '',
+                '--dir',
+                option.temp_dir,
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        for _ in range(100):
+            if os.path.exists(self.path):
+                return
+            time.sleep(0.05)
+
+        pytest.fail('redis-server did not start')
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+
+
+@pytest.fixture
+def redis_server():
+    if shutil.which('redis-server') is None:
+        pytest.skip('no redis-server')
+
+    server = Redis()
+    server.start()
+    yield server
+    server.stop()
+
+
+def kv(path):
+    resp = client.get(url=f'/{path}')
+    assert resp['status'] == 200, f'{path}: {resp["body"]}'
+    return resp['body']
+
+
+def check_expirable(keyvalue):
+    client.load('kv_expirable', keyvalue=keyvalue, processes=2)
+
+    # expiry
+    assert kv('default/set-ttl/t/v/500') == 'ok'
+    assert kv('default/get/t') == 'v'
+    assert kv('default/add/lock/a/500') == 'true'
+    assert kv('default/add/lock/b') == 'false', 'held'
+    time.sleep(0.8)
+    assert kv('default/get/t') == '(none)', 'expired'
+    assert kv('default/add/lock/b') == 'true', 'free after expiry'
+
+    # compare-and-set, compare-and-delete
+    assert kv('default/cas/lock/a/c') == 'false'
+    assert kv('default/cas/lock/b/c') == 'true'
+    assert kv('default/get/lock') == 'c'
+    assert kv('default/cad/lock/b') == 'false'
+    assert kv('default/cad/lock/c') == 'true'
+    assert kv('default/get/lock') == '(none)'
+    assert kv('default/cas/lock/c/d') == 'false', 'no key, no set'
+
+    # delete-all takes one bucket
+    assert kv('one/add/k/1') == 'true'
+    assert kv('two/add/k/2') == 'true'
+    assert kv('one/clear') == 'ok'
+    assert kv('one/get/k') == '(none)'
+    assert kv('two/get/k') == '2'
+
+
+def test_wasm_component_keyvalue_expirable_host():
+    check_expirable({"scope": "host"})
+
+
+def test_wasm_component_keyvalue_expirable_redis(redis_server):
+    check_expirable({"scope": "redis", "server": f'unix:{redis_server.path}'})
+
+
+def test_wasm_component_keyvalue_redis_restart(redis_server):
+    # The worker keeps its connection.  A restarted server has closed it,
+    # and the next request gets a new one without an error.
+    client.load(
+        'kv_expirable',
+        keyvalue={"scope": "redis", "server": f'unix:{redis_server.path}'},
+    )
+
+    assert kv('default/add/k/1') == 'true'
+
+    redis_server.stop()
+    redis_server.start()
+
+    assert kv('default/add/k/2') == 'true', 'a new server, no key'
+    assert kv('default/get/k') == '2'
