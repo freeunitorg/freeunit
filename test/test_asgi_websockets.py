@@ -2312,3 +2312,23 @@ def test_asgi_websockets_client_locks_app():
     assert message == frame['data'].decode('utf-8'), 'client'
 
     sock.close()
+
+
+def test_asgi_websockets_send_surrogate():
+    client.load('websockets/json')
+
+    _, sock, _ = ws.upgrade()
+    _, sock2, _ = ws.upgrade()
+
+    # A valid JSON string that Python cannot encode to UTF-8.
+
+    ws.frame_write(sock2, ws.OP_TEXT, '"\\ud800"')
+
+    # The send() raises an exception, and only this connection is closed.
+
+    check_close(sock2, 1011)
+
+    ws.frame_write(sock, ws.OP_TEXT, '"blah"')
+    check_frame(ws.frame_read(sock), True, ws.OP_TEXT, 'blah')
+
+    close_connection(sock)

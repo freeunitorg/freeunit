@@ -30,19 +30,21 @@ nxt_int_t
 nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     nxt_listen_socket_t *ls)
 {
+    int                ret;
+    mode_t             mask;
     nxt_log_t          log, *old;
     nxt_uint_t         family;
     nxt_socket_t       s;
     nxt_thread_t       *thr;
+    nxt_runtime_t      *rt;
     nxt_sockaddr_t     *sa;
+    nxt_file_access_t  access;
 #if (NXT_HAVE_UNIX_DOMAIN)
-    int                ret;
     u_char             *p;
     nxt_err_t          err;
     nxt_socket_t       ts;
     nxt_sockaddr_t     *orig_sa;
     nxt_file_name_t    *name, *tmp;
-    nxt_file_access_t  access;
 #endif
 
     sa = ls->sockaddr;
@@ -120,30 +122,39 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
 
 #endif
 
-    if (nxt_socket_bind(task, s, sa) != NXT_OK) {
+    rt = thr->runtime;
+    access = (rt->control_mode > 0 ? rt->control_mode : 0600) & 0777;
+
+    /*
+     * bind() creates the file of a Unix socket with this mode.  The mask
+     * has no effect on a socket of another family.
+     */
+    mask = umask(~access & 0777);
+
+    ret = nxt_socket_bind(task, s, sa);
+
+    (void) umask(mask);
+
+    if (ret != NXT_OK) {
         goto fail;
     }
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
     /*
-     * An abstract socket has no file: there is nothing to chmod, to chown
-     * or to unlink.  The peer credential check in the controller is all
-     * that guards it, see nxt_runtime_controller_socket().
+     * An abstract socket has no file: there is nothing to chown or to
+     * unlink, and it has no mode.  The peer credential check in the
+     * controller is all that guards it, see nxt_runtime_controller_socket().
      */
 
     if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
-        nxt_runtime_t  *rt = thr->runtime;
-
         name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-        access = rt->control_mode > 0 ? rt->control_mode : 0600;
-
-        if (nxt_file_set_access(name, access) != NXT_OK) {
-            goto listen_fail;
-        }
 
         /* The ids were resolved once, in nxt_runtime_controller_socket(). */
-        if (nxt_file_chown(name, rt->control_uid, rt->control_gid) != NXT_OK) {
+        if (nxt_file_socket_access(name, access, rt->control_uid,
+                                   rt->control_gid)
+            != NXT_OK)
+        {
             goto listen_fail;
         }
     }
