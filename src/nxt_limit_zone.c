@@ -25,8 +25,8 @@ static void nxt_limit_refill(nxt_limit_zone_t *zone, nxt_limit_entry_t *entry,
 
 /*
  * SipHash-2-4 with a random key for each zone.  The keys are client
- * addresses, which a client can often choose (its own /64, or a trusted
- * "client_ip"), and every lookup walks a chain under the zone lock.  With
+ * addresses or texts, which a client can often choose (its own /64, a
+ * trusted "client_ip", or a header), and every lookup walks a chain under the zone lock.  With
  * an unkeyed hash a client can send addresses that all go to one chain;
  * without the key it cannot know which addresses collide.
  */
@@ -156,6 +156,11 @@ nxt_limit_zone_create(nxt_mp_t *mp, uint32_t keys_max, uint32_t rate,
                             | nxt_random(&thr->random);
     }
 
+    for (i = 0; i < 4; i++) {
+        zone->text_key[i] = (uint64_t) nxt_random(&thr->random) << 32
+                            | nxt_random(&thr->random);
+    }
+
     zone->entries = entry;
     zone->buckets = heads;
     zone->buckets_mask = buckets - 1;
@@ -182,23 +187,26 @@ nxt_limit_zone_create(nxt_mp_t *mp, uint32_t keys_max, uint32_t rate,
  * one.  A clock in milliseconds limited a bucket to "burst" requests per
  * millisecond.
  *
- * When the request is rejected and wait_us is given, it is set to the
- * microseconds until one request fits the bucket at the rate: what a
- * "Retry-After" is made of.  It is 0 when the request passes.
+ * When the request is rejected, result->wait_us is the microseconds until
+ * one request fits the bucket at the rate: what a "Retry-After" is made of.
+ *
+ * With "dry_run" the caller lets a rejected request pass, so it has a
+ * counter of its own.  The bucket is the same: a rejected request takes no
+ * token, so the numbers are what the limit would refuse.
  */
 
 nxt_bool_t
 nxt_limit_zone_check(nxt_limit_zone_t *zone, const uint8_t *key,
-    size_t key_len, uint64_t now_us, uint64_t *wait_us)
+    size_t key_len, uint64_t now_us, nxt_bool_t dry_run,
+    nxt_limit_result_t *result)
 {
     uint32_t            hash, bucket;
     uint64_t            need;
     nxt_bool_t          allow;
     nxt_limit_entry_t   *entry;
 
-    if (wait_us != NULL) {
-        *wait_us = 0;
-    }
+    result->wait_us = 0;
+    result->overflow = 0;
 
     if (key_len == 0 || key_len > NXT_LIMIT_KEY_MAX) {
         return 1;
@@ -222,6 +230,7 @@ nxt_limit_zone_check(nxt_limit_zone_t *zone, const uint8_t *key,
             /* Full, and no entry is idle: the shared bucket counts it. */
             entry = &zone->overflow;
             zone->overflowed++;
+            result->overflow = 1;
         }
     }
 
@@ -234,17 +243,44 @@ nxt_limit_zone_check(nxt_limit_zone_t *zone, const uint8_t *key,
         zone->passed++;
 
     } else {
-        zone->rejected++;
+        if (dry_run) {
+            zone->rejected_dry_run++;
 
-        if (wait_us != NULL) {
-            need = NXT_LIMIT_TOKEN_SCALE - entry->tokens;
-            *wait_us = (need + zone->rate - 1) / zone->rate;
+        } else {
+            zone->rejected++;
         }
+
+        need = NXT_LIMIT_TOKEN_SCALE - entry->tokens;
+        result->wait_us = (need + zone->rate - 1) / zone->rate;
     }
 
     nxt_thread_spin_unlock(&zone->lock);
 
     return allow;
+}
+
+
+/*
+ * The key of a text: two SipHash values with independent random keys.  The
+ * zone keeps no text, so a long one takes no more memory than an address,
+ * and 128 bits make two texts with one key improbable.
+ */
+
+void
+nxt_limit_zone_text_key(const nxt_limit_zone_t *zone, const nxt_str_t *text,
+    uint8_t key[NXT_LIMIT_KEY_MAX])
+{
+    uint64_t  hash[2];
+
+    nxt_static_assert(sizeof(hash) == NXT_LIMIT_KEY_MAX,
+                      "a text key must fill the key of an entry");
+
+    hash[0] = nxt_limit_siphash(&zone->text_key[0], text->start,
+                                text->length);
+    hash[1] = nxt_limit_siphash(&zone->text_key[2], text->start,
+                                text->length);
+
+    nxt_memcpy(key, hash, sizeof(hash));
 }
 
 

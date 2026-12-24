@@ -28,7 +28,7 @@ PARTIAL_POST = (
 )
 
 
-def limit(zone=None, rate=1, burst=None, stage=None):
+def limit(zone=None, rate=1, burst=None, stage=None, key=None, dry_run=None):
     lr = {'zone': ZONE if zone is None else zone, 'rate': rate}
 
     if burst is not None:
@@ -36,6 +36,12 @@ def limit(zone=None, rate=1, burst=None, stage=None):
 
     if stage is not None:
         lr['stage'] = stage
+
+    if key is not None:
+        lr['key'] = key
+
+    if dry_run is not None:
+        lr['dry_run'] = dry_run
 
     return lr
 
@@ -170,11 +176,18 @@ def test_limit_req_invalid():
         config(action({'zone': 'z', 'rate': 1, 'stage': 'later'})),
         'The "stage" value must be "headers" or "body".',
     )
+    check(config(action({'zone': 'z', 'rate': 1, 'key': 1})))
+    check(config(action({'zone': 'z', 'rate': 1, 'key': '$no_such_var'})))
+    check(
+        config(action({'zone': 'z', 'rate': 1, 'key': ''})),
+        'The "key" value must not be empty.',
+    )
+    check(config(action({'zone': 'z', 'rate': 1, 'dry_run': 1})))
 
     # one zone, one set of parameters
     detail = (
-        f'The "limit_req" zone "{ZONE}" is used with another size, "rate" '
-        'or "burst" elsewhere.'
+        f'The "limit_req" zone "{ZONE}" is used with another size, "key", '
+        '"rate", "burst" or "dry_run" elsewhere.'
     )
     check(
         config(
@@ -204,6 +217,33 @@ def test_limit_req_invalid():
             {'pass': 'routes/a'},
         ),
         detail,
+    )
+
+    for a, b in (
+        ({'key': '$host'}, {}),
+        ({'key': '$host'}, {'key': '$method'}),
+        ({'dry_run': True}, {}),
+    ):
+        check(
+            config(
+                {
+                    'a': [{'action': {'limit_req': limit(**a), 'return': 200}}],
+                    'b': [{'action': {'limit_req': limit(**b), 'return': 200}}],
+                },
+                {'pass': 'routes/a'},
+            ),
+            detail,
+        )
+
+    # "dry_run": false is the default.
+    load(
+        {
+            'a': [{'action': {'limit_req': limit(), 'return': 200}}],
+            'b': [
+                {'action': {'limit_req': limit(dry_run=False), 'return': 200}}
+            ],
+        },
+        {'pass': 'routes/a'},
     )
 
 
@@ -447,6 +487,7 @@ def test_limit_req_reload():
         'keys_max': 4096,
         'passed': 1,
         'rejected': 1,
+        'rejected_dry_run': 0,
         'evicted': 0,
         'overflow': 0,
     }
@@ -461,6 +502,7 @@ def test_limit_req_reload():
         'keys_max': 8,
         'passed': 0,
         'rejected': 0,
+        'rejected_dry_run': 0,
         'evicted': 0,
         'overflow': 0,
     }
@@ -846,8 +888,8 @@ def test_limit_req_invalid_fallback():
     # "fallback", is compared with the other ones of its zone, also with
     # one in another "fallback".
     detail = (
-        f'The "limit_req" zone "{ZONE}" is used with another size, "rate" '
-        'or "burst" elsewhere.'
+        f'The "limit_req" zone "{ZONE}" is used with another size, "key", '
+        '"rate", "burst" or "dry_run" elsewhere.'
     )
 
     def share(fallback):
@@ -945,3 +987,204 @@ def test_limit_req_headers_stage_fallback():
     assert first == 200
     assert data == b''
     assert counters(zone(attempt))['passed'] == 1
+
+
+def get_service(name, addr='10.0.0.1', **kwargs):
+    headers = {
+        'Host': 'localhost',
+        'Connection': 'close',
+        'X-Forwarded-For': addr,
+    }
+
+    if name is not None:
+        headers['X-Service'] = name
+
+    return client.get(headers=headers, **kwargs)['status']
+
+
+def test_limit_req_key_header():
+    # One bucket for a service, whatever address its requests come from:
+    # the limit of a client address does not stop a flood from many pods.
+    def setup(attempt):
+        load(
+            limited(zone=zone(attempt), burst=2, key='$header_x_service'),
+            {'pass': 'routes', 'client_ip': CLIENT_IP},
+        )
+
+    def run(attempt):
+        return [
+            get_service('beta', '10.0.0.1'),
+            get_service('beta', '10.0.0.2'),
+            get_service('beta', '10.0.0.3'),
+            get_service('shop', '10.0.0.1'),
+        ]
+
+    attempt, result = quick(run, 1, setup)
+    assert result == [200, 200, 429, 200]
+
+    c = counters(zone(attempt))
+    assert c['keys'] == 2
+    assert c['passed'] == 3
+    assert c['rejected'] == 1
+
+    # A request without a key is not counted and not limited.
+    assert [get_service(None) for _ in range(5)] == [200] * 5
+    assert [get_service('') for _ in range(5)] == [200] * 5
+    assert counters(zone(attempt)) == c
+
+
+def test_limit_req_key_long():
+    # A key longer than an entry holds: the whole text counts.
+    def setup(attempt):
+        load(limited(zone=zone(attempt), key='$header_x_service'))
+
+    def run(attempt):
+        a = 'x' * 500
+
+        return [get_service(f'{a}1'), get_service(f'{a}2'), get_service(f'{a}1')]
+
+    attempt, result = quick(run, 1, setup)
+    assert result == [200, 200, 429]
+    assert counters(zone(attempt))['keys'] == 2
+
+
+def test_limit_req_key_const():
+    # A text without a variable: one bucket for all.
+    def setup(attempt):
+        load(
+            limited(zone=zone(attempt), key='all'),
+            {'pass': 'routes', 'client_ip': CLIENT_IP},
+        )
+
+    def run(attempt):
+        return [get_as('10.0.0.1'), get_as('10.0.0.2')]
+
+    attempt, result = quick(run, 1, setup)
+    assert result == [200, 429]
+    assert counters(zone(attempt))['keys'] == 1
+
+
+def test_limit_req_key_template():
+    # Several variables in one key, at the headers stage: the 429 comes
+    # before the body.
+    def setup(attempt):
+        load(limited(zone=zone(attempt), key='$method $uri'))
+
+    def run(attempt):
+        return (
+            client.get(url='/a')['status'],
+            client.get(url='/b')['status'],
+            client.get(url='/a')['status'],
+            client.post(url='/', body='x')['status'],
+            partial_post()['status'],
+        )
+
+    attempt, result = quick(run, 1, setup)
+    assert result == (200, 200, 429, 200, 429)
+    assert counters(zone(attempt))['keys'] == 3
+
+
+def test_limit_req_key_njs(require):
+    require({'modules': {'njs': 'any'}})
+
+    def setup(attempt):
+        load(
+            limited(
+                zone=zone(attempt),
+                key="`${(headers['X-Service'] || 'none').toLowerCase()}`",
+            )
+        )
+
+    def run(attempt):
+        return [get_service('Beta'), get_service('bETA'), get_service(None)]
+
+    _, result = quick(run, 1, setup)
+    assert result == [200, 429, 200]
+
+
+def test_limit_req_key_reload():
+    # Another key is another zone: the buckets of the addresses say
+    # nothing about the services.
+    def run(attempt):
+        name = zone(attempt)
+
+        load(limited(zone=name, key='$header_x_service'))
+        result = [get_service('beta'), get_service('beta')]
+
+        # The same key: the bucket stays.
+        load(limited(zone=name, key='$header_x_service', burst=2))
+        result.append(get_service('beta'))
+        result.append(counters(name)['rejected'])
+
+        load(limited(zone=name, key='$host$header_x_service'))
+        result.append(counters(name)['keys'])
+        result.append(get_service('beta'))
+
+        return result
+
+    assert quick(run, 1)[1] == [200, 429, 429, 2, 0, 200]
+
+
+def test_limit_req_dry_run(wait_for_record):
+    def setup(attempt):
+        load(limited(zone=zone(attempt), burst=2, dry_run=True))
+
+    def run(attempt):
+        result = statuses(4)
+
+        result.append(client.post(body='x' * 100))
+
+        result.append(counters(zone(attempt)))
+
+        # The switch keeps the bucket: the limit works at once.
+        load(limited(zone=zone(attempt), burst=2, dry_run=False))
+        result.append(client.get()['status'])
+        result.append(counters(zone(attempt)))
+
+        return result
+
+    attempt, result = quick(run, 1, setup)
+
+    assert result[0:4] == [200] * 4
+    assert result[4]['status'] == 200
+    assert 'Retry-After' not in result[4]['headers']
+    assert result[5]['passed'] == 2
+    assert result[5]['rejected'] == 0
+    assert result[5]['rejected_dry_run'] == 3
+    assert result[6] == 429
+    assert result[7]['rejected'] == 1
+    assert result[7]['rejected_dry_run'] == 3
+
+    assert wait_for_record(
+        r'limit_req: zone "[^"]+" would reject a request from 127\.0\.0\.1, '
+        r'dry run|limit_req dry run: requests above the limit \d+ times'
+    )
+
+
+def test_limit_req_log(wait_for_record):
+    # A refusal and a full zone say so in the log.  The value of the key is
+    # not there: it can be a secret.  When the tests before this one took
+    # the lines of this second, the log has their number instead.
+    def setup(attempt):
+        load(limited(zone=f'{zone(attempt)}:1', key='$header_x_service'))
+
+    def run(attempt):
+        return [
+            get_service('secret-a'),
+            get_service('secret-a'),
+            get_service('secret-b'),
+        ]
+
+    attempt, result = quick(run, 1, setup)
+    assert result == [200, 429, 200]
+
+    assert wait_for_record(
+        r'\[info\].*limit_req: zone "[^"]+" rejected a request from '
+        r'127\.0\.0\.1|\[info\].*limit_req rejected requests \d+ times'
+    )
+    assert wait_for_record(
+        r'\[warn\].*limit_req: zone "[^"]+" is full: its 1 keys are in use, '
+        r'the new ones share one bucket|'
+        r'\[warn\].*limit_req zone is full \d+ times'
+    )
+    assert not wait_for_record(r'limit_req.*secret-', wait=1)

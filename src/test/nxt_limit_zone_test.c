@@ -26,7 +26,9 @@ static nxt_bool_t
 nxt_limit_zone_check_key(nxt_limit_zone_t *zone, const u_char *key,
     uint64_t now_us)
 {
-    return nxt_limit_zone_check(zone, key, 4, now_us, NULL);
+    nxt_limit_result_t  result;
+
+    return nxt_limit_zone_check(zone, key, 4, now_us, 0, &result);
 }
 
 
@@ -92,9 +94,10 @@ nxt_limit_zone_test_siphash(nxt_thread_t *thr)
 static nxt_int_t
 nxt_limit_zone_test_collisions(nxt_thread_t *thr, nxt_mp_t *mp)
 {
-    u_char            key[4];
-    uint32_t          i, n, chain, longest, link;
-    nxt_limit_zone_t  *zone;
+    u_char              key[4];
+    uint32_t            i, n, chain, longest, link;
+    nxt_limit_zone_t    *zone;
+    nxt_limit_result_t  result;
 
     zone = nxt_limit_zone_create(mp, 1024, 1, 1);
 
@@ -109,7 +112,7 @@ nxt_limit_zone_test_collisions(nxt_thread_t *thr, nxt_mp_t *mp)
         key[3] = (u_char) i;
 
         if ((nxt_limit_zone_test_fnv1a(key, 4) & zone->buckets_mask) == 0) {
-            (void) nxt_limit_zone_check(zone, key, 4, 1000000, NULL);
+            (void) nxt_limit_zone_check(zone, key, 4, 1000000, 0, &result);
             n++;
         }
     }
@@ -144,6 +147,103 @@ nxt_limit_zone_test_collisions(nxt_thread_t *thr, nxt_mp_t *mp)
 }
 
 
+/*
+ * The key of a text: the same for the same text, another one for a text
+ * that differs in the last byte or in the length, and another one in
+ * another zone.  Its two halves are independent.
+ */
+
+static nxt_int_t
+nxt_limit_zone_test_text_key(nxt_thread_t *thr, nxt_mp_t *mp)
+{
+    u_char            text[300], k1[NXT_LIMIT_KEY_MAX], k2[NXT_LIMIT_KEY_MAX];
+    nxt_str_t         str;
+    nxt_limit_zone_t  *zone, *other;
+
+    zone = nxt_limit_zone_create(mp, 4, 1, 1);
+    other = nxt_limit_zone_create(mp, 4, 1, 1);
+
+    NXT_TEST_CHECK(thr->log, zone != NULL && other != NULL,
+                   "text key zone creation failed");
+
+    memset(text, 'a', sizeof(text));
+    str.start = text;
+    str.length = sizeof(text);
+
+    nxt_limit_zone_text_key(zone, &str, k1);
+    nxt_limit_zone_text_key(zone, &str, k2);
+    NXT_TEST_CHECK(thr->log, memcmp(k1, k2, sizeof(k1)) == 0,
+                   "one text gave two keys");
+
+    NXT_TEST_CHECK(thr->log, memcmp(k1, &k1[8], 8) != 0,
+                   "the halves of a text key are equal");
+
+    text[sizeof(text) - 1] = 'b';
+    nxt_limit_zone_text_key(zone, &str, k2);
+    NXT_TEST_CHECK(thr->log, memcmp(k1, k2, 8) != 0
+                             && memcmp(&k1[8], &k2[8], 8) != 0,
+                   "the last byte of a text is not in its key");
+
+    text[sizeof(text) - 1] = 'a';
+    str.length--;
+    nxt_limit_zone_text_key(zone, &str, k2);
+    NXT_TEST_CHECK(thr->log, memcmp(k1, k2, sizeof(k1)) != 0,
+                   "the length of a text is not in its key");
+
+    str.length++;
+    nxt_limit_zone_text_key(other, &str, k2);
+    NXT_TEST_CHECK(thr->log, memcmp(k1, k2, sizeof(k1)) != 0,
+                   "two zones gave a text one key");
+
+    return NXT_OK;
+}
+
+
+/*
+ * "dry_run": the answer and the bucket are the same as without it, and the
+ * requests above the limit have a counter of their own.  The overflow is
+ * reported in the result.
+ */
+
+static nxt_int_t
+nxt_limit_zone_test_dry_run(nxt_thread_t *thr, nxt_mp_t *mp)
+{
+    nxt_bool_t          first, second;
+    nxt_limit_zone_t    *zone;
+    nxt_limit_result_t  result;
+
+    zone = nxt_limit_zone_create(mp, 1, 1, 1);
+
+    NXT_TEST_CHECK(thr->log, zone != NULL, "dry run zone creation failed");
+
+    first = nxt_limit_zone_check(zone, nxt_limit_key_a, 4, 1000000, 1,
+                                 &result);
+    NXT_TEST_CHECK(thr->log, first && result.wait_us == 0 && !result.overflow,
+                   "dry run: first request");
+
+    second = nxt_limit_zone_check(zone, nxt_limit_key_a, 4, 1000000, 1,
+                                  &result);
+    NXT_TEST_CHECK(thr->log, !second && result.wait_us == 1000000,
+                   "dry run: second request, wait %uL", result.wait_us);
+
+    NXT_TEST_CHECK(thr->log, zone->passed == 1 && zone->rejected == 0
+                             && zone->rejected_dry_run == 1,
+                   "dry run: passed %uL, rejected %uL, dry run %uL",
+                   zone->passed, zone->rejected, zone->rejected_dry_run);
+
+    (void) nxt_limit_zone_check(zone, nxt_limit_key_a, 4, 1000000, 0, &result);
+    NXT_TEST_CHECK(thr->log, zone->rejected == 1
+                             && zone->rejected_dry_run == 1,
+                   "after dry run: rejected %uL, dry run %uL",
+                   zone->rejected, zone->rejected_dry_run);
+
+    (void) nxt_limit_zone_check(zone, nxt_limit_key_b, 4, 1000000, 1, &result);
+    NXT_TEST_CHECK(thr->log, result.overflow, "overflow is not reported");
+
+    return NXT_OK;
+}
+
+
 nxt_int_t
 nxt_limit_zone_test(nxt_thread_t *thr)
 {
@@ -152,6 +252,7 @@ nxt_limit_zone_test(nxt_thread_t *thr)
     nxt_uint_t           i, passed;
     u_char               long_key[17];
     uint64_t             now, t;
+    nxt_limit_result_t   result;
 
     /* cluster must be at least a page: 8 pages, 4 KiB pages. */
     mp = nxt_mp_create(32768, 128, 4096, 64);
@@ -159,7 +260,9 @@ nxt_limit_zone_test(nxt_thread_t *thr)
     NXT_TEST_CHECK(thr->log, mp != NULL, "nxt_mp_create() failed");
 
     if (nxt_limit_zone_test_siphash(thr) != NXT_OK
-        || nxt_limit_zone_test_collisions(thr, mp) != NXT_OK)
+        || nxt_limit_zone_test_collisions(thr, mp) != NXT_OK
+        || nxt_limit_zone_test_text_key(thr, mp) != NXT_OK
+        || nxt_limit_zone_test_dry_run(thr, mp) != NXT_OK)
     {
         return NXT_ERROR;
     }
@@ -295,11 +398,11 @@ nxt_limit_zone_test(nxt_thread_t *thr)
     nxt_memzero(long_key, sizeof(long_key));
 
     NXT_TEST_CHECK(thr->log, nxt_limit_zone_check(zone, long_key,
-                       sizeof(long_key), now, NULL) == 1,
+                       sizeof(long_key), now, 0, &result) == 1,
                    "a 17-byte key was limited instead of passed");
 
     NXT_TEST_CHECK(thr->log, nxt_limit_zone_check(zone, (u_char *) "", 0, now,
-                                                  NULL)
+                                                  0, &result)
                    == 1,
                    "an empty key was limited instead of passed");
 

@@ -12,14 +12,14 @@
 
 /*
  * "limit_req" of a route action: a request rate limit on the zone object
- * of nxt_limit_zone.c, keyed by the client address.  HTTP routing runs in
+ * of nxt_limit_zone.c, keyed by the client address or by "key".  HTTP routing runs in
  * one process, the router, so the zone is in its heap under a spin lock;
  * every router thread takes the same lock and the same bucket.
  *
  * A zone is named by the actions that use it and is kept across a
- * reconfiguration by a count, as the access log is: with the same name and
- * the same size the buckets and the counters stay; a new size is a new
- * zone.
+ * reconfiguration by a count, as the access log is: with the same name,
+ * the same size and the same "key" the buckets and the counters stay; a new
+ * size or a new "key" is a new zone.
  */
 
 /* "zone": "name" without a size. */
@@ -57,6 +57,8 @@ typedef struct {
     uint8_t                     current;  /* 1 bit */
 
     nxt_str_t                   name;
+    /* The template of "key"; empty: the client address. */
+    nxt_str_t                   key;
 } nxt_http_limit_zone_t;
 
 
@@ -67,6 +69,7 @@ typedef struct {
     uint32_t                    keys_max;
     uint32_t                    rate;
     uint32_t                    burst;
+    uint8_t                     dry_run;  /* 1 bit */
 } nxt_http_limit_zone_conf_t;
 
 
@@ -74,7 +77,11 @@ struct nxt_http_limit_req_s {
     nxt_http_limit_zone_t       *zone;
     /* The zone in rtcf->limit_zones, and its bit in the request. */
     uint32_t                    index;
+    /* NULL: the key is the client address. */
+    nxt_tstr_t                  *key;
     uint8_t                     stage;  /* nxt_http_limit_req_stage_t */
+    /* The requests above the limit are counted and logged, and pass. */
+    uint8_t                     dry_run;  /* 1 bit */
 };
 
 

@@ -172,14 +172,18 @@ static nxt_int_t nxt_conf_vldt_limit_req_burst(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_limit_req_zone(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_limit_req_key(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_limit_req_stage(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 /* A "limit_req" as nxt_conf_vldt_limit_req_get() reads it. */
 typedef struct {
     nxt_str_t         name;
+    nxt_str_t         key;
     uint32_t          keys_max;
     int64_t           rate;
     int64_t           burst;
+    uint8_t           dry_run;
     /* The "limit_req" object. */
     nxt_conf_value_t  *value;
 } nxt_conf_vldt_limit_zone_t;
@@ -926,6 +930,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_limit_req_members[] = {
         .flags      = NXT_CONF_VLDT_REQUIRED,
         .validator  = nxt_conf_vldt_limit_req_zone,
     }, {
+        .name       = nxt_string("key"),
+        .type       = NXT_CONF_VLDT_STRING,
+        .flags      = NXT_CONF_VLDT_TSTR,
+        .validator  = nxt_conf_vldt_limit_req_key,
+    }, {
         .name       = nxt_string("rate"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .flags      = NXT_CONF_VLDT_REQUIRED,
@@ -938,6 +947,9 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_limit_req_members[] = {
         .name       = nxt_string("stage"),
         .type       = NXT_CONF_VLDT_STRING,
         .validator  = nxt_conf_vldt_limit_req_stage,
+    }, {
+        .name       = nxt_string("dry_run"),
+        .type       = NXT_CONF_VLDT_BOOLEAN,
     },
 
     NXT_CONF_VLDT_END
@@ -4042,6 +4054,27 @@ nxt_conf_vldt_limit_req_zone(nxt_conf_validation_t *vldt,
 }
 
 
+/*
+ * Only a text without a variable comes here.  It is one bucket for all the
+ * requests; an empty one would switch the limit off.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_limit_req_key(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    nxt_str_t  key;
+
+    nxt_conf_get_string(value, &key);
+
+    if (key.length != 0) {
+        return NXT_OK;
+    }
+
+    return nxt_conf_vldt_error(vldt, "The \"key\" value must not be empty.");
+}
+
+
 static nxt_int_t
 nxt_conf_vldt_limit_req_stage(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data)
@@ -4153,7 +4186,7 @@ nxt_conf_vldt_limit_req_route(nxt_conf_validation_t *vldt,
 
 
 /*
- * The zone, the size, "rate" and "burst" of a "limit_req".  NXT_DECLINED
+ * The zone and the parameters that belong to it.  NXT_DECLINED
  * when one of them has a wrong type or value: its own validation says so.
  */
 
@@ -4167,6 +4200,8 @@ nxt_conf_vldt_limit_req_get(nxt_conf_value_t *limit,
     static const nxt_str_t  zone_str = nxt_string("zone");
     static const nxt_str_t  rate_str = nxt_string("rate");
     static const nxt_str_t  burst_str = nxt_string("burst");
+    static const nxt_str_t  key_str = nxt_string("key");
+    static const nxt_str_t  dry_run_str = nxt_string("dry_run");
 
     zone->value = limit;
 
@@ -4204,13 +4239,38 @@ nxt_conf_vldt_limit_req_get(nxt_conf_value_t *limit,
         zone->burst = nxt_conf_get_number(member);
     }
 
+    nxt_str_null(&zone->key);
+
+    member = nxt_conf_get_object_member(limit, &key_str, NULL);
+
+    if (member != NULL) {
+        if (nxt_conf_type(member) != NXT_CONF_STRING) {
+            return NXT_DECLINED;
+        }
+
+        nxt_conf_get_string(member, &zone->key);
+    }
+
+    zone->dry_run = 0;
+
+    member = nxt_conf_get_object_member(limit, &dry_run_str, NULL);
+
+    if (member != NULL) {
+        if (nxt_conf_type(member) != NXT_CONF_BOOLEAN) {
+            return NXT_DECLINED;
+        }
+
+        zone->dry_run = nxt_conf_get_boolean(member);
+    }
+
     return NXT_OK;
 }
 
 
 /*
- * Every "limit_req" that names one zone must ask the same size, "rate"
- * and "burst": the zone object holds one of each.  "data" is the zone of
+ * Every "limit_req" that names one zone must ask the same size, "key",
+ * "rate", "burst" and "dry_run": the zone counts a request once, so it can
+ * have one of each.  "data" is the zone of
  * the "limit_req" being validated.
  */
 
@@ -4230,11 +4290,13 @@ nxt_conf_vldt_limit_req_shared(nxt_conf_validation_t *vldt,
     }
 
     if (zone->keys_max != other.keys_max || zone->rate != other.rate
-        || zone->burst != other.burst)
+        || zone->burst != other.burst || zone->dry_run != other.dry_run
+        || !nxt_strstr_eq(&zone->key, &other.key))
     {
         return nxt_conf_vldt_error(vldt, "The \"limit_req\" zone \"%V\" is "
-                                   "used with another size, \"rate\" or "
-                                   "\"burst\" elsewhere.", &zone->name);
+                                   "used with another size, \"key\", "
+                                   "\"rate\", \"burst\" or \"dry_run\" "
+                                   "elsewhere.", &zone->name);
     }
 
     return NXT_OK;

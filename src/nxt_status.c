@@ -54,6 +54,8 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
     static const nxt_str_t  keys_max_str = nxt_string("keys_max");
     static const nxt_str_t  passed_str = nxt_string("passed");
     static const nxt_str_t  rejected_str = nxt_string("rejected");
+    static const nxt_str_t  rejected_dry_run_str =
+                                nxt_string("rejected_dry_run");
     static const nxt_str_t  evicted_str = nxt_string("evicted");
     static const nxt_str_t  overflow_str = nxt_string("overflow");
 
@@ -301,7 +303,7 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
         zone = nxt_status_limit_zones(report);
 
         for (i = 0; i < report->limit_zones_count; i++, zone++) {
-            zone_obj = nxt_conf_create_object(mp, 6);
+            zone_obj = nxt_conf_create_object(mp, 7);
             if (nxt_slow_path(zone_obj == NULL)) {
                 return NULL;
             }
@@ -321,10 +323,12 @@ nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp)
                                         2);
             nxt_conf_set_member_integer(zone_obj, &rejected_str,
                                         zone->rejected, 3);
+            nxt_conf_set_member_integer(zone_obj, &rejected_dry_run_str,
+                                        zone->rejected_dry_run, 4);
             nxt_conf_set_member_integer(zone_obj, &evicted_str,
-                                        zone->evicted, 4);
+                                        zone->evicted, 5);
             nxt_conf_set_member_integer(zone_obj, &overflow_str,
-                                        zone->overflow, 5);
+                                        zone->overflow, 6);
         }
     }
 

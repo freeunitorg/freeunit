@@ -21,7 +21,8 @@
 /*
  * The longest key.  nxt_http_limit_req_key() gives 4 bytes for IPv4, also
  * mapped into IPv6, 8 bytes for the /64 of IPv6, and 1 byte for a UNIX
- * socket.
+ * socket.  A text of any length becomes a key of this size, see
+ * nxt_limit_zone_text_key().
  */
 #define NXT_LIMIT_KEY_MAX       16
 #define NXT_LIMIT_TOKEN_SCALE   1000000  /* micro-tokens per request */
@@ -51,6 +52,8 @@ typedef struct {
 
     /* The random key of the hash, set when the zone is created. */
     uint64_t                hash_key[2];
+    /* The random keys of nxt_limit_zone_text_key(); never change. */
+    uint64_t                text_key[4];
 
     nxt_limit_entry_t      *entries;
     uint32_t               *buckets;   /* 1-based entry index, 0 is empty */
@@ -74,6 +77,8 @@ typedef struct {
 
     uint64_t                passed;
     uint64_t                rejected;
+    /* Requests above the limit that passed: only observed. */
+    uint64_t                rejected_dry_run;
     /* Idle entries given to a new key. */
     uint64_t                evicted;
     /* Requests counted in the overflow bucket. */
@@ -81,10 +86,21 @@ typedef struct {
 } nxt_limit_zone_t;
 
 
+typedef struct {
+    /* The microseconds until one request fits; 0 when this one does. */
+    uint64_t                wait_us;
+    /* 1 bit: the zone is full, the overflow bucket counted the request. */
+    uint8_t                 overflow;
+} nxt_limit_result_t;
+
+
 nxt_limit_zone_t *nxt_limit_zone_create(nxt_mp_t *mp, uint32_t keys_max,
     uint32_t rate, uint32_t burst);
 nxt_bool_t nxt_limit_zone_check(nxt_limit_zone_t *zone, const uint8_t *key,
-    size_t key_len, uint64_t now_us, uint64_t *wait_us);
+    size_t key_len, uint64_t now_us, nxt_bool_t dry_run,
+    nxt_limit_result_t *result);
+void nxt_limit_zone_text_key(const nxt_limit_zone_t *zone,
+    const nxt_str_t *text, uint8_t key[NXT_LIMIT_KEY_MAX]);
 uint64_t nxt_limit_siphash(const uint64_t key[2], const uint8_t *data,
     size_t len);
 

@@ -154,10 +154,10 @@ nxt_http_limit_req_test_keys(nxt_thread_t *thr)
 static nxt_int_t
 nxt_http_limit_req_test_wait(nxt_thread_t *thr)
 {
-    uint64_t          wait;
-    nxt_mp_t          *mp;
-    nxt_bool_t        allow;
-    nxt_limit_zone_t  *zone;
+    nxt_mp_t            *mp;
+    nxt_bool_t          allow;
+    nxt_limit_zone_t    *zone;
+    nxt_limit_result_t  res;
 
     static const u_char  key[4] = { 10, 0, 0, 1 };
 
@@ -169,35 +169,30 @@ nxt_http_limit_req_test_wait(nxt_thread_t *thr)
     zone = nxt_limit_zone_create(mp, 4, 2, 2);
     NXT_TEST_CHECK(thr->log, zone != NULL, "nxt_limit_zone_create() failed");
 
-    wait = 1;
-    allow = nxt_limit_zone_check(zone, key, 4, 1000000, &wait);
-    NXT_TEST_CHECK(thr->log, allow && wait == 0, "wait: first request");
+    res.wait_us = 1;
+    allow = nxt_limit_zone_check(zone, key, 4, 1000000, 0, &res);
+    NXT_TEST_CHECK(thr->log, allow && res.wait_us == 0, "wait: first request");
 
-    allow = nxt_limit_zone_check(zone, key, 4, 1000000, &wait);
-    NXT_TEST_CHECK(thr->log, allow && wait == 0, "wait: burst request");
+    allow = nxt_limit_zone_check(zone, key, 4, 1000000, 0, &res);
+    NXT_TEST_CHECK(thr->log, allow && res.wait_us == 0, "wait: burst request");
 
     /*
      * Empty: one request is 1000000 micro-tokens at 2 per microsecond.
      * The time and the wait are in microseconds.
      */
 
-    allow = nxt_limit_zone_check(zone, key, 4, 1000000, &wait);
-    NXT_TEST_CHECK(thr->log, !allow && wait == 500000, "wait: empty %uL",
-                   wait);
+    allow = nxt_limit_zone_check(zone, key, 4, 1000000, 0, &res);
+    NXT_TEST_CHECK(thr->log, !allow && res.wait_us == 500000, "wait: empty %uL",
+                   res.wait_us);
 
     /* 100 ms later 200000 micro-tokens are in: 800000 to go. */
 
-    allow = nxt_limit_zone_check(zone, key, 4, 1100000, &wait);
-    NXT_TEST_CHECK(thr->log, !allow && wait == 400000, "wait: 100 ms %uL",
-                   wait);
+    allow = nxt_limit_zone_check(zone, key, 4, 1100000, 0, &res);
+    NXT_TEST_CHECK(thr->log, !allow && res.wait_us == 400000, "wait: 100 ms %uL",
+                   res.wait_us);
 
-    allow = nxt_limit_zone_check(zone, key, 4, 1500000, &wait);
-    NXT_TEST_CHECK(thr->log, allow && wait == 0, "wait: refilled");
-
-    /* The estimate without the pointer is simply not given. */
-
-    allow = nxt_limit_zone_check(zone, key, 4, 1500000, NULL);
-    NXT_TEST_CHECK(thr->log, !allow, "wait: no pointer");
+    allow = nxt_limit_zone_check(zone, key, 4, 1500000, 0, &res);
+    NXT_TEST_CHECK(thr->log, allow && res.wait_us == 0, "wait: refilled");
 
     nxt_mp_destroy(mp);
 

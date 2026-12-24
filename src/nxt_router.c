@@ -2609,6 +2609,7 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         zone_stat->keys_max = zone->zone->keys_max;
         zone_stat->passed = zone->zone->passed;
         zone_stat->rejected = zone->zone->rejected;
+        zone_stat->rejected_dry_run = zone->zone->rejected_dry_run;
         zone_stat->evicted = zone->zone->evicted;
         zone_stat->overflow = zone->zone->overflowed;
 
