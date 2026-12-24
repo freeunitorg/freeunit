@@ -1249,7 +1249,8 @@ jobs:
       # check what it loads from the state directory.
       # test_python_isolation_rootfs_mount_ns_refused_stored starts unitd on a
       # stored configuration with a seccomp filter that refuses unshare().
-      # test_graceful_quit_drain.py sends SIGQUIT and SIGTERM to unitd.
+      # test_graceful_quit_drain.py and test_graceful_reload.py send SIGQUIT
+      # and SIGTERM to unitd.
       # test_python_shm_limit_stored, test_settings_timeout_stored,
       # test_settings_size_negative_stored,
       # test_access_log_credential_header_stored,
@@ -1274,6 +1275,7 @@ jobs:
             test/test_asgi_lifespan.py \
             test/test_python_isolation_no_setuid.py \
             test/test_graceful_quit_drain.py \
+            test/test_graceful_reload.py \
             test/test_njs_modules.py \
             test/test_quit_race.py \
             test/test_state_store.py \
