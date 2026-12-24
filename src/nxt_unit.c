@@ -236,6 +236,7 @@ static void nxt_unit_remove_process(nxt_unit_impl_t *lib,
     nxt_unit_process_t *process);
 static void nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param);
 static void nxt_unit_check_quit_pending(nxt_unit_ctx_t *ctx);
+static void nxt_unit_claim_done(nxt_unit_ctx_t *ctx);
 static void nxt_unit_send_quit(nxt_unit_ctx_t *ctx,
     nxt_unit_ctx_impl_t *target, uint8_t quit_param);
 static void nxt_unit_take_quit(nxt_unit_ctx_t *ctx, nxt_atomic_uint_t pending);
@@ -445,6 +446,8 @@ struct nxt_unit_read_buf_s {
     ssize_t                       size;
     /* A copy with only "size" bytes of buf; see nxt_unit_read_buf_shrink(). */
     uint8_t                       shrunk;       /* 1 bit */
+    /* Counted in ctx_impl->claimed; see nxt_unit_claim_done(). */
+    uint8_t                       claimed;      /* 1 bit */
     nxt_recv_oob_t                oob;
     char                          buf[16384];
 };
@@ -476,6 +479,13 @@ struct nxt_unit_ctx_impl_s {
      * a write.
      */
     nxt_atomic_t                  unparking;
+
+    /*
+     * The requests that nxt_unit_app_queue_recv() took and counted against
+     * "request_limit", and that are not in active_req yet.  A graceful quit
+     * waits for them.  Used only with run_shared.
+     */
+    nxt_atomic_t                  claimed;
 
     pthread_mutex_t               mutex;
 
@@ -509,6 +519,9 @@ struct nxt_unit_ctx_impl_s {
     uint8_t                       online;       /* 1 bit */
     uint8_t                       ready;        /* 1 bit */
     uint8_t                       quit_param;
+
+    /* nxt_unit_run_shared() runs, and another thread reads the port. */
+    uint8_t                       run_shared;
 
     /*
      * The application answered a request with
@@ -954,6 +967,8 @@ nxt_unit_ctx_init(nxt_unit_impl_t *lib, nxt_unit_ctx_impl_t *ctx_impl,
     ctx_impl->ready = 0;
     ctx_impl->quit_param = NXT_QUIT_GRACEFUL;
     ctx_impl->quit_pending = 0;
+    ctx_impl->run_shared = 0;
+    ctx_impl->claimed = 0;
 
     /*
      * Explicitly, like every field above it: this function initialises the
@@ -2683,6 +2698,12 @@ nxt_unit_request_info_release(nxt_unit_request_info_t *req)
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
     req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
 
+    /*
+     * Another thread can run the context, as in the Go module.  Without a
+     * request the context can quit, and that thread then releases it.
+     */
+    nxt_unit_ctx_use(ctx);
+
     req->response = NULL;
     req->response_buf = NULL;
 
@@ -2723,6 +2744,8 @@ nxt_unit_request_info_release(nxt_unit_request_info_t *req)
     if (nxt_slow_path(!nxt_unit_chk_ready(ctx))) {
         nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
     }
+
+    nxt_unit_ctx_release(ctx);
 }
 
 
@@ -7300,6 +7323,16 @@ nxt_unit_run_ctx(nxt_unit_ctx_t *ctx)
 
         rc = nxt_unit_ctx_port_recv(ctx, ctx_impl->read_port, rbuf);
         if (rc == NXT_UNIT_AGAIN) {
+            if (nxt_slow_path(!ctx_impl->online)) {
+                /*
+                 * Another thread ended the last request and with it the
+                 * context.  In the Go module that also ends the read.
+                 */
+                nxt_unit_read_buf_release(ctx, rbuf);
+                rc = NXT_UNIT_OK;
+                break;
+            }
+
             if (nxt_slow_path(ctx_impl->detached_retries > 0)) {
                 nxt_unit_read_buf_release(ctx, rbuf);
                 continue;
@@ -7450,6 +7483,7 @@ int
 nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 {
     int                  rc;
+    uint8_t              claimed;
     struct timespec      ts;
     nxt_unit_impl_t      *lib;
     nxt_unit_read_buf_t  *rbuf;
@@ -7459,6 +7493,7 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 
     lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+    ctx_impl->run_shared = 1;
 
     rc = NXT_UNIT_OK;
 
@@ -7538,7 +7573,14 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
             break;
         }
 
+        claimed = rbuf->claimed;
+
         rc = nxt_unit_process_msg(ctx, rbuf, NULL);
+
+        if (nxt_slow_path(claimed)) {
+            nxt_unit_claim_done(ctx);
+        }
+
         if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
             break;
         }
@@ -7550,10 +7592,31 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 }
 
 
+/*
+ * A counted request is in active_req now, or it failed.  At the limit the
+ * context quits, after this request and those of the other threads.
+ */
+
+static void
+nxt_unit_claim_done(nxt_unit_ctx_t *ctx)
+{
+    nxt_unit_ctx_impl_t  *ctx_impl;
+
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+    nxt_atomic_fetch_add(&ctx_impl->claimed, -1);
+
+    if (nxt_slow_path(!nxt_unit_chk_ready(ctx))) {
+        nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
+    }
+}
+
+
 nxt_unit_request_info_t *
 nxt_unit_dequeue_request(nxt_unit_ctx_t *ctx)
 {
     int                      rc;
+    uint8_t                  claimed;
     nxt_unit_impl_t          *lib;
     nxt_unit_read_buf_t      *rbuf;
     nxt_unit_request_info_t  *req;
@@ -7579,7 +7642,13 @@ nxt_unit_dequeue_request(nxt_unit_ctx_t *ctx)
         goto done;
     }
 
+    claimed = rbuf->claimed;
+
     (void) nxt_unit_process_msg(ctx, rbuf, &req);
+
+    if (nxt_slow_path(claimed)) {
+        nxt_unit_claim_done(ctx);
+    }
 
 done:
 
@@ -7825,6 +7894,12 @@ nxt_unit_ctx_free(nxt_unit_ctx_impl_t *ctx_impl)
     nxt_unit_websocket_frame_impl_t  *ws_impl;
 
     lib = nxt_container_of(ctx_impl->ctx.unit, nxt_unit_impl_t, unit);
+
+    /*
+     * Each request that ends below takes and drops a reference, see
+     * nxt_unit_request_info_release().  It must not free the context again.
+     */
+    nxt_unit_ctx_use(&ctx_impl->ctx);
 
     nxt_unit_ctx_unpark_req(lib, ctx_impl);
 
@@ -8710,6 +8785,7 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
         quit = nxt_queue_is_empty(&ctx_impl->active_req)
                && nxt_queue_is_empty(&ctx_impl->pending_rbuf)
                && nxt_atomic_load(&ctx_impl->wait_items) == 0
+               && nxt_atomic_load(&ctx_impl->claimed) == 0
                && ctx_impl->detached == NXT_UNIT_DETACHED_NONE;
 
         pthread_mutex_unlock(&ctx_impl->mutex);
@@ -9725,10 +9801,12 @@ nxt_unit_app_queue_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     uint32_t              cookie;
     nxt_app_queue_t       *queue;
     nxt_unit_impl_t       *lib;
+    nxt_unit_ctx_impl_t   *ctx_impl;
     nxt_unit_port_impl_t  *port_impl;
 
     port_impl = nxt_container_of(port, nxt_unit_port_impl_t, port);
     queue = port_impl->queue;
+    rbuf->claimed = 0;
 
 retry:
 
@@ -9745,13 +9823,33 @@ retry:
             lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
 
             if (lib->request_limit != 0) {
+                ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+                if (ctx_impl->run_shared) {
+                    /*
+                     * Other threads use the context.  When request_count
+                     * reaches the limit, one that ends a request can quit
+                     * the context at once.  So hold off a quit first, until
+                     * this request is in active_req.
+                     */
+                    nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+                    rbuf->claimed = 1;
+                }
+
                 count = nxt_atomic_fetch_add(&lib->request_count, 1) + 1;
 
                 if (nxt_slow_path(count >= lib->request_limit)) {
                     nxt_unit_debug(ctx, "request limit reached");
 
-                    nxt_unit_send_quit(ctx, &lib->main_ctx,
-                                       NXT_QUIT_GRACEFUL);
+                    /*
+                     * A QUIT sent now to the thread that reads the port of
+                     * this context can overtake this request.  With
+                     * run_shared, nxt_unit_claim_done() quits after it.
+                     */
+                    if (!ctx_impl->run_shared || ctx != &lib->main_ctx.ctx) {
+                        nxt_unit_send_quit(ctx, &lib->main_ctx,
+                                           NXT_QUIT_GRACEFUL);
+                    }
                 }
             }
 
