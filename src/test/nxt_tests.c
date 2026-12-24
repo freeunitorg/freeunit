@@ -528,6 +528,12 @@ main(int argc, char **argv)
         return 1;
     }
 
+#if (NXT_INET6)
+    if (nxt_inet6_addr_test(thr) != NXT_OK) {
+        return 1;
+    }
+#endif
+
     if (nxt_msec_diff_test(thr, nxt_msec_less) != NXT_OK) {
         return 1;
     }
