@@ -123,18 +123,33 @@ nxt_java_HeaderNamesEnumeration_nextElement(JNIEnv *env, jclass cls,
 
 /*
  * Returns the position of the next name at "pos" or after it, or "size".
- * Fields with the same name are adjacent and give one name.
+ * Fields with the same name are adjacent and give one name.  A field with
+ * "skip" set, which a response keeps for a replaced or removed header, gives
+ * none.
  */
 
 static jlong
 nxt_java_HeaderNames_next(nxt_unit_field_t *f, jlong size, jlong pos)
 {
+    jlong             i;
     nxt_unit_field_t  *prev;
 
-    while (pos > 0 && pos < size) {
-        prev = &f[pos - 1];
+    prev = NULL;
 
-        if (f[pos].hash != prev->hash
+    for (i = pos - 1; i >= 0; i--) {
+        if (!f[i].skip) {
+            prev = &f[i];
+            break;
+        }
+    }
+
+    for (/* void */; pos < size; pos++) {
+        if (f[pos].skip) {
+            continue;
+        }
+
+        if (prev == NULL
+            || f[pos].hash != prev->hash
             || f[pos].name_length != prev->name_length
             || !nxt_java_strcaseeq(nxt_unit_sptr_get(&f[pos].name),
                                    nxt_unit_sptr_get(&prev->name),
@@ -142,9 +157,7 @@ nxt_java_HeaderNames_next(nxt_unit_field_t *f, jlong size, jlong pos)
         {
             return pos;
         }
-
-        pos++;
     }
 
-    return pos < size ? pos : size;
+    return size;
 }
