@@ -182,12 +182,21 @@ static nxt_bool_t  nxt_exiting;
 
 static nxt_main_store_t  nxt_main_store;
 
+#if (NXT_LINUX)
+static struct timespec  nxt_main_start_time;
+#endif
+
 
 nxt_int_t
 nxt_main_process_start(nxt_thread_t *thr, nxt_task_t *task,
     nxt_runtime_t *rt)
 {
     rt->type = NXT_PROCESS_MAIN;
+
+#if (NXT_LINUX)
+    /* The clock of the file times. */
+    (void) clock_gettime(CLOCK_REALTIME_COARSE, &nxt_main_start_time);
+#endif
 
     if (nxt_main_process_port_create(task, rt) != NXT_OK) {
         return NXT_ERROR;
@@ -2228,6 +2237,77 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 }
 
 
+#if (NXT_LINUX)
+
+/*
+ * Removes the socket file that a killed server left for a listener.  The file
+ * must be a socket of the same user that nothing listens on.
+ *
+ * A server that has bound its socket and has not called listen() yet refuses
+ * connections too, so only a file that is older than this process is removed.
+ * The file is checked last, because it can be replaced until then.
+ *
+ * Only Linux tells a full queue (EAGAIN) from a socket without a listener.
+ */
+
+static nxt_bool_t
+nxt_main_left_socket_remove(nxt_sockaddr_t *sa)
+{
+    int              s, ret;
+    nxt_err_t        err;
+    const char       *name;
+    struct stat      st;
+    struct timespec  *start;
+
+    name = sa->u.sockaddr_un.sun_path;
+
+    if (sa->u.sockaddr.sa_family != AF_UNIX || name[0] == '\0') {
+        return 0;
+    }
+
+    /* The main process must not block on a full queue. */
+
+    s = socket(AF_UNIX, sa->type | SOCK_NONBLOCK, 0);
+    if (nxt_slow_path(s == -1)) {
+        return 0;
+    }
+
+    ret = connect(s, &sa->u.sockaddr, sa->socklen);
+    err = nxt_errno;
+
+    (void) close(s);
+
+    if (ret == 0 || err != ECONNREFUSED) {
+        return 0;
+    }
+
+    start = &nxt_main_start_time;
+
+    if (lstat(name, &st) != 0
+        || !S_ISSOCK(st.st_mode)
+        || st.st_uid != geteuid()
+        || st.st_ctim.tv_sec > start->tv_sec
+        || (st.st_ctim.tv_sec == start->tv_sec
+            && st.st_ctim.tv_nsec >= start->tv_nsec))
+    {
+        return 0;
+    }
+
+    if (nxt_slow_path(unlink(name) != 0)) {
+        nxt_thread_log_error(NXT_LOG_WARN, "unlink(\"%s\") failed %E",
+                             name, nxt_errno);
+        return 0;
+    }
+
+    nxt_thread_log_error(NXT_LOG_NOTICE, "removed the socket file \"%s\" that "
+                         "nothing listens on", name);
+
+    return 1;
+}
+
+#endif
+
+
 static nxt_int_t
 nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 {
@@ -2290,6 +2370,15 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
     ret = bind(s, &sa->u.sockaddr, sa->socklen);
     err = nxt_errno;
+
+#if (NXT_LINUX)
+
+    if (ret != 0 && err == EADDRINUSE && nxt_main_left_socket_remove(sa)) {
+        ret = bind(s, &sa->u.sockaddr, sa->socklen);
+        err = nxt_errno;
+    }
+
+#endif
 
     (void) umask(mask);
 
