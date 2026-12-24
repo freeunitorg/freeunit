@@ -474,18 +474,21 @@ nxt_mp_cluster_cache_test_child(void *data)
                    "clusters allocated %ui clusters, not 1", n);
 
     /*
-     * 5. The cache keeps at most 32 clusters in all: 16 of 1024 bytes and 16
-     *    of 2048 bytes fill it, and no 4096-byte cluster finds room.
+     * 5. The cache keeps at most 48 clusters in all: 16 each of 512, 1024
+     *    and 2048 bytes fill it, and no 4096-byte cluster finds room.
      */
 
     nxt_mp_cluster_cache_drain();
 
     NXT_TEST_CHECK(thr->log,
-                   nxt_mp_cc_churn(1024, NXT_MP_CC_SAME, &n) == NXT_OK
+                   nxt_mp_cc_churn(512, NXT_MP_CC_SAME, &n) == NXT_OK
+                   && nxt_mp_cc_churn(1024, NXT_MP_CC_SAME, &n) == NXT_OK
                    && nxt_mp_cc_churn(2048, NXT_MP_CC_SAME, &n) == NXT_OK
+                   && nxt_mp_test_cluster_cache_count() == 3 * NXT_MP_CC_SAME
                    && nxt_mp_cc_churn(4096, NXT_MP_CC_SAME, &n) == NXT_OK
                    && nxt_mp_cc_churn(4096, NXT_MP_CC_SAME, &n) == NXT_OK,
-                   "mp cluster cache test: churn failed");
+                   "mp cluster cache test: churn failed, or three sizes "
+                   "did not fill the cache");
 
     NXT_TEST_CHECK(thr->log, n == NXT_MP_CC_SAME,
                    "mp cluster cache test: %ui pools with a full cache "
@@ -511,6 +514,66 @@ nxt_mp_cluster_cache_test_child(void *data)
     NXT_TEST_CHECK(thr->log, n == 10,
                    "mp cluster cache test: 10 pools with 8192-byte clusters "
                    "allocated %ui clusters, not 10", n);
+
+    /*
+     * The memory of a large allocation goes to the cache too, from
+     * nxt_mp_destroy() and from nxt_mp_free(), and a large allocation of
+     * another size takes it.
+     */
+
+    nxt_mp_cluster_cache_drain();
+
+    mp = nxt_mp_create(4096, 128, 512, 32);
+    NXT_TEST_CHECK(thr->log, mp != NULL,
+                   "mp cluster cache test: large pool failed");
+
+    p = nxt_mp_alloc(mp, 1600);
+    nxt_mp_destroy(mp);
+
+    NXT_TEST_CHECK(thr->log,
+                   p != NULL && nxt_mp_test_cluster_cache_count() == 1,
+                   "mp cluster cache test: a destroyed pool did not keep "
+                   "its large allocation");
+
+    mp = nxt_mp_create(4096, 128, 512, 32);
+    NXT_TEST_CHECK(thr->log, mp != NULL,
+                   "mp cluster cache test: large pool failed");
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_alloc(mp, 1200) == p,
+                   "mp cluster cache test: a large allocation did not take "
+                   "the cached memory");
+
+    nxt_mp_free(mp, p);
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_test_cluster_cache_count() == 1,
+                   "mp cluster cache test: nxt_mp_free() did not keep a "
+                   "large allocation");
+
+    /* The request object of a 32-bit build is about 1000 bytes. */
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_alloc(mp, 960) == p,
+                   "mp cluster cache test: a 960-byte allocation did not "
+                   "take the cached memory");
+
+    nxt_mp_free(mp, p);
+
+    NXT_TEST_CHECK(thr->log,
+                   nxt_mp_alloc(mp, 600) != NULL
+                   && nxt_mp_test_cluster_cache_count() == 1,
+                   "mp cluster cache test: a 600-byte allocation took the "
+                   "cached memory");
+
+    /* The cached memory is not aligned enough for this allocation. */
+
+    p = nxt_mp_align(mp, 128, 1600);
+
+    NXT_TEST_CHECK(thr->log,
+                   p != NULL && ((uintptr_t) p & 127) == 0
+                   && nxt_mp_test_cluster_cache_count() == 1,
+                   "mp cluster cache test: a large allocation with 128-byte "
+                   "alignment took the cached memory");
+
+    nxt_mp_destroy(mp);
 
     /* 7. nxt_mp_cluster_cache_drain() empties the cache. */
 
