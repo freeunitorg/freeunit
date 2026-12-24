@@ -60,18 +60,6 @@ def test_fd_kinds_unix_autobind_five_hex_only():
     }
 
 
-def test_fd_kinds_non_utf8_bytes(tmp_path):
-    raw = (HEADER + unix_line(5, '/tmp/x\udcff')).encode(
-        'utf-8', 'surrogateescape'
-    )
-    assert b'\xff' in raw
-
-    # same decode as _socket_names() applies to the file bytes
-    text = raw.decode('utf-8', 'backslashreplace')
-
-    assert _parse_socket_table('unix', text) == {'5': 'unix:/tmp/x\\xff'}
-
-
 def test_fd_kinds_socket_names_reads_non_utf8_table(monkeypatch):
     class Fake:
         def __init__(self, path):
