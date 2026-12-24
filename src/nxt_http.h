@@ -390,6 +390,7 @@ typedef struct {
     nxt_conf_value_t                *follow_symlinks;
     nxt_conf_value_t                *traverse_mounts;
     nxt_conf_value_t                *types;
+    nxt_conf_value_t                *precompressed;
     nxt_conf_value_t                *fallback;
 } nxt_http_action_conf_t;
 
