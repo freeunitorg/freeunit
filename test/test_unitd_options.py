@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from unit.option import option
 from unit.unitd import Unitd
 from unit.utils import waitforfiles
 
@@ -106,3 +107,22 @@ def test_unitd_log_cannot_be_reopened(unitd):
 
     else:
         pytest.fail('no reason in the log')
+
+
+def test_unitd_state_certificate_not_loaded(unitd):
+    if 'openssl' not in option.available['modules']:
+        pytest.skip('requires OpenSSL')
+
+    certs = Path(f'{unitd.state}/certs')
+    certs.mkdir(parents=True)
+    (certs / 'junk').write_text('not a certificate', encoding='utf-8')
+    (certs / 'gone').symlink_to(certs / 'missing')
+
+    unitd.start()
+
+    # The control socket is there before the controller reads the directory.
+    for text in (
+        'the stored certificate "junk" is not loaded',
+        f'open("{certs}/gone") failed',
+    ):
+        unitd.wait_for(lambda: text in unitd.read_log(), text)

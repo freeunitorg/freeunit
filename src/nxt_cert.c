@@ -463,6 +463,8 @@ nxt_cert_info_init(nxt_task_t *task, nxt_array_t *certs)
         cert = nxt_cert_fd(task, items[i].fd);
 
         if (nxt_slow_path(cert == NULL)) {
+            nxt_alert(task, "the stored certificate \"%V\" is not loaded",
+                      &items[i].name);
             continue;
         }
 
@@ -1270,6 +1272,7 @@ nxt_cert_store_load(nxt_task_t *task, nxt_mp_t *mp)
         nxt_memzero(&file, sizeof(nxt_file_t));
 
         file.name = buf;
+        file.log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                             NXT_FILE_OWNER_ACCESS);
@@ -1588,6 +1591,8 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     p = nxt_cpymem(file.name, rt->certs.start, rt->certs.length);
     p = nxt_cpymem(p, name.start, name.length + 1);
+
+    file.log_level = NXT_LOG_ERR;
 
     ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                         NXT_FILE_OWNER_ACCESS);
