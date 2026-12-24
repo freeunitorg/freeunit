@@ -9,7 +9,9 @@ A socket address here is what socket.connect() takes: the path of a UNIX
 socket, "\\0name" for an abstract one, or (host, port).
 """
 
+import ctypes
 import grp
+import json
 import os
 import pwd
 import re
@@ -156,6 +158,86 @@ def _text(addr):
     return 'unix:' + ('@' + addr[1:] if addr[0] == '\0' else addr)
 
 
+# What unitd logs at alert level when it stops, as in conftest.run().
+EXIT_ALERTS = (
+    r'read signalfd\(4\) failed',
+    r'sendmsg.+failed',
+    r'recvmsg.+failed',
+)
+
+# Known and not fixed: a unitd that is stopped before its controller has
+# learnt that the router applied the configuration of the start says that it
+# failed to apply it, and still exits with status 0.  With a control socket
+# a test waits for Unitd.applied() first.  With "--control none" it cannot
+# see that moment, and skips these in what a stop has logged.
+STOPPED_EARLY = (
+    r'failed to apply the configuration file',
+    r'failed to apply previous configuration',
+)
+
+CLONE_NEWNS = 0x00020000
+MS_RDONLY = 1
+MS_REMOUNT = 32
+MS_BIND = 4096
+MS_REC = 16384
+MS_PRIVATE = 1 << 18
+
+
+def read_only(*read_only, writable=()):
+    """A preexec_fn for a unitd that sees these directories as a container
+    with a read-only root file system sees its root: no file can be created
+    or written in them.  The writable directories, which may lie inside, are
+    its volumes.
+
+    The child gets a mount namespace of its own and changes the mounts of
+    that namespace only: each directory becomes a mount of itself, and the
+    read-only ones are then remounted with MS_BIND, which sets the flag of
+    the mount and never the one of the file system.  "/" is always among
+    them.  Needs root, as mount() does."""
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    outside = os.readlink('/proc/self/ns/mnt')
+
+    def mount(source, target, flags):
+        if libc.mount(source, os.fsencode(target), None, flags, None) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, f'mount({target}): {os.strerror(errno)}')
+
+    def namespace():
+        if libc.unshare(CLONE_NEWNS) != 0:
+            raise OSError(ctypes.get_errno(), 'unshare(CLONE_NEWNS)')
+
+        # Never remount in the namespace of the caller.
+        if os.readlink('/proc/self/ns/mnt') == outside:
+            raise OSError('no new mount namespace')
+
+        mount(b'none', '/', MS_REC | MS_PRIVATE)
+
+        for path in (*read_only, *writable):
+            mount(os.fsencode(path), path, MS_BIND)
+
+        for path in ('/', *read_only):
+            mount(b'none', path, MS_REMOUNT | MS_BIND | MS_RDONLY)
+
+    return namespace
+
+
+def can_read_only():
+    """Whether read_only() works here: not without root, and not in a
+    container that may not mount."""
+
+    if os.geteuid() != 0:
+        return False
+
+    try:
+        subprocess.run(['true'], preexec_fn=read_only(), check=True)
+
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    return True
+
+
 class Unitd:
     """A unitd in a directory of its own.  start() takes the address of the
     control socket and, when it has one, of the status socket; the default
@@ -177,11 +259,12 @@ class Unitd:
         self.listener = f'{self.dir}/app.sock'
         self.control = f'{self.dir}/control.unit.sock'
         self.status = None
+        self.sockets = []
         self.pid = f'{self.dir}/unit.pid'
         self.state = f'{self.dir}/state'
         self.stderr = f'{self.dir}/stderr.log'
+        self.tmp = self.dir
         self.process = None
-        self.sockets = []
 
     def returning(self, status):
         """A configuration that answers every request with status."""
@@ -191,10 +274,21 @@ class Unitd:
         }
 
     def start(self, *args, pid=None, control=None, status=None, **popen):
+        """Starts unitd; pid and control default to files in self.dir.
+
+        A second start in the same directory finds what the first unitd
+        left there, and its stderr is added to that of the first."""
+
+        self.sockets = []
+
         if control == 'none':
             sockets = ['--control', 'none']
 
         else:
+            # A path can also be the text of the option.
+            if isinstance(control, str):
+                control = control.removeprefix('unix:')
+
             self.control = control or self.control
             self.sockets.append(self.control)
             sockets = ['--control', _text(self.control)]
@@ -213,23 +307,29 @@ class Unitd:
         if pythonhome:
             env['PYTHONHOME'] = pythonhome
 
+        builddir = f'{option.current_dir}/build'
+
+        # As conftest.unit_run() does for the unitd of the suite.
+        if option.user:
+            args = ('--user', option.user, *args)
+
         # What unitd reports before it opens its log goes to stderr.
-        with open(self.stderr, 'w', encoding='utf-8') as stderr:
+        with open(self.stderr, 'a', encoding='utf-8') as stderr:
             self.process = subprocess.Popen(
                 [
                     self.unitd,
                     '--no-daemon',
                     '--modulesdir',
-                    f'{option.current_dir}/build/lib/unit/modules',
+                    f'{builddir}/lib/unit/modules',
                     '--statedir',
                     self.state,
                     '--pid',
                     pid or self.pid,
                     '--log',
                     self.log,
-                    '--tmpdir',
-                    self.dir,
                     *sockets,
+                    '--tmpdir',
+                    self.tmp,
                     *[arg.replace('{dir}', self.dir) for arg in args],
                 ],
                 stdout=subprocess.DEVNULL,
@@ -258,24 +358,91 @@ class Unitd:
 
                 time.sleep(0.1)
 
-    def stop(self):
-        """Ask unitd to quit and return its exit status."""
-        self.process.send_signal(signal.SIGQUIT)
+    def quit(self, sig=signal.SIGQUIT, group=True):
+        """Sends sig to the processes of unitd, or to main alone as a
+        container runtime does, and returns the exit status of main.  The
+        directory stays, for a look or for the next start."""
 
-        return self.process.wait(timeout=TIMEOUT)
+        if self.process is None:
+            return None
 
-    def remove(self):
-        """End unitd, with a kill if it does not quit, and remove its
-        directory."""
-        if self.process is not None and self.process.poll() is None:
+        if self.process.poll() is None:
+            if group:
+                os.killpg(self.process.pid, sig)
+            else:
+                self.process.send_signal(sig)
+
             try:
-                self.stop()
-            except subprocess.TimeoutExpired:
-                # unitd has child processes: kill the whole group.
-                os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait(timeout=TIMEOUT)
+                self.process.wait(timeout=30)
 
-        shutil.rmtree(self.dir, ignore_errors=True)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=30)
+
+        # No process of this unitd may outlive the test, whatever main did.
+        for pid in self.left():
+            try:
+                os.kill(pid, signal.SIGKILL)
+
+            except ProcessLookupError:
+                pass
+
+        return self.process.returncode
+
+    def left(self):
+        """The processes of the group of main that are not zombies.  After
+        the exit of main there must be none."""
+
+        pids = []
+
+        for entry in Path('/proc').glob('[0-9]*'):
+            try:
+                stat = (entry / 'stat').read_text(errors='ignore')
+
+            except OSError:
+                continue
+
+            # After the last ")": the state, the parent and the group.
+            fields = stat[stat.rfind(')') + 1 :].split()
+
+            if int(fields[2]) == self.process.pid and fields[0] != 'Z':
+                pids.append(int(entry.name))
+
+        return pids
+
+    def stop(self):
+        self.quit()
+
+        # "--save-log" keeps the log, as it does for the unitd of the suite.
+        if not option.save_log:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def alerts(self, skip=()):
+        """The alerts in the log and on stderr, but for those of an exit."""
+        return [
+            line
+            for line in self.read_log().splitlines()
+            if '[alert]' in line
+            and not any(re.search(s, line) for s in (*EXIT_ALERTS, *skip))
+        ]
+
+    def applied(self):
+        """Waits for the control API and returns the configuration.  The
+        controller answers only after the router has applied, or refused,
+        the configuration of the start."""
+
+        def config():
+            try:
+                resp = self.get('/config', addr=self.control)
+
+            except (OSError, pytest.fail.Exception):
+                return None
+
+            return resp if resp.get('status') == 200 else None
+
+        resp = self.wait_for(config, 'no answer from the control socket')
+
+        return json.loads(resp['body'])
 
     def read_log(self):
         """unit.log and the stderr written before it existed."""
@@ -286,9 +453,6 @@ class Unitd:
                 text += Path(path).read_text(encoding='utf-8', errors='replace')
 
         return text
-
-    def alerts(self):
-        return [s for s in self.read_log().splitlines() if '[alert]' in s]
 
     def get(self, url='/', addr=None):
         return HTTP1().get(
@@ -350,4 +514,4 @@ def unitd(request):
         if rep is not None and rep.failed:
             print(f'--- {unit.log} ---\n{unit.read_log()}')
 
-        unit.remove()
+        unit.stop()

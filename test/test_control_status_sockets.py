@@ -95,7 +95,7 @@ def test_socket_user_group(unitd, is_su, kind, other):
 def test_sockets_removed_on_exit(unitd):
     unit = unitd(status=True)
 
-    assert unit.stop() == 0, 'exit status'
+    assert unit.quit(group=False) == 0, 'exit status'
 
     assert not Path(unit.status).exists(), 'status socket removed'
     assert not Path(unit.control).exists(), 'control socket removed'
@@ -230,5 +230,5 @@ def test_status_socket_without_control(unitd, tmp_path, config):
     assert req('get', '/metrics', addr)['status'] == 200, 'metrics'
     assert not Path(unit.control).exists(), 'no control socket'
 
-    assert unit.stop() == 0, 'exit status'
+    assert unit.quit(group=False) == 0, 'exit status'
     assert unit.alerts() == [], 'no alerts'

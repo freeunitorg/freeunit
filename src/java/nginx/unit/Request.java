@@ -643,7 +643,10 @@ public class Request implements HttpServletRequest, DynamicPathRequest
     @Override
     public void login(String username, String password) throws ServletException
     {
-        log("login: " + username + "," + password);
+        log("login: " + username);
+        log("login: WARNING: the server has no login mechanism and does not"
+            + " check the password; to return without an error is deprecated,"
+            + " in 1.38 this call will throw ServletException");
     }
 
     @Override

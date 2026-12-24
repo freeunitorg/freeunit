@@ -282,11 +282,19 @@ nxt_py_asgi_lifespan_target_startup(nxt_py_asgi_ctx_data_t *ctx_data,
 
     Py_DECREF(res);
 
+    /* See nxt_py_asgi_request_handler(). */
+    if (nxt_slow_path(PySet_Add(ctx_data->tasks, py_task) != 0)) {
+        nxt_unit_alert(NULL, "Python failed to keep the task");
+        nxt_python_print_exception();
+        goto release_task;
+    }
+
     res = PyObject_CallMethodObjArgs(py_task, nxt_py_add_done_callback_str,
                                      done, NULL);
     if (nxt_slow_path(res == NULL)) {
         nxt_unit_alert(NULL, "Python failed to call 'task.add_done_callback'");
         nxt_python_print_exception();
+        nxt_py_asgi_task_done(ctx_data, py_task);
         goto release_task;
     }
 
@@ -613,6 +621,8 @@ nxt_py_asgi_lifespan_done(PyObject *self, PyObject *future)
     nxt_unit_debug(NULL, "asgi_lifespan_done");
 
     lifespan = (nxt_py_asgi_lifespan_t *) self;
+
+    nxt_py_asgi_task_done(lifespan->ctx_data, future);
 
     /*
      * The application has returned, so nothing can answer a later

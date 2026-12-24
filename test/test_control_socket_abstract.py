@@ -57,7 +57,7 @@ def test_control_socket_abstract(abstract, args):
 
     assert sockets == [], 'no socket file'
 
-    assert unit.stop() == 0, 'exit status'
+    assert unit.quit(group=False) == 0, 'exit status'
 
     # Neither the chmod() and chown() at the start nor the unlink() at
     # exit may be tried on the empty path of the socket.

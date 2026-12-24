@@ -572,6 +572,46 @@ def test_app_start_timeout_orphan_death_frees_the_slot():
     assert len(_stuck_pids()) == 1, 'the freed slot started a process'
 
 
+@pytest.mark.parametrize('victim', ['worker', 'prototype'])
+def test_app_start_timeout_prototype_death_frees_the_slot(victim):
+    """The death of the prototype gives the slot back too.
+
+    Only the prototype can report the death of a silent worker.  When it dies
+    first, nothing does, and with "max": 1 every later request got a 503 at
+    once until the application was reconfigured.
+    """
+
+    assert 'success' in client.conf(_stuck_on_demand_conf(1))
+
+    assert client.get(url='/')['status'] == 503, 'the start is bounded'
+
+    assert len(_stuck_pids()) == 1
+    assert _app_processes()['unaccounted'] == 1
+
+    if victim == 'prototype':
+        protos = _stuck_protos()
+
+        assert len(protos) == 1, protos
+
+        subprocess.run(['kill', '-9', str(protos[0])], check=True)
+
+    _reap_stuck()
+
+    for _ in range(50):
+        if _app_processes()['unaccounted'] == 0:
+            break
+
+        time.sleep(0.1)
+
+    procs = _app_processes()
+
+    assert procs['unaccounted'] == 0, f'the slot is still held: {procs}'
+
+    assert client.get(url='/')['status'] == 503, 'a start is possible again'
+
+    assert len(_stuck_pids()) == 1, 'the freed slot started a process'
+
+
 def test_app_start_timeout_slow_worker_adopted():
     """A worker that only just missed the deadline is kept, not thrown away.
 

@@ -303,17 +303,44 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
 static nxt_unit_msg_test_stall_t  nxt_unit_msg_test_stall;
 
 
+/* The size of a frame to retain, or 0. */
+static int  nxt_unit_msg_test_ws_retain;
+static int  nxt_unit_msg_test_ws_retained;
+
+
 static void
 nxt_unit_msg_test_websocket(nxt_unit_websocket_frame_t *ws)
 {
+    int      copied, busy;
     char     buf[16];
-    ssize_t  n;
+    ssize_t  n, len;
 
     nxt_unit_msg_test_ws_calls++;
 
-    n = nxt_unit_websocket_read(ws, buf, sizeof(buf));
+    n = 0;
+    len = 3;
 
-    nxt_unit_msg_test_ws_ok = ws->payload_len == 3 && n == 3
+    if (nxt_unit_msg_test_ws_retain) {
+        /*
+         * A frame of up to a quarter of a chunk leaves its chunk, a larger
+         * one stays there.  The read goes on from the same byte.
+         */
+        len = nxt_unit_msg_test_ws_retain - 8;
+        copied = nxt_unit_msg_test_ws_retain <= PORT_MMAP_CHUNK_SIZE / 4;
+
+        n = nxt_unit_websocket_read(ws, buf, 1);
+
+        if (nxt_unit_websocket_retain(ws) == NXT_UNIT_OK) {
+            busy = nxt_port_mmap_get_chunk_busy(
+                                          nxt_unit_msg_test_seg0->free_map, 3);
+            nxt_unit_msg_test_ws_retained = (copied == (busy == 0));
+        }
+    }
+
+    n += nxt_unit_websocket_read(ws, buf + n, sizeof(buf) - n);
+
+    nxt_unit_msg_test_ws_ok = ws->payload_len == (uint64_t) len
+                              && n == nxt_min(len, (ssize_t) sizeof(buf))
                               && memcmp(buf, "abc", 3) == 0;
 
     /* The first payload byte of each frame, in the order of the calls. */
@@ -1607,6 +1634,57 @@ nxt_unit_msg_test_split_body_fd_case(void *data)
         || !nxt_unit_msg_test_handler_ok)
     {
         printf("unit msg test: split body fd rc %d, handler %d, ok %d\n",
+               rc, nxt_unit_msg_test_handler_calls,
+               nxt_unit_msg_test_handler_ok);
+        fflush(stdout);
+
+        return 3;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
+ * A request whose body starts in preread_content ("ab") and ends in a
+ * REQ_BODY message that has its payload ("cd") in the message itself.  The
+ * router sends a body part like this when the part is too small for a
+ * record of shared memory: the last bytes of a body that is larger than a
+ * segment.  The part was not read, so the body was never complete and the
+ * request handler did not run.
+ */
+static int
+nxt_unit_msg_test_plain_body_case(void *data)
+{
+    int             rc;
+    u_char          buf[sizeof(nxt_port_msg_t) + 2];
+    nxt_port_msg_t  msg;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_SPLIT_BODY;
+
+    rc = nxt_unit_msg_test_send_request(2, nxt_unit_msg_test_edit_more_body);
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0) {
+        return 2;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = nxt_unit_msg_test_stream;
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.reply_port = nxt_unit_msg_test_reply_port;
+    msg.type = _NXT_PORT_MSG_REQ_BODY;
+    msg.last = 0;
+
+    memcpy(buf, &msg, sizeof(msg));
+    memcpy(buf + sizeof(msg), "cd", 2);
+
+    rc = nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, buf, sizeof(buf),
+                                   -1);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        printf("unit msg test: plain body rc %d, handler %d, ok %d\n",
                rc, nxt_unit_msg_test_handler_calls,
                nxt_unit_msg_test_handler_ok);
         fflush(stdout);
@@ -3986,12 +4064,15 @@ nxt_unit_msg_test_drain_timeout_case(void *data)
 static int
 nxt_unit_msg_test_websocket_case(void *data)
 {
-    int           rc, whole;
+    int           rc, size, whole;
     u_char        *p;
 
     static const u_char  mask[4] = { 0x10, 0x20, 0x30, 0x40 };
 
     whole = *(const int *) data;
+
+    nxt_unit_msg_test_ws_retain = (whole > 1) ? whole : 0;
+    size = (whole > 1) ? whole : 11;
 
     nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_UPGRADE;
 
@@ -4009,8 +4090,8 @@ nxt_unit_msg_test_websocket_case(void *data)
 
     p[0] = 0x81;
     p[1] = 0x80 | 126;
-    p[2] = 0;
-    p[3] = 3;
+    p[2] = (size - 8) >> 8;
+    p[3] = (size - 8) & 0xFF;
     memcpy(p + 4, mask, 4);
     p[8] = 'a' ^ mask[0];
     p[9] = 'b' ^ mask[1];
@@ -4019,8 +4100,10 @@ nxt_unit_msg_test_websocket_case(void *data)
     nxt_unit_msg_test_ws_calls = 0;
     nxt_unit_msg_test_ws_ok = 0;
 
+    nxt_port_mmap_set_chunk_busy(nxt_unit_msg_test_seg0->free_map, 3);
+
     rc = nxt_unit_msg_test_send_chunk(_NXT_PORT_MSG_WEBSOCKET, 0, 3,
-                                      whole ? 11 : 2);
+                                      whole ? size : 2);
 
     if (whole) {
         if (rc != NXT_UNIT_OK || nxt_unit_msg_test_ws_calls != 1
@@ -4029,6 +4112,17 @@ nxt_unit_msg_test_websocket_case(void *data)
             printf("unit msg test: frame: rc %d, handler %d ok %d\n", rc,
                    nxt_unit_msg_test_ws_calls, nxt_unit_msg_test_ws_ok);
             return 2;
+        }
+
+        if (nxt_unit_msg_test_ws_retain && !nxt_unit_msg_test_ws_retained) {
+            printf("unit msg test: a retained frame of %d bytes: wrong chunk "
+                   "state\n", size);
+            return 5;
+        }
+
+        if (nxt_port_mmap_get_chunk_busy(nxt_unit_msg_test_seg0->free_map, 3)) {
+            printf("unit msg test: a frame that is done holds its chunk\n");
+            return 6;
         }
 
     } else {
@@ -4639,7 +4733,10 @@ main(void)
     nxt_unit_init_t      init;
     nxt_port_mmap_msg_t  rec[2];
 
-    static const int  whole_frame = 1, short_frame = 0;
+    static const int  whole_frame = 1, short_frame = 0,
+                      retained_frame = 11,
+                      retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
+                      retained_kept = PORT_MMAP_CHUNK_SIZE / 4 + 1;
     static const int  get_port_fails = 1, process_not_found = 0;
     static const int  ctx_freed = 0, ctx_quit = 1, ctx_stays = 2;
 
@@ -4816,6 +4913,10 @@ main(void)
                                nxt_unit_msg_test_split_body_fd_case, NULL,
                                NXT_UNIT_OK);
 
+    nxt_unit_msg_test_in_child("a body part in a plain message is read",
+                               nxt_unit_msg_test_plain_body_case, NULL,
+                               NXT_UNIT_OK);
+
     nxt_unit_msg_test_in_child("a content_fd read error after preread bytes "
                                "returns the preread bytes",
                                nxt_unit_msg_test_split_body_fd_ebadf_case,
@@ -4936,6 +5037,20 @@ main(void)
     nxt_unit_msg_test_in_child("masked websocket frame in shared memory",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &whole_frame, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a retained small websocket frame releases "
+                               "its chunk",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_frame, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("the largest websocket frame that is copied",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_copied, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a larger retained websocket frame stays in "
+                               "its chunk",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_kept, NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("truncated websocket frame is refused",
                                nxt_unit_msg_test_websocket_case,

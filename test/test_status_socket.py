@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from unit.unitd import has_ipv6, TIMEOUT, free_port, nobody, raw, req, unitd
+from unit.unitd import TIMEOUT, free_port, has_ipv6, nobody, raw, req, unitd
 
 # NXT_CONTROLLER_STATUS_CONNS and NXT_CONTROLLER_STATUS_TIMEOUT (seconds).
 STATUS_CONNS = 16

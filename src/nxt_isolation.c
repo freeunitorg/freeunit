@@ -12,6 +12,14 @@
 #include <mntent.h>
 #endif
 
+#if (NXT_HAVE_ISOLATION_ROOTFS)
+#include <sys/file.h>
+
+/* The time in ns to wait for the lock on the rootfs, and between two tries. */
+#define NXT_ISOLATION_LOCK_TIMEOUT  50000000
+#define NXT_ISOLATION_LOCK_DELAY    500000
+#endif
+
 
 static nxt_int_t nxt_isolation_set(nxt_task_t *task,
     nxt_conf_value_t *isolation, nxt_process_t *process);
@@ -54,6 +62,8 @@ static nxt_bool_t nxt_isolation_has_mounts(nxt_process_t *process);
 static nxt_err_t nxt_isolation_test_mount_ns(nxt_task_t *task);
 #endif
 static void nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process);
+static int nxt_isolation_lock_rootfs(nxt_task_t *task, nxt_process_t *process,
+    int rootfs_fd);
 static void nxt_isolation_unmount_dst(nxt_task_t *task, int rootfs_fd,
     const u_char *dst, const u_char *rel);
 static nxt_int_t nxt_isolation_mount_dst_open(nxt_task_t *task, int rootfs_fd,
@@ -937,7 +947,7 @@ nxt_isolation_mount_compare(const void *v1, const void *v2)
 void
 nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
 {
-    int                      rootfs_fd;
+    int                      rootfs_fd, lock_fd;
     size_t                   n, rootfs_len;
     nxt_array_t              *mounts;
     const u_char             *rootfs_path;
@@ -982,6 +992,8 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
         return;
     }
 
+    lock_fd = nxt_isolation_lock_rootfs(task, process, rootfs_fd);
+
     automount = &process->isolation.automount;
     mounts = process->isolation.mounts;
     n = mounts->nelts;
@@ -1006,7 +1018,86 @@ nxt_isolation_unmount_all(nxt_task_t *task, nxt_process_t *process)
                                   mnt[n].dst + rootfs_len + 1);
     }
 
+    if (lock_fd != -1) {
+        close(lock_fd);
+    }
+
     close(rootfs_fd);
+}
+
+
+/*
+ * After a restart the new prototype can mount in the rootfs while the main
+ * process unmounts the mounts of the old one, at the same directories.  The
+ * new prototype opens a directory and then mounts on it, and an unmount
+ * between the two makes mount() fail with ENOENT.  An unmount that runs at
+ * the same time as a mount can also take both mounts.  So each side does its
+ * work under a lock on the rootfs directory.  Then either the old mounts are
+ * gone first, or the new ones are on top, and one of each stays.
+ *
+ * Every user who can read the directory can lock it, too, and this runs in
+ * the main process, so do not wait for long.  Without the lock both sides
+ * work as described above.
+ *
+ * Returns the fd that holds the lock, or -1.  No lock is needed in a mount
+ * namespace, because the main process unmounts nothing then, and without a
+ * destination to mount.
+ */
+
+static int
+nxt_isolation_lock_rootfs(nxt_task_t *task, nxt_process_t *process,
+    int rootfs_fd)
+{
+    int                   fd;
+    nxt_err_t             err;
+    nxt_monotonic_time_t  now, start;
+
+#if (NXT_HAVE_CLONE_NEWNS)
+    if (nxt_is_clone_flag_set(process->isolation.clone.flags, NEWNS)
+        || !nxt_isolation_has_mounts(process))
+    {
+        return -1;
+    }
+#endif
+
+    /* flock() does not work with an O_PATH fd. */
+    fd = openat(rootfs_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    if (nxt_slow_path(fd == -1)) {
+        nxt_log(task, NXT_LOG_WARN, "open rootfs(%s) for the lock %E",
+                process->isolation.rootfs, nxt_errno);
+        return -1;
+    }
+
+    nxt_monotonic_time(&start);
+
+    for ( ;; ) {
+        if (nxt_fast_path(flock(fd, LOCK_EX | LOCK_NB) == 0)) {
+            return fd;
+        }
+
+        err = nxt_errno;
+
+        /* EWOULDBLOCK of flock() is EAGAIN on every system with a rootfs. */
+        if (err != NXT_EAGAIN && err != NXT_EINTR) {
+            break;
+        }
+
+        nxt_monotonic_time(&now);
+
+        if (now.monotonic - start.monotonic >= NXT_ISOLATION_LOCK_TIMEOUT) {
+            break;
+        }
+
+        nxt_nanosleep(NXT_ISOLATION_LOCK_DELAY);
+    }
+
+    nxt_log(task, NXT_LOG_WARN, "flock(rootfs %s) %E",
+            process->isolation.rootfs, err);
+
+    close(fd);
+
+    return -1;
 }
 
 
@@ -1332,13 +1423,20 @@ nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
     return ret;
 }
 
+
+void
+nxt_isolation_test_unmount_all(nxt_task_t *task, nxt_process_t *process)
+{
+    nxt_isolation_unmount_all(task, process);
+}
+
 #endif
 
 
 nxt_int_t
 nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
 {
-    int                      rootfs_fd, mnt_dst_fd;
+    int                      rootfs_fd, lock_fd, mnt_dst_fd;
     u_char                   *mounted;
     size_t                   i, n, rootfs_len;
     nxt_int_t                ret;
@@ -1427,6 +1525,8 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
         return NXT_ERROR;
     }
 
+    lock_fd = nxt_isolation_lock_rootfs(task, process, rootfs_fd);
+
     for (i = 0; i < n; i++) {
         dst = mnt[i].dst;
 
@@ -1472,10 +1572,9 @@ nxt_isolation_prepare_rootfs(nxt_task_t *task, nxt_process_t *process)
         mounted[i] = 1;
     }
 
-    nxt_free(mounted);
-    close(rootfs_fd);
+    ret = NXT_OK;
 
-    return NXT_OK;
+    goto done;
 
 undo:
 
@@ -1500,10 +1599,18 @@ undo:
         }
     }
 
+    ret = NXT_ERROR;
+
+done:
+
+    if (lock_fd != -1) {
+        close(lock_fd);
+    }
+
     nxt_free(mounted);
     close(rootfs_fd);
 
-    return NXT_ERROR;
+    return ret;
 }
 
 

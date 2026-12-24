@@ -522,6 +522,8 @@ nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
     size_t size);
 nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
 void nxt_http_request_error_handler(nxt_task_t *task, void *obj, void *data);
+void nxt_http_request_body_cancel(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_buf_t *out);
 void nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data);
 
 nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
@@ -643,6 +645,7 @@ void nxt_h1p_websocket_first_frame_start(nxt_task_t *task,
 void nxt_h1p_websocket_frame_start(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *ws_frame);
 void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
+void nxt_h1p_websocket_pong_next(nxt_task_t *task, nxt_http_request_t *r);
 void nxt_h1p_complete_buffers(nxt_task_t *task, nxt_h1proto_t *h1p,
     nxt_bool_t all);
 nxt_msec_t nxt_h1p_conn_request_timer_value(nxt_conn_t *c, uintptr_t data);

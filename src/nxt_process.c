@@ -885,7 +885,7 @@ nxt_process_setup(nxt_task_t *task, nxt_process_t *process)
     rt     = thread->runtime;
 
     if (process->parent_port == rt->port_by_type[NXT_PROCESS_PROTOTYPE]) {
-        nxt_app_set_logs();
+        nxt_app_set_logs(process);
     }
 
     nxt_random_init(&thread->random);
@@ -1130,12 +1130,13 @@ nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process)
 static nxt_int_t
 nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
 {
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_buf_t      *buf;
-    nxt_int_t      ret;
-    nxt_port_t     *my_port, *main_port;
-    nxt_runtime_t  *rt;
+    uint32_t               stream;
+    nxt_fd_t               fd;
+    nxt_buf_t              *buf;
+    nxt_int_t              ret;
+    nxt_port_t             *my_port, *main_port;
+    nxt_runtime_t          *rt;
+    nxt_port_msg_whoami_t  whoami;
 
     rt = task->thread->runtime;
 
@@ -1146,12 +1147,16 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, my_port, &nxt_process_whoami_port_handlers);
 
-    buf = nxt_buf_mem_alloc(main_port->mem_pool, sizeof(nxt_pid_t), 0);
+    buf = nxt_buf_mem_alloc(main_port->mem_pool, sizeof(whoami), 0);
     if (nxt_slow_path(buf == NULL)) {
         return NXT_ERROR;
     }
 
-    buf->mem.free = nxt_cpymem(buf->mem.free, &nxt_ppid, sizeof(nxt_pid_t));
+    nxt_memzero(&whoami, sizeof(whoami));
+    whoami.ppid = nxt_ppid;
+    whoami.own_stderr = process->own_stderr;
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &whoami, sizeof(whoami));
 
     stream = nxt_port_rpc_register_handler(task, my_port,
                                            nxt_process_whoami_ok,

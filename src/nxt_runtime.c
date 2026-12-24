@@ -1667,6 +1667,13 @@ nxt_runtime_log_files_create(nxt_task_t *task, nxt_runtime_t *rt)
                             NXT_FILE_OWNER_ACCESS);
 
         if (ret != NXT_OK) {
+            /* This goes to stderr: there is no log file yet. */
+            nxt_alert(task, "unable to open the log file: open(\"%FN\") "
+                      "failed %E", file->name, file->error);
+
+            /* The pid file is not created yet: nothing to remove at exit. */
+            rt->pid_file = NULL;
+
             return NXT_ERROR;
         }
 
