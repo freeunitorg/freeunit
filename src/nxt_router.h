@@ -17,6 +17,14 @@ typedef struct nxt_http_request_s  nxt_http_request_t;
 #include <nxt_router_request.h>
 
 
+/*
+ * The body of the first message of the router to the controller: the modules
+ * that could not be loaded.
+ */
+#define NXT_ROUTER_NO_HTTP1      1
+#define NXT_ROUTER_NO_LIMIT_REQ  2
+
+
 typedef struct nxt_http_action_s               nxt_http_action_t;
 typedef struct nxt_http_routes_s               nxt_http_routes_t;
 typedef struct nxt_http_forward_s              nxt_http_forward_t;
@@ -49,6 +57,8 @@ typedef struct {
     nxt_router_access_log_t  *access_log;
     /* The live logs of all configurations; under the lock. */
     nxt_queue_t              access_logs;
+    /* The live "limit_req" zones of all configurations; under the lock. */
+    nxt_queue_t              limit_zones;
 } nxt_router_t;
 
 
@@ -69,6 +79,9 @@ typedef struct {
     nxt_tstr_cond_t                 log_cond;
     nxt_router_access_log_t         *access_log;
     nxt_router_access_log_format_t  *log_format;
+
+    /* Of nxt_http_limit_zone_conf_t; NULL without a "limit_req". */
+    nxt_array_t                     *limit_zones;
 
     /*
      * Compression state, allocated from mem_pool above and reachable from a

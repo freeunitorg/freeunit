@@ -15,6 +15,12 @@ if [ $NXT_HTTP1_MODULE = YES ]; then
     NXT_HTTP1_SUMMARY="module"
 fi
 
+NXT_LIMIT_REQ_SUMMARY="built in"
+
+if [ $NXT_LIMIT_REQ_MODULE = YES ]; then
+    NXT_LIMIT_REQ_SUMMARY="module"
+fi
+
 NXT_HTTP2_SUMMARY=$NXT_HAVE_NGHTTP2
 
 if [ $NXT_H2_MODULE = YES ]; then
@@ -48,6 +54,7 @@ Unit configuration summary:
   TLS support: ............... $NXT_TLS_SUMMARY
   HTTP/1 support: ............ $NXT_HTTP1_SUMMARY
   HTTP/2 support: ............ $NXT_HTTP2_SUMMARY
+  request limiter: ........... $NXT_LIMIT_REQ_SUMMARY
   zlib support: .............. $NXT_ZLIB
   zstd support: .............. $NXT_ZSTD
   brotli support: ............ $NXT_BROTLI

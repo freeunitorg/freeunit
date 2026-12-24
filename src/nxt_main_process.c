@@ -2045,6 +2045,16 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
 
                 nxt_process_close_ports(task, process);
 
+                if (init.type == NXT_PROCESS_CONTROLLER
+                    && rt->config_file != NULL
+                    && WIFEXITED(status)
+                    && WEXITSTATUS(status) == NXT_CONTROLLER_EXIT_CONFIG)
+                {
+                    nxt_main_start_exit(task);
+                    nxt_runtime_quit(task, 1);
+                    continue;
+                }
+
 #if (NXT_HAVE_UNIX_DOMAIN)
                 if (init.type == NXT_PROCESS_ROUTER) {
                     /*
@@ -2221,6 +2231,8 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 static nxt_int_t
 nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 {
+    int               ret;
+    mode_t            mask;
     nxt_err_t         err;
     nxt_socket_t      s;
 
@@ -2270,8 +2282,18 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
 #endif
 
-    if (bind(s, &sa->u.sockaddr, sa->socklen) != 0) {
-        err = nxt_errno;
+    /*
+     * bind() creates the file of a Unix socket with the mode 0666.  The
+     * mask has no effect on a socket of another family.
+     */
+    mask = umask(0111);
+
+    ret = bind(s, &sa->u.sockaddr, sa->socklen);
+    err = nxt_errno;
+
+    (void) umask(mask);
+
+    if (ret != 0) {
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
@@ -2317,18 +2339,13 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
     if (sa->u.sockaddr.sa_family == AF_UNIX
         && sa->u.sockaddr_un.sun_path[0] != '\0')
     {
-        char          *filename;
         nxt_thread_t  *thr;
 
-        filename = sa->u.sockaddr_un.sun_path;
+        /* The socket works without this too, so a failure is only logged. */
 
-        if (chmod(filename, 0666) != 0) {
-            ls->end = nxt_sprintf(ls->start, ls->end,
-                                  "chmod(\\\"%s\\\") failed %E",
-                                  filename, nxt_errno);
-            (void) unlink(filename);
-            goto fail;
-        }
+        (void) nxt_file_socket_access((nxt_file_name_t *)
+                                          sa->u.sockaddr_un.sun_path,
+                                      0666, (uid_t) -1, (gid_t) -1);
 
         thr = nxt_thread();
         nxt_runtime_listen_socket_add(thr->runtime, sa);

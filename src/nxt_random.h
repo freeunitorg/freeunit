@@ -17,7 +17,7 @@ typedef struct {
 
 
 void nxt_random_init(nxt_random_t *r);
-uint32_t nxt_random(nxt_random_t *r);
+NXT_HTTP_API uint32_t nxt_random(nxt_random_t *r);
 
 #if (NXT_TESTS)
 nxt_int_t nxt_random_test(nxt_thread_t *thr);

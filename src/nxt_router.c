@@ -24,6 +24,7 @@
 #include <nxt_span.h>
 #include <nxt_checked.h>
 #include <nxt_http_compression.h>
+#include <nxt_http_limit_req.h>
 #include <nxt_usdt.h>
 
 #if (NXT_HAVE_OTEL)
@@ -695,6 +696,7 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
     nxt_queue_init(&router->sockets);
     nxt_queue_init(&router->apps);
     nxt_queue_init(&router->access_logs);
+    nxt_queue_init(&router->limit_zones);
 
     nxt_router = router;
 
@@ -711,20 +713,35 @@ static void
 nxt_router_greet_controller(nxt_task_t *task, nxt_port_t *controller_port)
 {
     nxt_buf_t  *b;
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
+    uint8_t    missing;
+#endif
 
     b = NULL;
 
-#if (NXT_HAVE_HTTP1_MODULE)
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
     /*
-     * A body says that there is no HTTP/1 module: the controller must
-     * refuse "listeners".  If the allocation fails, the controller accepts
-     * them, and nxt_router_conf_create() does not open them.
+     * A body says which modules there are not: the controller must refuse
+     * "listeners" without HTTP/1, and "limit_req" without the limiter.  If
+     * the allocation fails, the controller accepts them, and
+     * nxt_router_conf_create() does not open the listeners, and
+     * nxt_http_limit_req_init() refuses the limits.
      */
-    if (nxt_slow_path(task->thread->runtime->http1_missing)) {
+    missing = 0;
+
+    if (task->thread->runtime->http1_missing) {
+        missing |= NXT_ROUTER_NO_HTTP1;
+    }
+
+    if (task->thread->runtime->limit_req_missing) {
+        missing |= NXT_ROUTER_NO_LIMIT_REQ;
+    }
+
+    if (nxt_slow_path(missing != 0)) {
         b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, 1, 0);
 
         if (nxt_fast_path(b != NULL)) {
-            *b->mem.free++ = 1;
+            *b->mem.free++ = missing;
         }
     }
 #endif
@@ -2466,6 +2483,9 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_status_report_t      *report;
     nxt_router_access_log_t  *access_log;
     uint64_t                 access_log_lost;
+    nxt_queue_link_t         *lnk;
+    nxt_http_limit_zone_t    *zone;
+    nxt_status_limit_zone_t  *zone_stat;
 
     port = nxt_runtime_port_find(task->thread->runtime,
                                  msg->port_msg.pid,
@@ -2488,6 +2508,28 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         alloc += sizeof(nxt_status_app_t) + app->name.length;
 
     } nxt_queue_loop;
+
+    /*
+     * The "limit_req" zones of the applied configuration.  Only this thread
+     * adds a zone or applies a configuration; a worker thread can remove
+     * one.  So the zones to report can only become fewer before the report
+     * is filled below.
+     */
+
+    nxt_thread_spin_lock(&nxt_router->lock);
+
+    for (lnk = nxt_queue_first(&nxt_router->limit_zones);
+         lnk != nxt_queue_tail(&nxt_router->limit_zones);
+         lnk = nxt_queue_next(lnk))
+    {
+        zone = nxt_queue_link_data(lnk, nxt_http_limit_zone_t, link);
+
+        if (zone->current) {
+            alloc += sizeof(nxt_status_limit_zone_t) + zone->name.length;
+        }
+    }
+
+    nxt_thread_spin_unlock(&nxt_router->lock);
 
     b = nxt_buf_mem_alloc(port->mem_pool, alloc, 0);
     if (nxt_slow_path(b == NULL)) {
@@ -2578,6 +2620,48 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         report->apps_count++;
         app_stat++;
     } nxt_queue_loop;
+
+    report->limit_zones_count = 0;
+    zone_stat = nxt_status_limit_zones(report);
+
+    nxt_thread_spin_lock(&nxt_router->lock);
+
+    for (lnk = nxt_queue_first(&nxt_router->limit_zones);
+         lnk != nxt_queue_tail(&nxt_router->limit_zones);
+         lnk = nxt_queue_next(lnk))
+    {
+        zone = nxt_queue_link_data(lnk, nxt_http_limit_zone_t, link);
+
+        if (!zone->current) {
+            continue;
+        }
+
+        p -= zone->name.length;
+
+        nxt_memcpy(p, zone->name.start, zone->name.length);
+
+        zone_stat->name.length = zone->name.length;
+        zone_stat->name.start = (u_char *) (p - b->mem.pos);
+
+        /* The counters change under the zone lock; it nests in ours. */
+
+        nxt_thread_spin_lock(&zone->zone->lock);
+
+        zone_stat->keys = zone->zone->keys_used;
+        zone_stat->keys_max = zone->zone->keys_max;
+        zone_stat->passed = zone->zone->passed;
+        zone_stat->rejected = zone->zone->rejected;
+        zone_stat->rejected_dry_run = zone->zone->rejected_dry_run;
+        zone_stat->evicted = zone->zone->evicted;
+        zone_stat->overflow = zone->zone->overflowed;
+
+        nxt_thread_spin_unlock(&zone->zone->lock);
+
+        report->limit_zones_count++;
+        zone_stat++;
+    }
+
+    nxt_thread_spin_unlock(&nxt_router->lock);
 
     type = NXT_PORT_MSG_RPC_READY_LAST;
 
@@ -2916,6 +3000,8 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
     nxt_queue_add(&router->sockets, &updating_sockets);
     nxt_queue_add(&router->sockets, &creating_sockets);
 
+    nxt_http_limit_req_zones_apply(task, rtcf);
+
     if (router->access_log != rtcf->access_log) {
         nxt_router_access_log_use(&router->lock, rtcf->access_log);
 
@@ -3037,6 +3123,8 @@ nxt_router_conf_ready(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
 
         nxt_router_access_log_release(task, lock, rtcf->access_log);
 
+        nxt_http_limit_req_zones_release(task, lock, rtcf);
+
         nxt_tstr_state_release(rtcf->tstr_state);
 
         nxt_mp_destroy(rtcf->mem_pool);
@@ -3110,6 +3198,8 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
     nxt_router_engines_abort(task, tmcf);
 
     nxt_router_access_log_release(task, &router->lock, rtcf->access_log);
+
+    nxt_http_limit_req_zones_release(task, &router->lock, rtcf);
 
 #if (NXT_TLS)
     /*
@@ -6761,6 +6851,8 @@ nxt_router_conf_release(nxt_task_t *task, nxt_socket_conf_joint_t *joint)
         nxt_router_apps_hash_use(task, rtcf, -1);
 
         nxt_router_access_log_release(task, lock, rtcf->access_log);
+
+        nxt_http_limit_req_zones_release(task, lock, rtcf);
 
         nxt_tstr_state_release(rtcf->tstr_state);
 
