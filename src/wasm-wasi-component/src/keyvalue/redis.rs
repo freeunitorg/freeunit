@@ -262,6 +262,48 @@ impl KvBackend for RedisStore {
         Ok(matches!(reply, Reply::Simple(v) if v == b"1"))
     }
 
+    /// One command for the whole batch.
+    fn get_many(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<Option<Vec<u8>>>, KvError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<&[u8]> = vec![b"MGET"];
+        args.extend(keys.iter().map(|k| k.as_bytes()));
+        match self.call(&args)? {
+            Reply::Array(a) if a.len() == keys.len() => Ok(a
+                .into_iter()
+                .map(|v| match v {
+                    Reply::Simple(v) => Some(v),
+                    _ => None,
+                })
+                .collect()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    fn set_many(&self, pairs: &[(String, Vec<u8>)]) -> Result<(), KvError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&[u8]> = vec![b"MSET"];
+        for (k, v) in pairs {
+            args.extend([k.as_bytes(), v.as_slice()]);
+        }
+        self.call(&args).map(drop)
+    }
+
+    fn delete_many(&self, keys: &[String]) -> Result<(), KvError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&[u8]> = vec![b"DEL"];
+        args.extend(keys.iter().map(|k| k.as_bytes()));
+        self.call(&args).map(drop)
+    }
+
     fn list_keys(
         &self,
         cursor: u64,

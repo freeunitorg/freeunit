@@ -18,6 +18,10 @@
 //!   new application configuration, an application restart, a `unitd`
 //!   restart).  `atomics` is linked: one lock covers every worker.
 //!
+//! * "redis", "sqlite", "postgresql", "mysql": `redis::RedisStore` and
+//!   `sql::SqlStore`.  The data lives in a server or a file and outlives
+//!   the application.  `atomics` is linked.
+//!
 //! Why not `wasmtime-wasi-keyvalue`: its in-memory backend copies the preset
 //! data into each bucket on `open()`, and writes go to that copy only.  The
 //! copy is dropped with the request's `Store`, so nothing survives between
@@ -31,6 +35,9 @@
 
 pub mod redis;
 pub mod shm;
+pub mod sql;
+#[cfg(test)]
+mod suite;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
@@ -68,6 +75,9 @@ pub enum Scope {
     Process,
     Host,
     Redis,
+    Sqlite,
+    PostgreSql,
+    MySql,
 }
 
 /// Where the data of one application lives.  One bucket, so no bucket
@@ -120,6 +130,48 @@ pub trait KvBackend: Send + Sync {
         &self,
         cursor: u64,
     ) -> Result<(Vec<String>, Option<u64>), KvError>;
+
+    /// One page of the keys that start with `prefix`.  A page can be empty
+    /// and still have a next one.
+    fn list_bucket(
+        &self,
+        prefix: &str,
+        cursor: u64,
+    ) -> Result<(Vec<String>, Option<u64>), KvError> {
+        let (mut keys, next) = self.list_keys(cursor)?;
+        keys.retain(|k| k.starts_with(prefix));
+        Ok((keys, next))
+    }
+
+    /// Delete every key that starts with `prefix`.
+    fn delete_bucket(&self, prefix: &str) -> Result<(), KvError> {
+        let mut cursor = Some(0);
+        while let Some(c) = cursor {
+            let (keys, next) = self.list_bucket(prefix, c)?;
+            for k in keys {
+                self.delete(&k)?;
+            }
+            cursor = next;
+        }
+        Ok(())
+    }
+
+    /// The values of `keys`, in their order.  A store behind a connection
+    /// asks for all of them at once.
+    fn get_many(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<Option<Vec<u8>>>, KvError> {
+        keys.iter().map(|k| self.get(k)).collect()
+    }
+
+    fn set_many(&self, pairs: &[(String, Vec<u8>)]) -> Result<(), KvError> {
+        pairs.iter().try_for_each(|(k, v)| self.set(k, v))
+    }
+
+    fn delete_many(&self, keys: &[String]) -> Result<(), KvError> {
+        keys.iter().try_for_each(|k| self.delete(k))
+    }
 
     /// `atomics::increment`: the value is a decimal number in ASCII, as in
     /// `wasmtime-wasi-keyvalue`; a missing key counts as 0.
@@ -386,9 +438,7 @@ impl keyvalue::store::HostBucket for KvView<'_> {
         cursor: Option<u64>,
     ) -> Result<keyvalue::store::KeyResponse, KvError> {
         let (store, p) = self.bucket(&bucket)?;
-        // A page of the store can have no key of this bucket.
-        let (mut keys, cursor) = store.list_keys(cursor.unwrap_or(0))?;
-        keys.retain(|k| k.starts_with(p));
+        let (mut keys, cursor) = store.list_bucket(p, cursor.unwrap_or(0))?;
         keys.iter_mut().for_each(|k| drop(k.drain(..p.len())));
         Ok(keyvalue::store::KeyResponse { keys, cursor })
     }
@@ -406,11 +456,14 @@ impl keyvalue::batch::Host for KvView<'_> {
         keys: Vec<String>,
     ) -> Result<Vec<Option<(String, Vec<u8>)>>, KvError> {
         let (store, p) = self.bucket(&bucket)?;
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            out.push(store.get(&format!("{p}{k}"))?.map(|v| (k, v)));
-        }
-        Ok(out)
+        let full: Vec<String> =
+            keys.iter().map(|k| format!("{p}{k}")).collect();
+        let values = store.get_many(&full)?;
+        Ok(keys
+            .into_iter()
+            .zip(values)
+            .map(|(k, v)| v.map(|v| (k, v)))
+            .collect())
     }
 
     /// Not all-or-nothing: the batch interface is eventually consistent,
@@ -421,10 +474,11 @@ impl keyvalue::batch::Host for KvView<'_> {
         key_values: Vec<(String, Vec<u8>)>,
     ) -> Result<(), KvError> {
         let (store, p) = self.bucket(&bucket)?;
-        for (k, v) in key_values {
-            store.set(&format!("{p}{k}"), &v)?;
-        }
-        Ok(())
+        let pairs: Vec<_> = key_values
+            .into_iter()
+            .map(|(k, v)| (format!("{p}{k}"), v))
+            .collect();
+        store.set_many(&pairs)
     }
 
     fn delete_many(
@@ -433,10 +487,8 @@ impl keyvalue::batch::Host for KvView<'_> {
         keys: Vec<String>,
     ) -> Result<(), KvError> {
         let (store, p) = self.bucket(&bucket)?;
-        for k in keys {
-            store.delete(&format!("{p}{k}"))?;
-        }
-        Ok(())
+        let keys: Vec<_> = keys.iter().map(|k| format!("{p}{k}")).collect();
+        store.delete_many(&keys)
     }
 }
 
@@ -502,15 +554,7 @@ impl expirable::Host for KvView<'_> {
         bucket: Resource<KvBucket>,
     ) -> Result<(), KvError> {
         let (store, p) = self.bucket(&bucket)?;
-        let mut cursor = Some(0);
-        while let Some(c) = cursor {
-            let (keys, next) = store.list_keys(c)?;
-            for k in keys.iter().filter(|k| k.starts_with(p)) {
-                store.delete(k)?;
-            }
-            cursor = next;
-        }
-        Ok(())
+        store.delete_bucket(p)
     }
 }
 

@@ -133,6 +133,9 @@ unsafe extern "C" fn setup(
                 match std::slice::from_raw_parts(s.start, s.length) {
                     b"host" => keyvalue::Scope::Host,
                     b"redis" => keyvalue::Scope::Redis,
+                    b"sqlite" => keyvalue::Scope::Sqlite,
+                    b"postgresql" => keyvalue::Scope::PostgreSql,
+                    b"mysql" => keyvalue::Scope::MySql,
                     _ => keyvalue::Scope::Process,
                 }
             };
@@ -151,14 +154,14 @@ unsafe extern "C" fn setup(
                 _ => None,
             };
 
-            // "server": the address of the Redis, "scope": "redis" only.
+            // "server": where the data lives, if not in memory.
             let server_ptr = bindings::nxt_conf_get_object_member(
                 wasm_conf.keyvalue,
                 &mut bindings::nxt_string("server"),
                 ptr::null_mut(),
             );
             let server = if server_ptr.is_null() {
-                "127.0.0.1:6379".to_string()
+                String::new()
             } else {
                 let mut s = bindings::nxt_string("");
                 bindings::nxt_conf_get_string(server_ptr, &mut s);
@@ -300,7 +303,8 @@ struct KvConfig {
     /// With "scope": "host", the store the prototype mapped before it
     /// forked this worker.
     host: Option<Arc<keyvalue::shm::HostStore>>,
-    /// With "scope": "redis", the address of the server.
+    /// The address of the Redis, the file of SQLite, the URL of the
+    /// database, or empty.
     server: String,
     /// With "scope": "redis", what AUTH sends.
     password: Option<String>,
@@ -341,6 +345,40 @@ impl Epoch {
 
         self.ticker.ticking()
     }
+}
+
+/// The store of this worker.  A connection is made by the first request
+/// that needs one.
+fn new_store(conf: &KvConfig) -> Result<Arc<dyn keyvalue::KvBackend>> {
+    use keyvalue::{redis::RedisStore, sql::SqlStore, ProcessStore, Scope};
+
+    if let Some(host) = &conf.host {
+        return Ok(host.clone());
+    }
+    let mut server = conf.server.clone();
+    if server.is_empty() {
+        match conf.scope {
+            Scope::Process => {}
+            Scope::Redis => server = "127.0.0.1:6379".to_string(),
+            _ => bail!("\"keyvalue\" needs a \"server\" for this \"scope\""),
+        }
+    }
+    Ok(match conf.scope {
+        Scope::Redis => {
+            Arc::new(RedisStore::new(server, conf.password.clone()))
+        }
+        #[cfg(feature = "kv-sqlite")]
+        Scope::Sqlite => Arc::new(SqlStore::sqlite(server)),
+        #[cfg(feature = "kv-postgresql")]
+        Scope::PostgreSql => Arc::new(SqlStore::postgresql(server)),
+        #[cfg(feature = "kv-mysql")]
+        Scope::MySql => Arc::new(SqlStore::mysql(server)),
+        Scope::Process | Scope::Host => {
+            Arc::new(ProcessStore::new(conf.max_size))
+        }
+        #[allow(unreachable_patterns)]
+        _ => bail!("this module was built without the store in \"scope\""),
+    })
 }
 
 impl GlobalState {
@@ -422,19 +460,7 @@ impl GlobalState {
                 .map_err(|e| {
                     e.context("failed to add wasi:keyvalue to linker")
                 })?;
-                let kv: Arc<dyn keyvalue::KvBackend> = match &conf.host {
-                    Some(host) => host.clone(),
-                    None if conf.scope == keyvalue::Scope::Redis => {
-                        Arc::new(keyvalue::redis::RedisStore::new(
-                            conf.server.clone(),
-                            conf.password.clone(),
-                        ))
-                    }
-                    None => {
-                        Arc::new(keyvalue::ProcessStore::new(conf.max_size))
-                    }
-                };
-                Some(kv)
+                Some(new_store(conf)?)
             }
             None => None,
         };

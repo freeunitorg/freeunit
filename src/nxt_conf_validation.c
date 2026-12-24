@@ -4690,29 +4690,37 @@ nxt_conf_vldt_wasm_wc_kv_size(nxt_conf_validation_t *vldt,
  * "keyvalue": {"scope"} says who shares the store: "process" (the default)
  * gives each worker process its own store; "host" gives all worker
  * processes of the application one store in shared memory, which the
- * prototype maps before it forks them.
+ * prototype maps before it forks them.  The others keep the data in the
+ * server or file that "server" names.
  */
 
 static nxt_int_t
 nxt_conf_vldt_wasm_wc_kv_scope(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data)
 {
-    nxt_str_t  scope;
+    nxt_str_t   scope;
+    nxt_uint_t  i;
 
-    static const nxt_str_t  process = nxt_string("process");
-    static const nxt_str_t  host = nxt_string("host");
-    static const nxt_str_t  redis = nxt_string("redis");
+    static const nxt_str_t  scopes[] = {
+        nxt_string("process"),
+        nxt_string("host"),
+        nxt_string("redis"),
+        nxt_string("sqlite"),
+        nxt_string("postgresql"),
+        nxt_string("mysql"),
+    };
 
     nxt_conf_get_string(value, &scope);
 
-    if (nxt_strstr_eq(&scope, &process) || nxt_strstr_eq(&scope, &host)
-        || nxt_strstr_eq(&scope, &redis))
-    {
-        return NXT_OK;
+    for (i = 0; i < nxt_nitems(scopes); i++) {
+        if (nxt_strstr_eq(&scope, &scopes[i])) {
+            return NXT_OK;
+        }
     }
 
     return nxt_conf_vldt_error(vldt, "The \"scope\" must be \"process\""
-                               ", \"host\" or \"redis\".");
+                               ", \"host\", \"redis\", \"sqlite\""
+                               ", \"postgresql\" or \"mysql\".");
 }
 
 
