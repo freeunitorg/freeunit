@@ -1931,10 +1931,10 @@ nxt_port_read_close(nxt_port_t *port)
 /*
  * Handles now every message that is already in the queue or the socket of
  * the port, on the engine that reads it.  The engine may not have seen the
- * socket event yet, so the socket is read until EAGAIN.  One limit: the read
- * stops at a READ_SOCKET mark whose socket message has not come yet, and the
- * queue messages behind that mark wait for it.  A port that does not read
- * yet, or no longer reads, is left alone.  Call it only from work
+ * socket event yet, so the socket is read until EAGAIN.  A READ_SOCKET mark
+ * whose socket message has not come yet does not stop the read: the queue
+ * messages behind it are handled.  A port that does not read yet, or no
+ * longer reads, is left alone.  Call it only from work
  * posted to that engine, never from a handler of the same port: there it
  * would handle the next messages before the current one is done.
  */

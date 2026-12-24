@@ -494,6 +494,8 @@ nxt_port_orphan_mark_test_open(nxt_port_orphan_mark_test_t *t,
 
     nxt_queue_init(&t->router.engines);
     nxt_queue_insert_tail(&t->router.engines, &t->engine->link0);
+    nxt_queue_init(&t->rt->engines);
+    nxt_queue_insert_tail(&t->rt->engines, &t->engine->link);
 
     t->engine->port = t->port;
     nxt_router = &t->router;
