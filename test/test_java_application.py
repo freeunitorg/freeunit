@@ -1080,6 +1080,28 @@ def test_java_application_get_header_names_each():
     assert names(**{'X-Same': ['1', '2'], 'x-same': '3'}) == base + ['x-same']
 
 
+def test_java_application_response_headers():
+    client.load('response_headers')
+
+    headers = client.get()['headers']
+
+    # What the application reads back is what the client gets.
+    for name in ('X-Short', 'X-Long', 'X-Apart'):
+        sent = headers[name]
+        sent = sent if isinstance(sent, list) else [sent]
+
+        assert headers[f'Values-{name}'] == ','.join(sent), name
+
+    assert headers['X-Short'] == '3'
+    assert headers['X-Long'] == '33'
+    assert headers['X-Apart'] == ['1', '2']
+
+    assert 'X-Removed' not in headers
+    assert headers['Values-X-Removed'] == ''
+
+    assert headers['Names'] == 'X-Short,X-Apart,X-Long,X-Case,X-Between'
+
+
 def test_java_application_header_int():
     client.load('header_int')
 
