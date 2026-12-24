@@ -62,6 +62,10 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        access control, and "--control-user" and "--control-group" only add
        to the peers that it accepts.
 
+    *) Bugfix: with some hundreds of applications, or with very long names
+       of applications, "GET /status" returned wrong names or the controller
+       process crashed.
+
     *) Bugfix: on SIGQUIT the router exited at once, so the responses of the
        requests that application processes completed during a graceful stop
        did not reach the clients. Now the router refuses new connections,
