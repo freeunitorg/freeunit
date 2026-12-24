@@ -2103,6 +2103,8 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
         return NXT_UNIT_OK;
     }
 
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+
     /*
      * The router sends a body part of a few bytes in the message itself
      * and not through shared memory.  The read buffer of the message does
@@ -2110,22 +2112,31 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
      */
     if (recv_msg->mmap == 0 && recv_msg->size > 0) {
         b = nxt_unit_mmap_buf_get(ctx);
-        if (nxt_slow_path(b == NULL)) {
-            nxt_unit_req_alert(req, "failed to allocate buf for a body part");
 
-            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        if (nxt_fast_path(b != NULL)) {
+            /* A buffer must be in a list before it can be released. */
+            nxt_unit_mmap_buf_insert(&recv_msg->incoming_buf, b);
 
-            return NXT_UNIT_ERROR;
+            b->free_ptr = nxt_unit_malloc(ctx, recv_msg->size);
+
+            if (nxt_slow_path(b->free_ptr == NULL)) {
+                nxt_unit_mmap_buf_release(b);
+                b = NULL;
+            }
         }
 
-        b->free_ptr = nxt_unit_malloc(ctx, recv_msg->size);
-        if (nxt_slow_path(b->free_ptr == NULL)) {
+        if (nxt_slow_path(b == NULL)) {
             nxt_unit_req_alert(req, "failed to allocate memory for a body "
                                "part");
 
-            nxt_unit_mmap_buf_release(b);
-
-            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+            /*
+             * With a data handler the application has the request already,
+             * so it is not released here.  In the other case nobody else
+             * knows the request.
+             */
+            if (lib->callbacks.data_handler == NULL) {
+                nxt_unit_request_done(req, NXT_UNIT_ERROR);
+            }
 
             return NXT_UNIT_ERROR;
         }
@@ -2136,8 +2147,6 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
         b->buf.start = b->free_ptr;
         b->buf.free = b->buf.start;
         b->buf.end = b->buf.start + recv_msg->size;
-
-        nxt_unit_mmap_buf_insert(&recv_msg->incoming_buf, b);
     }
 
     l = req->content_buf->end - req->content_buf->free;
@@ -2163,8 +2172,6 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
 
     req->content_fd = recv_msg->fd[0];
     recv_msg->fd[0] = -1;
-
-    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
 
     if (lib->callbacks.data_handler != NULL) {
         lib->callbacks.data_handler(req);
