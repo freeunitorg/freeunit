@@ -167,6 +167,8 @@ nxt_script_info_init(nxt_task_t *task, nxt_array_t *scripts)
         script = nxt_script_get(task, &item[i].name, item[i].fd);
 
         if (nxt_slow_path(script == NULL)) {
+            nxt_alert(task, "the stored script \"%V\" is not loaded",
+                      &item[i].name);
             continue;
         }
 
@@ -416,6 +418,7 @@ nxt_script_store_load(nxt_task_t *task, nxt_mp_t *mp)
         nxt_memzero(&file, sizeof(nxt_file_t));
 
         file.name = buf;
+        file.log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                             NXT_FILE_OWNER_ACCESS);
@@ -656,6 +659,8 @@ nxt_script_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     p = nxt_cpymem(file.name, rt->scripts.start, rt->scripts.length);
     p = nxt_cpymem(p, name.start, name.length + 1);
+
+    file.log_level = NXT_LOG_ERR;
 
     ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                         NXT_FILE_OWNER_ACCESS);
