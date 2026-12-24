@@ -1862,7 +1862,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
 
         new_file->name = file->name;
         new_file->fd = NXT_FILE_INVALID;
-        new_file->log_level = NXT_LOG_ALERT;
+        /* NXT_LOG_ALERT is zero, and zero means "do not log". */
+        new_file->log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, new_file, O_WRONLY | O_APPEND, O_CREAT,
                             NXT_FILE_OWNER_ACCESS);
