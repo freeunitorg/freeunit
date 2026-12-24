@@ -240,7 +240,9 @@ def test_njs_modules_replace_torn_file(requires_restart, skip_alert):
     not loaded at startup.  Uploading the module again must replace the
     whole file, not overwrite its head and keep the old tail."""
 
-    skip_alert(r'.*JS compile module.*failed.*')
+    skip_alert(
+        r'.*JS compile module.*failed.*', r'the stored script .* is not loaded'
+    )
 
     unit_stop()
 
@@ -275,7 +277,9 @@ def test_njs_modules_load_after_broken(requires_restart, skip_alert):
     """One stored module that does not compile must not hide the modules
     read after it at startup."""
 
-    skip_alert(r'.*JS compile module.*failed.*')
+    skip_alert(
+        r'.*JS compile module.*failed.*', r'the stored script .* is not loaded'
+    )
 
     unit_stop()
 
