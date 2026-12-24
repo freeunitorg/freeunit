@@ -1,5 +1,7 @@
+import grp
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -15,6 +17,7 @@ from conftest import unit_stop
 from unit.control import Control
 from unit.option import option
 from unit.unitd import Unitd
+from unit.utils import waitforfiles
 
 client = Control()
 
@@ -141,6 +144,58 @@ def test_listener_unix_mode_default_acl(temp_dir):
     assert 'success' in client.conf(conf(sock)), 'configure'
     assert mode(sock) == 0o666, 'all users can connect'
     assert client.get(sock_type='unix', addr=str(sock))['status'] == 200
+
+
+@pytest.mark.skipif(option.system != 'Linux', reason='requires Linux')
+def test_control_unix_mode_default_acl(unitd):
+    """The same for the control socket, which also gets its group."""
+
+    sock = default_acl(Path(unitd.dir) / 'acl') / 'control.unit.sock'
+    args = ['--control-mode', '0660']
+    gid = os.getegid()
+
+    if os.geteuid() == 0:
+        try:
+            gid = pwd.getpwnam('nobody').pw_gid
+            args += ['--control-group', grp.getgrgid(gid).gr_name]
+
+        except KeyError:
+            pass
+
+    unitd.control = str(sock)
+    unitd.start(*args)
+
+    assert waitforfiles(unitd.control), unitd.read_log()
+    assert mode(sock) == 0o660, 'the mode of the option'
+    assert sock.lstat().st_gid == gid, 'the group of the option'
+
+
+@pytest.mark.skipif(option.system != 'Linux', reason='requires Linux')
+def test_unix_mode_umask(unitd):
+    """The modes of the socket files do not depend on the umask of unitd,
+    and unitd has the same umask after it made the sockets."""
+
+    Path(unitd.state).mkdir()
+    Path(f'{unitd.state}/conf.json').write_text(
+        json.dumps(unitd.returning(200)), encoding='utf-8'
+    )
+
+    mask = os.umask(0o027)
+
+    try:
+        unitd.start()
+
+    finally:
+        os.umask(mask)
+
+    unitd.wait_for(lambda: answers(unitd), 'no answer from the listener')
+
+    assert mode(Path(unitd.control)) == 0o600, 'the control socket'
+    assert mode(Path(unitd.listener)) == 0o666, 'the listener socket'
+
+    status = Path(f'/proc/{unitd.process.pid}/status').read_text()
+
+    assert re.search(r'^Umask:\s+0027$', status, re.M), 'the umask of main'
 
 
 @requires_preload
