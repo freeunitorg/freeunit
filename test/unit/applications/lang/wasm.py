@@ -76,6 +76,7 @@ class ApplicationWasm(ApplicationProto):
         script,
         access_filesystem=None,
         malloc_handler='luw_malloc_handler',
+        request_init_handler=None,
         **kwargs,
     ):
         module = self.prepare_env(script)
@@ -93,6 +94,9 @@ class ApplicationWasm(ApplicationProto):
             'module_init_handler': 'luw_module_init_handler',
             'module_end_handler': 'luw_module_end_handler',
         }
+
+        if request_init_handler is not None:
+            app['request_init_handler'] = request_init_handler
 
         if access_filesystem is not None:
             app['access'] = {'filesystem': access_filesystem}
