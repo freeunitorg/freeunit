@@ -901,6 +901,77 @@ def test_java_application_server_name():
     assert resp['headers']['X-Server-Name'] == 'localhost', 'no host name'
 
 
+def test_java_application_local_port(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    assert 'success' in client.conf(
+        {
+            "*:8080": {"pass": "applications/addresses"},
+            "*:8081": {"pass": "applications/addresses"},
+            f"unix:{sock}": {"pass": "applications/addresses"},
+        },
+        'listeners',
+    )
+
+    for port in (port_map.port(8080), port_map.port(8081)):
+        headers = client.get(port=port)['headers']
+        assert headers['X-Local-Port'] == headers['X-Server-Port']
+        assert headers['X-Local-Port'] == str(port)
+        assert headers['X-Local-Addr'] == '127.0.0.1'
+        assert headers['X-Local-Name'] == '127.0.0.1'
+
+    headers = client.get(sock_type='unix', addr=sock)['headers']
+    assert headers['X-Local-Port'] == '0'
+    assert headers['X-Local-Name'] == 'unix'
+
+
+def test_java_application_remote_host(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    listener = {
+        "pass": "applications/addresses",
+        "forwarded": {
+            "client_ip": "X-Forwarded-For",
+            "source": ["127.0.0.1", "unix"],
+        },
+    }
+    assert 'success' in client.conf(
+        {"*:8080": listener, f"unix:{sock}": listener}, 'listeners'
+    )
+
+    def remote(xff=None, **kwargs):
+        headers = {'Host': 'localhost', 'Connection': 'close'}
+        if xff is not None:
+            headers['X-Forwarded-For'] = xff
+
+        headers = client.get(headers=headers, **kwargs)['headers']
+        return headers['X-Remote-Addr'], headers['X-Remote-Host']
+
+    assert remote() == ('127.0.0.1', '127.0.0.1')
+
+    for addr in ('192.0.2.7', '2001:db8::7', '::1', '1:2:3:4:5:6:7:8'):
+        assert remote(addr) == (addr, addr)
+
+    assert remote(sock_type='unix', addr=sock) == ('unix:', 'unix')
+
+
+def test_java_application_local_name_ipv6():
+    client.load('addresses')
+
+    assert 'success' in client.conf(
+        {"[::1]:8080": {"pass": "applications/addresses"}}, 'listeners'
+    )
+
+    headers = client.get(sock_type='ipv6')['headers']
+
+    assert headers['X-Local-Addr'] == '::1'
+    assert headers['X-Local-Name'] == '::1'
+    assert headers['X-Remote-Host'] == '::1'
+    assert headers['X-Local-Port'] == str(port_map.port(8080))
+
+
 def test_java_application_get_header():
     client.load('get_header')
 
@@ -1055,6 +1126,72 @@ def test_java_application_get_header_names():
     assert (
         headers['X-Reply-0'] != headers['X-Reply-1']
     ), 'get header names not equal'
+
+
+def test_java_application_get_header_names_each():
+    client.load('get_header_names')
+
+    def names(**kwargs):
+        headers = client.get(
+            headers={'Host': 'localhost', 'Connection': 'close', **kwargs}
+        )['headers']
+
+        return [
+            headers[f'X-Reply-{i}'].lower()
+            for i in range(len(headers))
+            if f'X-Reply-{i}' in headers
+        ]
+
+    base = ['host', 'connection']
+
+    assert names(**{'x-aba': '1', 'x-aar': '2'}) == base + ['x-aba', 'x-aar']
+    assert names(**{'x-aar': '1', 'x-aba': '2'}) == base + ['x-aar', 'x-aba']
+
+    # The same name gives one element, also when the case differs.
+    assert names(**{'X-Same': ['1', '2'], 'x-same': '3'}) == base + ['x-same']
+
+
+def test_java_application_response_headers():
+    client.load('response_headers')
+
+    headers = client.get()['headers']
+
+    # What the application reads back is what the client gets.
+    for name in ('X-Short', 'X-Long', 'X-Apart'):
+        sent = headers[name]
+        sent = sent if isinstance(sent, list) else [sent]
+
+        assert headers[f'Values-{name}'] == ','.join(sent), name
+
+    assert headers['X-Short'] == '3'
+    assert headers['X-Long'] == '33'
+    assert headers['X-Apart'] == ['1', '2']
+
+    assert 'X-Removed' not in headers
+    assert headers['Values-X-Removed'] == ''
+
+    assert headers['Names'] == 'X-Short,X-Apart,X-Long,X-Case,X-Between'
+
+
+def test_java_application_log(findall, wait_for_record):
+    client.load('log')
+
+    assert client.get()['status'] == 200
+
+    assert wait_for_record(r'ASCII text, end') is not None
+    assert (
+        wait_for_record(r'Текст не из ASCII, конец') is not None
+    )
+    assert wait_for_record(r'Request.isUserInRole: роль, конец') is not None
+
+    assert len(findall(r'Request.login: user-name$')) == 1
+    assert len(findall(r'Request.login: WARNING: .* is deprecated, in 1.38 ')) == 1
+    assert len(findall(r'second-argument')) == 0
+
+    assert len(findall(r'failed to send redirect: .* at index 15$')) == 1
+
+    # A debug build traces the calls of the application.
+    assert len(findall(r'^(?!.*\[debug\]).*/link\?value=')) == 0
 
 
 def test_java_application_header_int():

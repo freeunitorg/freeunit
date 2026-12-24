@@ -524,6 +524,16 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_time_parse_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+#if (NXT_INET6)
+    if (nxt_inet6_addr_test(thr) != NXT_OK) {
+        return 1;
+    }
+#endif
+
     if (nxt_msec_diff_test(thr, nxt_msec_less) != NXT_OK) {
         return 1;
     }
@@ -841,6 +851,10 @@ main(int argc, char **argv)
     }
 
     if (nxt_port_ctrunc_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_port_read_pending_test(thr) != NXT_OK) {
         return 1;
     }
 

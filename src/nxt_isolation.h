@@ -19,6 +19,8 @@ nxt_int_t nxt_isolation_change_root(nxt_task_t *task, nxt_process_t *process);
 nxt_int_t nxt_isolation_test_mount_dst_open(nxt_task_t *task, int rootfs_fd,
     const char *rel, nxt_bool_t create, nxt_bool_t fallback,
     nxt_bool_t *openat2_used, int *fdp);
+/* The unmount in the main process, for the same test. */
+void nxt_isolation_test_unmount_all(nxt_task_t *task, nxt_process_t *process);
 #endif
 #endif
 

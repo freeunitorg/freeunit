@@ -1,0 +1,52 @@
+[
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "tls": true
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "https",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8081,
+   "tls": true
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "https",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8082
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "http",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ }
+]

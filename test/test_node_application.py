@@ -380,6 +380,16 @@ def test_node_application_set_header_array_empty_first():
     assert 'Set-Cookie' not in resp['headers'], 'empty array first'
 
 
+def test_node_application_append_header():
+    client.load('append_header')
+
+    resp = client.get()
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Set-Cookie'] == ['a=1', 'b=2', 'c=3'], 'append'
+    assert resp['headers']['X-New'] == '1', 'no such header yet'
+    assert resp['body'] == 'true', 'returns the response'
+
+
 @pytest.mark.skip('not yet')
 def test_node_application_status_message():
     client.load('status_message')

@@ -246,12 +246,17 @@ static const nxt_http_request_state_t  nxt_http_proxy_header_read_state
 static void
 nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_buf_t           *out;
+    nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_field_t    *f, *field;
     nxt_http_request_t  *r;
 
     r = obj;
     peer = data;
+
+    /* When it is set here, nxt_http_proxy_error() does not release the peer. */
+    closed = peer->closed;
 
     r->status = peer->status;
 
@@ -269,7 +274,7 @@ nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data)
             f = nxt_http_resp_field_add(&r->resp, r->mem_pool);
             if (nxt_slow_path(f == NULL)) {
                 nxt_http_proxy_error(task, r, peer);
-                return;
+                goto fail;
             }
 
             *f = *field;
@@ -280,6 +285,29 @@ nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data)
     r->state = &nxt_http_proxy_read_state;
 
     nxt_http_request_header_send(task, r, nxt_http_proxy_send_body, peer);
+
+    if (nxt_fast_path(!r->error)) {
+        return;
+    }
+
+fail:
+
+    /*
+     * For example, a "response_headers" template failed.  The body handler of
+     * the proxy will not run.  If nxt_http_proxy_error() was called, it has
+     * closed an open peer and released the pool.
+     */
+
+    out = peer->body;
+    peer->body = NULL;
+
+    nxt_http_request_body_cancel(task, r, out);
+
+    if (closed || !peer->closed) {
+        nxt_http_proto[peer->protocol].peer_close(task, peer);
+
+        nxt_mp_release(r->mem_pool);
+    }
 }
 
 

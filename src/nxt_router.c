@@ -90,6 +90,28 @@ typedef struct {
 typedef struct nxt_router_start_timer_s  nxt_router_start_timer_t;
 
 
+/* Milliseconds to wait before an answer to an application is sent again. */
+#define NXT_ROUTER_REPLY_RETRY_MIN  5
+#define NXT_ROUTER_REPLY_RETRY_MAX  1000
+
+/* The answers that can wait for one process; libunit needs far fewer. */
+#define NXT_ROUTER_REPLY_MAX        1024
+
+
+typedef struct nxt_router_reply_s  nxt_router_reply_t;
+
+struct nxt_router_reply_s {
+    nxt_uint_t          type;
+    nxt_pid_t           pid;
+    nxt_port_id_t       reply_port;
+    uint32_t            stream;
+    nxt_pid_t           port_pid;  /* GET_PORT only. */
+    uint32_t            id;        /* Segment or port. */
+    nxt_bool_t          refusal;   /* Say so if the port is gone. */
+    nxt_router_reply_t  *next;
+};
+
+
 typedef struct {
     nxt_app_t                 *app;
     nxt_router_temp_conf_t    *temp_conf;
@@ -102,6 +124,7 @@ typedef struct {
     nxt_app_joint_t           *app_joint;
     nxt_router_start_timer_t  *start_timer;
     uint32_t                  generation;
+    nxt_pid_t                 peer;   /* START_PROCESS was sent to it. */
     uint8_t                   proto;  /* 1 bit */
     /*
      * Not a start attempt at all any more: the registration was put back on
@@ -111,6 +134,20 @@ typedef struct {
      */
     uint8_t                   expired;  /* 1 bit */
 } nxt_app_joint_rpc_t;
+
+
+/*
+ * A REMOVE_PID of an application process that waits until every worker
+ * engine has read its port, see nxt_router_remove_pid_handler().
+ */
+
+typedef struct {
+    nxt_work_t                work;
+    nxt_atomic_t              pending;
+    nxt_port_t                *port;
+    nxt_event_engine_t        *engine;
+    nxt_pid_t                 pid;
+} nxt_router_remove_pid_t;
 
 
 /*
@@ -234,6 +271,14 @@ static const char *nxt_router_get_port_check(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static const char *nxt_router_get_mmap_check(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static nxt_int_t nxt_router_send_mmap(nxt_task_t *task, nxt_port_t *port,
+    const nxt_router_reply_t *reply);
+static void nxt_router_reply(nxt_task_t *task, const nxt_router_reply_t *reply);
+static nxt_int_t nxt_router_reply_send(nxt_task_t *task,
+    const nxt_router_reply_t *reply);
+static void nxt_router_reply_later(nxt_task_t *task,
+    const nxt_router_reply_t *reply);
+static void nxt_router_reply_retry(nxt_task_t *task, void *obj, void *data);
 static void nxt_router_gate_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_quit_handler(nxt_task_t *task,
@@ -259,8 +304,20 @@ static void nxt_router_app_restart_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_status_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static nxt_int_t nxt_router_remove_pid_msg(nxt_port_recv_msg_t *msg,
+    nxt_pid_t *pid);
 static void nxt_router_remove_pid_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static void nxt_router_remove_pid(nxt_task_t *task, nxt_port_t *port,
+    nxt_pid_t pid);
+static void nxt_router_remove_pid_read(nxt_task_t *task, nxt_port_t *port,
+    void *data);
+static void nxt_router_remove_pid_cancel(nxt_task_t *task, nxt_port_t *port,
+    void *data);
+static void nxt_router_remove_pid_release(nxt_task_t *task,
+    nxt_router_remove_pid_t *rp);
+static void nxt_router_remove_pid_finish(nxt_task_t *task, void *obj,
+    void *data);
 
 static nxt_router_temp_conf_t *nxt_router_temp_conf(nxt_task_t *task);
 static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
@@ -418,7 +475,7 @@ static void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count, nxt_bool_t unaccounted);
 static void nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
     nxt_port_recv_msg_t *msg, nxt_app_joint_t *app_joint, uint32_t generation,
-    nxt_bool_t proto);
+    nxt_pid_t peer, nxt_bool_t proto);
 static void nxt_router_app_unaccounted_release(nxt_task_t *task,
     nxt_app_t *app);
 
@@ -485,9 +542,8 @@ static nxt_bool_t nxt_router_app_port_idle(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port);
 static nxt_bool_t nxt_router_app_port_busy(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, const char *reason);
-static void nxt_router_get_port_refuse(nxt_task_t *task,
-    nxt_port_recv_msg_t *msg, nxt_port_t *reply_port,
-    nxt_port_msg_get_port_t *get_port_msg);
+static nxt_int_t nxt_router_get_port_refuse(nxt_task_t *task,
+    nxt_port_t *reply_port, const nxt_router_reply_t *reply);
 static void nxt_router_get_port_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_get_mmap_handler(nxt_task_t *task,
@@ -511,6 +567,11 @@ static nxt_uint_t          nxt_router_drain_quiet;
 static nxt_atomic_t        nxt_router_drain_engines;
 static nxt_work_t          nxt_router_drain_close_work;
 static nxt_event_engine_t  *nxt_router_drain_main;
+
+/* The answers that wait, see nxt_router_reply_later(). */
+static nxt_router_reply_t  *nxt_router_replies;
+static nxt_timer_t         nxt_router_reply_timer;
+static nxt_msec_t          nxt_router_reply_delay;
 
 static const nxt_str_t http_prefix = nxt_string("HTTP_");
 static const nxt_str_t empty_prefix = nxt_string("");
@@ -698,6 +759,20 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
 
     nxt_log(task, NXT_LOG_INFO, "router started");
 
+#if (defined(__GLIBC__))
+    /*
+     * The first pthread_exit() in a process loads this library, and glibc
+     * aborts the process if it cannot.  A router thread exits also after a
+     * configuration that failed because no descriptor was free, and then the
+     * library cannot be opened.  So it is loaded here and stays loaded.
+     */
+    if (nxt_slow_path(dlopen("libgcc_s.so.1", RTLD_NOW) == NULL)) {
+        nxt_log(task, NXT_LOG_WARN, "dlopen(\"libgcc_s.so.1\") failed: "
+                "\"%s\"; the router may stop when one of its threads exits",
+                dlerror());
+    }
+#endif
+
 #if (NXT_TLS)
     rt->tls = nxt_service_get(rt->services, "SSL/TLS", "OpenSSL");
     if (nxt_slow_path(rt->tls == NULL)) {
@@ -864,6 +939,7 @@ nxt_router_start_app_process_handler(nxt_task_t *task, nxt_port_t *port,
 
     app_joint_rpc->app_joint = app->joint;
     app_joint_rpc->generation = app->generation;
+    app_joint_rpc->peer = dport->pid;
     app_joint_rpc->proto = (b != NULL);
     app_joint_rpc->start_timer = st;
 
@@ -2022,6 +2098,11 @@ nxt_router_new_port_check(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return "not a new port of the sender";
     }
 
+    /* nxt_port_close() takes a port without a descriptor for a closed one. */
+    if (nxt_slow_path(msg->fd[0] == -1)) {
+        return "new port without a descriptor";
+    }
+
     return NULL;
 }
 
@@ -2925,21 +3006,119 @@ nxt_router_app_process_remove_pid(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+/*
+ * The pid of a REMOVE_PID.  The message holds the pid and nothing more, as
+ * in nxt_main_gate_remove_pid().  A message whose shared memory record was
+ * refused has no buffer.
+ */
+
+static nxt_int_t
+nxt_router_remove_pid_msg(nxt_port_recv_msg_t *msg, nxt_pid_t *pid)
+{
+    nxt_span_t  span;
+
+    if (nxt_slow_path(msg->buf == NULL)) {
+        return NXT_ERROR;
+    }
+
+    nxt_span_init(&span, msg->buf->mem.pos, msg->buf->mem.free);
+
+    if (nxt_slow_path(nxt_span_copy(&span, pid, sizeof(nxt_pid_t)) != 0
+                      || nxt_span_len(&span) != 0))
+    {
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
+}
+
+
 static void
 nxt_router_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    nxt_event_engine_t  *engine;
+    nxt_pid_t                pid;
+    nxt_runtime_t            *rt;
+    nxt_event_engine_t       *engine;
+    nxt_router_remove_pid_t  *rp;
 
-    nxt_port_remove_pid_handler(task, msg);
+    if (nxt_slow_path(nxt_router_remove_pid_msg(msg, &pid) != NXT_OK)) {
+        nxt_alert(task, "process %PI sent a bad remove pid message; ignored",
+                  nxt_recv_msg_cmsg_pid(msg));
 
-    nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0)
+        return;
+    }
+
+    /*
+     * An application process sends its acknowledgements and responses to
+     * the ports of the worker engines, and its REMOVE_PID comes here, to the
+     * main engine.  Nothing orders the two.  The process wrote everything
+     * before it exited, but an engine may not have read it yet.  If the
+     * process is removed first, the engine finds no port for the
+     * acknowledgement and answers 500, and no shared memory for the
+     * response.  So every worker engine first reads what its port already
+     * holds, and the process is removed after that.
+     *
+     * Each posted read runs or is canceled, so the removal always comes.
+     * rt->engines has an engine until nxt_router_thread_exit_handler() runs,
+     * here on the main engine, and that cancels what the thread has not run.
+     * A thread does not end inside a read: only the works that close a
+     * connection or a listen socket, or quit the thread, end it.
+     *
+     * Not covered: the case where the allocation or a post fails.  It keeps
+     * the old order.
+     * Also not covered: a queue message of the process that is behind the
+     * READ_SOCKET mark of another, live process whose socket message has
+     * not come yet.  The read stops at that mark, see
+     * nxt_port_read_pending().
+     *
+     * A stream-bearing REMOVE_PID is for a process that never got a request.
+     */
+
+    if (msg->port_msg.stream == 0
+        && nxt_router_pid_is(task, pid, NXT_PROCESS_APP))
     {
-        if (nxt_fast_path(engine->port != NULL)) {
-            nxt_port_post(task, engine->port, nxt_router_app_process_remove_pid,
-                          msg->u.data);
+        rp = nxt_zalloc(sizeof(nxt_router_remove_pid_t));
+
+        if (nxt_fast_path(rp != NULL)) {
+            nxt_debug(task, "app process %PI exited, the engines read their "
+                      "ports before it is removed", pid);
+
+            rt = task->thread->runtime;
+
+            rp->pid = pid;
+            rp->port = msg->port;
+            rp->engine = task->thread->engine;
+            rp->pending = 1;
+
+            nxt_port_use(task, rp->port, 1);
+
+            /* All engines, see nxt_router_remove_pid(). */
+
+            nxt_queue_each(engine, &rt->engines, nxt_event_engine_t, link)
+            {
+                if (nxt_fast_path(engine->port != NULL)) {
+                    nxt_atomic_fetch_add(&rp->pending, 1);
+
+                    if (nxt_slow_path(nxt_port_post(task, engine->port,
+                                                    nxt_router_remove_pid_read,
+                                                    rp)
+                                      != NXT_OK))
+                    {
+                        nxt_atomic_fetch_add(&rp->pending, -1);
+                    }
+                }
+            }
+            nxt_queue_loop;
+
+            nxt_router_remove_pid_release(task, rp);
+
+            return;
         }
     }
-    nxt_queue_loop;
+
+    msg->u.removed_pid = pid;
+
+    nxt_router_remove_pid(task, msg->port, pid);
 
     if (msg->port_msg.stream == 0) {
         return;
@@ -2948,6 +3127,104 @@ nxt_router_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     msg->port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
 
     nxt_port_rpc_handler(task, msg);
+}
+
+
+static void
+nxt_router_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid)
+{
+    nxt_runtime_t       *rt;
+    nxt_event_engine_t  *engine;
+
+    union {
+        nxt_pid_t  removed_pid;
+        void       *data;
+    } u;
+
+    nxt_port_remove_pid(task, port, pid);
+
+    u.data = NULL;
+    u.removed_pid = pid;
+
+    rt = task->thread->runtime;
+
+    /*
+     * Not nxt_router->engines: a "listen_threads" decrease removes an engine
+     * from that queue at once, but its thread still serves the requests that
+     * it has.  rt->engines has the engine until its thread has ended.  The
+     * main engine is there too, without a port.
+     */
+    nxt_queue_each(engine, &rt->engines, nxt_event_engine_t, link)
+    {
+        if (nxt_fast_path(engine->port != NULL)) {
+            nxt_port_post(task, engine->port, nxt_router_app_process_remove_pid,
+                          u.data);
+        }
+    }
+    nxt_queue_loop;
+}
+
+
+/* Runs on each worker engine. */
+
+static void
+nxt_router_remove_pid_read(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    nxt_router_remove_pid_t  *rp;
+
+    rp = data;
+
+    nxt_port_read_pending(task, port);
+
+    nxt_router_remove_pid_release(task, rp);
+}
+
+
+/* Runs on the main engine if the thread of an engine ended before the read. */
+
+static void
+nxt_router_remove_pid_cancel(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    nxt_router_remove_pid_release(task, data);
+}
+
+
+static void
+nxt_router_remove_pid_release(nxt_task_t *task, nxt_router_remove_pid_t *rp)
+{
+    if (nxt_atomic_fetch_add(&rp->pending, -1) != 1) {
+        return;
+    }
+
+    if (task->thread->engine == rp->engine) {
+        nxt_router_remove_pid_finish(task, rp, NULL);
+        return;
+    }
+
+    rp->work.handler = nxt_router_remove_pid_finish;
+    rp->work.task = &rp->engine->task;
+    rp->work.obj = rp;
+    rp->work.data = NULL;
+    rp->work.next = NULL;
+
+    nxt_event_engine_post(rp->engine, &rp->work);
+}
+
+
+/* Runs on the main engine once every worker engine has read its port. */
+
+static void
+nxt_router_remove_pid_finish(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_router_remove_pid_t  *rp;
+
+    rp = obj;
+
+    nxt_router_remove_pid(task, rp->port, rp->pid);
+
+    nxt_port_use(task, rp->port, -1);
+
+    nxt_free(rp);
 }
 
 
@@ -7071,6 +7348,10 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
     port->engine = task->thread->engine;
     nxt_mp_thread_adopt(port->mem_pool);
 
+    /* Works posted while the thread was ending hold the port. */
+    nxt_port_post_cancel(task, engine, nxt_router_remove_pid_read,
+                         nxt_router_remove_pid_cancel);
+
     /*
      * The worker thread is gone, so nothing reads port->pair[0] any more:
      * close the socket pair and the queue memfd.  Without this every engine
@@ -7279,9 +7560,12 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
          * needs no reply, but the last message is the worker saying it is
          * done: this is where the port it was running on may rejoin the idle
          * economy.  A message that is not the last one proves nothing yet;
-         * the response can still be streaming.
+         * the response can still be streaming.  The same is true for an
+         * acknowledgement, whatever its "last" flag says.
          */
-        if (msg->port_msg.last != 0) {
+        if (msg->port_msg.last != 0
+            && msg->port_msg.type != _NXT_PORT_MSG_REQ_HEADERS_ACK)
+        {
             nxt_router_app_abandoned_settle(task, req_rpc_data);
         }
 
@@ -7405,6 +7689,12 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         }
 
         nxt_http_request_send_body(task, r, NULL);
+
+        if (r->state == &nxt_http_websocket && msg->port_msg.last == 0) {
+            /* A PONG can wait for the end of the application's frame. */
+            nxt_h1p_websocket_pong_next(task, r);
+        }
+
     } else {
         ret = nxt_router_response_header_parse(task, r, b);
         if (nxt_slow_path(ret != NXT_OK)) {
@@ -7500,6 +7790,15 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         }
 
         nxt_http_request_header_send(task, r, nxt_http_request_send_body, NULL);
+
+        if (nxt_slow_path(r->error)) {
+            /* For example, a "response_headers" template failed. */
+            out = r->out;
+            r->out = NULL;
+
+            nxt_http_request_body_cancel(task, r, out);
+            return;
+        }
 
         if (r->websocket_upgrade)
         {
@@ -8248,6 +8547,7 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
         nxt_router_app_start_expired(task, app, msg, app_joint,
                                      app_joint_rpc->generation,
+                                     app_joint_rpc->peer,
                                      app_joint_rpc->proto);
 
         return;
@@ -8437,6 +8737,10 @@ nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app, uint32_t count,
  *     into an RPC error) -- and nxt_router_app_port_error() gives the slot
  *     back.
  *
+ * If the prototype of a silent worker dies first, nobody can report the
+ * worker, so the death of the prototype gives the slot back: the reaper has
+ * the prototype as its peer.  The silent worker can outlive it uncounted.
+ *
  * Neither is guaranteed: a process wedged forever is exactly the case this
  * exists for, and it holds its slot for as long as it lives.  That is the
  * intended trade.  A configuration reload that replaces the nxt_app_t is the
@@ -8446,7 +8750,7 @@ nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app, uint32_t count,
 static void
 nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
     nxt_port_recv_msg_t *msg, nxt_app_joint_t *app_joint, uint32_t generation,
-    nxt_bool_t proto)
+    nxt_pid_t peer, nxt_bool_t proto)
 {
     uint32_t             stream;
     nxt_app_joint_rpc_t  *reaper;
@@ -8494,6 +8798,15 @@ nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
      */
 
     reaper->proto = proto;
+
+    /*
+     * Only the prototype can report the death of a silent worker.  If the
+     * prototype dies first, its own death must give the slot back.
+     */
+
+    reaper->peer = peer;
+
+    nxt_port_rpc_ex_set_peer(task, msg->port, reaper, peer);
 
     nxt_debug(task, "app '%V' stream #%uD kept to account for the process an "
                     "expired start left behind", &app->name, stream);
@@ -9904,7 +10217,12 @@ nxt_router_app_normal_quit(nxt_task_t *task, nxt_app_t *app,
  *     idle_start);
  *   - already after NXT_ROUTER_IDLE_REQ_WAIT ms while requests wait, also if
  *     the process still works: it takes no more requests, and a WebSocket
- *     can keep it for hours.
+ *     can keep it for hours;
+ *   - at once while requests wait, if the process has no work and has read
+ *     the QUIT: it takes no request any more and only has to exit, which
+ *     can take long.  The timer looks every NXT_ROUTER_IDLE_WAIT_RETRY ms
+ *     for that while a process without work keeps its slot, which is at
+ *     most NXT_ROUTER_IDLE_QUIT_WAIT ms.
  *
  * Then a process that has no work gets a QUIT with no parameter.  A request
  * that the router gave up on (detached_router) is no work here: it may never
@@ -9926,7 +10244,7 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
     nxt_msec_t threshold, nxt_bool_t *freed, nxt_port_t **quit_port)
 {
     int                wait;
-    nxt_bool_t         requests_wait, expired;
+    nxt_bool_t         requests_wait, nowork, expired;
     nxt_port_t         *port;
     nxt_msec_t         next, now;
     nxt_atomic_uint_t  state;
@@ -9944,11 +10262,15 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
             continue;
         }
 
-        next = threshold + NXT_ROUTER_IDLE_QUIT_LOOK;
+        if (next == 0) {
+            next = threshold + NXT_ROUTER_IDLE_QUIT_LOOK;
+        }
 
-        expired = port->active_requests == 0
-                  && port->active_websockets == 0
-                  && port->detached_app == 0
+        nowork = port->active_requests == 0
+                 && port->active_websockets == 0
+                 && port->detached_app == 0;
+
+        expired = nowork
                   && port->idle_start + NXT_ROUTER_IDLE_QUIT_WAIT <= threshold;
 
         if (state >= NXT_PORT_QUIT_SLOT_FREE) {
@@ -9989,6 +10311,22 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
             if (!nxt_router_app_quit_read(port)) {
                 port->idle_start = task->thread->engine->timers.now;
             }
+
+        } else if (requests_wait
+                   && nowork
+                   && port->detached == 0
+                   && nxt_router_app_quit_read(port))
+        {
+            nxt_log(task, NXT_LOG_INFO, "app '%V' process %PI has not exited "
+                    "yet after an idle QUIT, and requests wait; its slot is "
+                    "given back", &app->name, port->pid);
+
+            nxt_router_app_quit_slot_free(app, port);
+            *freed = 1;
+
+        } else if (nowork && port->detached == 0) {
+            /* A request that comes while the process exits must not wait. */
+            next = threshold + NXT_ROUTER_IDLE_WAIT_RETRY;
         }
 
     } nxt_queue_loop;
@@ -11766,12 +12104,10 @@ nxt_router_oosm_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 static void
 nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    nxt_fd_t                 fd;
     nxt_port_t               *port;
     nxt_runtime_t            *rt;
-    nxt_port_mmaps_t         *mmaps;
+    nxt_router_reply_t       reply;
     nxt_port_msg_get_mmap_t  *get_mmap_msg;
-    nxt_port_mmap_handler_t  *mmap_handler;
 
     rt = task->thread->runtime;
 
@@ -11780,6 +12116,16 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_slow_path(port == NULL)) {
         nxt_alert(task, "get_mmap_handler: reply_port %PI:%d not found",
                   msg->port_msg.pid, msg->port_msg.reply_port);
+
+        return;
+    }
+
+    /*
+     * The message has a plain body.  There is no buffer if the body could not
+     * be read.
+     */
+    if (nxt_slow_path(msg->buf == NULL)) {
+        nxt_alert(task, "get_mmap_handler: no message buffer");
 
         return;
     }
@@ -11808,31 +12154,205 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
+    nxt_memzero(&reply, sizeof(nxt_router_reply_t));
+
+    reply.type = _NXT_PORT_MSG_GET_MMAP;
+    reply.pid = msg->port_msg.pid;
+    reply.reply_port = msg->port_msg.reply_port;
+    reply.stream = msg->port_msg.stream;
+    reply.id = get_mmap_msg->id;
+
+    nxt_router_reply(task, &reply);
+}
+
+
+static nxt_int_t
+nxt_router_send_mmap(nxt_task_t *task, nxt_port_t *port,
+    const nxt_router_reply_t *reply)
+{
+    nxt_fd_t          fd;
+    nxt_port_mmaps_t  *mmaps;
+
     mmaps = &port->app->outgoing;
     nxt_thread_mutex_lock(&mmaps->mutex);
 
-    if (nxt_slow_path(get_mmap_msg->id >= mmaps->size)) {
+    if (nxt_slow_path(reply->id >= mmaps->size)) {
         nxt_thread_mutex_unlock(&mmaps->mutex);
 
         nxt_alert(task, "get_mmap_handler: mmap id is too big (%d)",
-                  (int) get_mmap_msg->id);
+                  (int) reply->id);
 
         /* Best-effort RPC_ERROR; peer-side RPC timeout is the backstop. */
         (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
-                                     -1, msg->port_msg.stream, 0, NULL);
-        return;
+                                     -1, reply->stream, 0, NULL);
+        return NXT_ERROR;
     }
 
-    mmap_handler = mmaps->elts[get_mmap_msg->id].mmap_handler;
-
-    fd = mmap_handler->fd;
+    fd = mmaps->elts[reply->id].mmap_handler->fd;
 
     nxt_thread_mutex_unlock(&mmaps->mutex);
 
-    nxt_debug(task, "get mmap %PI:%d found",
-              msg->port_msg.pid, (int) get_mmap_msg->id);
+    nxt_debug(task, "get mmap %PI:%d found", port->pid, (int) reply->id);
 
-    (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_MMAP, fd, 0, 0, NULL);
+    return nxt_port_socket_write(task, port, NXT_PORT_MSG_MMAP, fd, 0, 0, NULL);
+}
+
+
+static void
+nxt_router_reply(nxt_task_t *task, const nxt_router_reply_t *reply)
+{
+    if (nxt_router_reply_send(task, reply) == NXT_AGAIN) {
+        nxt_router_reply_later(task, reply);
+    }
+}
+
+
+/* Returns NXT_AGAIN if the queue of the application port is full. */
+
+static nxt_int_t
+nxt_router_reply_send(nxt_task_t *task, const nxt_router_reply_t *reply)
+{
+    nxt_int_t      ret;
+    nxt_port_t     *reply_port, *port;
+    nxt_runtime_t  *rt;
+
+    rt = task->thread->runtime;
+
+    reply_port = nxt_runtime_port_find(rt, reply->pid, reply->reply_port);
+    if (reply_port == NULL) {
+        return NXT_DECLINED;
+    }
+
+    if (reply->type == _NXT_PORT_MSG_GET_MMAP) {
+        return (reply_port->app != NULL)
+               ? nxt_router_send_mmap(task, reply_port, reply) : NXT_DECLINED;
+    }
+
+    port = nxt_runtime_port_find(rt, reply->port_pid, reply->id);
+
+    if (nxt_fast_path(port != NULL)) {
+        nxt_debug(task, "get port %PI:%d found", reply->port_pid, reply->id);
+
+        return nxt_port_send_port(task, reply_port, port, reply->stream);
+    }
+
+    ret = nxt_router_get_port_refuse(task, reply_port, reply);
+
+    if (ret != NXT_AGAIN) {
+        nxt_alert(task, "get_port_handler: port %PI:%d not found",
+                  reply->port_pid, reply->id);
+    }
+
+    return ret;
+}
+
+
+/*
+ * The queue of the application port is full, so it did not take the answer to
+ * a GET_MMAP or GET_PORT message.  The application asks only once and keeps
+ * the messages that need the answer until it comes, so a lost answer stops
+ * the process for good.  Keep the answer and send it again until the queue
+ * takes it or the application is gone.
+ *
+ * The list has each answer once, and at most NXT_ROUTER_REPLY_MAX of them for
+ * one process.  All of this runs on the main engine of the router.
+ */
+
+static void
+nxt_router_reply_later(nxt_task_t *task, const nxt_router_reply_t *reply)
+{
+    nxt_uint_t          n;
+    nxt_bool_t          armed;
+    nxt_timer_t         *timer;
+    nxt_router_reply_t  *r;
+
+    n = 0;
+
+    for (r = nxt_router_replies; r != NULL; r = r->next) {
+        if (r->type == reply->type
+            && r->pid == reply->pid
+            && r->reply_port == reply->reply_port
+            && r->port_pid == reply->port_pid
+            && r->id == reply->id)
+        {
+            return;
+        }
+
+        n += (r->pid == reply->pid);
+    }
+
+    if (nxt_slow_path(n >= NXT_ROUTER_REPLY_MAX)) {
+        nxt_log(task, NXT_LOG_WARN, "%ui answers wait for process %PI already, "
+                "one more is dropped", n, reply->pid);
+        return;
+    }
+
+    r = nxt_malloc(sizeof(nxt_router_reply_t));
+    if (nxt_slow_path(r == NULL)) {
+        nxt_alert(task, "no memory to send an answer to port %PI:%d later",
+                  reply->pid, reply->reply_port);
+        return;
+    }
+
+    nxt_log(task, NXT_LOG_INFO, "the queue of application port %PI:%d is "
+            "full, the answer to its request for %s waits", reply->pid,
+            reply->reply_port,
+            (reply->type == _NXT_PORT_MSG_GET_MMAP) ? "a memory segment"
+                                                    : "a port");
+
+    /* A short wait has started already: do not move it for a new answer. */
+    armed = (nxt_router_replies != NULL
+             && nxt_router_reply_delay == NXT_ROUTER_REPLY_RETRY_MIN);
+
+    *r = *reply;
+    r->next = nxt_router_replies;
+    nxt_router_replies = r;
+
+    if (armed) {
+        return;
+    }
+
+    timer = &nxt_router_reply_timer;
+
+    timer->bias = 0;
+    timer->work_queue = &task->thread->engine->fast_work_queue;
+    timer->handler = nxt_router_reply_retry;
+    timer->task = &task->thread->engine->task;
+    timer->log = timer->task->log;
+
+    nxt_router_reply_delay = NXT_ROUTER_REPLY_RETRY_MIN;
+
+    nxt_timer_add(task->thread->engine, timer, nxt_router_reply_delay);
+}
+
+
+static void
+nxt_router_reply_retry(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_router_reply_t  *r, **link;
+
+    link = &nxt_router_replies;
+
+    while (*link != NULL) {
+        r = *link;
+
+        if (nxt_router_reply_send(task, r) == NXT_AGAIN) {
+            link = &r->next;
+            continue;
+        }
+
+        *link = r->next;
+        nxt_free(r);
+    }
+
+    if (nxt_router_replies != NULL) {
+        /* A process that never reads again costs one try per second. */
+        nxt_router_reply_delay = nxt_min(nxt_router_reply_delay * 2,
+                                         NXT_ROUTER_REPLY_RETRY_MAX);
+
+        nxt_timer_add(task->thread->engine, &nxt_router_reply_timer,
+                      nxt_router_reply_delay);
+    }
 }
 
 
@@ -11848,34 +12368,27 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
  * from its receive path, which is worse than no answer.
  */
 
-static void
-nxt_router_get_port_refuse(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_port_t *reply_port, nxt_port_msg_get_port_t *get_port_msg)
+static nxt_int_t
+nxt_router_get_port_refuse(nxt_task_t *task, nxt_port_t *reply_port,
+    const nxt_router_reply_t *reply)
 {
-    nxt_int_t                    ret;
-    nxt_buf_t                    *b;
-    nxt_port_msg_get_port_t      *refused;
-    nxt_port_msg_get_port_ext_t  ext;
+    nxt_int_t                ret;
+    nxt_buf_t                *b;
+    nxt_port_msg_get_port_t  *refused;
 
-    if (nxt_buf_used_size(msg->buf) < (int) sizeof(nxt_port_msg_get_port_ext_t))
-    {
-        return;
-    }
-
-    nxt_memcpy(&ext, msg->buf->mem.pos, sizeof(ext));
-
-    if ((ext.flags & NXT_PORT_GET_PORT_ANSWER_REFUSAL) == 0) {
-        return;
+    if (!reply->refusal) {
+        return NXT_DECLINED;
     }
 
     b = nxt_buf_mem_ts_alloc(task, task->thread->engine->mem_pool,
                              sizeof(nxt_port_msg_get_port_t));
     if (nxt_slow_path(b == NULL)) {
-        return;
+        return NXT_ERROR;
     }
 
     refused = (nxt_port_msg_get_port_t *) b->mem.pos;
-    *refused = *get_port_msg;
+    refused->id = reply->id;
+    refused->pid = reply->port_pid;
     b->mem.free += sizeof(nxt_port_msg_get_port_t);
 
     ret = nxt_port_socket_write(task, reply_port, NXT_PORT_MSG_RPC_ERROR, -1,
@@ -11885,19 +12398,20 @@ nxt_router_get_port_refuse(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            b->completion_handler, task, b, b->parent);
     }
+
+    return ret;
 }
 
 
 static void
 nxt_router_get_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    nxt_port_t               *port, *reply_port;
-    nxt_runtime_t            *rt;
-    nxt_port_msg_get_port_t  *get_port_msg;
+    nxt_port_t                   *reply_port;
+    nxt_router_reply_t           reply;
+    nxt_port_msg_get_port_t      *get_port_msg;
+    nxt_port_msg_get_port_ext_t  ext;
 
-    rt = task->thread->runtime;
-
-    reply_port = nxt_runtime_port_find(rt, msg->port_msg.pid,
+    reply_port = nxt_runtime_port_find(task->thread->runtime, msg->port_msg.pid,
                                        msg->port_msg.reply_port);
     if (nxt_slow_path(reply_port == NULL)) {
         nxt_alert(task, "get_port_handler: reply_port %PI:%d not found",
@@ -11917,18 +12431,20 @@ nxt_router_get_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     get_port_msg = (nxt_port_msg_get_port_t *) msg->buf->mem.pos;
 
-    port = nxt_runtime_port_find(rt, get_port_msg->pid, get_port_msg->id);
-    if (nxt_slow_path(port == NULL)) {
-        nxt_alert(task, "get_port_handler: port %PI:%d not found",
-                  get_port_msg->pid, get_port_msg->id);
+    nxt_memzero(&reply, sizeof(nxt_router_reply_t));
 
-        nxt_router_get_port_refuse(task, msg, reply_port, get_port_msg);
+    reply.type = _NXT_PORT_MSG_GET_PORT;
+    reply.pid = msg->port_msg.pid;
+    reply.reply_port = msg->port_msg.reply_port;
+    reply.stream = msg->port_msg.stream;
+    reply.port_pid = get_port_msg->pid;
+    reply.id = get_port_msg->id;
 
-        return;
+    if (nxt_buf_used_size(msg->buf) >= (int) sizeof(ext)) {
+        nxt_memcpy(&ext, msg->buf->mem.pos, sizeof(ext));
+
+        reply.refusal = (ext.flags & NXT_PORT_GET_PORT_ANSWER_REFUSAL) != 0;
     }
 
-    nxt_debug(task, "get port %PI:%d found", get_port_msg->pid,
-              get_port_msg->id);
-
-    (void) nxt_port_send_port(task, reply_port, port, msg->port_msg.stream);
+    nxt_router_reply(task, &reply);
 }

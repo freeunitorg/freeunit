@@ -69,6 +69,7 @@ static void nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj,
 static void nxt_main_process_signal_handler(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_main_process_cleanup(nxt_task_t *task, nxt_process_t *process);
+static void nxt_main_send_log_files(nxt_task_t *task, nxt_port_t *port);
 static void nxt_main_port_socket_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_main_port_socket_unlink_handler(nxt_task_t *task,
@@ -182,12 +183,24 @@ static nxt_bool_t  nxt_exiting;
 
 static nxt_main_store_t  nxt_main_store;
 
+#if (NXT_LINUX)
+static struct timespec  nxt_main_start_time;
+#endif
+
+/* SIGUSR1 has opened the log files again since main started. */
+static nxt_bool_t        nxt_main_log_files_changed;
+
 
 nxt_int_t
 nxt_main_process_start(nxt_thread_t *thr, nxt_task_t *task,
     nxt_runtime_t *rt)
 {
     rt->type = NXT_PROCESS_MAIN;
+
+#if (NXT_LINUX)
+    /* The clock of the file times. */
+    (void) clock_gettime(CLOCK_REALTIME_COARSE, &nxt_main_start_time);
+#endif
 
     if (nxt_main_process_port_create(task, rt) != NXT_OK) {
         return NXT_ERROR;
@@ -541,6 +554,10 @@ nxt_main_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         if (nxt_fast_path(mem != NULL)) {
             port->queue = mem;
 
+            if (nxt_main_log_files_changed && !port->process->own_stderr) {
+                nxt_main_send_log_files(task, port);
+            }
+
         } else {
             /*
              * Not a fallback to the socket: a libunit process delivers a
@@ -564,6 +581,31 @@ nxt_main_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * in the most privileged process of all.
      */
     nxt_port_recv_msg_close_fds(msg);
+}
+
+
+/*
+ * Gives the current log files to an application process that has just become
+ * ready.  nxt_port_change_log_file() left it out if SIGUSR1 came while it was
+ * starting, or did not see it if main had no WHOAMI from it yet.  Main cannot
+ * tell the second case, so after a SIGUSR1 every new process gets them.
+ */
+
+static void
+nxt_main_send_log_files(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_uint_t  n;
+    nxt_file_t  *file;
+
+    n = 0;
+
+    nxt_list_each(file, task->thread->runtime->log_files) {
+
+        nxt_port_send_log_file(task, port, n, file->fd);
+
+        n++;
+
+    } nxt_list_loop;
 }
 
 
@@ -1323,12 +1365,13 @@ nxt_main_process_name_child(nxt_task_t *task, nxt_process_t *pprocess,
 static void
 nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    nxt_buf_t      *buf;
-    nxt_pid_t      pid, ppid;
-    nxt_bool_t     taken, replied;
-    nxt_port_t     *port;
-    nxt_runtime_t  *rt;
-    nxt_process_t  *pprocess, *process;
+    nxt_buf_t              *buf;
+    nxt_pid_t              pid, ppid;
+    nxt_bool_t             taken, replied;
+    nxt_port_t             *port;
+    nxt_runtime_t          *rt;
+    nxt_process_t          *pprocess, *process;
+    nxt_port_msg_whoami_t  whoami;
 
     nxt_assert(msg->port_msg.reply_port == 0);
 
@@ -1337,13 +1380,14 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     pprocess = NULL;
 
     if (nxt_slow_path(msg->buf == NULL
-        || nxt_buf_used_size(msg->buf) != sizeof(nxt_pid_t)))
+        || nxt_buf_used_size(msg->buf) != sizeof(whoami)))
     {
         nxt_alert(task, "whoami: buffer is NULL or unexpected size");
         goto fail;
     }
 
-    nxt_memcpy(&ppid, msg->buf->mem.pos, sizeof(nxt_pid_t));
+    nxt_memcpy(&whoami, msg->buf->mem.pos, sizeof(whoami));
+    ppid = whoami.ppid;
 
     rt = task->thread->runtime;
 
@@ -1449,6 +1493,8 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         nxt_assert(port->process->link.next == NULL);
 
         nxt_queue_insert_tail(&pprocess->children, &port->process->link);
+
+        port->process->own_stderr = (whoami.own_stderr != 0);
 
 #if (NXT_USE_CMSG_PID)
         nxt_main_process_name_child(task, pprocess, port->process,
@@ -1860,7 +1906,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
 
         new_file->name = file->name;
         new_file->fd = NXT_FILE_INVALID;
-        new_file->log_level = NXT_LOG_ALERT;
+        /* NXT_LOG_ALERT is zero, and zero means "do not log". */
+        new_file->log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, new_file, O_WRONLY | O_APPEND, O_CREAT,
                             NXT_FILE_OWNER_ACCESS);
@@ -1876,6 +1923,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
     ret = nxt_file_stderr(&new_file[0]);
 
     if (ret == NXT_OK) {
+        nxt_main_log_files_changed = 1;
+
         n = 0;
 
         nxt_list_each(file, rt->log_files) {
@@ -2239,9 +2288,82 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 }
 
 
+#if (NXT_LINUX)
+
+/*
+ * Removes the socket file that a killed server left for a listener.  The file
+ * must be a socket of the same user that nothing listens on.
+ *
+ * A server that has bound its socket and has not called listen() yet refuses
+ * connections too, so only a file that is older than this process is removed.
+ * The file is checked last, because it can be replaced until then.
+ *
+ * Only Linux tells a full queue (EAGAIN) from a socket without a listener.
+ */
+
+static nxt_bool_t
+nxt_main_left_socket_remove(nxt_sockaddr_t *sa)
+{
+    int              s, ret;
+    nxt_err_t        err;
+    const char       *name;
+    struct stat      st;
+    struct timespec  *start;
+
+    name = sa->u.sockaddr_un.sun_path;
+
+    if (sa->u.sockaddr.sa_family != AF_UNIX || name[0] == '\0') {
+        return 0;
+    }
+
+    /* The main process must not block on a full queue. */
+
+    s = socket(AF_UNIX, sa->type | SOCK_NONBLOCK, 0);
+    if (nxt_slow_path(s == -1)) {
+        return 0;
+    }
+
+    ret = connect(s, &sa->u.sockaddr, sa->socklen);
+    err = nxt_errno;
+
+    (void) close(s);
+
+    if (ret == 0 || err != ECONNREFUSED) {
+        return 0;
+    }
+
+    start = &nxt_main_start_time;
+
+    if (lstat(name, &st) != 0
+        || !S_ISSOCK(st.st_mode)
+        || st.st_uid != geteuid()
+        || st.st_ctim.tv_sec > start->tv_sec
+        || (st.st_ctim.tv_sec == start->tv_sec
+            && st.st_ctim.tv_nsec >= start->tv_nsec))
+    {
+        return 0;
+    }
+
+    if (nxt_slow_path(unlink(name) != 0)) {
+        nxt_thread_log_error(NXT_LOG_WARN, "unlink(\"%s\") failed %E",
+                             name, nxt_errno);
+        return 0;
+    }
+
+    nxt_thread_log_error(NXT_LOG_NOTICE, "removed the socket file \"%s\" that "
+                         "nothing listens on", name);
+
+    return 1;
+}
+
+#endif
+
+
 static nxt_int_t
 nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 {
+    int               ret;
+    mode_t            mask;
     nxt_err_t         err;
     nxt_socket_t      s;
 
@@ -2291,8 +2413,27 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
 #endif
 
-    if (bind(s, &sa->u.sockaddr, sa->socklen) != 0) {
+    /*
+     * bind() creates the file of a Unix socket with the mode 0666.  The
+     * mask has no effect on a socket of another family.
+     */
+    mask = umask(0111);
+
+    ret = bind(s, &sa->u.sockaddr, sa->socklen);
+    err = nxt_errno;
+
+#if (NXT_LINUX)
+
+    if (ret != 0 && err == EADDRINUSE && nxt_main_left_socket_remove(sa)) {
+        ret = bind(s, &sa->u.sockaddr, sa->socklen);
         err = nxt_errno;
+    }
+
+#endif
+
+    (void) umask(mask);
+
+    if (ret != 0) {
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
@@ -2338,18 +2479,13 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
     if (sa->u.sockaddr.sa_family == AF_UNIX
         && sa->u.sockaddr_un.sun_path[0] != '\0')
     {
-        char          *filename;
         nxt_thread_t  *thr;
 
-        filename = sa->u.sockaddr_un.sun_path;
+        /* The socket works without this too, so a failure is only logged. */
 
-        if (chmod(filename, 0666) != 0) {
-            ls->end = nxt_sprintf(ls->start, ls->end,
-                                  "chmod(\\\"%s\\\") failed %E",
-                                  filename, nxt_errno);
-            (void) unlink(filename);
-            goto fail;
-        }
+        (void) nxt_file_socket_access((nxt_file_name_t *)
+                                          sa->u.sockaddr_un.sun_path,
+                                      0666, (uid_t) -1, (gid_t) -1);
 
         thr = nxt_thread();
         nxt_runtime_listen_socket_add(thr->runtime, sa);
@@ -2373,7 +2509,7 @@ static void
 nxt_main_port_socket_unlink_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
 #if (NXT_HAVE_UNIX_DOMAIN)
-    size_t               i;
+    size_t               i, size;
     nxt_buf_t            *b;
     const char           *filename;
     nxt_port_t           *router_port;
@@ -2399,11 +2535,24 @@ nxt_main_port_socket_unlink_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    b = msg->buf;
-    sa = (nxt_sockaddr_t *) b->mem.pos;
+    /* The path is in the message with its trailing null character. */
 
-    filename = sa->u.sockaddr_un.sun_path;
-    unlink(filename);
+    size = offsetof(nxt_sockaddr_t, u) + offsetof(struct sockaddr_un, sun_path);
+
+    b = msg->buf;
+
+    if (nxt_slow_path(b == NULL || (size_t) nxt_buf_used_size(b) <= size
+                      || memchr(b->mem.pos + size, '\0',
+                                nxt_buf_used_size(b) - size) == NULL))
+    {
+        nxt_alert(task, "incorrect message to unlink a listener socket");
+        nxt_port_recv_msg_close_fds(msg);
+        return;
+    }
+
+    filename = (const char *) b->mem.pos + size;
+
+    /* Only a file of a listener that main has bound is removed. */
 
     for (i = 0; i < rt->listen_sockets->nelts; i++) {
         const char  *name;
@@ -2422,9 +2571,14 @@ nxt_main_port_socket_unlink_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             continue;
         }
 
+        (void) unlink(name);
+
         nxt_array_remove(rt->listen_sockets, ls);
-        break;
+        return;
     }
+
+    nxt_log(task, NXT_LOG_WARN, "socket file \"%s\" is not of a listener, "
+            "it is not removed", filename);
 #endif
 }
 
@@ -3746,7 +3900,8 @@ nxt_main_file_store_inherit(nxt_task_t *task, nxt_file_t *tmp,
 static void
 nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    u_char               *path;
+    nxt_mp_t             *mp;
+    nxt_buf_t            *b;
     nxt_int_t            ret;
     nxt_file_t           file;
     nxt_port_t           *port, *router_port;
@@ -3774,15 +3929,35 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    path = msg->buf->mem.pos;
+    nxt_port_recv_msg_close_fds(msg);
 
     nxt_memzero(&file, sizeof(nxt_file_t));
 
-    file.name = (nxt_file_name_t *) path;
+    file.fd = -1;
     file.log_level = NXT_LOG_ERR;
 
-    ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
-                        NXT_FILE_OWNER_ACCESS);
+    /* A long path comes in several buffers. */
+
+    mp = task->thread->engine->mem_pool;
+    b = nxt_buf_chk_make_plain(mp, msg->buf, msg->size);
+
+    /*
+     * The path has a trailing null character.  The router waits for an answer
+     * to a wrong message too.
+     */
+
+    if (nxt_fast_path(b != NULL && nxt_buf_used_size(b) != 0
+                      && b->mem.free[-1] == '\0'))
+    {
+        file.name = (nxt_file_name_t *) b->mem.pos;
+
+        ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
+                            NXT_FILE_OWNER_ACCESS);
+
+    } else {
+        nxt_alert(task, "incorrect message to open an access log");
+        ret = NXT_ERROR;
+    }
 
     type = (ret == NXT_OK) ? NXT_PORT_MSG_RPC_READY_LAST | NXT_PORT_MSG_CLOSE_FD
                            : NXT_PORT_MSG_RPC_ERROR;
@@ -3805,7 +3980,11 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             nxt_file_close(task, &file);
         }
 
-    } else {
+    } else if (file.fd != -1) {
         nxt_file_close(task, &file);
+    }
+
+    if (b != msg->buf && b != NULL) {
+        nxt_buf_free(mp, b);
     }
 }
