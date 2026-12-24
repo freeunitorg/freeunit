@@ -22,10 +22,12 @@ import sys
 import time
 
 import pytest
+from packaging import version
 
 from conftest import unit_instance
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
+from unit.applications.websockets import ApplicationWebsocket
 from unit.option import option
 
 prerequisites = {'modules': {'python': 'any'}}
@@ -444,3 +446,75 @@ def test_sigquit_while_configuration_waits(
 
     # The start of the application was cancelled, it did not fail.
     assert search_in_file(r'produced no process') is None
+
+
+def test_sigquit_open_websocket(unit_pid, skip_alert, temp_dir):
+    # The drain does not end while a WebSocket is open, so it runs into its
+    # limit.  The application must then hear that the connection is gone and
+    # shut down: its graceful quit waited for the WebSocket, and unitd did
+    # not exit.
+    if any(
+        version.parse(v) < version.parse('3.5')
+        for v in option.available['modules']['python']
+    ):
+        pytest.skip('ASGI needs Python 3.5')
+
+    skip_alert(r'last message send failed')
+
+    app_dir = f'{temp_dir}/ws_quit'
+    os.mkdir(app_dir)
+
+    with open(f'{app_dir}/asgi.py', 'w', encoding='utf-8') as f:
+        f.write(
+            'async def application(scope, receive, send):\n'
+            '    while True:\n'
+            "        kind = (await receive())['type']\n"
+            f"        with open('{app_dir}/log', 'a') as f:\n"
+            "            f.write(kind + '\\n')\n"
+            "        if kind == 'lifespan.startup':\n"
+            "            await send({'type': kind + '.complete'})\n"
+            "        elif kind == 'lifespan.shutdown':\n"
+            "            await send({'type': kind + '.complete'})\n"
+            '            return\n'
+            "        elif kind == 'websocket.connect':\n"
+            "            await send({'type': 'websocket.accept'})\n"
+            "        elif kind == 'websocket.disconnect':\n"
+            '            return\n'
+        )
+
+    assert 'success' in client.conf(
+        {
+            'listeners': {'*:8080': {'pass': 'applications/ws_quit'}},
+            'applications': {
+                'ws_quit': {
+                    'type': client.get_application_type(),
+                    'path': app_dir,
+                    'working_directory': app_dir,
+                    'module': 'asgi',
+                    'protocol': 'asgi',
+                }
+            },
+        }
+    )
+
+    resp, sock, _ = ApplicationWebsocket().upgrade()
+    assert resp['status'] == 101, 'upgrade'
+
+    os.kill(unit_pid, signal.SIGQUIT)
+
+    try:
+        assert unit_instance['process'].wait(15) == 0, 'exit code'
+
+    except subprocess.TimeoutExpired:
+        pytest.fail('unitd still runs after a graceful quit')
+
+    finally:
+        sock.close()
+
+    with open(f'{app_dir}/log', encoding='utf-8') as f:
+        assert f.read().split() == [
+            'lifespan.startup',
+            'websocket.connect',
+            'websocket.disconnect',
+            'lifespan.shutdown',
+        ]

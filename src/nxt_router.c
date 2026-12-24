@@ -250,6 +250,7 @@ static void nxt_router_quit_shutdown_sockets(nxt_task_t *task,
     nxt_queue_t *sockets);
 static void nxt_router_quit_drain_timer(nxt_task_t *task, void *obj,
     void *data);
+static void nxt_router_quit_websockets(nxt_task_t *task);
 static void nxt_router_conf_data_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_app_old_port_handler(nxt_task_t *task, void *obj,
@@ -2337,9 +2338,52 @@ nxt_router_quit_drain_timer(nxt_task_t *task, void *obj, void *data)
         nxt_log(task, NXT_LOG_WARN, "graceful quit: %A connection(s) "
                 "still busy after %d ms, closing", busy,
                 NXT_ROUTER_DRAIN_TIMEOUT);
+
+        nxt_router_quit_websockets(task);
     }
 
     nxt_process_quit(task, 0);
+}
+
+
+/*
+ * The router closes the client connections at the deadline.  An application
+ * process gets no message about that, and its graceful quit waits for an open
+ * WebSocket: it kept the process, and unitd, for ever.  So tell a process
+ * with an open WebSocket not to wait.
+ *
+ * All processes that the router knows, not only app->ports: a restart or a
+ * new configuration takes a process out of there, and its WebSockets stay
+ * open.  The counter is only read, so app->mutex is not needed.
+ *
+ * A process with only HTTP requests gets nothing.  It can still do work after
+ * its response, and the router cannot tell that from an unfinished response.
+ */
+
+static void
+nxt_router_quit_websockets(nxt_task_t *task)
+{
+    nxt_port_t     *port;
+    nxt_process_t  *process;
+    nxt_runtime_t  *rt;
+
+    rt = task->thread->runtime;
+    rt->quit_mode = NXT_PORT_QUIT_NORMAL;
+
+    nxt_runtime_process_each(rt, process) {
+
+        nxt_process_port_each(process, port) {
+
+            if (port->type == NXT_PROCESS_APP
+                && nxt_atomic_load(&port->active_websockets) != 0)
+            {
+                nxt_runtime_port_send_quit(task, rt, port);
+                break;
+            }
+
+        } nxt_process_port_loop;
+
+    } nxt_runtime_process_loop;
 }
 
 
