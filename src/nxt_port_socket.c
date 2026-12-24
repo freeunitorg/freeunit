@@ -3029,6 +3029,21 @@ nxt_port_read_msg_process(nxt_task_t *task, nxt_port_t *port,
 
                 if (msg->port_msg.mmap) {
                     nxt_port_mmap_read(task, msg);
+
+                    /*
+                     * A first record that gives no buffer leaves msg->buf
+                     * at NULL, and many handlers read msg->buf with no
+                     * check.  The handler must run: a message with the
+                     * "last" bit ends its stream.  So it gets the read
+                     * buffer, empty from its start, as for a message with
+                     * no payload.
+                     */
+                    if (nxt_slow_path(msg->buf == NULL)) {
+                        orig_b->mem.pos = orig_b->mem.start;
+                        orig_b->mem.free = orig_b->mem.start;
+                        msg->buf = orig_b;
+                    }
+
                     b = msg->buf;
                 }
 
