@@ -221,6 +221,11 @@ nxt_wasm_request_handler(nxt_unit_request_info_t *req)
 
     NXT_WASM_DO_HOOK(NXT_WASM_FH_REQUEST_INIT);
 
+    /* The hook can end the response, which releases the request. */
+    if (nxt_wasm_ctx.req == NULL) {
+        goto request_done;
+    }
+
     wr = (nxt_wasm_request_t *)nxt_wasm_ctx.baddr;
 
     /*
