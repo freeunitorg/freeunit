@@ -115,6 +115,20 @@ typedef struct {
 
 
 /*
+ * A REMOVE_PID of an application process that waits until every worker
+ * engine has read its port, see nxt_router_remove_pid_handler().
+ */
+
+typedef struct {
+    nxt_work_t                work;
+    nxt_atomic_t              pending;
+    nxt_port_t                *port;
+    nxt_event_engine_t        *engine;
+    nxt_pid_t                 pid;
+} nxt_router_remove_pid_t;
+
+
+/*
  * Deadline for one START_PROCESS RPC.
  *
  * The only thing that can answer a start is the new worker itself, through
@@ -245,8 +259,20 @@ static void nxt_router_app_restart_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_status_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static nxt_int_t nxt_router_remove_pid_msg(nxt_port_recv_msg_t *msg,
+    nxt_pid_t *pid);
 static void nxt_router_remove_pid_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static void nxt_router_remove_pid(nxt_task_t *task, nxt_port_t *port,
+    nxt_pid_t pid);
+static void nxt_router_remove_pid_read(nxt_task_t *task, nxt_port_t *port,
+    void *data);
+static void nxt_router_remove_pid_cancel(nxt_task_t *task, nxt_port_t *port,
+    void *data);
+static void nxt_router_remove_pid_release(nxt_task_t *task,
+    nxt_router_remove_pid_t *rp);
+static void nxt_router_remove_pid_finish(nxt_task_t *task, void *obj,
+    void *data);
 
 static nxt_router_temp_conf_t *nxt_router_temp_conf(nxt_task_t *task);
 static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
@@ -2609,13 +2635,145 @@ nxt_router_app_process_remove_pid(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+/*
+ * The pid of a REMOVE_PID.  The message holds the pid and nothing more, as
+ * in nxt_main_gate_remove_pid().  A message whose shared memory record was
+ * refused has no buffer.
+ */
+
+static nxt_int_t
+nxt_router_remove_pid_msg(nxt_port_recv_msg_t *msg, nxt_pid_t *pid)
+{
+    nxt_span_t  span;
+
+    if (nxt_slow_path(msg->buf == NULL)) {
+        return NXT_ERROR;
+    }
+
+    nxt_span_init(&span, msg->buf->mem.pos, msg->buf->mem.free);
+
+    if (nxt_slow_path(nxt_span_copy(&span, pid, sizeof(nxt_pid_t)) != 0
+                      || nxt_span_len(&span) != 0))
+    {
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
+}
+
+
 static void
 nxt_router_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_pid_t                pid;
+    nxt_runtime_t            *rt;
+    nxt_event_engine_t       *engine;
+    nxt_router_remove_pid_t  *rp;
+
+    if (nxt_slow_path(nxt_router_remove_pid_msg(msg, &pid) != NXT_OK)) {
+        nxt_alert(task, "process %PI sent a bad remove pid message; ignored",
+                  nxt_recv_msg_cmsg_pid(msg));
+
+        return;
+    }
+
+    /*
+     * An application process sends its acknowledgements and responses to
+     * the ports of the worker engines, and its REMOVE_PID comes here, to the
+     * main engine.  Nothing orders the two.  The process wrote everything
+     * before it exited, but an engine may not have read it yet.  If the
+     * process is removed first, the engine finds no port for the
+     * acknowledgement and answers 500, and no shared memory for the
+     * response.  So every worker engine first reads what its port already
+     * holds, and the process is removed after that.
+     *
+     * Each posted read runs or is canceled, so the removal always comes.
+     * rt->engines has an engine until nxt_router_thread_exit_handler() runs,
+     * here on the main engine, and that cancels what the thread has not run.
+     * A thread does not end inside a read: only the works that close a
+     * connection or a listen socket, or quit the thread, end it.
+     *
+     * Not covered: the case where the allocation or a post fails.  It keeps
+     * the old order.
+     * Also not covered: a queue message of the process that is behind the
+     * READ_SOCKET mark of another, live process whose socket message has
+     * not come yet.  The read stops at that mark, see
+     * nxt_port_read_pending().
+     *
+     * A stream-bearing REMOVE_PID is for a process that never got a request.
+     */
+
+    if (msg->port_msg.stream == 0
+        && nxt_router_pid_is(task, pid, NXT_PROCESS_APP))
+    {
+        rp = nxt_zalloc(sizeof(nxt_router_remove_pid_t));
+
+        if (nxt_fast_path(rp != NULL)) {
+            nxt_debug(task, "app process %PI exited, the engines read their "
+                      "ports before it is removed", pid);
+
+            rt = task->thread->runtime;
+
+            rp->pid = pid;
+            rp->port = msg->port;
+            rp->engine = task->thread->engine;
+            rp->pending = 1;
+
+            nxt_port_use(task, rp->port, 1);
+
+            /* All engines, see nxt_router_remove_pid(). */
+
+            nxt_queue_each(engine, &rt->engines, nxt_event_engine_t, link)
+            {
+                if (nxt_fast_path(engine->port != NULL)) {
+                    nxt_atomic_fetch_add(&rp->pending, 1);
+
+                    if (nxt_slow_path(nxt_port_post(task, engine->port,
+                                                    nxt_router_remove_pid_read,
+                                                    rp)
+                                      != NXT_OK))
+                    {
+                        nxt_atomic_fetch_add(&rp->pending, -1);
+                    }
+                }
+            }
+            nxt_queue_loop;
+
+            nxt_router_remove_pid_release(task, rp);
+
+            return;
+        }
+    }
+
+    msg->u.removed_pid = pid;
+
+    nxt_router_remove_pid(task, msg->port, pid);
+
+    if (msg->port_msg.stream == 0) {
+        return;
+    }
+
+    msg->port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
+
+    nxt_port_rpc_handler(task, msg);
+}
+
+
+static void
+nxt_router_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid)
 {
     nxt_runtime_t       *rt;
     nxt_event_engine_t  *engine;
 
-    nxt_port_remove_pid_handler(task, msg);
+    union {
+        nxt_pid_t  removed_pid;
+        void       *data;
+    } u;
+
+    nxt_port_remove_pid(task, port, pid);
+
+    u.data = NULL;
+    u.removed_pid = pid;
 
     rt = task->thread->runtime;
 
@@ -2629,18 +2787,73 @@ nxt_router_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     {
         if (nxt_fast_path(engine->port != NULL)) {
             nxt_port_post(task, engine->port, nxt_router_app_process_remove_pid,
-                          msg->u.data);
+                          u.data);
         }
     }
     nxt_queue_loop;
+}
 
-    if (msg->port_msg.stream == 0) {
+
+/* Runs on each worker engine. */
+
+static void
+nxt_router_remove_pid_read(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    nxt_router_remove_pid_t  *rp;
+
+    rp = data;
+
+    nxt_port_read_pending(task, port);
+
+    nxt_router_remove_pid_release(task, rp);
+}
+
+
+/* Runs on the main engine if the thread of an engine ended before the read. */
+
+static void
+nxt_router_remove_pid_cancel(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+    nxt_router_remove_pid_release(task, data);
+}
+
+
+static void
+nxt_router_remove_pid_release(nxt_task_t *task, nxt_router_remove_pid_t *rp)
+{
+    if (nxt_atomic_fetch_add(&rp->pending, -1) != 1) {
         return;
     }
 
-    msg->port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
+    if (task->thread->engine == rp->engine) {
+        nxt_router_remove_pid_finish(task, rp, NULL);
+        return;
+    }
 
-    nxt_port_rpc_handler(task, msg);
+    rp->work.handler = nxt_router_remove_pid_finish;
+    rp->work.task = &rp->engine->task;
+    rp->work.obj = rp;
+    rp->work.data = NULL;
+    rp->work.next = NULL;
+
+    nxt_event_engine_post(rp->engine, &rp->work);
+}
+
+
+/* Runs on the main engine once every worker engine has read its port. */
+
+static void
+nxt_router_remove_pid_finish(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_router_remove_pid_t  *rp;
+
+    rp = obj;
+
+    nxt_router_remove_pid(task, rp->port, rp->pid);
+
+    nxt_port_use(task, rp->port, -1);
+
+    nxt_free(rp);
 }
 
 
@@ -6730,7 +6943,8 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
     nxt_mp_thread_adopt(port->mem_pool);
 
     /* Works posted while the thread was ending hold the port. */
-    nxt_port_post_cancel(task, engine);
+    nxt_port_post_cancel(task, engine, nxt_router_remove_pid_read,
+                         nxt_router_remove_pid_cancel);
 
     /*
      * The worker thread is gone, so nothing reads port->pair[0] any more:

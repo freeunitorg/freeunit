@@ -844,6 +844,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_port_read_pending_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_port_fd_test(thr) != NXT_OK) {
         return 1;
     }
