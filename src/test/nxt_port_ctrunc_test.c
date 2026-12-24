@@ -1090,6 +1090,146 @@ done:
     return ret;
 }
 
+
+/*
+ * The main port of a process answers a request with truncated control data with
+ * an error.  The port of a router thread must not: the answer needs rt->ports,
+ * which only the main thread may read.
+ */
+
+static nxt_int_t
+nxt_port_ctrunc_test_answer(nxt_thread_t *thr, nxt_port_id_t id,
+    nxt_bool_t answered)
+{
+    char                *control;
+    size_t              size;
+    ssize_t             n;
+    nxt_mp_t            *mp;
+    nxt_int_t           ret;
+    nxt_port_t          *port, *reply;
+    nxt_task_t          *task;
+    struct iovec        iov;
+    struct msghdr       mh;
+    nxt_runtime_t       *rt, *saved_rt;
+    nxt_port_msg_t      port_msg;
+    struct cmsghdr      *cmsg;
+    nxt_event_engine_t  *engine, *saved_engine;
+
+    static const int    fds[3] = { 0, 0, 0 };
+
+    task = thr->task;
+    reply = NULL;
+    ret = NXT_ERROR;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(mp == NULL)) {
+        return NXT_ERROR;
+    }
+
+    size = CMSG_SPACE(sizeof(fds));
+
+    rt = nxt_mp_zalloc(mp, sizeof(nxt_runtime_t));
+    engine = nxt_mp_zalloc(mp, sizeof(nxt_event_engine_t));
+    control = nxt_mp_zalloc(mp, size);
+
+    if (nxt_slow_path(rt == NULL || engine == NULL || control == NULL)) {
+        nxt_mp_destroy(mp);
+        return NXT_ERROR;
+    }
+
+    saved_rt = thr->runtime;
+    saved_engine = thr->engine;
+
+    thr->runtime = rt;
+    thr->engine = engine;
+
+    engine->event.enable_read = nxt_port_ctrunc_test_enable_read_stub;
+
+    port = nxt_port_new(task, id, nxt_pid, NXT_PROCESS_ROUTER);
+    if (nxt_slow_path(port == NULL)) {
+        goto done;
+    }
+
+    reply = nxt_port_new(task, id + 1, nxt_pid, NXT_PROCESS_APP);
+    if (nxt_slow_path(reply == NULL)) {
+        goto done;
+    }
+
+    if (nxt_slow_path(nxt_port_socket_init(task, port, 1024) != NXT_OK
+                      || nxt_port_socket_init(task, reply, 1024) != NXT_OK
+                      || nxt_port_hash_add(&rt->ports, reply) != NXT_OK))
+    {
+        goto done;
+    }
+
+    nxt_port_write_enable(task, reply);
+    nxt_port_enable(task, port, &nxt_port_ctrunc_test_handlers);
+
+    nxt_memzero(&port_msg, sizeof(nxt_port_msg_t));
+    port_msg.type = _NXT_PORT_MSG_DATA;
+    port_msg.pid = nxt_pid;
+    port_msg.reply_port = reply->id;
+    port_msg.stream = 1;
+    port_msg.last = 1;
+
+    iov.iov_base = &port_msg;
+    iov.iov_len = sizeof(nxt_port_msg_t);
+
+    nxt_memzero(&mh, sizeof(struct msghdr));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = control;
+    mh.msg_controllen = size;
+
+    cmsg = CMSG_FIRSTHDR(&mh);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
+    nxt_memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
+
+    if (nxt_slow_path(sendmsg(port->pair[1], &mh, 0)
+                      != (ssize_t) sizeof(nxt_port_msg_t)))
+    {
+        nxt_log_alert(thr->log, "port ctrunc test sendmsg failed %E",
+                      nxt_errno);
+        goto done;
+    }
+
+    port->socket.read_ready = 1;
+    port->socket.read_handler(task, &port->socket, NULL);
+
+    n = recv(reply->pair[0], &port_msg, sizeof(nxt_port_msg_t), MSG_DONTWAIT);
+
+    if ((n > 0) != answered) {
+        nxt_log_alert(thr->log, "port ctrunc test: a cut request to port %d "
+                      "was %sanswered", (int) id, answered ? "not " : "");
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    if (reply != NULL) {
+        (void) nxt_port_hash_remove(&rt->ports, reply);
+
+        nxt_port_close(task, reply);
+        nxt_port_use(task, reply, -1);
+    }
+
+    if (port != NULL) {
+        nxt_port_close(task, port);
+        nxt_port_use(task, port, -1);
+    }
+
+    thr->runtime = saved_rt;
+    thr->engine = saved_engine;
+
+    nxt_mp_destroy(mp);
+
+    return ret;
+}
+
 #endif /* NXT_HAVE_UCRED */
 
 
@@ -1374,6 +1514,14 @@ done:
 
     if (ret == NXT_OK) {
         ret = nxt_port_ctrunc_test_queue(thr);
+    }
+
+    if (ret == NXT_OK) {
+        ret = nxt_port_ctrunc_test_answer(thr, 0, 1);
+    }
+
+    if (ret == NXT_OK) {
+        ret = nxt_port_ctrunc_test_answer(thr, 1, 0);
     }
 
 #else

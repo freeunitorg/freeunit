@@ -2003,18 +2003,28 @@ nxt_port_oob_error_alert(nxt_task_t *task, nxt_port_t *port,
  *
  * A lost reply is handled as an error reply.  A lost request is answered with
  * an error.  The kernel delivers the credentials before the descriptors, so
- * the sender is known.
+ * the sender is known.  A lost port of a new process is refused, and that ends
+ * the process.
  */
 
 static void
 nxt_port_truncated_msg_error(nxt_task_t *task, nxt_port_t *port,
-    nxt_recv_oob_t *oob, nxt_port_recv_msg_t *msg, ssize_t n)
+    nxt_recv_oob_t *oob, nxt_port_recv_msg_t *msg, nxt_buf_t *b, ssize_t n)
 {
     nxt_buf_t            buf;
     nxt_port_t           *reply_port;
     nxt_port_recv_msg_t  err;
 
     if (!oob->truncated || n < (ssize_t) sizeof(nxt_port_msg_t)) {
+        return;
+    }
+
+    /*
+     * Not on a port of a router thread.  It gets no RPC_READY, no NEW_PORT and
+     * no requests.  Its DATA is a response, which nobody waits to have
+     * answered.  And rt->ports has no lock: only the main thread may read it.
+     */
+    if (nxt_slow_path(port->id != 0)) {
         return;
     }
 
@@ -2056,6 +2066,19 @@ nxt_port_truncated_msg_error(nxt_task_t *task, nxt_port_t *port,
                                          NXT_PORT_MSG_RPC_ERROR, -1,
                                          msg->port_msg.stream, 0, NULL);
         }
+
+        break;
+
+    case _NXT_PORT_MSG_NEW_PORT:
+        b->mem.free = b->mem.pos + n - sizeof(nxt_port_msg_t);
+        msg->buf = b;
+
+        /*
+         * An error means that the message is not from main or a prototype,
+         * or that the sender is unknown.  Such a message must not end a start.
+         */
+
+        (void) nxt_port_refuse_new_port(task, msg);
 
         break;
 
@@ -2127,7 +2150,7 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
                                          nxt_recv_msg_cmsg_pid_ref(&msg));
             if (nxt_slow_path(ret != NXT_OK)) {
                 nxt_port_oob_error_alert(task, port, &oob, &msg, n);
-                nxt_port_truncated_msg_error(task, port, &oob, &msg, n);
+                nxt_port_truncated_msg_error(task, port, &oob, &msg, b, n);
 
                 /*
                  * Whatever part of the SCM_RIGHTS did arrive is in msg.fd;
@@ -2371,7 +2394,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                                              nxt_recv_msg_cmsg_pid_ref(&msg));
                 if (nxt_slow_path(ret != NXT_OK)) {
                     nxt_port_oob_error_alert(task, port, &oob, &msg, n);
-                    nxt_port_truncated_msg_error(task, port, &oob, &msg, n);
+                    nxt_port_truncated_msg_error(task, port, &oob, &msg, b, n);
 
                     /* See nxt_port_read_handler(). */
                     nxt_port_close_fds(msg.fd);
