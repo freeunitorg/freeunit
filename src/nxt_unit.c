@@ -9020,10 +9020,10 @@ nxt_unit_port_send(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
  * the queue, as nothing follows it.
  *
  * The acknowledgement goes to the socket, so every request sends at least
- * one datagram, as in 1.37.0.  A marker whose datagram never came (a
+ * one datagram, as in 1.37.0.  A marker whose datagram never comes (a
  * sendmsg() that failed after the marker, or a process killed between the
- * two) leaves the router one datagram behind for good.  The datagrams of
- * later requests keep it moving.  Without them, it would stop at the marker.
+ * two) does not stop the router: it goes on with the queue once it has read
+ * all datagrams that are in the socket.
  */
 
 static ssize_t
@@ -9089,15 +9089,13 @@ nxt_unit_req_send(nxt_unit_request_info_t *req, const void *buf,
 
 /*
  * Waits until the router has taken the last message that "req" put into
- * the queue of its port.  The router takes no queue item while it waits for
- * the datagram of a READ_SOCKET marker (nxt_port_queue_read_handler()).  So
- * once the queue head has passed that item, every marker before it has its
- * datagram, and a datagram sent now is read after the items of the request.
- * Items that other processes put in later do not matter.  The router takes
- * queue items as fast as it runs, not as fast as clients read: the wait is
- * short, unless the router is stuck at a marker before the item whose
- * datagram has not come.  Then it ends with an error after
- * NXT_UNIT_DRAIN_TIMEOUT.
+ * the queue of its port.  The router handles an item that it has taken before
+ * it reads the socket again (nxt_port_queue_read_handler()).  So once the
+ * queue head has passed that item, a datagram sent now is read after the
+ * items of the request.  Items that other processes put in later do not
+ * matter.  The router takes queue items as fast as it runs, not as fast as
+ * clients read: the wait is short, unless the router does not run or was not
+ * woken.  Then it ends with an error after NXT_UNIT_DRAIN_TIMEOUT.
  */
 
 static int
@@ -9150,17 +9148,15 @@ nxt_unit_req_queue_drain(nxt_unit_request_info_t *req)
 /*
  * Ends a request whose drain failed.  The request cannot send its message:
  * a datagram sent now could be read before the queue items of the request.
- * In the queue, its error would wait behind the marker that stops the
- * router.  If that marker never gets its datagram, only the datagram of a
- * later request would move the router on.  So the error goes to the socket
- * now, with its marker: the router reads it for the first marker that waits
- * and ends the request.  If the router has not sent the response header
- * yet, the client gets a 503.  If it has, the router closes the connection,
- * and the client gets a truncated response (nxt_http_request_error()).  The
- * error can come before the queue items of the request.  The router then
- * finds no handler for the stream and drops them (nxt_port_rpc_handler()),
- * as for a request it has cancelled.  The request sends nothing more, so the
- * error is its last message.
+ * In the queue, its error would wait behind the items that the router has not
+ * taken, with no wake-up.  So the error goes to the socket now, with its
+ * marker: the datagram wakes the router.  If the router has not sent the
+ * response header yet, the client gets a 503.  If it has, the router closes
+ * the connection, and the client gets a truncated response
+ * (nxt_http_request_error()).  The error can come before the queue items of
+ * the request.  The router then finds no handler for the stream and drops
+ * them (nxt_port_rpc_handler()), as for a request it has cancelled.  The
+ * request sends nothing more, so the error is its last message.
  */
 
 static void
@@ -9310,8 +9306,9 @@ nxt_unit_port_send_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
 
         /*
          * The READ_SOCKET marker is in the queue, so the datagram must
-         * follow it: a dropped one would leave the reader one datagram
-         * behind for good.  Never send it non-blocking.
+         * follow it: a dropped one is a lost message, and it leaves the
+         * reader with a marker that waits for good.  Never send it
+         * non-blocking.
          */
         flags = 0;
     }

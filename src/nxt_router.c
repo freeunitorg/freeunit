@@ -2634,10 +2634,16 @@ nxt_router_app_process_remove_pid(nxt_task_t *task, nxt_port_t *port,
     nxt_port_rpc_remove_peer(task, port, u.removed_pid);
 
     /*
-     * The process can have put a READ_SOCKET marker or a message into the
-     * queue of this engine port and gone before it sent the datagram.
+     * The process can have put a message or a READ_SOCKET marker into the
+     * empty queue of this engine port and gone before it sent the datagram.
+     * The queue is then not empty for the next senders, so they send no
+     * wake-up.  Read the port.
      */
-    nxt_port_queue_peer_gone(task, port);
+    if (port->queue != NULL && port->pair[0] != -1
+        && port->socket.read_handler != NULL)
+    {
+        port->socket.read_handler(task, &port->socket, NULL);
+    }
 }
 
 
@@ -6951,9 +6957,6 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
     /* Works posted while the thread was ending hold the port. */
     nxt_port_post_cancel(task, engine, nxt_router_remove_pid_read,
                          nxt_router_remove_pid_cancel);
-
-    /* The timers of the engine that is gone do not run any more. */
-    nxt_port_mark_timer_cancel(task, port);
 
     /*
      * The worker thread is gone, so nothing reads port->pair[0] any more:

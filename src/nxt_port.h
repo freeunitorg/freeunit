@@ -397,17 +397,6 @@ nxt_port_recv_msg_close_fds(nxt_port_recv_msg_t *msg)
 #define NXT_PORT_MAX_FD_MSGS  128
 
 
-/*
- * After a process that writes to a port with a queue is gone, the reader
- * skips one READ_SOCKET marker if it waited at a marker for this long, in
- * milliseconds; see nxt_port_queue_peer_gone().  A sender needs microseconds
- * between a marker and its datagram.  The time is under the second that
- * libunit waits for the router to take its queue messages
- * (NXT_UNIT_DRAIN_TIMEOUT).
- */
-#define NXT_PORT_MARK_TIMEOUT  500
-
-
 typedef struct nxt_app_s  nxt_app_t;
 
 struct nxt_port_s {
@@ -712,8 +701,6 @@ void nxt_port_write_close(nxt_port_t *port);
 void nxt_port_read_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_read_close(nxt_port_t *port);
 void nxt_port_read_pending(nxt_task_t *task, nxt_port_t *port);
-void nxt_port_queue_peer_gone(nxt_task_t *task, nxt_port_t *port);
-void nxt_port_mark_timer_cancel(nxt_task_t *task, nxt_port_t *port);
 
 /*
  * Ownership contract:

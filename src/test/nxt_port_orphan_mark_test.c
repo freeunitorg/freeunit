@@ -3,19 +3,17 @@
  */
 
 /*
- * A READ_SOCKET marker whose datagram does not come (issue #1058).
+ * A READ_SOCKET marker whose datagram comes late or never (issue #1058).
  *
  * All processes of an application write to the port of a router engine.  A
  * message for the socket puts a 1-byte READ_SOCKET marker into the shared
- * queue first, and then goes to the socket.  For each marker,
- * nxt_port_queue_read_handler() reads one datagram, and it takes nothing
- * more from the queue until that datagram has come.
+ * queue first, and then goes to the socket.  The datagram does not come if
+ * the sender was killed between the two steps, and it comes late if the
+ * sender was stopped there.  A marker does not tell who sent it.
  *
- * The datagram does not come if its sender was killed between the two
- * steps.  The reader then took the datagram of the next marker for this
- * one.  From then on every queue message of the port waited for one more
- * datagram, from any process, and the last message of a quiet port was
- * never read.
+ * nxt_port_queue_read_handler() must not stop the queue for such a marker,
+ * and it must handle each datagram before the messages that its sender put
+ * into the queue later.
  *
  * The test drives the real handler through port->socket.read_handler, as
  * nxt_port_ctrunc_test does.  It plays the senders by hand: a marker, a
@@ -23,36 +21,33 @@
  * message (the response) and the READ_QUEUE wake-up that a sender sends
  * after it put a message into an empty queue.  The engine of the fixture
  * has no poll: the test calls the handler where the socket reports an
- * event, and nxt_port_queue_peer_gone() where the router learns that a
- * process is gone (nxt_router_app_process_remove_pid()), and it moves the
- * engine clock by hand.
+ * event.  Where a process is gone, the test passes REMOVE_PID to the
+ * handler of the router, which reads the port of each engine.  The test
+ * moves the engine clock by hand, and no result may depend on it: a limit
+ * on the time that a marker waits either loses the messages of a slow
+ * process or stops the port for that time.
  *
  * Each check compares the messages that the handlers got since the check
  * before it.  A case goes on after a check that failed, so that one run
  * shows all the differences.
  *
  * The cases:
- *   - a marker of a process that is gone stops the queue for
- *     NXT_PORT_MARK_TIMEOUT and no longer, and the port is not one datagram
- *     behind after it;
- *   - two such markers;
- *   - such a marker while requests go on: the port is one datagram behind
- *     for NXT_PORT_MARK_TIMEOUT and no longer;
+ *   - a marker of a process that is gone, with one client;
+ *   - eight such markers;
+ *   - such a marker while requests go on and nobody knows yet that the
+ *     process is gone;
+ *   - such a marker while other processes are gone every 300 ms;
+ *   - the datagram of a slow process comes 900 ms after its marker, while
+ *     another process is gone, and the last message of that request is
+ *     already in the queue;
  *   - a message that a process put into an empty queue before it was
  *     killed, with no wake-up;
  *   - a message that a process put into the queue before it was killed,
  *     and did not count: the next message into the empty queue still asks
  *     for a wake-up;
- *   - the marker of a slow process is skipped, and its datagram comes
- *     late: it is handled at once and the next messages keep their order;
- *   - a marker whose datagram comes in time is not skipped, also when a
- *     timer that started before it runs out while it waits, and a marker
- *     waits with no limit while no process is gone;
  *   - a datagram that the reader refuses takes its marker with it;
- *   - REMOVE_PID, through the handler of the router, tells the port of
- *     each engine that a process is gone;
- *   - a port that is closed, or whose engine is gone, while the timer is
- *     set.
+ *   - a process is gone after the port was closed;
+ *   - random order of the steps of six senders, with kills and delays.
  */
 
 #include <nxt_main.h>
@@ -73,9 +68,11 @@ typedef struct {
     nxt_task_t          *task;
     nxt_mp_t            *mp;
     nxt_port_t          *port;
+    nxt_port_t          *main_port;
     nxt_port_queue_t    *queue;
     nxt_runtime_t       *rt, *saved_rt;
     nxt_event_engine_t  *engine, *saved_engine;
+    nxt_router_t        router, *saved_router;
     nxt_bool_t          failed;
 } nxt_port_orphan_mark_test_t;
 
@@ -170,12 +167,44 @@ nxt_port_orphan_mark_test_read(nxt_port_orphan_mark_test_t *t,
 }
 
 
-/* The router learns that a process that writes to the port is gone. */
+/*
+ * The router learns that a process is gone: REMOVE_PID from the main
+ * process, through the handler table of the router, as the port dispatcher
+ * calls it.  nxt_router_remove_pid_handler() passes it on to the port of
+ * each engine.  The engine of the test is the only one, and it is the engine
+ * of this thread, so the call is direct.  No process with this pid is known:
+ * the message tells the pid only.
+ */
 
 static void
 nxt_port_orphan_mark_test_gone(nxt_port_orphan_mark_test_t *t)
 {
-    nxt_port_queue_peer_gone(t->task, t->port);
+    nxt_buf_t            buf;
+    nxt_pid_t            pid;
+    nxt_port_recv_msg_t  msg;
+
+    pid = nxt_pid + 1;
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+    nxt_memzero(&buf, sizeof(nxt_buf_t));
+
+    buf.mem.pos = (u_char *) &pid;
+    buf.mem.free = (u_char *) (&pid + 1);
+
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.buf = &buf;
+    msg.port = t->port;
+
+    msg.port_msg.pid = nxt_pid;
+    msg.port_msg.type = _NXT_PORT_MSG_REMOVE_PID;
+    msg.port_msg.last = 1;
+
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = nxt_pid;
+#endif
+
+    nxt_router_process.port_handlers->remove_pid(t->task, &msg);
 
     nxt_port_orphan_mark_test_drain(t);
 }
@@ -325,25 +354,19 @@ nxt_port_orphan_mark_test_expect(nxt_port_orphan_mark_test_t *t,
 }
 
 
-/* The messages handled since the last check are not compared. */
+/*
+ * The markers whose datagram has not been read, when the port is quiet: one
+ * for each marker whose datagram never comes.
+ */
 
 static void
-nxt_port_orphan_mark_test_forget(void)
-{
-    nxt_port_orphan_mark_test_trace[0] = '\0';
-    nxt_port_orphan_mark_test_len = 0;
-}
-
-
-/* No marker waits and no datagram is counted twice. */
-
-static void
-nxt_port_orphan_mark_test_level(nxt_port_orphan_mark_test_t *t,
+nxt_port_orphan_mark_test_level(nxt_port_orphan_mark_test_t *t, int level,
     const char *what)
 {
-    if (t->port->from_socket != 0) {
+    if (t->port->from_socket != level) {
         nxt_log_alert(t->thr->log, "port orphan mark test: %s: from_socket "
-                      "is %d, expected 0", what, (int) t->port->from_socket);
+                      "is %d, expected %d", what, (int) t->port->from_socket,
+                      level);
 
         t->failed = 1;
     }
@@ -366,6 +389,7 @@ nxt_port_orphan_mark_test_open(nxt_port_orphan_mark_test_t *t,
     t->queue = MAP_FAILED;
     t->saved_rt = thr->runtime;
     t->saved_engine = thr->engine;
+    t->saved_router = nxt_router;
 
     nxt_port_orphan_mark_test_trace[0] = '\0';
     nxt_port_orphan_mark_test_len = 0;
@@ -454,20 +478,32 @@ nxt_port_orphan_mark_test_open(nxt_port_orphan_mark_test_t *t,
     nxt_port_enable(task, t->port, &nxt_port_orphan_mark_test_handlers);
     nxt_port_read_enable(task, t->port);
 
+    /* The router accepts REMOVE_PID from the main process only. */
+
+    t->main_port = nxt_port_new(task, 2, nxt_pid, NXT_PROCESS_MAIN);
+    if (nxt_slow_path(t->main_port == NULL)) {
+        return NXT_ERROR;
+    }
+
+    t->main_port->pair[0] = -1;
+    t->main_port->pair[1] = -1;
+    t->main_port->socket.fd = -1;
+
+    t->rt->port_by_type[NXT_PROCESS_MAIN] = t->main_port;
+    t->rt->main_engine = t->engine;
+
+    nxt_queue_init(&t->router.engines);
+    nxt_queue_insert_tail(&t->router.engines, &t->engine->link0);
+
+    t->engine->port = t->port;
+    nxt_router = &t->router;
+
     return NXT_OK;
 }
 
 
-/*
- * Closes the port first and lets the timers run after it: a marker timer
- * that is still set then finds a closed port and only drops its reference.
- * With "engine_gone", the timers never run, as after the thread of a router
- * engine has exited.
- */
-
 static nxt_int_t
-nxt_port_orphan_mark_test_close(nxt_port_orphan_mark_test_t *t,
-    nxt_bool_t engine_gone)
+nxt_port_orphan_mark_test_close(nxt_port_orphan_mark_test_t *t)
 {
     nxt_int_t         ret;
     nxt_atomic_int_t  use;
@@ -475,20 +511,21 @@ nxt_port_orphan_mark_test_close(nxt_port_orphan_mark_test_t *t,
     ret = NXT_OK;
 
     if (t->mp == NULL) {
-        return NXT_OK;
+        return NXT_ERROR;
+    }
+
+    nxt_router = t->saved_router;
+
+    if (t->main_port != NULL) {
+        t->rt->port_by_type[NXT_PROCESS_MAIN] = NULL;
+        nxt_port_use(t->task, t->main_port, -1);
     }
 
     if (t->port != NULL) {
+        t->engine->port = NULL;
         t->port->queue = NULL;
 
         nxt_port_close(t->task, t->port);
-
-        if (engine_gone) {
-            nxt_port_mark_timer_cancel(t->task, t->port);
-
-        } else {
-            nxt_port_orphan_mark_test_sleep(t, 10 * NXT_PORT_MARK_TIMEOUT);
-        }
 
         use = nxt_atomic_load(&t->port->use_count);
 
@@ -557,47 +594,23 @@ nxt_port_orphan_mark_test_one(nxt_thread_t *thr)
         t.failed = 1;
     }
 
-    /*
-     * The router learns that X is gone, and it reads the port once more
-     * for any other reason.  The marker gets its time.
-     */
-
     nxt_port_orphan_mark_test_gone(&t);
-    nxt_port_orphan_mark_test_read(&t, 0);
-    nxt_port_orphan_mark_test_sleep(&t, NXT_PORT_MARK_TIMEOUT - 1);
 
-    nxt_port_orphan_mark_test_expect(&t, "", "a marker was skipped before "
-                                     "its time");
+    nxt_port_orphan_mark_test_expect(&t, "R1 ",
+                                     "STALL: the response behind the "
+                                     "marker of a process that is gone was "
+                                     "not read at once");
 
-    /* The time is over, and no datagram came at all. */
-
-    nxt_port_orphan_mark_test_sleep(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "R1 ", "STALL: the response behind "
-                                     "the marker of a process that is gone "
-                                     "was not read");
-
-    /*
-     * Request 2: Y sends the acknowledgement to the socket, with its
-     * marker.  A reader that still waits at the marker of X takes this
-     * datagram for it, and only that lets response 1 through.
-     */
+    /* Request 2: the acknowledgement, and then the response. */
 
     NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
     NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 2));
 
     nxt_port_orphan_mark_test_read(&t, 1);
 
-    nxt_port_orphan_mark_test_expect(&t, "A2 ", "the acknowledgement of the "
-                                     "next request (a response before it "
-                                     "was let through by this datagram "
-                                     "only)");
-
-    /*
-     * Response 2 goes into the queue.  If the queue is empty, Y sends a
-     * wake-up.  A port that is one datagram behind does not read the
-     * response: it waits at the marker of request 2.
-     */
+    nxt_port_orphan_mark_test_expect(&t, "A2 ",
+                                     "the acknowledgement of the next "
+                                     "request");
 
     NXT_PORT_ORPHAN_MARK_TEST_STEP(
         nxt_port_orphan_mark_test_queue(&t, 2, &notify));
@@ -608,79 +621,137 @@ nxt_port_orphan_mark_test_one(nxt_thread_t *thr)
 
     nxt_port_orphan_mark_test_read(&t, 1);
 
-    nxt_port_orphan_mark_test_expect(&t, "R2 ", "LAG: the port is one "
-                                     "datagram behind, each response waits "
-                                     "for the datagram of a later request");
+    nxt_port_orphan_mark_test_expect(&t, "R2 ",
+                                     "LAG: the port is one datagram "
+                                     "behind, each response waits for the "
+                                     "datagram of a later request");
 
-    nxt_port_orphan_mark_test_level(&t, "after the marker of a process "
-                                    "that is gone");
+    nxt_port_orphan_mark_test_level(&t, 1,
+                                    "after the marker of a process that is "
+                                    "gone");
 
-    return nxt_port_orphan_mark_test_close(&t, 0);
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
 
 
 /*
- * Two markers with no datagram, of two threads of the process that was
- * killed: each one takes its own time.
+ * Eight markers with no datagram, of a process with eight threads.
  */
 
 static nxt_int_t
-nxt_port_orphan_mark_test_two(nxt_thread_t *thr)
+nxt_port_orphan_mark_test_many(nxt_thread_t *thr)
 {
     int                          notify;
+    nxt_uint_t                   i;
     nxt_port_orphan_mark_test_t  t;
 
     NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
 
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+    for (i = 0; i < 8; i++) {
+        NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+    }
+
     NXT_PORT_ORPHAN_MARK_TEST_STEP(
         nxt_port_orphan_mark_test_queue(&t, 1, &notify));
 
     nxt_port_orphan_mark_test_gone(&t);
-    nxt_port_orphan_mark_test_sleep(&t, NXT_PORT_MARK_TIMEOUT);
 
-    nxt_port_orphan_mark_test_expect(&t, "", "the second marker did not get "
-                                     "its own time");
+    nxt_port_orphan_mark_test_expect(&t, "R1 ",
+                                     "STALL: the response behind eight "
+                                     "markers of a process that is gone "
+                                     "was not read at once");
 
-    nxt_port_orphan_mark_test_sleep(&t, NXT_PORT_MARK_TIMEOUT);
+    nxt_port_orphan_mark_test_level(&t, 8,
+                                    "after eight markers of a process that "
+                                    "is gone");
 
-    nxt_port_orphan_mark_test_expect(&t, "R1 ", "STALL: the response behind "
-                                     "two markers of a process that is gone "
-                                     "was not read");
-
-    nxt_port_orphan_mark_test_level(&t, "after two markers of a process "
-                                    "that is gone");
-
-    return nxt_port_orphan_mark_test_close(&t, 0);
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
 
 
 /*
- * A marker with no datagram while requests go on, one each 100 ms.  Each
- * marker gets a datagram in less than the time, but it is the datagram of
- * the next request: the port is one datagram behind, and each response
- * waits for the next request.  The reader waits at a marker each time it
- * leaves, and that tells it that it is behind.
+ * A marker with no datagram while requests go on, one each 100 ms.  The
+ * router does not know yet that the process is gone.  No response waits for
+ * the next request.
  */
 
 static nxt_int_t
 nxt_port_orphan_mark_test_steady(nxt_thread_t *thr)
 {
     int                          notify;
-    char                         expected[8];
+    char                         expected[] = "A0 R0 ";
+    uint32_t                     n;
+    nxt_port_orphan_mark_test_t  t;
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+
+    for (n = 1; n <= 9; n++) {
+        /* Request n: the acknowledgement, and then the response. */
+
+        NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+        NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, n));
+
+        nxt_port_orphan_mark_test_read(&t, 1);
+
+        NXT_PORT_ORPHAN_MARK_TEST_STEP(
+            nxt_port_orphan_mark_test_queue(&t, n, &notify));
+
+        if (notify != 0) {
+            NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_wake(&t));
+        }
+
+        nxt_port_orphan_mark_test_read(&t, 1);
+
+        expected[1] = '0' + n;
+        expected[4] = '0' + n;
+
+        nxt_port_orphan_mark_test_expect(&t, expected,
+                                         "LAG: the port is one datagram "
+                                         "behind while requests go on, "
+                                         "each response waits for the next "
+                                         "request");
+
+        nxt_port_orphan_mark_test_sleep(&t, 100);
+    }
+
+    nxt_port_orphan_mark_test_level(&t, 1,
+                                    "after a marker with no datagram while "
+                                    "requests go on");
+
+    return nxt_port_orphan_mark_test_close(&t);
+
+fail:
+
+    (void) nxt_port_orphan_mark_test_close(&t);
+
+    return NXT_ERROR;
+}
+
+
+/*
+ * A marker with no datagram, and then a process is gone every 300 ms, as with
+ * an application that crashes in a loop.  The port goes on all the time.
+ */
+
+static nxt_int_t
+nxt_port_orphan_mark_test_deaths(nxt_thread_t *thr)
+{
+    int                          notify;
+    char                         expected[] = "A0 R0 ";
     uint32_t                     n;
     nxt_port_orphan_mark_test_t  t;
 
@@ -707,37 +778,104 @@ nxt_port_orphan_mark_test_steady(nxt_thread_t *thr)
 
         nxt_port_orphan_mark_test_read(&t, 1);
 
-        if (n >= 7) {
-            /* NXT_PORT_MARK_TIMEOUT is over: the response does not wait. */
+        expected[1] = '0' + n;
+        expected[4] = '0' + n;
 
-            expected[0] = 'A';
-            expected[1] = '0' + n;
-            expected[2] = ' ';
-            expected[3] = 'R';
-            expected[4] = '0' + n;
-            expected[5] = ' ';
-            expected[6] = '\0';
+        nxt_port_orphan_mark_test_expect(&t, expected,
+                                         "STALL: the port is behind while "
+                                         "other processes are gone again "
+                                         "and again");
 
-            nxt_port_orphan_mark_test_expect(&t, expected, "LAG: the port "
-                                             "is one datagram behind while "
-                                             "requests go on, each response "
-                                             "waits for the next request");
-
-        } else {
-            nxt_port_orphan_mark_test_forget();
-        }
-
-        nxt_port_orphan_mark_test_sleep(&t, 100);
+        nxt_port_orphan_mark_test_sleep(&t, 300);
+        nxt_port_orphan_mark_test_gone(&t);
     }
 
-    nxt_port_orphan_mark_test_level(&t, "after a marker with no datagram "
-                                    "while requests go on");
+    nxt_port_orphan_mark_test_level(&t, 1,
+                                    "after many processes were gone");
 
-    return nxt_port_orphan_mark_test_close(&t, 0);
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
+    (void) nxt_port_orphan_mark_test_close(&t);
+
+    return NXT_ERROR;
+}
+
+
+/*
+ * Process Y is alive and slow: 900 ms pass between its marker and its
+ * sendmsg(), and process X is gone in that time.  Other messages do not wait
+ * for Y.  Then Y sends the datagram and puts the last message of its request
+ * into the queue before the router reads.  The datagram is handled first: a
+ * message that comes after the last message of its request is lost.
+ */
+
+static nxt_int_t
+nxt_port_orphan_mark_test_late(nxt_thread_t *thr)
+{
+    int                          notify;
+    nxt_port_orphan_mark_test_t  t;
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
+
+    /* Y: the marker.  Z: a response into the queue.  X is gone. */
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_queue(&t, 1, &notify));
+
+    nxt_port_orphan_mark_test_gone(&t);
+
+    nxt_port_orphan_mark_test_expect(&t, "R1 ",
+                                     "STALL: the response behind the "
+                                     "marker of a slow process was not "
+                                     "read at once");
+
+    nxt_port_orphan_mark_test_sleep(&t, 900);
+
+    nxt_port_orphan_mark_test_expect(&t, "", "nothing was sent");
+
+    /* Y goes on. */
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 9));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_queue(&t, 9, &notify));
+
+    if (notify != 0) {
+        NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_wake(&t));
+    }
+
+    nxt_port_orphan_mark_test_read(&t, 1);
+
+    nxt_port_orphan_mark_test_expect(&t, "A9 R9 ",
+                                     "LOST: the late datagram of a process "
+                                     "that is alive was handled after the "
+                                     "last message of its request");
+
+    /* A queue message, then a marker with its datagram, then a message. */
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_queue(&t, 4, &notify));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 5));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_queue(&t, 5, &notify));
+
+    nxt_port_orphan_mark_test_read(&t, 1);
+
+    nxt_port_orphan_mark_test_expect(&t, "R4 A5 R5 ",
+                                     "the order of the messages around a "
+                                     "marker");
+
+    nxt_port_orphan_mark_test_level(&t, 0,
+                                    "after a late datagram");
+
+    return nxt_port_orphan_mark_test_close(&t);
+
+fail:
+
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
@@ -782,13 +920,13 @@ nxt_port_orphan_mark_test_no_wake(nxt_thread_t *thr)
                                      "were not read when its sender was "
                                      "gone");
 
-    nxt_port_orphan_mark_test_level(&t, "after a message with no wake-up");
+    nxt_port_orphan_mark_test_level(&t, 0, "after a message with no wake-up");
 
-    return nxt_port_orphan_mark_test_close(&t, 0);
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
@@ -851,184 +989,11 @@ nxt_port_orphan_mark_test_uncounted(nxt_thread_t *thr)
                                      "wake-up after a message that was not "
                                      "counted");
 
-    return nxt_port_orphan_mark_test_close(&t, 0);
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
-
-    return NXT_ERROR;
-}
-
-
-/*
- * A marker of a slow process is skipped: process X is gone, and process Y
- * waits between its marker and its sendmsg() for longer than the time.  The
- * datagram of Y comes late, with no marker to wait for.  It must not wait
- * for the marker of a later message, and the later messages must keep
- * their order.
- */
-
-static nxt_int_t
-nxt_port_orphan_mark_test_late(nxt_thread_t *thr)
-{
-    int                          notify;
-    nxt_port_orphan_mark_test_t  t;
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
-
-    /* Y: the marker.  Z: a response into the queue.  X is gone. */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 1, &notify));
-
-    nxt_port_orphan_mark_test_gone(&t);
-    nxt_port_orphan_mark_test_sleep(&t, NXT_PORT_MARK_TIMEOUT);
-
-    nxt_port_orphan_mark_test_expect(&t, "R1 ", "STALL: the response behind "
-                                     "a marker with no datagram was not "
-                                     "read");
-
-    /* The late datagram of Y. */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 9));
-
-    nxt_port_orphan_mark_test_read(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "A9 ", "the late datagram of a "
-                                     "skipped marker");
-
-    /*
-     * Request 3 of another process, all of it sent before the router
-     * reads: the acknowledgement is handled before the response.
-     */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 3));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 3, &notify));
-
-    nxt_port_orphan_mark_test_read(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "A3 R3 ", "the order of the "
-                                     "request after a late datagram");
-
-    /* A queue message, then a marker with its datagram, then a message. */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 4, &notify));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 5));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 5, &notify));
-
-    nxt_port_orphan_mark_test_read(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "R4 A5 R5 ", "the order of the "
-                                     "messages around a marker");
-
-    nxt_port_orphan_mark_test_level(&t, "after a late datagram");
-
-    return nxt_port_orphan_mark_test_close(&t, 0);
-
-fail:
-
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
-
-    return NXT_ERROR;
-}
-
-
-/*
- * A marker whose datagram comes in time is not skipped.  The timer that
- * started with marker 1 is still set when one more process is gone and
- * marker 2 starts to wait, and it runs out when marker 2 has waited for a
- * part of the time only.  A marker that waits while no process is gone is
- * not skipped at all.
- */
-
-static nxt_int_t
-nxt_port_orphan_mark_test_in_time(nxt_thread_t *thr)
-{
-    int                          notify;
-    nxt_port_orphan_mark_test_t  t;
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
-
-    /*
-     * A process is gone while marker 1 of another process waits.  Its
-     * datagram comes 100 ms later.
-     */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-
-    nxt_port_orphan_mark_test_gone(&t);
-    nxt_port_orphan_mark_test_sleep(&t, 100);
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 1));
-
-    nxt_port_orphan_mark_test_read(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "A1 ", "a datagram that came in "
-                                     "time");
-
-    /*
-     * One more process is gone, 50 ms before the timer of marker 1 ends,
-     * while marker 2 waits.
-     */
-
-    nxt_port_orphan_mark_test_sleep(&t, NXT_PORT_MARK_TIMEOUT - 150);
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 2, &notify));
-
-    nxt_port_orphan_mark_test_gone(&t);
-    nxt_port_orphan_mark_test_sleep(&t, 100);
-
-    nxt_port_orphan_mark_test_expect(&t, "", "a marker was skipped by a "
-                                     "timer that started before it");
-
-    /* Its datagram comes: the acknowledgement, then the response. */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 2));
-
-    nxt_port_orphan_mark_test_read(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "A2 R2 ", "the order after a "
-                                     "datagram that came in time");
-
-    /*
-     * No process is gone now: marker 3 waits for its datagram with no
-     * limit, as it did before.  Its sender can be a stopped process.
-     */
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 3, &notify));
-
-    nxt_port_orphan_mark_test_read(&t, 0);
-    nxt_port_orphan_mark_test_sleep(&t, 4 * NXT_PORT_MARK_TIMEOUT);
-
-    nxt_port_orphan_mark_test_expect(&t, "", "a marker was skipped while no "
-                                     "process was gone");
-
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_ack(&t, 3));
-
-    nxt_port_orphan_mark_test_read(&t, 1);
-
-    nxt_port_orphan_mark_test_expect(&t, "A3 R3 ", "the order after a "
-                                     "datagram that came after a long "
-                                     "time");
-
-    nxt_port_orphan_mark_test_level(&t, "after all datagrams came");
-
-    return nxt_port_orphan_mark_test_close(&t, 0);
-
-fail:
-
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
@@ -1062,13 +1027,35 @@ nxt_port_orphan_mark_test_refused(nxt_thread_t *thr)
     nxt_port_orphan_mark_test_expect(&t, "R1 ", "the response behind a "
                                      "refused datagram");
 
-    nxt_port_orphan_mark_test_level(&t, "after a refused datagram");
+    nxt_port_orphan_mark_test_level(&t, 0,
+                                    "after a refused datagram");
 
-    return nxt_port_orphan_mark_test_close(&t, 0);
+    /* The same behind a marker whose datagram never comes. */
+
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_send(&t, _NXT_PORT_MSG_REQ_HEADERS_ACK, 2,
+                                       1));
+    NXT_PORT_ORPHAN_MARK_TEST_STEP(
+        nxt_port_orphan_mark_test_queue(&t, 2, &notify));
+
+    nxt_port_orphan_mark_test_read(&t, 1);
+
+    nxt_port_orphan_mark_test_expect(&t, "R2 ",
+                                     "the response behind a refused "
+                                     "datagram and a marker with no "
+                                     "datagram");
+
+    nxt_port_orphan_mark_test_level(&t, 1,
+                                    "after a refused datagram and a marker "
+                                    "with no datagram");
+
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, 0);
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
@@ -1077,153 +1064,331 @@ fail:
 
 
 /*
- * The way the router learns that a process is gone: REMOVE_PID from the
- * main process, through the handler table of the router, as the port
- * dispatcher calls it.  nxt_router_remove_pid_handler() passes it on to the
- * port of each engine.  The engine of the test is the only one, and it is
- * the engine of this thread, so the call is direct.
+ * A process is gone after the port was closed: nothing is read.
  */
 
 static nxt_int_t
-nxt_port_orphan_mark_test_router(nxt_thread_t *thr)
+nxt_port_orphan_mark_test_closed(nxt_thread_t *thr)
 {
     int                          notify;
-    nxt_int_t                    ret;
-    nxt_buf_t                    buf;
-    nxt_pid_t                    pid;
-    nxt_port_t                   *main_port;
-    nxt_router_t                 router, *saved_router;
-    nxt_port_recv_msg_t          msg;
     nxt_port_orphan_mark_test_t  t;
 
-    ret = NXT_ERROR;
-    main_port = NULL;
-    saved_router = nxt_router;
-
-    if (nxt_slow_path(nxt_port_rpc_init() != NXT_OK)) {
-        return NXT_ERROR;
-    }
-
     NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
-
-    /* The router accepts REMOVE_PID from the main process only. */
-
-    main_port = nxt_port_new(t.task, 2, nxt_pid, NXT_PROCESS_MAIN);
-    if (nxt_slow_path(main_port == NULL)) {
-        goto fail;
-    }
-
-    main_port->pair[0] = -1;
-    main_port->pair[1] = -1;
-    main_port->socket.fd = -1;
-
-    t.rt->port_by_type[NXT_PROCESS_MAIN] = main_port;
-    t.rt->main_engine = t.engine;
-
-    nxt_memzero(&router, sizeof(nxt_router_t));
-    nxt_queue_init(&router.engines);
-    nxt_queue_insert_tail(&router.engines, &t.engine->link0);
-
-    t.engine->port = t.port;
-    nxt_router = &router;
-
-    /* Process X: the marker.  Process Y: a response behind it. */
 
     NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
     NXT_PORT_ORPHAN_MARK_TEST_STEP(
         nxt_port_orphan_mark_test_queue(&t, 1, &notify));
 
-    /* No process with this pid is known: the message tells the pid only. */
+    nxt_port_close(t.task, t.port);
 
-    pid = nxt_pid + 1;
+    nxt_port_orphan_mark_test_gone(&t);
 
-    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
-    nxt_memzero(&buf, sizeof(nxt_buf_t));
+    nxt_port_orphan_mark_test_expect(&t, "",
+                                     "a closed port was read");
 
-    buf.mem.pos = (u_char *) &pid;
-    buf.mem.free = (u_char *) (&pid + 1);
-
-    msg.fd[0] = -1;
-    msg.fd[1] = -1;
-    msg.buf = &buf;
-    msg.port = t.port;
-
-    msg.port_msg.pid = nxt_pid;
-    msg.port_msg.type = _NXT_PORT_MSG_REMOVE_PID;
-    msg.port_msg.last = 1;
-
-#if (NXT_USE_CMSG_PID)
-    msg.cmsg_pid = nxt_pid;
-#endif
-
-    nxt_router_process.port_handlers->remove_pid(t.task, &msg);
-
-    nxt_port_orphan_mark_test_drain(&t);
-    nxt_port_orphan_mark_test_sleep(&t, NXT_PORT_MARK_TIMEOUT);
-
-    nxt_port_orphan_mark_test_expect(&t, "R1 ", "STALL: REMOVE_PID did not "
-                                     "let the response through that is "
-                                     "behind the marker of the process");
-
-    nxt_port_orphan_mark_test_level(&t, "after REMOVE_PID");
-
-    ret = NXT_OK;
+    return nxt_port_orphan_mark_test_close(&t);
 
 fail:
 
-    nxt_router = saved_router;
+    (void) nxt_port_orphan_mark_test_close(&t);
 
-    if (t.mp != NULL) {
-        t.engine->port = NULL;
-        t.rt->port_by_type[NXT_PROCESS_MAIN] = NULL;
-    }
-
-    if (main_port != NULL) {
-        nxt_port_use(t.task, main_port, -1);
-    }
-
-    if (nxt_port_orphan_mark_test_close(&t, 0) != NXT_OK) {
-        ret = NXT_ERROR;
-    }
-
-    return ret;
+    return NXT_ERROR;
 }
 
 
 /*
- * The port is closed while a marker waits.  In the first pass the timer
- * runs after the close, in the second pass the engine is gone and it never
- * runs.  nxt_port_orphan_mark_test_close() checks the references.
+ * Random order of the steps of six senders and of the reader.  Each request
+ * sends these messages, as nxt_unit_req_send() does:
+ *
+ *   0  a datagram (the acknowledgement);
+ *   1  a queue message;
+ *   2  a datagram, sent only after the reader has taken message 1, see
+ *      nxt_unit_req_queue_drain();
+ *   3  a queue message, the last one.
+ *
+ * A sender can be killed or slow after each marker, and killed after each
+ * queue message before its wake-up.  The messages of a request must be
+ * handled in this order, and each message that was sent must be handled.
+ */
+
+#define NXT_PORT_ORPHAN_MARK_TEST_SENDERS  6
+#define NXT_PORT_ORPHAN_MARK_TEST_REQS     256
+#define NXT_PORT_ORPHAN_MARK_TEST_RUNS     500
+
+
+/* The next message of each request that is expected; the stream is the key. */
+
+static uint8_t     nxt_port_orphan_mark_test_next
+                       [NXT_PORT_ORPHAN_MARK_TEST_REQS];
+static nxt_uint_t  nxt_port_orphan_mark_test_handled;
+static nxt_uint_t  nxt_port_orphan_mark_test_misordered;
+
+
+static void
+nxt_port_orphan_mark_test_order_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg)
+{
+    uint8_t  *next;
+
+    next = &nxt_port_orphan_mark_test_next[msg->port_msg.stream
+                                           % NXT_PORT_ORPHAN_MARK_TEST_REQS];
+
+    if (msg->port_msg.reply_port != *next) {
+        nxt_port_orphan_mark_test_misordered++;
+    }
+
+    *next = msg->port_msg.reply_port + 1;
+
+    nxt_port_orphan_mark_test_handled++;
+}
+
+
+static const nxt_port_handlers_t  nxt_port_orphan_mark_test_order_handlers = {
+    .req_headers_ack = nxt_port_orphan_mark_test_order_handler,
+    .data            = nxt_port_orphan_mark_test_order_handler,
+};
+
+
+typedef struct {
+    uint32_t           stream;
+    nxt_uint_t         step;    /* The message to send next. */
+    nxt_bool_t         marked;  /* Its marker is in the queue. */
+    nxt_nncq_atomic_t  pos;
+} nxt_port_orphan_mark_test_sender_t;
+
+
+static uint32_t
+nxt_port_orphan_mark_test_rand(uint32_t *seed, uint32_t limit)
+{
+    *seed = *seed * 1103515245 + 12345;
+
+    return (*seed >> 16) % limit;
+}
+
+
+/*
+ * One step of a sender.  Sets "*event" when a datagram went to the socket.
+ * With "calm", nobody is killed or slow.
  */
 
 static nxt_int_t
-nxt_port_orphan_mark_test_closed(nxt_thread_t *thr, nxt_bool_t engine_gone)
+nxt_port_orphan_mark_test_step(nxt_port_orphan_mark_test_t *t,
+    nxt_port_orphan_mark_test_sender_t *s, uint32_t *seed, nxt_bool_t calm,
+    nxt_uint_t *sent, nxt_bool_t *event)
 {
-    int                          notify;
-    nxt_int_t                    ret;
-    nxt_port_orphan_mark_test_t  t;
+    int             notify;
+    ssize_t         n;
+    nxt_bool_t      killed;
+    struct iovec    iov[1];
+    nxt_port_msg_t  pm;
 
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_open(&t, thr));
+    killed = !calm && nxt_port_orphan_mark_test_rand(seed, 40) == 0;
 
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(nxt_port_orphan_mark_test_marker(&t));
-    NXT_PORT_ORPHAN_MARK_TEST_STEP(
-        nxt_port_orphan_mark_test_queue(&t, 1, &notify));
+    nxt_memzero(&pm, sizeof(nxt_port_msg_t));
 
-    nxt_port_orphan_mark_test_gone(&t);
+    pm.stream = s->stream;
+    pm.pid = nxt_pid;
+    pm.reply_port = s->step;
 
-    ret = nxt_port_orphan_mark_test_close(&t, engine_gone);
+    if (s->step == 1 || s->step == 3) {
+        pm.type = _NXT_PORT_MSG_DATA;
+        pm.last = (s->step == 3);
 
-    if (nxt_port_orphan_mark_test_trace[0] != '\0') {
-        nxt_log_alert(thr->log, "port orphan mark test: a closed port "
-                      "handled \"%s\"", nxt_port_orphan_mark_test_trace);
-        ret = NXT_ERROR;
+        if (nxt_port_queue_send_pos(t->queue, &pm, sizeof(nxt_port_msg_t),
+                                    &notify, &s->pos)
+            != NXT_OK)
+        {
+            return NXT_ERROR;
+        }
+
+        (*sent)++;
+
+        if (killed) {
+            goto gone;
+        }
+
+        if (notify) {
+            if (nxt_port_orphan_mark_test_wake(t) != NXT_OK) {
+                return NXT_ERROR;
+            }
+
+            *event = 1;
+        }
+
+        s->step++;
+
+        return NXT_OK;
     }
 
-    return ret;
+    if (!s->marked) {
+
+        if (s->step == 2 && !nxt_port_queue_taken(t->queue, s->pos)) {
+            return NXT_OK;
+        }
+
+        if (nxt_port_orphan_mark_test_marker(t) != NXT_OK) {
+            return NXT_ERROR;
+        }
+
+        if (killed) {
+            goto gone;
+        }
+
+        s->marked = 1;
+
+        return NXT_OK;
+    }
+
+    if (!calm && nxt_port_orphan_mark_test_rand(seed, 3) == 0) {
+        nxt_port_orphan_mark_test_sleep(t, 150);
+        return NXT_OK;
+    }
+
+    pm.type = _NXT_PORT_MSG_REQ_HEADERS_ACK;
+
+    iov[0].iov_base = &pm;
+    iov[0].iov_len = sizeof(nxt_port_msg_t);
+
+    n = nxt_sendmsg(t->port->pair[1], iov, 1, NULL, 0);
+
+    if (n != (ssize_t) sizeof(nxt_port_msg_t)) {
+        nxt_log_alert(t->thr->log, "port orphan mark test: sendmsg failed %E",
+                      nxt_errno);
+        return NXT_ERROR;
+    }
+
+    (*sent)++;
+    *event = 1;
+
+    s->marked = 0;
+    s->step++;
+
+    return NXT_OK;
+
+gone:
+
+    /* Another process takes the place of this one with a new request. */
+
+    s->marked = 0;
+    s->step = 4;
+
+    nxt_port_orphan_mark_test_gone(t);
+
+    return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_port_orphan_mark_test_random(nxt_thread_t *thr)
+{
+    uint32_t                            seed, stream;
+    nxt_bool_t                          calm, event;
+    nxt_uint_t                          i, k, run, sent, stalls, orders;
+    nxt_port_orphan_mark_test_t         t;
+    nxt_port_orphan_mark_test_sender_t  *s;
+    nxt_port_orphan_mark_test_sender_t  senders
+                                          [NXT_PORT_ORPHAN_MARK_TEST_SENDERS];
+
+    stalls = 0;
+    orders = 0;
+
+    for (run = 1; run <= NXT_PORT_ORPHAN_MARK_TEST_RUNS; run++) {
+
+        if (nxt_port_orphan_mark_test_open(&t, thr) != NXT_OK) {
+            goto fail;
+        }
+
+        nxt_port_enable(t.task, t.port,
+                        &nxt_port_orphan_mark_test_order_handlers);
+
+        nxt_memzero(nxt_port_orphan_mark_test_next,
+                    sizeof(nxt_port_orphan_mark_test_next));
+        nxt_port_orphan_mark_test_handled = 0;
+        nxt_port_orphan_mark_test_misordered = 0;
+
+        seed = run;
+        stream = 0;
+        sent = 0;
+        event = 0;
+
+        for (i = 0; i < NXT_PORT_ORPHAN_MARK_TEST_SENDERS; i++) {
+            senders[i].step = 0;
+            senders[i].marked = 0;
+            senders[i].stream = stream++;
+        }
+
+        /* In the last steps all requests that are left come to their end. */
+
+        for (k = 0; k < 600; k++) {
+            calm = (k >= 400);
+
+            i = calm ? k % (NXT_PORT_ORPHAN_MARK_TEST_SENDERS + 1)
+                     : nxt_port_orphan_mark_test_rand(&seed,
+                                       NXT_PORT_ORPHAN_MARK_TEST_SENDERS + 2);
+
+            if (i >= NXT_PORT_ORPHAN_MARK_TEST_SENDERS) {
+
+                if (event) {
+                    event = 0;
+                    nxt_port_orphan_mark_test_read(&t, 1);
+                }
+
+                continue;
+            }
+
+            s = &senders[i];
+
+            if (s->step == 4) {
+                if (calm || stream == NXT_PORT_ORPHAN_MARK_TEST_REQS) {
+                    continue;
+                }
+
+                s->step = 0;
+                s->stream = stream++;
+            }
+
+            if (nxt_port_orphan_mark_test_step(&t, s, &seed, calm, &sent,
+                                               &event)
+                != NXT_OK)
+            {
+                goto fail;
+            }
+        }
+
+        for (i = 0; i < NXT_PORT_ORPHAN_MARK_TEST_SENDERS; i++) {
+            if (senders[i].step != 4) {
+                break;
+            }
+        }
+
+        if (i != NXT_PORT_ORPHAN_MARK_TEST_SENDERS
+            || nxt_port_orphan_mark_test_handled != sent)
+        {
+            stalls++;
+        }
+
+        if (nxt_port_orphan_mark_test_misordered != 0) {
+            orders++;
+        }
+
+        if (nxt_port_orphan_mark_test_close(&t) != NXT_OK) {
+            return NXT_ERROR;
+        }
+    }
+
+    if (stalls != 0 || orders != 0) {
+        nxt_log_alert(thr->log, "port orphan mark test: random order: of %d "
+                      "runs, %ui with a message not read, %ui with the "
+                      "messages of a request out of order",
+                      NXT_PORT_ORPHAN_MARK_TEST_RUNS, stalls, orders);
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
 
 fail:
 
-    (void) nxt_port_orphan_mark_test_close(&t, engine_gone);
+    (void) nxt_port_orphan_mark_test_close(&t);
 
     return NXT_ERROR;
 }
@@ -1237,21 +1402,24 @@ nxt_port_orphan_mark_test(nxt_thread_t *thr)
     nxt_thread_time_update(thr);
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "port orphan mark test started");
 
+    if (nxt_slow_path(nxt_port_rpc_init() != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
     /* All cases run, so that one run shows all that is wrong. */
 
     ret = nxt_port_orphan_mark_test_one(thr);
-    ret |= nxt_port_orphan_mark_test_two(thr);
+    ret |= nxt_port_orphan_mark_test_many(thr);
     ret |= nxt_port_orphan_mark_test_steady(thr);
+    ret |= nxt_port_orphan_mark_test_deaths(thr);
+    ret |= nxt_port_orphan_mark_test_late(thr);
     ret |= nxt_port_orphan_mark_test_no_wake(thr);
     ret |= nxt_port_orphan_mark_test_uncounted(thr);
-    ret |= nxt_port_orphan_mark_test_late(thr);
-    ret |= nxt_port_orphan_mark_test_in_time(thr);
 #if (NXT_HAVE_UCRED)
     ret |= nxt_port_orphan_mark_test_refused(thr);
 #endif
-    ret |= nxt_port_orphan_mark_test_router(thr);
-    ret |= nxt_port_orphan_mark_test_closed(thr, 0);
-    ret |= nxt_port_orphan_mark_test_closed(thr, 1);
+    ret |= nxt_port_orphan_mark_test_closed(thr);
+    ret |= nxt_port_orphan_mark_test_random(thr);
 
     if (ret != NXT_OK) {
         return NXT_ERROR;

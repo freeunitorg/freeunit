@@ -143,6 +143,23 @@ nxt_port_queue_taken(nxt_port_queue_t volatile *q, nxt_nncq_atomic_t pos)
 }
 
 
+/*
+ * Whether nxt_port_queue_recv() would find no item now.  Only the reader may
+ * call it: nobody else moves the head.  An item that is seen here was put in
+ * by a sender that had finished all it did before it.
+ */
+nxt_inline nxt_bool_t
+nxt_port_queue_is_empty(nxt_port_queue_t volatile *q)
+{
+    nxt_nncq_atomic_t  h, e;
+
+    h = nxt_nncq_head(&q->queue);
+    e = nxt_atomic_load_acquire(&q->queue.entries[nxt_nncq_map(&q->queue, h)]);
+
+    return nxt_nncq_cycle(&q->queue, e) != nxt_nncq_cycle(&q->queue, h);
+}
+
+
 nxt_inline ssize_t
 nxt_port_queue_recv(nxt_port_queue_t volatile *q, void *p)
 {
