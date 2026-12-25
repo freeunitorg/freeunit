@@ -611,8 +611,9 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
         unit_run(state_dir=str(statedir))
 
         assert Log.wait_for_record(
-            r'\[warn\].+unitd runs with an empty configuration, .+ '
-            r'replaces ".+conf\.json"'
+            r'\[warn\].+unitd runs with an empty configuration, because the '
+            r'stored one was not applied, .+ replaces ".+conf\.json", so '
+            r'correct the cause'
         ), 'the log says what runs'
         assert conf_json.read_text() == content, 'the start keeps the file'
         assert not Log.findall(replaced), 'nothing replaced yet'
