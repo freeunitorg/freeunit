@@ -104,7 +104,7 @@ static int nxt_unit_ready(nxt_unit_ctx_t *ctx, int ready_fd, uint32_t stream,
 static int nxt_unit_process_read_msg(nxt_unit_ctx_t *ctx,
     nxt_unit_read_buf_t *rbuf);
 static int nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
-    nxt_unit_request_info_t **preq);
+    nxt_unit_request_info_t **preq, nxt_bool_t *lost);
 static int nxt_unit_process_new_port(nxt_unit_ctx_t *ctx,
     nxt_unit_recv_msg_t *recv_msg);
 static int nxt_unit_ctx_ready(nxt_unit_ctx_t *ctx);
@@ -239,7 +239,9 @@ static void nxt_unit_remove_pid(nxt_unit_impl_t *lib, pid_t pid);
 static void nxt_unit_remove_process(nxt_unit_impl_t *lib,
     nxt_unit_process_t *process);
 static void nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param);
+static void nxt_unit_quit_lost_fd(nxt_unit_ctx_t *ctx, nxt_bool_t *lost);
 static void nxt_unit_check_quit_pending(nxt_unit_ctx_t *ctx);
+static void nxt_unit_claim_done(nxt_unit_ctx_t *ctx);
 static void nxt_unit_send_quit(nxt_unit_ctx_t *ctx,
     nxt_unit_ctx_impl_t *target, uint8_t quit_param);
 static void nxt_unit_take_quit(nxt_unit_ctx_t *ctx, nxt_atomic_uint_t pending);
@@ -449,6 +451,8 @@ struct nxt_unit_read_buf_s {
     ssize_t                       size;
     /* A copy with only "size" bytes of buf; see nxt_unit_read_buf_shrink(). */
     uint8_t                       shrunk;       /* 1 bit */
+    /* Counted in ctx_impl->claimed; see nxt_unit_claim_done(). */
+    uint8_t                       claimed;      /* 1 bit */
     nxt_recv_oob_t                oob;
     char                          buf[16384];
 };
@@ -480,6 +484,13 @@ struct nxt_unit_ctx_impl_s {
      * a write.
      */
     nxt_atomic_t                  unparking;
+
+    /*
+     * The requests that nxt_unit_app_queue_recv() took and counted against
+     * "request_limit", and that are not in active_req yet.  A graceful quit
+     * waits for them.  Used only with run_shared.
+     */
+    nxt_atomic_t                  claimed;
 
     pthread_mutex_t               mutex;
 
@@ -513,6 +524,9 @@ struct nxt_unit_ctx_impl_s {
     uint8_t                       online;       /* 1 bit */
     uint8_t                       ready;        /* 1 bit */
     uint8_t                       quit_param;
+
+    /* nxt_unit_run_shared() runs, and another thread reads the port. */
+    uint8_t                       run_shared;
 
     /*
      * The application answered a request with
@@ -958,6 +972,8 @@ nxt_unit_ctx_init(nxt_unit_impl_t *lib, nxt_unit_ctx_impl_t *ctx_impl,
     ctx_impl->ready = 0;
     ctx_impl->quit_param = NXT_QUIT_GRACEFUL;
     ctx_impl->quit_pending = 0;
+    ctx_impl->run_shared = 0;
+    ctx_impl->claimed = 0;
 
     /*
      * Explicitly, like every field above it: this function initialises the
@@ -1262,7 +1278,7 @@ nxt_unit_process_read_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
     nxt_unit_ctx_impl_t  *ctx_impl;
 
     if (!nxt_unit_is_ordered(rbuf)) {
-        return nxt_unit_process_msg(ctx, rbuf, NULL);
+        return nxt_unit_process_msg(ctx, rbuf, NULL, NULL);
     }
 
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
@@ -1277,7 +1293,7 @@ nxt_unit_process_read_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
     pthread_mutex_unlock(&ctx_impl->mutex);
 
     if (!wait) {
-        return nxt_unit_process_msg(ctx, rbuf, NULL);
+        return nxt_unit_process_msg(ctx, rbuf, NULL, NULL);
     }
 
     if (parked > 0) {
@@ -1305,7 +1321,7 @@ nxt_unit_process_read_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
 
 static int
 nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
-    nxt_unit_request_info_t **preq)
+    nxt_unit_request_info_t **preq, nxt_bool_t *lost)
 {
     int                  rc;
     pid_t                pid;
@@ -1331,6 +1347,14 @@ nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
              */
             nxt_unit_alert(ctx, "control data truncated on a %d byte "
                            "message; message dropped", (int) rbuf->size);
+            port_msg = (nxt_port_msg_t *) rbuf->buf;
+
+            if (rbuf->size >= (ssize_t) sizeof(nxt_port_msg_t)
+                && (port_msg->type == _NXT_PORT_MSG_NEW_PORT
+                    || port_msg->type == _NXT_PORT_MSG_MMAP))
+            {
+                nxt_unit_quit_lost_fd(ctx, lost);
+            }
 
         } else {
             nxt_unit_alert(ctx, "failed to receive file descriptor over cmsg");
@@ -1425,6 +1449,11 @@ nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
 
     case _NXT_PORT_MSG_NEW_PORT:
         rc = nxt_unit_process_new_port(ctx, &recv_msg);
+
+        if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
+            nxt_unit_quit_lost_fd(ctx, lost);
+        }
+
         break;
 
     case _NXT_PORT_MSG_PORT_ACK:
@@ -1457,6 +1486,11 @@ nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
         }
 
         rc = nxt_unit_incoming_mmap(ctx, port_msg->pid, recv_msg.fd[0]);
+
+        if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
+            nxt_unit_quit_lost_fd(ctx, lost);
+        }
+
         break;
 
     case _NXT_PORT_MSG_REQ_HEADERS:
@@ -1557,6 +1591,45 @@ done:
     }
 
     return rc;
+}
+
+
+/*
+ * The answer of the router to GET_PORT or GET_MMAP could not be taken.  The
+ * router sends it once, and nothing here asks again: every request that needs
+ * the port or the segment would wait for ever.  A caller of
+ * nxt_unit_process_port_msg() can go on after an error, so do not leave it to
+ * the caller: the process quits, and the router starts another one.
+ */
+
+static void
+nxt_unit_quit_lost_fd(nxt_unit_ctx_t *ctx, nxt_bool_t *lost)
+{
+    nxt_unit_impl_t  *lib;
+
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+
+    nxt_unit_alert(ctx, "a port or a memory segment of the router is lost, "
+                   "the process exits");
+
+    /*
+     * A quit here would free the request whose handler is on the stack.
+     * The main context is not told yet either: it would send the QUIT back
+     * to this one.
+     */
+
+    if (lost != NULL) {
+        *lost = 1;
+        return;
+    }
+
+    /* The main context passes the QUIT to all the others. */
+
+    if (ctx != &lib->main_ctx.ctx) {
+        nxt_unit_send_quit(ctx, &lib->main_ctx, NXT_QUIT_NORMAL);
+    }
+
+    nxt_unit_quit(ctx, NXT_QUIT_NORMAL);
 }
 
 
@@ -1678,7 +1751,7 @@ nxt_unit_test_process_shared_msg(nxt_unit_ctx_t *ctx, const void *msg,
         return NXT_UNIT_ERROR;
     }
 
-    return nxt_unit_process_msg(ctx, rbuf, NULL);
+    return nxt_unit_process_msg(ctx, rbuf, NULL, NULL);
 }
 
 #endif
@@ -2731,6 +2804,12 @@ nxt_unit_request_info_release(nxt_unit_request_info_t *req)
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
     req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
 
+    /*
+     * Another thread can run the context, as in the Go module.  Without a
+     * request the context can quit, and that thread then releases it.
+     */
+    nxt_unit_ctx_use(ctx);
+
     req->response = NULL;
     req->response_buf = NULL;
 
@@ -2771,6 +2850,8 @@ nxt_unit_request_info_release(nxt_unit_request_info_t *req)
     if (nxt_slow_path(!nxt_unit_chk_ready(ctx))) {
         nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
     }
+
+    nxt_unit_ctx_release(ctx);
 }
 
 
@@ -5600,7 +5681,9 @@ nxt_unit_send_oosm(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port)
 static int
 nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
 {
-    int                  res;
+    int                  rc, res;
+    nxt_bool_t           lost;
+    nxt_unit_impl_t      *lib;
     nxt_unit_ctx_impl_t  *ctx_impl;
     nxt_unit_read_buf_t  *rbuf;
 
@@ -5614,10 +5697,18 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
     nxt_unit_log(ctx, NXT_UNIT_LOG_INFO, "the application waits for a "
                  "shared memory ack, the thread blocks in recv");
 
+    /*
+     * This runs under a request handler, so a lost descriptor found here
+     * only sets "lost": the QUIT follows the handler.
+     */
+    lost = 0;
+    rc = NXT_UNIT_OK;
+
     while (1) {
         rbuf = nxt_unit_read_buf_get(ctx);
         if (nxt_slow_path(rbuf == NULL)) {
-            return NXT_UNIT_ERROR;
+            rc = NXT_UNIT_ERROR;
+            break;
         }
 
         do {
@@ -5627,7 +5718,8 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
         if (res == NXT_UNIT_ERROR) {
             nxt_unit_read_buf_release(ctx, rbuf);
 
-            return NXT_UNIT_ERROR;
+            rc = NXT_UNIT_ERROR;
+            break;
         }
 
         if (nxt_unit_is_shm_ack(rbuf)) {
@@ -5644,9 +5736,15 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
          * not processed while one does.
          */
         if (nxt_unit_is_mmap(rbuf)) {
-            res = nxt_unit_process_msg(ctx, rbuf, NULL);
-            if (nxt_slow_path(res == NXT_UNIT_ERROR)) {
-                return NXT_UNIT_ERROR;
+            res = nxt_unit_process_msg(ctx, rbuf, NULL, &lost);
+
+            /*
+             * A segment that is lost here is one of the router's, and the
+             * ack is about ours: the request in hand can still be answered.
+             */
+            if (nxt_slow_path(res == NXT_UNIT_ERROR && !lost)) {
+                rc = NXT_UNIT_ERROR;
+                break;
             }
 
             continue;
@@ -5663,11 +5761,24 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
         if (nxt_unit_is_quit(rbuf)) {
             nxt_unit_debug(ctx, "oosm: quit received");
 
-            return NXT_UNIT_ERROR;
+            rc = NXT_UNIT_ERROR;
+            break;
         }
     }
 
-    return NXT_UNIT_OK;
+    /* Read from the port once the handler has returned. */
+
+    if (nxt_slow_path(lost)) {
+        lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+
+        if (ctx != &lib->main_ctx.ctx) {
+            nxt_unit_send_quit(ctx, &lib->main_ctx, NXT_QUIT_NORMAL);
+        }
+
+        nxt_unit_send_quit(ctx, ctx_impl, NXT_QUIT_NORMAL);
+    }
+
+    return rc;
 }
 
 
@@ -7279,7 +7390,7 @@ nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx)
         processed = 1;
 
         if (nxt_fast_path(rc != NXT_UNIT_ERROR)) {
-            rc = nxt_unit_process_msg(&ctx_impl->ctx, rbuf, NULL);
+            rc = nxt_unit_process_msg(&ctx_impl->ctx, rbuf, NULL, NULL);
 
         } else {
             nxt_unit_read_buf_release(ctx, rbuf);
@@ -7416,6 +7527,16 @@ nxt_unit_run_ctx(nxt_unit_ctx_t *ctx)
 
         rc = nxt_unit_ctx_port_recv(ctx, ctx_impl->read_port, rbuf);
         if (rc == NXT_UNIT_AGAIN) {
+            if (nxt_slow_path(!ctx_impl->online)) {
+                /*
+                 * Another thread ended the last request and with it the
+                 * context.  In the Go module that also ends the read.
+                 */
+                nxt_unit_read_buf_release(ctx, rbuf);
+                rc = NXT_UNIT_OK;
+                break;
+            }
+
             if (nxt_slow_path(ctx_impl->detached_retries > 0)) {
                 nxt_unit_read_buf_release(ctx, rbuf);
                 continue;
@@ -7566,6 +7687,7 @@ int
 nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 {
     int                  rc;
+    uint8_t              claimed;
     struct timespec      ts;
     nxt_unit_impl_t      *lib;
     nxt_unit_read_buf_t  *rbuf;
@@ -7575,6 +7697,7 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 
     lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+    ctx_impl->run_shared = 1;
 
     rc = NXT_UNIT_OK;
 
@@ -7654,7 +7777,14 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
             break;
         }
 
-        rc = nxt_unit_process_msg(ctx, rbuf, NULL);
+        claimed = rbuf->claimed;
+
+        rc = nxt_unit_process_msg(ctx, rbuf, NULL, NULL);
+
+        if (nxt_slow_path(claimed)) {
+            nxt_unit_claim_done(ctx);
+        }
+
         if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
             break;
         }
@@ -7666,10 +7796,31 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 }
 
 
+/*
+ * A counted request is in active_req now, or it failed.  At the limit the
+ * context quits, after this request and those of the other threads.
+ */
+
+static void
+nxt_unit_claim_done(nxt_unit_ctx_t *ctx)
+{
+    nxt_unit_ctx_impl_t  *ctx_impl;
+
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+    nxt_atomic_fetch_add(&ctx_impl->claimed, -1);
+
+    if (nxt_slow_path(!nxt_unit_chk_ready(ctx))) {
+        nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
+    }
+}
+
+
 nxt_unit_request_info_t *
 nxt_unit_dequeue_request(nxt_unit_ctx_t *ctx)
 {
     int                      rc;
+    uint8_t                  claimed;
     nxt_unit_impl_t          *lib;
     nxt_unit_read_buf_t      *rbuf;
     nxt_unit_request_info_t  *req;
@@ -7695,7 +7846,13 @@ nxt_unit_dequeue_request(nxt_unit_ctx_t *ctx)
         goto done;
     }
 
-    (void) nxt_unit_process_msg(ctx, rbuf, &req);
+    claimed = rbuf->claimed;
+
+    (void) nxt_unit_process_msg(ctx, rbuf, &req, NULL);
+
+    if (nxt_slow_path(claimed)) {
+        nxt_unit_claim_done(ctx);
+    }
 
 done:
 
@@ -7941,6 +8098,12 @@ nxt_unit_ctx_free(nxt_unit_ctx_impl_t *ctx_impl)
     nxt_unit_websocket_frame_impl_t  *ws_impl;
 
     lib = nxt_container_of(ctx_impl->ctx.unit, nxt_unit_impl_t, unit);
+
+    /*
+     * Each request that ends below takes and drops a reference, see
+     * nxt_unit_request_info_release().  It must not free the context again.
+     */
+    nxt_unit_ctx_use(&ctx_impl->ctx);
 
     nxt_unit_ctx_unpark_req(lib, ctx_impl);
 
@@ -8826,6 +8989,7 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
         quit = nxt_queue_is_empty(&ctx_impl->active_req)
                && nxt_queue_is_empty(&ctx_impl->pending_rbuf)
                && nxt_atomic_load(&ctx_impl->wait_items) == 0
+               && nxt_atomic_load(&ctx_impl->claimed) == 0
                && ctx_impl->detached == NXT_UNIT_DETACHED_NONE;
 
         pthread_mutex_unlock(&ctx_impl->mutex);
@@ -9846,10 +10010,12 @@ nxt_unit_app_queue_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     uint32_t              cookie;
     nxt_app_queue_t       *queue;
     nxt_unit_impl_t       *lib;
+    nxt_unit_ctx_impl_t   *ctx_impl;
     nxt_unit_port_impl_t  *port_impl;
 
     port_impl = nxt_container_of(port, nxt_unit_port_impl_t, port);
     queue = port_impl->queue;
+    rbuf->claimed = 0;
 
 retry:
 
@@ -9866,13 +10032,33 @@ retry:
             lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
 
             if (lib->request_limit != 0) {
+                ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+                if (ctx_impl->run_shared) {
+                    /*
+                     * Other threads use the context.  When request_count
+                     * reaches the limit, one that ends a request can quit
+                     * the context at once.  So hold off a quit first, until
+                     * this request is in active_req.
+                     */
+                    nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+                    rbuf->claimed = 1;
+                }
+
                 count = nxt_atomic_fetch_add(&lib->request_count, 1) + 1;
 
                 if (nxt_slow_path(count >= lib->request_limit)) {
                     nxt_unit_debug(ctx, "request limit reached");
 
-                    nxt_unit_send_quit(ctx, &lib->main_ctx,
-                                       NXT_QUIT_GRACEFUL);
+                    /*
+                     * A QUIT sent now to the thread that reads the port of
+                     * this context can overtake this request.  With
+                     * run_shared, nxt_unit_claim_done() quits after it.
+                     */
+                    if (!ctx_impl->run_shared || ctx != &lib->main_ctx.ctx) {
+                        nxt_unit_send_quit(ctx, &lib->main_ctx,
+                                           NXT_QUIT_GRACEFUL);
+                    }
                 }
             }
 

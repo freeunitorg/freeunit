@@ -1,7 +1,7 @@
 import gzip
 import os
+import re
 import socket
-import sys
 import time
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from unit.applications.proto import ApplicationProto
+from unit.option import option
 from unit.utils import waitforfiles
 from unit import port as port_map
 
@@ -1128,9 +1129,6 @@ def test_static_svgz_date_validators(temp_dir):
     assert raw_request(**{'If-Unmodified-Since': date})[0] == 200
 
 
-@pytest.mark.skipif(
-    sys.maxsize < 2**32, reason='time_t can be too narrow for these dates'
-)
 @pytest.mark.parametrize(
     'date',
     [
@@ -1142,6 +1140,16 @@ def test_static_svgz_date_validators(temp_dir):
     ],
 )
 def test_static_old_date(date):
+    # The nxt_time_t of unitd counts: time_t of Python can have another size,
+    # and on QNX nxt_time_t is 64-bit whatever configure found for time_t.
+    path = Path(option.current_dir) / 'build/include/nxt_auto_config.h'
+    config = path.read_text(encoding='utf-8')
+
+    if re.search(r'NXT_TIME_T_SIZE\s+4\b', config) and not re.search(
+        r'NXT_QNX\s+1\b', config
+    ):
+        pytest.skip('time_t is too narrow for these dates')
+
     # The file is newer than each of these dates.
     status = raw_request(url='/index.html', **{'If-Modified-Since': date})[0]
     assert status == 200

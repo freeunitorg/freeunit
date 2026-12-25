@@ -66,6 +66,13 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        of applications, "GET /status" returned wrong names or the controller
        process crashed.
 
+    *) Bugfix: the "access" "filesystem" array of a "wasm" or
+       "wasm-wasi-component" application accepted entries that are not
+       strings or have a NUL. The control API now rejects them. A stored
+       configuration with one still loads, with a warning, and the entry is
+       skipped; this is deprecated, and 1.38 will not load it. Thanks to
+       theraw.
+
     *) Bugfix: on SIGQUIT the router exited at once, so the responses of the
        requests that application processes completed during a graceful stop
        did not reach the clients. Now the router refuses new connections,
