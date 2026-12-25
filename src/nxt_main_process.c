@@ -2698,8 +2698,6 @@ nxt_main_port_modules_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    nxt_main_modules_reported = 1;
-
     if (nxt_exiting) {
         nxt_debug(task, "ignoring discovered modules, exiting");
         return;
@@ -2824,6 +2822,8 @@ nxt_main_port_modules_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 fail:
 
     nxt_mp_destroy(mp);
+
+    nxt_main_modules_reported = 1;
 
     ret = nxt_process_init_start(task, nxt_controller_process);
     if (ret == NXT_OK) {
