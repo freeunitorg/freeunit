@@ -821,6 +821,7 @@ void *nxt_port_queue_mmap(nxt_task_t *task, nxt_fd_t fd, size_t size);
 
 nxt_int_t nxt_port_refuse_new_port(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+void nxt_port_replace_sender(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 #if (NXT_USE_CMSG_PID)
 void nxt_port_new_port_refused_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
