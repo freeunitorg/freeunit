@@ -539,6 +539,13 @@ nxt_mp_test_retain_count(nxt_mp_t *mp)
 }
 
 
+size_t
+nxt_mp_test_block_size(void)
+{
+    return sizeof(nxt_mp_block_t);
+}
+
+
 nxt_uint_t
 nxt_mp_test_cluster_alloc_count(void)
 {
