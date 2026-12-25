@@ -15,6 +15,12 @@
 
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 static void nxt_port_queue_unmap(nxt_port_t *port);
+#if (NXT_USE_CMSG_PID)
+static nxt_bool_t nxt_port_router_exited(nxt_runtime_t *rt);
+static void nxt_port_kill_unstarted(nxt_task_t *task, nxt_process_t *process);
+static void nxt_port_replace_handler(nxt_task_t *task, nxt_port_t *router_port,
+    void *data);
+#endif
 
 static nxt_atomic_uint_t nxt_port_last_id = 1;
 
@@ -498,13 +504,10 @@ nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
  * src/nxt_router.c:3365).  Main forks the prototype but never owns the RPC
  * for it.  nxt_router_new_port_handler() then feeds a stream-bearing
  * NEW_PORT to nxt_port_rpc_handler() (src/nxt_router.c:788-791), which is
- * what retires the registration -- when it gets that far.  NXT_OK here means
- * the announcement was queued for the router, not that the router acted on
- * it: nxt_router_new_port_handler() returns at src/nxt_router.c:782 when it
- * cannot map the new port's queue, walking past the RPC dispatch and leaving
- * the start outstanding.  Retiring the stream on a queued write is therefore
- * the best answer available here and not a guarantee; issue #223 is where
- * the router learns to fail the start it refused.
+ * what retires the registration.  NXT_OK here means the announcement was
+ * queued for the router, not that the router acted on it: a router that has
+ * no free descriptor or cannot map the queue of the port refuses the port,
+ * see nxt_port_new_port_refused_handler().
  *
  * Aggregating every peer instead would be wrong in the direction that costs
  * correctness: when the prototype announces a worker it writes to main as
@@ -547,6 +550,15 @@ nxt_port_send_new_port(nxt_task_t *task, nxt_runtime_t *rt,
         }
 
         port = nxt_process_port_first(process);
+
+        /*
+         * The process has exited, but its record can stay with a message that
+         * was not sent.  An exited router must not decide about a start: a
+         * new one can be here too.
+         */
+        if (port->pair[1] == -1) {
+            continue;
+        }
 
         if (nxt_proc_send_matrix[port->type][new_port->type]) {
             if (nxt_slow_path(nxt_port_send_port(task, port, new_port, stream)
@@ -614,6 +626,148 @@ nxt_port_send_port(nxt_task_t *task, nxt_port_t *port, nxt_port_t *new_port,
 
     return ret;
 }
+
+
+/*
+ * The router tells main or a prototype that it could not take the port of a
+ * child, see nxt_port_new_port_refused_handler().  If it cannot be told, the
+ * start ends with an error here.  Returns NXT_ERROR if "msg" is not a NEW_PORT
+ * of main or of a prototype for a start.
+ */
+
+nxt_int_t
+nxt_port_refuse_new_port(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+#if (NXT_USE_CMSG_PID)
+    nxt_buf_t                *b;
+    nxt_port_t               *port;
+    nxt_port_msg_new_port_t  new_port_msg;
+
+    if (msg->port->type != NXT_PROCESS_ROUTER
+        || msg->port_msg.stream == 0
+        || nxt_port_new_port_msg(msg, &new_port_msg) != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    port = nxt_runtime_port_find(task->thread->runtime,
+                                 nxt_recv_msg_cmsg_pid(msg), 0);
+
+    if (nxt_slow_path(port == NULL
+                      || (port->type != NXT_PROCESS_MAIN
+                          && port->type != NXT_PROCESS_PROTOTYPE)))
+    {
+        return NXT_ERROR;
+    }
+
+    /*
+     * The router has closed the port of a prototype that it stops.  The port
+     * stays in the runtime until the prototype exits.
+     */
+    if (nxt_slow_path(port->pair[1] == -1)) {
+        goto fail;
+    }
+
+    b = nxt_buf_mem_ts_alloc(task, task->thread->engine->mem_pool,
+                             sizeof(new_port_msg.pid));
+    if (nxt_slow_path(b == NULL)) {
+        goto fail;
+    }
+
+    b->mem.free = nxt_cpymem(b->mem.free, &new_port_msg.pid,
+                             sizeof(new_port_msg.pid));
+
+    if (nxt_fast_path(nxt_port_socket_write(task, port,
+                                            NXT_PORT_MSG_NEW_PORT_REFUSED, -1,
+                                            msg->port_msg.stream, 0, b)
+                      == NXT_OK))
+    {
+        return NXT_OK;
+    }
+
+    nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                       b->completion_handler, task, b, b->parent);
+
+fail:
+
+    /*
+     * The child stays, but the start must not wait for ever.  The sender is
+     * checked above, so a forged message does not end it.
+     */
+    nxt_port_rpc_error(task, msg->port, msg->port_msg.stream);
+
+    return NXT_OK;
+#else
+    return NXT_ERROR;
+#endif
+}
+
+
+/*
+ * The router has lost a descriptor that a worker sends only once: a segment of
+ * shared memory, or the port of a thread.  The worker does not know it.  Its
+ * later responses in the segment would fail, or the thread would get no
+ * requests, until the worker exits.  So the worker gets a graceful QUIT: it
+ * ends its requests and exits, and the router starts a new one when it needs
+ * it, as after "limits": {"requests"}.
+ */
+
+void
+nxt_port_replace_sender(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+#if (NXT_USE_CMSG_PID)
+    nxt_pid_t   pid;
+    nxt_port_t  *router_port;
+
+    if (msg->port->type != NXT_PROCESS_ROUTER) {
+        return;
+    }
+
+    pid = nxt_recv_msg_cmsg_pid(msg);
+    router_port = task->thread->runtime->port_by_type[NXT_PROCESS_ROUTER];
+
+    /* Only the main thread may read rt->ports. */
+
+    if (nxt_slow_path(nxt_port_post(task, router_port,
+                                    nxt_port_replace_handler,
+                                    (void *) (intptr_t) pid)
+                      != NXT_OK))
+    {
+        nxt_alert(task, "process %PI is not replaced: no memory", pid);
+    }
+#endif
+}
+
+
+#if (NXT_USE_CMSG_PID)
+
+static void
+nxt_port_replace_handler(nxt_task_t *task, nxt_port_t *router_port, void *data)
+{
+    nxt_pid_t   pid;
+    nxt_port_t  *port;
+
+    pid = (nxt_pid_t) (intptr_t) data;
+
+    port = nxt_runtime_port_find(task->thread->runtime, pid, 0);
+
+    if (port == NULL
+        || port->type != NXT_PROCESS_APP
+        || port->pair[1] == -1
+        || port->process->replaced)
+    {
+        return;
+    }
+
+    /*
+     * The router asks the worker to quit and gives its capacity slot back
+     * through the drain accounting, so a replacement can start while this
+     * worker finishes the request it has already taken.
+     */
+    nxt_router_app_port_replace(task, port);
+}
+
+#endif
 
 
 /*
@@ -1012,33 +1166,8 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
          * carries -- the one the router turns into the start's
          * RPC_ERROR -- was set by the prototype when it forked the
          * worker (nxt_application.c:672) and is untouched here.
-         *
-         * isolated_pid is the pid as this receiver sees it, which
-         * inside a pid namespace is a different number from the
-         * global one; nxt_process.c uses the same identity rule
-         * when it kills a child whose cgroup setup failed.
-         *
-         * The positive test is redundant -- the sender gate above
-         * rejects a non-positive isolated_pid before this arm is
-         * reachable, under the same #if -- and is kept only because
-         * what it guards is kill(0, SIGKILL), which would signal
-         * the caller's whole process group.  A later change that
-         * moved or relaxed that gate would otherwise turn this into
-         * exactly that.
          */
-        if (nxt_fast_path(process->isolated_pid > 0)) {
-            if (kill(process->isolated_pid, SIGKILL) == -1) {
-                /*
-                 * ESRCH is ordinary here: the process may already
-                 * have exited with a SIGCHLD still pending.
-                 */
-                nxt_log(task, (nxt_errno == ESRCH) ? NXT_LOG_INFO
-                                                   : NXT_LOG_ALERT,
-                        "kill(%PI, SIGKILL) failed for a process "
-                        "whose queue could not be mapped %E",
-                        process->isolated_pid, nxt_errno);
-            }
-        }
+        nxt_port_kill_unstarted(task, process);
 
         return;
 #else
@@ -1133,9 +1262,179 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_fast_path(nxt_port_send_new_port(task, rt, port, stream)
                       == NXT_OK))
     {
+        if (stream != 0) {
+            process->announced_stream = stream;
+        }
+
         process->stream = 0;
+        return;
+    }
+
+#if (NXT_USE_CMSG_PID)
+    /*
+     * The router does not know this process, so nothing else ends it.  Its
+     * death ends the start.  A process without a start stream is not killed:
+     * it is a core process, or it has already started.  If the router has
+     * exited, no start waits, and the process gets a QUIT.
+     */
+    if (stream != 0 && !nxt_port_router_exited(rt)) {
+        nxt_alert(task, "process %PI ready: cannot send its port to the "
+                  "router; failing the start", process->pid);
+
+        process->start_failed = 1;
+
+        nxt_port_kill_unstarted(task, process);
+    }
+#endif
+}
+
+
+#if (NXT_USE_CMSG_PID)
+
+/*
+ * Whether the router has exited.  Either its port has been removed, or the
+ * last write to the port has failed for this reason.  A new router has a new
+ * port.
+ */
+
+static nxt_bool_t
+nxt_port_router_exited(nxt_runtime_t *rt)
+{
+    nxt_port_t  *port;
+
+    port = rt->port_by_type[NXT_PROCESS_ROUTER];
+
+    if (port == NULL) {
+        return 1;
+    }
+
+    switch (port->socket.error) {
+
+    case NXT_EPIPE:
+    case NXT_ECONNRESET:
+    case NXT_ECONNREFUSED:
+    case NXT_ENOTCONN:
+        return 1;
+
+    default:
+        return 0;
     }
 }
+
+
+/*
+ * Kills a child whose start has failed.  The REMOVE_PID that reports its
+ * death carries process->stream, and the router ends the start with an error.
+ */
+
+static void
+nxt_port_kill_unstarted(nxt_task_t *task, nxt_process_t *process)
+{
+    /*
+     * isolated_pid is the pid as this process sees it.  Inside a pid
+     * namespace it differs from the global one.  kill(0) would signal the
+     * whole process group of the caller.
+     */
+    if (nxt_slow_path(process->isolated_pid <= 0)) {
+        return;
+    }
+
+    if (kill(process->isolated_pid, SIGKILL) == -1) {
+        /*
+         * ESRCH is ordinary here: the process may already have exited with
+         * a SIGCHLD still pending.
+         */
+        nxt_log(task, (nxt_errno == ESRCH) ? NXT_LOG_INFO : NXT_LOG_ALERT,
+                "kill(%PI, SIGKILL) failed for a process whose start "
+                "failed %E", process->isolated_pid, nxt_errno);
+    }
+}
+
+
+/*
+ * The router could not take the port of a child that this process, main or a
+ * prototype, started.  The child runs, but no request can reach it.  It is
+ * killed, and its death ends the start.  An error alone would end the start,
+ * too, but the child would stay, and the router would start one more process
+ * for each request.
+ */
+
+void
+nxt_port_new_port_refused_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_pid_t           pid;
+    nxt_port_t          *router_port;
+    nxt_process_t       *process;
+    nxt_runtime_t       *rt;
+    nxt_process_type_t  type;
+
+    nxt_port_recv_msg_close_fds(msg);
+
+    rt = task->thread->runtime;
+    router_port = rt->port_by_type[NXT_PROCESS_ROUTER];
+
+    /*
+     * The router has the pid 0 for a prototype in a pid namespace, see
+     * nxt_proto_start_process_sender_ok().
+     */
+    if (nxt_slow_path(router_port == NULL
+                      || nxt_recv_msg_cmsg_pid(msg)
+                         != (rt->is_pid_isolated ? 0 : router_port->pid)
+                      || msg->port_msg.stream == 0
+                      || nxt_buf_used_size(msg->buf) != sizeof(pid)))
+    {
+        nxt_alert(task, "process %PI sent a bad new port refusal; ignored",
+                  nxt_recv_msg_cmsg_pid(msg));
+        return;
+    }
+
+    nxt_memcpy(&pid, msg->buf->mem.pos, sizeof(pid));
+
+    process = nxt_runtime_process_find(rt, pid);
+
+    if (process == NULL
+        || process->announced_stream != msg->port_msg.stream)
+    {
+        /*
+         * It has exited, and its REMOVE_PID had no stream.  A process that
+         * was announced with another stream is a new one with the same pid.
+         * Streams are 32-bit and wrap, but a late refusal cannot meet the same
+         * number again: the router sends refusals and start requests to this
+         * process over one socket, so the refusal is read before any start
+         * that the router requested after it.
+         */
+
+        (void) nxt_port_socket_write(task, router_port, NXT_PORT_MSG_RPC_ERROR,
+                                     -1, msg->port_msg.stream, 0, NULL);
+        return;
+    }
+
+    type = nxt_process_type(process);
+
+    if (nxt_slow_path(type != NXT_PROCESS_PROTOTYPE
+                      && type != NXT_PROCESS_APP))
+    {
+        nxt_alert(task, "the router refused the port of process %PI, which is "
+                  "not an application process; ignored", pid);
+        return;
+    }
+
+    if (process->start_failed) {
+        /* It has been killed, and the log says why. */
+        return;
+    }
+
+    nxt_alert(task, "the router could not take the port of process %PI; "
+              "failing the start", pid);
+
+    /* nxt_port_process_ready_handler() cleared it. */
+    process->stream = msg->port_msg.stream;
+    process->start_failed = 1;
+
+    nxt_port_kill_unstarted(task, process);
+}
+
+#endif
 
 
 void
@@ -1173,7 +1472,11 @@ nxt_port_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto fail_close;
     }
 
-    nxt_port_incoming_port_mmap(task, process, msg->fd[0]);
+    if (nxt_slow_path(nxt_port_incoming_port_mmap(task, process, msg->fd[0])
+                      == NULL))
+    {
+        nxt_port_replace_sender(task, msg);
+    }
 
     /*
      * Before fail_close: that label is shared with the process == NULL path,
@@ -1381,6 +1684,13 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
     nxt_process_type_t  ptype;
 
     pid = process->pid;
+
+    /*
+     * The process has exited, but its structure can stay while a message to
+     * it is queued.  A refusal of its port that comes now has to be answered
+     * with an error, see nxt_port_new_port_refused_handler().
+     */
+    process->announced_stream = 0;
 
     ptype = nxt_process_type(process);
 

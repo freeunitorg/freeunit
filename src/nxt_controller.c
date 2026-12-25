@@ -15,6 +15,10 @@
 #include <nxt_checked.h>
 
 
+/* The first configuration is given up when this many routers died in it. */
+#define NXT_CONTROLLER_ROUTER_DEATHS  3
+
+
 typedef struct {
     nxt_conf_value_t  *root;
     nxt_mp_t          *pool;
@@ -215,6 +219,8 @@ static nxt_controller_conf_t   nxt_controller_conf;
 static nxt_controller_conf_t   nxt_controller_stored_conf;
 static nxt_queue_t             nxt_controller_waiting_requests;
 static nxt_bool_t              nxt_controller_waiting_init_conf;
+/* Routers in a row that died while they applied their first configuration. */
+static nxt_uint_t              nxt_controller_router_deaths;
 /* The configuration is applied, and main still stores it. */
 static nxt_bool_t              nxt_controller_conf_storing;
 #if (NXT_TLS)
@@ -887,9 +893,10 @@ nxt_controller_stored_refused(nxt_task_t *task)
     nxt_controller_stored_lost = 1;
 
     nxt_log(task, NXT_LOG_WARN, "unitd runs with an empty configuration, "
-            "because the stored one was refused; the next change of the "
-            "configuration replaces \"%s\", so correct this file and restart "
-            "unitd, or save a copy first (FreeUnit 1.38 will keep a copy)",
+            "because the stored one was not applied, the reason is above; the "
+            "next change of the configuration replaces \"%s\", so correct the "
+            "cause and restart unitd, or save a copy first (FreeUnit 1.38 "
+            "will keep a copy)",
             task->thread->runtime->conf);
 }
 
@@ -904,6 +911,22 @@ nxt_controller_conf_init_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 #endif
 
     nxt_controller_waiting_init_conf = 0;
+
+    /*
+     * The router died, and this says nothing about the configuration.  Main
+     * starts a new router, and that one gets the same configuration.  But a
+     * configuration that kills each router must not keep the control API
+     * closed, so after a few routers it counts as refused.
+     */
+    if (msg->port_msg.type == _NXT_PORT_MSG_REMOVE_PID
+        && ++nxt_controller_router_deaths < NXT_CONTROLLER_ROUTER_DEATHS)
+    {
+        nxt_log(task, NXT_LOG_WARN, "the router exited while it applied the "
+                "configuration; the next router gets the same configuration");
+        return;
+    }
+
+    nxt_controller_router_deaths = 0;
 
     if (msg->port_msg.type != NXT_PORT_MSG_RPC_READY) {
         rt = task->thread->runtime;
@@ -2575,8 +2598,10 @@ nxt_controller_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
                 p = (u_char *) copy;
 
                 for ( /* void */ ; b != NULL; b = b->next) {
-                    p = nxt_cpymem(p, b->mem.pos,
-                                   nxt_buf_mem_used_size(&b->mem));
+                    if (!nxt_buf_is_sync(b)) {
+                        p = nxt_cpymem(p, b->mem.pos,
+                                       nxt_buf_mem_used_size(&b->mem));
+                    }
                 }
             }
         }
@@ -3683,7 +3708,7 @@ nxt_controller_process_conf_store(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             nxt_controller_stored_lost = 0;
 
             nxt_log(task, NXT_LOG_WARN, "a change of the configuration has "
-                    "replaced \"%s\", which was refused before",
+                    "replaced \"%s\", which was not applied before",
                     task->thread->runtime->conf);
         }
 

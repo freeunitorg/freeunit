@@ -163,4 +163,4 @@ def test_wasm_request_init_ends_response(findall):
         assert resp['status'] == 200, 'status'
         assert resp['body'] == 'init\n', 'body'
 
-    assert findall(r'\[alert\]') == [], 'no late use'
+    assert findall(r'\[alert\]|WASMTIME ERROR') == [], 'no late use'

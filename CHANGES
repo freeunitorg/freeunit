@@ -89,6 +89,13 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
     *) Bugfix: the numbers of requests and connections in "GET /status" fell
        when the "listen_threads" option was decreased.
 
+    *) Bugfix: the "access" "filesystem" array of a "wasm" or
+       "wasm-wasi-component" application accepted entries that are not
+       strings or have a NUL. The control API now rejects them. A stored
+       configuration with one still loads, with a warning, and the entry is
+       skipped; this is deprecated, and 1.38 will not load it. Thanks to
+       theraw.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

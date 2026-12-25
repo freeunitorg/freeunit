@@ -83,6 +83,9 @@ struct nxt_port_handlers_s {
 
     /* The controller asks main to store an njs module.  Appended. */
     nxt_port_handler_t  script_store;
+
+    /* The router refuses a port that main or a prototype sent.  Appended. */
+    nxt_port_handler_t  new_port_refused;
 };
 
 
@@ -147,6 +150,8 @@ typedef enum {
 
     _NXT_PORT_MSG_CERT_STORE      = nxt_port_handler_idx(cert_store),
     _NXT_PORT_MSG_SCRIPT_STORE    = nxt_port_handler_idx(script_store),
+    _NXT_PORT_MSG_NEW_PORT_REFUSED
+                                  = nxt_port_handler_idx(new_port_refused),
 
     NXT_PORT_MSG_MAX              = sizeof(nxt_port_handlers_t)
                                     / sizeof(nxt_port_handler_t),
@@ -197,6 +202,8 @@ typedef enum {
                               = nxt_msg_last(_NXT_PORT_MSG_REMOVE_CHILD_PID),
     NXT_PORT_MSG_CERT_STORE       = nxt_msg_last(_NXT_PORT_MSG_CERT_STORE),
     NXT_PORT_MSG_SCRIPT_STORE     = nxt_msg_last(_NXT_PORT_MSG_SCRIPT_STORE),
+    NXT_PORT_MSG_NEW_PORT_REFUSED
+                              = nxt_msg_last(_NXT_PORT_MSG_NEW_PORT_REFUSED),
 } nxt_port_msg_type_t;
 
 
@@ -206,7 +213,7 @@ typedef enum {
  * inserted before it fails the build.  Add new slots after it and move the
  * pin to the new last slot.
  */
-nxt_static_assert(_NXT_PORT_MSG_SCRIPT_STORE == 37,
+nxt_static_assert(_NXT_PORT_MSG_NEW_PORT_REFUSED == 38,
                   "a port message slot was inserted, not appended");
 
 
@@ -812,6 +819,13 @@ void nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process);
 void nxt_port_rearm(nxt_task_t *task, nxt_port_t *port);
 void *nxt_port_queue_mmap(nxt_task_t *task, nxt_fd_t fd, size_t size);
 
+nxt_int_t nxt_port_refuse_new_port(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
+void nxt_port_replace_sender(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+#if (NXT_USE_CMSG_PID)
+void nxt_port_new_port_refused_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
+#endif
 nxt_int_t nxt_port_new_port_msg(const nxt_port_recv_msg_t *msg,
     nxt_port_msg_new_port_t *out);
 void nxt_port_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
