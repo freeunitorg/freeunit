@@ -1008,6 +1008,33 @@ Unit::request_read(napi_env env, napi_callback_info info)
 }
 
 
+/*
+ * A CR, LF or NUL ends a header line or a string: such a byte of a response
+ * header is replaced, and a warning is logged.
+ */
+static void
+unit_clean_field(nxt_unit_request_info_t *req, char *str, size_t len,
+    char with)
+{
+    bool    found;
+    size_t  i;
+
+    found = false;
+
+    for (i = 0; i < len; i++) {
+        if (str[i] == '\r' || str[i] == '\n' || str[i] == '\0') {
+            str[i] = with;
+            found = true;
+        }
+    }
+
+    if (found) {
+        nxt_unit_req_warn(req, "CR, LF or NUL in a response header %s "
+                          "replaced", (with == ' ') ? "value" : "name");
+    }
+}
+
+
 napi_value
 Unit::response_send_headers(napi_env env, napi_callback_info info)
 {
@@ -1097,6 +1124,7 @@ Unit::response_send_headers(napi_env env, napi_callback_info info)
             }
 
             name_ptr = ptr;
+            unit_clean_field(req, name_ptr, name_len, '_');
 
             ptr += name_len + 1;
             header_len -= name_len + 1;
@@ -1131,6 +1159,8 @@ Unit::response_send_headers(napi_env env, napi_callback_info info)
                     f->name_length = name_len;
                     f->hash = hash;
 
+                    unit_clean_field(req, ptr, value_len, ' ');
+
                     nxt_unit_sptr_set(&f->value, ptr);
                     f->value_length = (uint32_t) value_len;
 
@@ -1163,6 +1193,8 @@ Unit::response_send_headers(napi_env env, napi_callback_info info)
 
                 f->name_length = name_len;
                 f->hash = hash;
+
+                unit_clean_field(req, ptr, value_len, ' ');
 
                 nxt_unit_sptr_set(&f->value, ptr);
                 f->value_length = (uint32_t) value_len;
