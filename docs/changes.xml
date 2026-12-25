@@ -12,6 +12,14 @@
 
 <change type="change">
 <para>
+a stored configuration with an "access" "filesystem" entry of a "wasm" or
+"wasm-wasi-component" application that is not a string, or has a NUL, is no
+longer loaded, and the reason is logged.  Correct the entry before the upgrade.
+</para>
+</change>
+
+<change type="change">
+<para>
 with a PCRE2 library built with Unicode support, route regexes match in UTF-8
 mode: "." and a character class match one whole UTF-8 character, not one byte,
 and "\xHH" is a code point, so "\xff" matches U+00FF (the bytes C3 BF).  So a
@@ -101,9 +109,7 @@ with some hundreds of applications, or with very long names of applications,
 <para>
 the "access" "filesystem" array of a "wasm" or "wasm-wasi-component"
 application accepted entries that are not strings or have a NUL.  The control
-API now rejects them.  A stored configuration with one still loads, with a
-warning, and the entry is skipped; this is deprecated, and 1.38 will not load
-it.  Thanks to theraw.
+API now rejects them.  Thanks to theraw.
 </para>
 </change>
 

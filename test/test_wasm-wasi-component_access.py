@@ -6,9 +6,7 @@ from pathlib import Path
 import pytest
 
 from conftest import unit_run, unit_stop
-from unit import port as port_map
 from unit.applications.proto import ApplicationProto
-from unit.status import Status
 
 client = ApplicationProto()
 
@@ -51,35 +49,25 @@ def test_wasm_access_filesystem_invalid(app):
 
 
 def test_wasm_access_filesystem_stored(
-    app, monkeypatch, requires_restart, skip_alert, wait_for_record
+    app, requires_restart, skip_alert, wait_for_record
 ):
-    # Earlier versions accepted these entries, so a stored one is only skipped.
-    conf = {
-        'listeners': {'*:8080': {'pass': 'applications/app'}},
-        'applications': {'app': app},
-    }
+    reason = 'the previous configuration is invalid: The "filesystem" array'
 
-    skip_alert(r'failed to create initial state')
+    skip_alert(reason)
     unit_stop()
 
     statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
-    (statedir / 'conf.json').write_text(json.dumps(port_map.expected(conf)))
-
-    # unit_run() checks that /status lists no application.
-    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+    (statedir / 'conf.json').write_text(
+        json.dumps({'applications': {'app': app}})
+    )
 
     try:
         unit_run(state_dir=str(statedir))
 
-        # There is no module file, but the directories are read before it.
-        assert client.get()['status'] == 503
-
-        for i, value in enumerate(INVALID, 1):
-            for record in (
-                rf'a deprecated value at ".+/filesystem/{i}"',
-                rf'skipped "filesystem" entry {i}:',
-            ):
-                assert wait_for_record(rf'\[warn\].+{record}'), value
+        assert wait_for_record(
+            rf'{reason}.+Location: "/applications/app/access/filesystem/1"'
+        )
+        assert client.conf_get('applications') == {}
 
     finally:
         unit_stop()
