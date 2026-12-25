@@ -7677,10 +7677,24 @@ components:
               description: "Filename of a `root`-based PHP script that serves
                 all requests to the app."
 
+            worker:
+              type: boolean
+              description: "Runs `script` as a worker script: each
+                application process runs the script once, the script calls
+                `unit_handle_request()` in a loop, and the application stays
+                in memory between requests. Requires `script` and PHP 8.1 or
+                later. An application can have one worker target. Unit
+                resets the response, the superglobals and the session and
+                filter state between requests; other state that the script
+                keeps is not reset. Mutually exclusive with `targets`; set
+                it on the target instead. See docs/php-worker.md."
+
+              default: false
+
             targets:
               type: object
               description: "Application sections with custom `root`, `script`,
-                and `index` values."
+                `index` and `worker` values."
 
               additionalProperties:
                 type: object
@@ -7704,6 +7718,21 @@ components:
                     type: string
                     description: "Filename of a `root`-based PHP script that
                       serves all requests to the target."
+
+                  worker:
+                    type: boolean
+                    description: "Runs `script` as a worker script: each
+                      application process runs the script once, the script
+                      calls `unit_handle_request()` in a loop, and the
+                      application stays in memory between requests. Requires
+                      `script` and PHP 8.1 or later. An application can have
+                      one worker target; requests for its other targets get
+                      a 500 response. Unit resets the response, the
+                      superglobals and the session and filter state between
+                      requests; other state that the script keeps is not
+                      reset. See docs/php-worker.md."
+
+                    default: false
 
     configApplicationPython:
       description: "Python application on Unit."
