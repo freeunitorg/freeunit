@@ -176,6 +176,9 @@ struct nxt_process_s {
      */
     uint32_t                 announced_stream;
 
+    /* The router has asked it to exit, see nxt_port_replace_sender(). */
+    nxt_bool_t               replaced;
+
     const char               *name;
     nxt_port_t               *parent_port;
 
