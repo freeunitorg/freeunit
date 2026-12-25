@@ -1253,6 +1253,7 @@ static nxt_port_handlers_t  nxt_main_process_port_handlers = {
     .remove_pid       = nxt_main_gate_handler,
 #if (NXT_USE_CMSG_PID)
     .remove_child_pid = nxt_main_remove_child_pid_handler,
+    .new_port_refused = nxt_port_new_port_refused_handler,
 #endif
     .start_process    = nxt_main_start_process_handler,
     .socket           = nxt_main_port_socket_handler,
