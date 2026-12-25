@@ -1735,7 +1735,9 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (port == NULL || port->type != NXT_PROCESS_APP) {
         nxt_port_recv_msg_close_fds(msg);
 
-        if (msg->port_msg.stream == 0) {
+        if (msg->port_msg.stream == 0
+            || nxt_port_refuse_new_port(task, msg) == NXT_OK)
+        {
             return;
         }
 
@@ -1753,23 +1755,17 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
              * return below handed that peer a descriptor of ours per message,
              * which is the exhaustion the check exists to prevent.
              *
-             * The return itself is left alone.  It also walks past the RPC
-             * dispatch below, so a refused queue leaves the pending start
-             * outstanding, and the port stays registered although a port
-             * whose queue was refused can never be reached.  Both are worth
-             * fixing and neither is fixable here: the port this handler is
-             * holding may be one nxt_port_new_port_handler() just created or
-             * one that was already live and serving, and nothing at this call
-             * site can tell them apart -- so failing the start or releasing
-             * the port would, for a forged duplicate NEW_PORT, do it to a
-             * working application port.  That needs the two handlers to agree
-             * on provenance first; see #223.
+             * No request can reach a port without a queue, so its process
+             * is ended, and its REMOVE_PID ends the start and removes the
+             * port.  Only the process that started it can end it, so a
+             * forged NEW_PORT does nothing to a port that works.
              */
 
             nxt_fd_close(msg->fd[1]);
             msg->fd[1] = -1;
 
             if (nxt_slow_path(res != NXT_OK)) {
+                (void) nxt_port_refuse_new_port(task, msg);
                 return;
             }
         }
