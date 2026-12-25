@@ -654,8 +654,13 @@ struct nxt_unit_impl_s {
     pid_t                    pid;
     int                      log_fd;
 
-    nxt_unit_ctx_impl_t      main_ctx;
     nxt_unit_ctx_shared_t    main_shared;
+
+    /*
+     * main_ctx ends in a request with a flexible array member, so it stays
+     * the last member.  init->request_data_size bytes follow this struct.
+     */
+    nxt_unit_ctx_impl_t      main_ctx;
 };
 
 
