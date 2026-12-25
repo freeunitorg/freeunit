@@ -81,6 +81,8 @@ typedef struct nxt_unit_ctx_impl_s              nxt_unit_ctx_impl_t;
 typedef struct nxt_unit_port_impl_s             nxt_unit_port_impl_t;
 typedef struct nxt_unit_request_info_impl_s     nxt_unit_request_info_impl_t;
 typedef struct nxt_unit_websocket_frame_impl_s  nxt_unit_websocket_frame_impl_t;
+typedef struct nxt_unit_ctx_shared_s            nxt_unit_ctx_shared_t;
+typedef union nxt_unit_ctx_prefix_u              nxt_unit_ctx_prefix_t;
 
 static nxt_unit_impl_t *nxt_unit_create(nxt_unit_init_t *init);
 static int nxt_unit_ctx_init(nxt_unit_impl_t *lib,
@@ -451,7 +453,7 @@ struct nxt_unit_read_buf_s {
     ssize_t                       size;
     /* A copy with only "size" bytes of buf; see nxt_unit_read_buf_shrink(). */
     uint8_t                       shrunk;       /* 1 bit */
-    /* Counted in ctx_impl->claimed; see nxt_unit_claim_done(). */
+    /* Counted in the context's claimed count; see nxt_unit_claim_done(). */
     uint8_t                       claimed;      /* 1 bit */
     nxt_recv_oob_t                oob;
     char                          buf[16384];
@@ -485,13 +487,6 @@ struct nxt_unit_ctx_impl_s {
      */
     nxt_atomic_t                  unparking;
 
-    /*
-     * The requests that nxt_unit_app_queue_recv() took and counted against
-     * "request_limit", and that are not in active_req yet.  A graceful quit
-     * waits for them.  Used only with run_shared.
-     */
-    nxt_atomic_t                  claimed;
-
     pthread_mutex_t               mutex;
 
     nxt_unit_port_t               *read_port;
@@ -524,9 +519,6 @@ struct nxt_unit_ctx_impl_s {
     uint8_t                       online;       /* 1 bit */
     uint8_t                       ready;        /* 1 bit */
     uint8_t                       quit_param;
-
-    /* nxt_unit_run_shared() runs, and another thread reads the port. */
-    uint8_t                       run_shared;
 
     /*
      * The application answered a request with
@@ -597,6 +589,35 @@ struct nxt_unit_mmaps_s {
 };
 
 
+/*
+ * The state of a context that only nxt_unit_run_shared() uses.  It is not in
+ * nxt_unit_ctx_impl_t, whose layout the layout check compares.  It stands in
+ * front of each context that nxt_unit_ctx_alloc() makes, and it is
+ * main_shared in nxt_unit_impl_t for main_ctx.
+ */
+
+struct nxt_unit_ctx_shared_s {
+    /*
+     * The requests that nxt_unit_app_queue_recv() took and counted against
+     * "request_limit", and that are not in active_req yet.  A graceful quit
+     * waits for them.
+     */
+    nxt_atomic_t                  claimed;
+
+    /* nxt_unit_run_shared() runs, and another thread reads the port. */
+    uint8_t                       run_shared;
+};
+
+
+/* Its size keeps the context aligned as for any of its members. */
+
+union nxt_unit_ctx_prefix_u {
+    nxt_unit_ctx_shared_t         shared;
+    uint64_t                      align;
+    void                          *align_ptr;
+};
+
+
 struct nxt_unit_impl_s {
     nxt_unit_t               unit;
     nxt_unit_callbacks_t     callbacks;
@@ -634,6 +655,7 @@ struct nxt_unit_impl_s {
     int                      log_fd;
 
     nxt_unit_ctx_impl_t      main_ctx;
+    nxt_unit_ctx_shared_t    main_shared;
 };
 
 
@@ -940,6 +962,17 @@ out_unit_free:
 }
 
 
+static nxt_unit_ctx_shared_t *
+nxt_unit_ctx_shared(nxt_unit_impl_t *lib, nxt_unit_ctx_impl_t *ctx_impl)
+{
+    if (ctx_impl == &lib->main_ctx) {
+        return &lib->main_shared;
+    }
+
+    return &((nxt_unit_ctx_prefix_t *) ctx_impl)[-1].shared;
+}
+
+
 static int
 nxt_unit_ctx_init(nxt_unit_impl_t *lib, nxt_unit_ctx_impl_t *ctx_impl,
     void *data)
@@ -972,8 +1005,8 @@ nxt_unit_ctx_init(nxt_unit_impl_t *lib, nxt_unit_ctx_impl_t *ctx_impl,
     ctx_impl->ready = 0;
     ctx_impl->quit_param = NXT_QUIT_GRACEFUL;
     ctx_impl->quit_pending = 0;
-    ctx_impl->run_shared = 0;
-    ctx_impl->claimed = 0;
+    nxt_unit_ctx_shared(lib, ctx_impl)->run_shared = 0;
+    nxt_unit_ctx_shared(lib, ctx_impl)->claimed = 0;
 
     /*
      * Explicitly, like every field above it: this function initialises the
@@ -7697,7 +7730,7 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 
     lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
-    ctx_impl->run_shared = 1;
+    nxt_unit_ctx_shared(lib, ctx_impl)->run_shared = 1;
 
     rc = NXT_UNIT_OK;
 
@@ -7804,11 +7837,13 @@ nxt_unit_run_shared(nxt_unit_ctx_t *ctx)
 static void
 nxt_unit_claim_done(nxt_unit_ctx_t *ctx)
 {
+    nxt_unit_impl_t      *lib;
     nxt_unit_ctx_impl_t  *ctx_impl;
 
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
 
-    nxt_atomic_fetch_add(&ctx_impl->claimed, -1);
+    nxt_atomic_fetch_add(&nxt_unit_ctx_shared(lib, ctx_impl)->claimed, -1);
 
     if (nxt_slow_path(!nxt_unit_chk_ready(ctx))) {
         nxt_unit_quit(ctx, NXT_QUIT_GRACEFUL);
@@ -8020,21 +8055,25 @@ nxt_unit_ctx_alloc(nxt_unit_ctx_t *ctx, void *data)
     nxt_unit_impl_t       *lib;
     nxt_unit_port_t       *port;
     nxt_unit_ctx_impl_t   *new_ctx;
+    nxt_unit_ctx_prefix_t *prefix;
     nxt_unit_port_impl_t  *port_impl;
 
     lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
 
-    new_ctx = nxt_unit_malloc(ctx, sizeof(nxt_unit_ctx_impl_t)
-                                   + lib->request_data_size);
-    if (nxt_slow_path(new_ctx == NULL)) {
+    prefix = nxt_unit_malloc(ctx, sizeof(nxt_unit_ctx_prefix_t)
+                                  + sizeof(nxt_unit_ctx_impl_t)
+                                  + lib->request_data_size);
+    if (nxt_slow_path(prefix == NULL)) {
         nxt_unit_alert(ctx, "failed to allocate context");
 
         return NULL;
     }
 
+    new_ctx = (nxt_unit_ctx_impl_t *) (prefix + 1);
+
     rc = nxt_unit_ctx_init(lib, new_ctx, data);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
-        nxt_unit_free(ctx, new_ctx);
+        nxt_unit_free(ctx, prefix);
 
         return NULL;
     }
@@ -8162,7 +8201,8 @@ nxt_unit_ctx_free(nxt_unit_ctx_impl_t *ctx_impl)
     }
 
     if (ctx_impl != &lib->main_ctx) {
-        nxt_unit_free(&lib->main_ctx.ctx, ctx_impl);
+        nxt_unit_free(&lib->main_ctx.ctx,
+                      &((nxt_unit_ctx_prefix_t *) ctx_impl)[-1]);
     }
 
     nxt_unit_lib_release(lib);
@@ -8989,7 +9029,8 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
         quit = nxt_queue_is_empty(&ctx_impl->active_req)
                && nxt_queue_is_empty(&ctx_impl->pending_rbuf)
                && nxt_atomic_load(&ctx_impl->wait_items) == 0
-               && nxt_atomic_load(&ctx_impl->claimed) == 0
+               && nxt_atomic_load(&nxt_unit_ctx_shared(lib, ctx_impl)->claimed)
+                  == 0
                && ctx_impl->detached == NXT_UNIT_DETACHED_NONE;
 
         pthread_mutex_unlock(&ctx_impl->mutex);
@@ -10006,6 +10047,7 @@ nxt_unit_app_queue_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_app_queue_t       *queue;
     nxt_unit_impl_t       *lib;
     nxt_unit_ctx_impl_t   *ctx_impl;
+    nxt_unit_ctx_shared_t *shared;
     nxt_unit_port_impl_t  *port_impl;
 
     port_impl = nxt_container_of(port, nxt_unit_port_impl_t, port);
@@ -10028,15 +10070,16 @@ retry:
 
             if (lib->request_limit != 0) {
                 ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+                shared = nxt_unit_ctx_shared(lib, ctx_impl);
 
-                if (ctx_impl->run_shared) {
+                if (shared->run_shared) {
                     /*
                      * Other threads use the context.  When request_count
                      * reaches the limit, one that ends a request can quit
                      * the context at once.  So hold off a quit first, until
                      * this request is in active_req.
                      */
-                    nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+                    nxt_atomic_fetch_add(&shared->claimed, 1);
                     rbuf->claimed = 1;
                 }
 
@@ -10050,7 +10093,7 @@ retry:
                      * this context can overtake this request.  With
                      * run_shared, nxt_unit_claim_done() quits after it.
                      */
-                    if (!ctx_impl->run_shared || ctx != &lib->main_ctx.ctx) {
+                    if (!shared->run_shared || ctx != &lib->main_ctx.ctx) {
                         nxt_unit_send_quit(ctx, &lib->main_ctx,
                                            NXT_QUIT_GRACEFUL);
                     }
