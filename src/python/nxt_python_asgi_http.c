@@ -394,6 +394,9 @@ nxt_py_asgi_http_send(PyObject *self, PyObject *dict)
     }
 
     type_str = PyUnicode_AsUTF8AndSize(type, &type_len);
+    if (nxt_slow_path(type_str == NULL)) {
+        return NULL;
+    }
 
     nxt_unit_req_debug(http->req, "asgi_http_send type is '%.*s'",
                        (int) type_len, type_str);
@@ -846,6 +849,8 @@ nxt_py_asgi_http_done(PyObject *self, PyObject *future)
     http = (nxt_py_asgi_http_t *) self;
 
     nxt_unit_req_debug(http->req, "asgi_http_done");
+
+    nxt_py_asgi_task_done(http->req->ctx->data, future);
 
     /*
      * Get Future.result() and it raises an exception, if coroutine exited

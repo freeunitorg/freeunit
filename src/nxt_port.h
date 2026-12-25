@@ -83,6 +83,9 @@ struct nxt_port_handlers_s {
 
     /* The controller asks main to store an njs module.  Appended. */
     nxt_port_handler_t  script_store;
+
+    /* The router refuses a port that main or a prototype sent.  Appended. */
+    nxt_port_handler_t  new_port_refused;
 };
 
 
@@ -147,6 +150,8 @@ typedef enum {
 
     _NXT_PORT_MSG_CERT_STORE      = nxt_port_handler_idx(cert_store),
     _NXT_PORT_MSG_SCRIPT_STORE    = nxt_port_handler_idx(script_store),
+    _NXT_PORT_MSG_NEW_PORT_REFUSED
+                                  = nxt_port_handler_idx(new_port_refused),
 
     NXT_PORT_MSG_MAX              = sizeof(nxt_port_handlers_t)
                                     / sizeof(nxt_port_handler_t),
@@ -197,6 +202,8 @@ typedef enum {
                               = nxt_msg_last(_NXT_PORT_MSG_REMOVE_CHILD_PID),
     NXT_PORT_MSG_CERT_STORE       = nxt_msg_last(_NXT_PORT_MSG_CERT_STORE),
     NXT_PORT_MSG_SCRIPT_STORE     = nxt_msg_last(_NXT_PORT_MSG_SCRIPT_STORE),
+    NXT_PORT_MSG_NEW_PORT_REFUSED
+                              = nxt_msg_last(_NXT_PORT_MSG_NEW_PORT_REFUSED),
 } nxt_port_msg_type_t;
 
 
@@ -206,7 +213,7 @@ typedef enum {
  * inserted before it fails the build.  Add new slots after it and move the
  * pin to the new last slot.
  */
-nxt_static_assert(_NXT_PORT_MSG_SCRIPT_STORE == 37,
+nxt_static_assert(_NXT_PORT_MSG_NEW_PORT_REFUSED == 38,
                   "a port message slot was inserted, not appended");
 
 
@@ -646,6 +653,14 @@ typedef struct {
 } nxt_port_msg_get_port_t;
 
 
+typedef struct {
+    nxt_pid_t           ppid;
+
+    /* See nxt_process_t. */
+    uint8_t             own_stderr;  /* 1 bit */
+} nxt_port_msg_whoami_t;
+
+
 /*
  * A libunit that can handle a refused GET_PORT appends this to the
  * request.  An older router reads only nxt_port_msg_get_port_t and ignores
@@ -692,6 +707,7 @@ void nxt_port_write_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_write_close(nxt_port_t *port);
 void nxt_port_read_enable(nxt_task_t *task, nxt_port_t *port);
 void nxt_port_read_close(nxt_port_t *port);
+void nxt_port_read_pending(nxt_task_t *task, nxt_port_t *port);
 
 /*
  * Ownership contract:
@@ -797,10 +813,19 @@ nxt_int_t nxt_port_send_port(nxt_task_t *task, nxt_port_t *port,
     nxt_port_t *new_port, uint32_t stream);
 void nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt,
     nxt_uint_t slot, nxt_fd_t fd);
+void nxt_port_send_log_file(nxt_task_t *task, nxt_port_t *port,
+    nxt_uint_t slot, nxt_fd_t fd);
 void nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process);
 void nxt_port_rearm(nxt_task_t *task, nxt_port_t *port);
 void *nxt_port_queue_mmap(nxt_task_t *task, nxt_fd_t fd, size_t size);
 
+nxt_int_t nxt_port_refuse_new_port(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
+void nxt_port_replace_sender(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+#if (NXT_USE_CMSG_PID)
+void nxt_port_new_port_refused_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
+#endif
 nxt_int_t nxt_port_new_port_msg(const nxt_port_recv_msg_t *msg,
     nxt_port_msg_new_port_t *out);
 void nxt_port_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
@@ -810,9 +835,12 @@ void nxt_port_change_log_file_handler(nxt_task_t *task,
 void nxt_port_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 void nxt_port_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 void nxt_port_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+void nxt_port_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid);
 
 nxt_int_t nxt_port_post(nxt_task_t *task, nxt_port_t *port,
     nxt_port_post_handler_t handler, void *data);
+void nxt_port_post_cancel(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_port_post_handler_t handler, nxt_port_post_handler_t cancel);
 void nxt_port_use(nxt_task_t *task, nxt_port_t *port, int i);
 nxt_bool_t nxt_port_use_unless_zero(nxt_port_t *port);
 

@@ -346,6 +346,13 @@ nxt_python_asgi_ctx_data_alloc(void **pdata, int main)
         goto fail;
     }
 
+    ctx_data->tasks = PySet_New(NULL);
+    if (nxt_slow_path(ctx_data->tasks == NULL)) {
+        nxt_unit_alert(NULL, "Python failed to create the set of tasks");
+        nxt_python_print_exception();
+        goto fail;
+    }
+
     Py_DECREF(loop);
     Py_DECREF(asyncio);
 
@@ -384,6 +391,7 @@ nxt_python_asgi_ctx_data_free(void *data)
     Py_XDECREF(ctx_data->loop_remove_reader);
     Py_XDECREF(ctx_data->quit_future);
     Py_XDECREF(ctx_data->quit_future_set_result);
+    Py_XDECREF(ctx_data->tasks);
 
     nxt_unit_free(NULL, ctx_data);
 }
@@ -613,12 +621,26 @@ nxt_py_asgi_request_handler(nxt_unit_request_info_t *req)
 
     Py_DECREF(res);
 
+    /*
+     * The event loop keeps only weak references to tasks.  The garbage
+     * collector can take a task that waits for a future of its own, and with
+     * it the asgi object that req->data points to.
+     */
+    if (nxt_slow_path(PySet_Add(ctx_data->tasks, task) != 0)) {
+        nxt_unit_req_alert(req, "Python failed to keep the task");
+        nxt_python_print_exception();
+        nxt_py_asgi_request_fail(req, asgi);
+
+        goto release_task;
+    }
+
     res = PyObject_CallMethodObjArgs(task, nxt_py_add_done_callback_str, done,
                                      NULL);
     if (nxt_slow_path(res == NULL)) {
         nxt_unit_req_error(req,
                            "Python failed to call 'task.add_done_callback'");
         nxt_python_print_exception();
+        nxt_py_asgi_task_done(ctx_data, task);
         nxt_py_asgi_request_fail(req, asgi);
 
         goto release_task;
@@ -1582,6 +1604,18 @@ nxt_py_asgi_future_done(PyObject *future)
     Py_DECREF(res);
 
     return done;
+}
+
+
+/* Drops the reference that the context keeps until the task is done. */
+
+void
+nxt_py_asgi_task_done(nxt_py_asgi_ctx_data_t *ctx_data, PyObject *task)
+{
+    if (nxt_slow_path(PySet_Discard(ctx_data->tasks, task) == -1)) {
+        nxt_unit_alert(NULL, "Python failed to release the task");
+        nxt_python_print_exception();
+    }
 }
 
 

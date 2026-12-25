@@ -11,6 +11,8 @@
 
 static void nxt_http_request_send_error_body(nxt_task_t *task, void *r,
     void *data);
+static void nxt_http_request_pool_release(nxt_task_t *task, void *obj,
+    void *data);
 
 
 static const nxt_http_request_state_t  nxt_http_request_send_error_body_state;
@@ -115,4 +117,61 @@ nxt_http_request_send_error_body(nxt_task_t *task, void *obj, void *data)
 fail:
 
     nxt_http_request_error_handler(task, r, r->proto.any);
+}
+
+
+/*
+ * Release the body of a response when nxt_http_request_header_send() has sent
+ * an error page instead of its header.  The last buffer of the request can be
+ * in this chain.  The error page needs it, and its body handler has not run
+ * yet, so the buffer goes back to r->last.  If the error page is not sent
+ * either, the last buffer is completed like the others, and this ends the
+ * request.
+ */
+
+void
+nxt_http_request_body_cancel(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_buf_t *out)
+{
+    nxt_buf_t           *next;
+    nxt_work_queue_t    *wq;
+    nxt_event_engine_t  *engine;
+
+    engine = task->thread->engine;
+    wq = &engine->fast_work_queue;
+
+    /*
+     * The end of the request can be in the queue already.  A completion below
+     * can use a buffer that a cleanup of the pool frees, so the pool stays
+     * until they have run.
+     */
+    nxt_mp_retain(r->mem_pool);
+
+    while (out != NULL) {
+        next = out->next;
+        out->next = NULL;
+
+        if (nxt_buf_is_last(out)
+            && r->header_sent
+            && r->state == &nxt_http_request_send_error_body_state)
+        {
+            r->last = out;
+
+        } else {
+            nxt_work_queue_add(wq, out->completion_handler, task, out,
+                               out->parent);
+        }
+
+        out = next;
+    }
+
+    nxt_work_queue_add(wq, nxt_http_request_pool_release, &engine->task,
+                       r->mem_pool, NULL);
+}
+
+
+static void
+nxt_http_request_pool_release(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_mp_release(obj);
 }

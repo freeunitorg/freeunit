@@ -34,6 +34,10 @@ nxt_rdtsc(void)
 
 
 nxt_int_t nxt_term_parse_test(nxt_thread_t *thr);
+nxt_int_t nxt_time_parse_test(nxt_thread_t *thr);
+#if (NXT_INET6)
+nxt_int_t nxt_inet6_addr_test(nxt_thread_t *thr);
+#endif
 nxt_int_t nxt_msec_diff_test(nxt_thread_t *thr, nxt_msec_less_t);
 
 nxt_int_t nxt_rbtree_test(nxt_thread_t *thr, nxt_uint_t n);
@@ -126,6 +130,7 @@ nxt_int_t nxt_main_port_gate_test(nxt_thread_t *thr);
 nxt_int_t nxt_app_gate_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_change_file_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_ctrunc_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_read_pending_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_fd_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_rpc_fd_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_queued_fd_test(nxt_thread_t *thr);

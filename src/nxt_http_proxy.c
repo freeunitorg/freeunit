@@ -27,6 +27,8 @@ static void nxt_http_proxy_header_send(nxt_task_t *task, void *obj, void *data);
 static void nxt_http_proxy_header_sent(nxt_task_t *task, void *obj, void *data);
 static void nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data);
 static void nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data);
+static void nxt_http_proxy_read_body(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_peer_t *peer);
 static void nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_http_proxy_error(nxt_task_t *task, void *obj, void *data);
@@ -231,6 +233,7 @@ nxt_http_proxy_header_sent(nxt_task_t *task, void *obj, void *data)
     peer = data;
     r->state = &nxt_http_proxy_header_read_state;
 
+    peer->reading = 1;
     nxt_http_proto[peer->protocol].peer_header_read(task, peer);
 }
 
@@ -246,12 +249,17 @@ static const nxt_http_request_state_t  nxt_http_proxy_header_read_state
 static void
 nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_buf_t           *out;
+    nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_field_t    *f, *field;
     nxt_http_request_t  *r;
 
     r = obj;
     peer = data;
+
+    /* When it is set here, nxt_http_proxy_error() does not release the peer. */
+    closed = peer->closed;
 
     r->status = peer->status;
 
@@ -269,7 +277,7 @@ nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data)
             f = nxt_http_resp_field_add(&r->resp, r->mem_pool);
             if (nxt_slow_path(f == NULL)) {
                 nxt_http_proxy_error(task, r, peer);
-                return;
+                goto fail;
             }
 
             *f = *field;
@@ -280,6 +288,29 @@ nxt_http_proxy_header_read(nxt_task_t *task, void *obj, void *data)
     r->state = &nxt_http_proxy_read_state;
 
     nxt_http_request_header_send(task, r, nxt_http_proxy_send_body, peer);
+
+    if (nxt_fast_path(!r->error)) {
+        return;
+    }
+
+fail:
+
+    /*
+     * For example, a "response_headers" template failed.  The body handler of
+     * the proxy will not run.  If nxt_http_proxy_error() was called, it has
+     * closed an open peer and released the pool.
+     */
+
+    out = peer->body;
+    peer->body = NULL;
+
+    nxt_http_request_body_cancel(task, r, out);
+
+    if (closed || !peer->closed) {
+        nxt_http_proto[peer->protocol].peer_close(task, peer);
+
+        nxt_mp_release(r->mem_pool);
+    }
 }
 
 
@@ -320,6 +351,26 @@ nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data)
         nxt_mp_release(r->mem_pool);
 
     } else if (!peer->closed) {
+        peer->reading = 0;
+        nxt_http_proxy_read_body(task, r, peer);
+    }
+}
+
+
+/*
+ * The router reads the body ahead of the client, but no more than
+ * "proxy_buffers" buffers wait for the client.  At the limit the completion
+ * of a sent buffer starts the next read.
+ */
+
+static void
+nxt_http_proxy_read_body(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_peer_t *peer)
+{
+    if (!peer->reading
+        && peer->num_buffers < r->conf->socket_conf->proxy_buffers)
+    {
+        peer->reading = 1;
         nxt_http_proto[peer->protocol].peer_read(task, peer);
     }
 }
@@ -364,12 +415,14 @@ static void
 nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
 {
     nxt_buf_t           *b, *next;
+    uint32_t            n;
     nxt_bool_t          closed;
     nxt_http_peer_t     *peer;
     nxt_http_request_t  *r;
 
     b = obj;
     r = data;
+    n = 0;
 
     peer = r->peer;
 
@@ -384,6 +437,7 @@ nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
 
         if (b->retain == 0) {
             nxt_http_proxy_buf_mem_free(task, r, b);
+            n++;
 
         } else {
             /* See nxt_http_proxy_buf_mem_hold(): the pool frees "b". */
@@ -394,7 +448,8 @@ nxt_http_proxy_buf_mem_completion(nxt_task_t *task, void *obj, void *data)
     } while (b != NULL);
 
     if (!closed) {
-        nxt_http_proto[peer->protocol].peer_read(task, peer);
+        peer->num_buffers -= n;
+        nxt_http_proxy_read_body(task, r, peer);
     }
 }
 

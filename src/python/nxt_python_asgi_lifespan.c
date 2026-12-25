@@ -282,11 +282,19 @@ nxt_py_asgi_lifespan_target_startup(nxt_py_asgi_ctx_data_t *ctx_data,
 
     Py_DECREF(res);
 
+    /* See nxt_py_asgi_request_handler(). */
+    if (nxt_slow_path(PySet_Add(ctx_data->tasks, py_task) != 0)) {
+        nxt_unit_alert(NULL, "Python failed to keep the task");
+        nxt_python_print_exception();
+        goto release_task;
+    }
+
     res = PyObject_CallMethodObjArgs(py_task, nxt_py_add_done_callback_str,
                                      done, NULL);
     if (nxt_slow_path(res == NULL)) {
         nxt_unit_alert(NULL, "Python failed to call 'task.add_done_callback'");
         nxt_python_print_exception();
+        nxt_py_asgi_task_done(ctx_data, py_task);
         goto release_task;
     }
 
@@ -482,6 +490,9 @@ nxt_py_asgi_lifespan_send(PyObject *self, PyObject *dict)
     }
 
     type_str = PyUnicode_AsUTF8AndSize(type, &type_len);
+    if (nxt_slow_path(type_str == NULL)) {
+        return NULL;
+    }
 
     nxt_unit_debug(NULL, "asgi_lifespan_send type is '%.*s'",
                    (int) type_len, type_str);
@@ -529,7 +540,12 @@ nxt_py_asgi_lifespan_send_startup(nxt_py_asgi_lifespan_t *lifespan, int v,
         if (nxt_fast_path(message != NULL && PyUnicode_Check(message))) {
             message_str = PyUnicode_AsUTF8AndSize(message, &message_len);
 
-            nxt_unit_error(NULL, "%.*s", (int) message_len, message_str);
+            if (nxt_fast_path(message_str != NULL)) {
+                nxt_unit_error(NULL, "%.*s", (int) message_len, message_str);
+
+            } else {
+                nxt_python_print_exception();
+            }
         }
     }
 
@@ -605,6 +621,8 @@ nxt_py_asgi_lifespan_done(PyObject *self, PyObject *future)
     nxt_unit_debug(NULL, "asgi_lifespan_done");
 
     lifespan = (nxt_py_asgi_lifespan_t *) self;
+
+    nxt_py_asgi_task_done(lifespan->ctx_data, future);
 
     /*
      * The application has returned, so nothing can answer a later

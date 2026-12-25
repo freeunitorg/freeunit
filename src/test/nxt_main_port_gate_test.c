@@ -21,6 +21,10 @@
  *
  * nxt_port_new_port_msg() must refuse a process type out of range, because
  * the receiver uses the type as an index.
+ *
+ * SOCKET_UNLINK from the router removes only the file of a listener that
+ * main has bound.  ACCESS_LOG must have a path that ends with a null
+ * character.
  */
 
 #include <nxt_main.h>
@@ -531,11 +535,167 @@ nxt_main_gate_new_port_msg(nxt_main_gate_ctx_t *ctx)
 }
 
 
+/* Sends a message of the router with "size" bytes of "body". */
+
+static nxt_int_t
+nxt_main_gate_router_msg(nxt_main_gate_ctx_t *ctx, nxt_uint_t type,
+    const void *body, size_t size)
+{
+    nxt_buf_t            *buf;
+    nxt_port_recv_msg_t  msg;
+
+    buf = nxt_buf_mem_alloc(ctx->mp, size, 0);
+    if (nxt_slow_path(buf == NULL)) {
+        return NXT_ERROR;
+    }
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, body, size);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.buf = buf;
+    msg.port = ctx->main_port;
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port_msg.type = type;
+    msg.port_msg.pid = nxt_main_gate_pid(NXT_MAIN_GATE_ROUTER);
+
+    /* No such port: an answer would stay in the queue of the router port. */
+    msg.port_msg.reply_port = 1;
+
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = msg.port_msg.pid;
+#endif
+
+    nxt_main_test_run_port_handler(ctx->task, &msg);
+
+    nxt_mp_free(ctx->mp, buf);
+
+    return NXT_OK;
+}
+
+
+/*
+ * Main refuses an empty message and a path without the null character.  It
+ * takes a path with it: open() fails and logs, but not as an alert.
+ */
+
+static nxt_int_t
+nxt_main_gate_access_log(nxt_main_gate_ctx_t *ctx)
+{
+    nxt_int_t   ret;
+    nxt_uint_t  i, alerts;
+
+    static const char    path[] = "/nonexistent/access.log";
+    static const size_t  sizes[] = { 0, sizeof(path) - 1, sizeof(path) };
+
+    for (i = 0; i < nxt_nitems(sizes); i++) {
+        alerts = nxt_main_gate_alerts;
+
+        ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_ACCESS_LOG, path,
+                                       sizes[i]);
+
+        NXT_TEST_CHECK(ctx->thr->log,
+                       ret == NXT_OK && nxt_main_gate_alerts - alerts
+                                        == (sizes[i] != sizeof(path)),
+                       "main port gate test: ACCESS_LOG of %uz bytes got %ui "
+                       "alerts", sizes[i], nxt_main_gate_alerts - alerts);
+    }
+
+    return NXT_OK;
+}
+
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+/*
+ * The first file is not in the list of the listeners that main has bound,
+ * the second one is.
+ */
+
+static nxt_int_t
+nxt_main_gate_unlink(nxt_main_gate_ctx_t *ctx)
+{
+    int                  fd, exists;
+    nxt_int_t            ret;
+    nxt_uint_t           i, alerts;
+    nxt_sockaddr_t       *sa;
+    struct sockaddr_un   un;
+    nxt_listen_socket_t  *ls;
+
+    ctx->rt->listen_sockets = nxt_array_create(ctx->mp, 1,
+                                               sizeof(nxt_listen_socket_t));
+
+    NXT_TEST_CHECK(ctx->thr->log, ctx->rt->listen_sockets != NULL,
+                   "main port gate test: no array");
+
+    nxt_memzero(&un, sizeof(struct sockaddr_un));
+    un.sun_family = AF_UNIX;
+
+    (void) nxt_sprintf((u_char *) un.sun_path,
+                       (u_char *) un.sun_path + sizeof(un.sun_path),
+                       "/tmp/nxt_main_gate_test.%PI%Z", nxt_pid);
+
+    sa = nxt_sockaddr_create(ctx->mp, (struct sockaddr *) &un, sizeof(un), 0);
+
+    NXT_TEST_CHECK(ctx->thr->log, sa != NULL,
+                   "main port gate test: no address");
+
+    fd = open(un.sun_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+    NXT_TEST_CHECK(ctx->thr->log, fd != -1,
+                   "main port gate test: open() failed");
+
+    (void) close(fd);
+
+    for (i = 0; i < 2; i++) {
+
+        if (i == 1) {
+            ls = nxt_array_zero_add(ctx->rt->listen_sockets);
+
+            NXT_TEST_CHECK(ctx->thr->log, ls != NULL,
+                           "main port gate test: no listener");
+
+            ls->sockaddr = sa;
+        }
+
+        ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_SOCKET_UNLINK, sa,
+                                       nxt_sockaddr_size(sa));
+
+        exists = (access(un.sun_path, F_OK) == 0);
+
+        if (exists && i == 1) {
+            (void) unlink(un.sun_path);
+        }
+
+        NXT_TEST_CHECK(ctx->thr->log, ret == NXT_OK && exists == (i == 0),
+                       "main port gate test: SOCKET_UNLINK %s the file of %s",
+                       exists ? "kept" : "removed",
+                       (i == 0) ? "no listener" : "a listener");
+    }
+
+    NXT_TEST_CHECK(ctx->thr->log, ctx->rt->listen_sockets->nelts == 0,
+                   "main port gate test: SOCKET_UNLINK kept the listener");
+
+    alerts = nxt_main_gate_alerts;
+
+    ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_SOCKET_UNLINK, sa, 1);
+
+    NXT_TEST_CHECK(ctx->thr->log,
+                   ret == NXT_OK && nxt_main_gate_alerts == alerts + 1,
+                   "main port gate test: a short SOCKET_UNLINK was accepted");
+
+    return NXT_OK;
+}
+
+#endif
+
+
 nxt_int_t
 nxt_main_port_gate_test(nxt_thread_t *thr)
 {
     nxt_mp_t             *mp;
-    nxt_int_t            ret;
+    nxt_int_t            ret, res;
     nxt_port_t           *port, *proto_port, *child_port, *proto2_port;
     nxt_port_t           *other_port, *router_port, *rchild_port;
     nxt_port_t           *child2_port;
@@ -641,9 +801,19 @@ nxt_main_port_gate_test(nxt_thread_t *thr)
         }
     }
 
+    rt->port_by_type[NXT_PROCESS_ROUTER] = router_port;
+
+    res = nxt_main_gate_access_log(&ctx);
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    if (res == NXT_OK) {
+        res = nxt_main_gate_unlink(&ctx);
+    }
+#endif
+
     ctx.task->log->handler = nxt_main_gate_next_handler;
 
-    if (i != nxt_nitems(nxt_main_gate_cases)) {
+    if (i != nxt_nitems(nxt_main_gate_cases) || res != NXT_OK) {
         goto done;
     }
 

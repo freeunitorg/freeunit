@@ -243,6 +243,9 @@ static const nxt_port_handlers_t  nxt_proto_process_port_handlers = {
     .start_process   = nxt_proto_start_process_handler,
     .rpc_ready       = nxt_port_rpc_handler,
     .rpc_error       = nxt_port_rpc_handler,
+#if (NXT_USE_CMSG_PID)
+    .new_port_refused = nxt_port_new_port_refused_handler,
+#endif
 };
 
 
@@ -2138,7 +2141,7 @@ nxt_app_set_environment(nxt_conf_value_t *environment)
 
 
 nxt_int_t
-nxt_app_set_logs(void)
+nxt_app_set_logs(nxt_process_t *worker)
 {
     nxt_int_t              ret;
     nxt_file_t             file;
@@ -2182,8 +2185,10 @@ nxt_app_set_logs(void)
             return NXT_ERROR;
         }
 
-        nxt_file_stderr(&file);
+        ret = nxt_file_stderr(&file);
         nxt_file_close(task, &file);
+
+        worker->own_stderr = (ret == NXT_OK);
     }
 
     return NXT_OK;

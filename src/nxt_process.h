@@ -134,16 +134,18 @@ struct nxt_process_s {
     nxt_bool_t               released;
 
     /*
-     * Latched when a PROCESS_READY could not be acted upon and the process
-     * was killed for it (nxt_port_process_ready_handler()).  A retransmitted
+     * Latched when the start has failed and the process was killed for it:
+     * a PROCESS_READY could not be acted upon, or its port could not be sent
+     * (nxt_port_process_ready_handler()), or the router could not take the
+     * port (nxt_port_new_port_refused_handler()).  A retransmitted
      * PROCESS_READY must not re-enter that arm and signal a pid that has
      * already been killed -- and, once reaped, may name an unrelated
      * process.
      *
      * The state cannot carry this, because the process is left at CREATED.
-     * Set only where the sender of a PROCESS_READY can be authenticated
-     * (NXT_USE_CMSG_PID); elsewhere that arm is not reachable, so nothing
-     * ever latches it.
+     * Set only where the sender of these messages can be authenticated
+     * (NXT_USE_CMSG_PID); elsewhere those arms are not reachable, so
+     * nothing ever latches it.
      */
     nxt_bool_t               start_failed;
 
@@ -159,6 +161,23 @@ struct nxt_process_s {
      * src/nxt_main_process.c.
      */
     nxt_pid_t                parent_ns_pid;
+
+    /*
+     * The stderr of this worker is the "stderr" file of its application, not
+     * the main log.  nxt_app_set_logs() sets it in the worker when it has
+     * opened the file, and main gets it with WHOAMI.
+     */
+    nxt_bool_t               own_stderr;
+
+    /*
+     * The start stream that was announced to the router with the port.  A
+     * refusal of the port has to name it, because the pid alone can belong to
+     * a newer process.
+     */
+    uint32_t                 announced_stream;
+
+    /* The router has asked it to exit, see nxt_port_replace_sender(). */
+    nxt_bool_t               replaced;
 
     const char               *name;
     nxt_port_t               *parent_port;

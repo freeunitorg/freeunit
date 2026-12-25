@@ -9,7 +9,10 @@
 
 /*
  * nxt_time_parse() parses a time string given in RFC822, RFC850, or ISOC
- * formats and returns nxt_time_t value >= 0 on success or -1 on failure.
+ * formats and returns nxt_time_t value on success or -1 on failure.  A date
+ * before 1970 gives a negative value, so its last second, 1969-12-31 23:59:59,
+ * is taken for a failure.  With a 4-byte nxt_time_t a date before 1970 or
+ * after 2038-01-19 03:14:07 is a failure.
  */
 
 nxt_time_t
@@ -17,9 +20,8 @@ nxt_time_parse(const u_char *p, size_t len)
 {
     size_t            n;
     u_char            c;
-    uint64_t          s;
-    nxt_int_t         yr, month, day, hour, min, sec;
-    nxt_uint_t        year, days;
+    int64_t           s;
+    nxt_int_t         yr, month, day, hour, min, sec, year, days;
     const u_char      *end;
 
     static const nxt_int_t  mday[12] = {
@@ -270,10 +272,10 @@ nxt_time_parse(const u_char *p, size_t len)
     days = 365 * year + year / 4 - year / 100 + year / 400
 
            /* Days before the month. */
-           + 367 * (nxt_uint_t) month / 12 - 30
+           + 367 * month / 12 - 30
 
            /* Days before the day. */
-           + (nxt_uint_t) day - 1;
+           + day - 1;
 
     /*
      * 719527 days were between March 1, 1 BCE and March 1, 1970,
@@ -281,16 +283,13 @@ nxt_time_parse(const u_char *p, size_t len)
      */
     days = days - 719527 + 31 + 28;
 
-    s = (uint64_t) days * 86400
-        + (nxt_uint_t) hour * 3600
-        + (nxt_uint_t) min * 60
-        + (nxt_uint_t) sec;
+    s = (int64_t) days * 86400 + hour * 3600 + min * 60 + sec;
 
 #if (NXT_TIME_T_SIZE <= 4)
 
     /* Y2038 */
 
-    if (nxt_slow_path(s > 0x7FFFFFFF)) {
+    if (nxt_slow_path(s < 0 || s > 0x7FFFFFFF)) {
         return -1;
     }
 

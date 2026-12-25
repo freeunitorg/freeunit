@@ -259,14 +259,18 @@ static nxt_int_t
 nxt_main_whoami_send(nxt_thread_t *thr, nxt_mp_t *mp, nxt_pid_t pid,
     nxt_pid_t ppid, nxt_fd_t fd, nxt_port_recv_msg_t *msg)
 {
-    nxt_buf_t  *buf;
+    nxt_buf_t              *buf;
+    nxt_port_msg_whoami_t  whoami;
 
-    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_pid_t), 0);
+    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_port_msg_whoami_t), 0);
     if (nxt_slow_path(buf == NULL)) {
         return NXT_ERROR;
     }
 
-    buf->mem.free = nxt_cpymem(buf->mem.free, &ppid, sizeof(nxt_pid_t));
+    nxt_memzero(&whoami, sizeof(whoami));
+    whoami.ppid = ppid;
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &whoami, sizeof(whoami));
 
     nxt_memzero(msg, sizeof(nxt_port_recv_msg_t));
 
@@ -452,11 +456,12 @@ static nxt_int_t
 nxt_main_whoami_refused(nxt_thread_t *thr, nxt_mp_t *mp, nxt_runtime_t *rt,
     nxt_process_t *proto, nxt_process_t *child, nxt_main_whoami_case_t *c)
 {
-    int                  pair[2], own;
-    nxt_buf_t            *buf;
-    nxt_int_t            ret;
-    nxt_process_t        *process;
-    nxt_port_recv_msg_t  msg;
+    int                    pair[2], own;
+    nxt_buf_t              *buf;
+    nxt_int_t              ret;
+    nxt_process_t          *process;
+    nxt_port_recv_msg_t    msg;
+    nxt_port_msg_whoami_t  whoami;
 
     pair[0] = -1;
     pair[1] = -1;
@@ -477,12 +482,15 @@ nxt_main_whoami_refused(nxt_thread_t *thr, nxt_mp_t *mp, nxt_runtime_t *rt,
         }
     }
 
-    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_pid_t), 0);
+    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_port_msg_whoami_t), 0);
     if (nxt_slow_path(buf == NULL)) {
         return NXT_ERROR;
     }
 
-    buf->mem.free = nxt_cpymem(buf->mem.free, &c->ppid, sizeof(nxt_pid_t));
+    nxt_memzero(&whoami, sizeof(whoami));
+    whoami.ppid = c->ppid;
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &whoami, sizeof(whoami));
 
     nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
 

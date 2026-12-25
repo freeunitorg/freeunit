@@ -147,3 +147,20 @@ def test_wasm_request_no_end():
     resp = client.get(read_timeout=5)
     assert resp['status'] == 200, 'status after no end'
     assert resp['body'] == 'ok\n', 'body after no end'
+
+
+def test_wasm_request_init_ends_response(findall):
+    # The hook ends the response, which releases the request.  The host must
+    # not use the request again and must not call the request handler.
+    client.load(
+        'request_init',
+        malloc_handler='request_init_malloc_handler',
+        request_init_handler='luw_request_init_handler',
+    )
+
+    for _ in range(20):
+        resp = client.get(read_timeout=5)
+        assert resp['status'] == 200, 'status'
+        assert resp['body'] == 'init\n', 'body'
+
+    assert findall(r'\[alert\]|WASMTIME ERROR') == [], 'no late use'

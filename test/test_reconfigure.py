@@ -39,6 +39,18 @@ def wait_for_request(timeout=50):
     pytest.fail('The router did not start the request.')
 
 
+def wait_for_accept(timeout=50):
+    # Linux gives a connection with no data to accept(2) only after
+    # TCP_DEFER_ACCEPT (nxt_socket_defer_accept()), about 1 second.
+    for _ in range(timeout):
+        if Status.get('/connections/accepted') == 1:
+            return
+
+        time.sleep(0.1)
+
+    pytest.fail('The router did not accept the connection.')
+
+
 def test_reconfigure():
     Status.init()
 
@@ -65,11 +77,11 @@ Connection: close
 
 
 def test_reconfigure_2():
+    Status.init()
+
     sock = client.http(b'', raw=True, no_recv=True)
 
-    # Waiting for connection completion.
-    # Delay should be more than TCP_DEFER_ACCEPT.
-    time.sleep(1.5)
+    wait_for_accept()
 
     clear_conf()
 
