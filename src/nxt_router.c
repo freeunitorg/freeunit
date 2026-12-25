@@ -4045,7 +4045,8 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
                                          ? apcf.spare_processes : 1;
             app->timeout = apcf.timeout;
             app->start_timeout = apcf.start_timeout;
-            app->idle_timeout = apcf.idle_timeout;
+            app->idle_timeout = nxt_min(apcf.idle_timeout,
+                                        NXT_ROUTER_IDLE_TIMEOUT_MAX);
 
             app->targets = targets;
             app->targets_count = n;
@@ -8741,6 +8742,11 @@ nxt_router_app_port_idle(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port)
 
             port->idle_start = task->thread->engine->timers.now;
 
+            if (nxt_slow_path(port->idle_start == 0)) {
+                /* 0 marks a spare port: nxt_router_app_spare_rebalance(). */
+                port->idle_start--;
+            }
+
             nxt_debug(task, "app '%V' move port %PI:%d to idle_ports",
                       &app->name, port->pid, port->id);
         }
@@ -9870,18 +9876,20 @@ nxt_router_app_normal_quit(nxt_task_t *task, nxt_app_t *app,
  * NXT_PORT_QUIT_LAST_WAIT - NXT_PORT_QUIT_SLOT_FREE times, at most once in
  * NXT_ROUTER_IDLE_QUIT_LOOK ms.
  *
- * Called with app->mutex held.  Answers when to look again (0: never),
- * whether a slot was given back, and the process to send the QUIT to.
+ * Called with app->mutex held.  Answers in how many ms to look again
+ * (0: never), whether a slot was given back, and the process to send the
+ * QUIT to.
  */
 
-static nxt_msec_t
+static nxt_msec_int_t
 nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
     nxt_msec_t threshold, nxt_bool_t *freed, nxt_port_t **quit_port)
 {
     int                wait;
     nxt_bool_t         requests_wait, nowork, expired;
     nxt_port_t         *port;
-    nxt_msec_t         next, now;
+    nxt_msec_t         now;
+    nxt_msec_int_t     next, waited;
     nxt_atomic_uint_t  state;
 
     next = 0;
@@ -9898,15 +9906,16 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
         }
 
         if (next == 0) {
-            next = threshold + NXT_ROUTER_IDLE_QUIT_LOOK;
+            next = NXT_ROUTER_IDLE_QUIT_LOOK;
         }
 
         nowork = port->active_requests == 0
                  && port->active_websockets == 0
                  && port->detached_app == 0;
 
-        expired = nowork
-                  && port->idle_start + NXT_ROUTER_IDLE_QUIT_WAIT <= threshold;
+        waited = nxt_msec_diff(threshold, port->idle_start);
+
+        expired = nowork && waited >= NXT_ROUTER_IDLE_QUIT_WAIT;
 
         if (state >= NXT_PORT_QUIT_SLOT_FREE) {
 
@@ -9915,7 +9924,9 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
             {
                 now = task->thread->engine->timers.now;
 
-                if (port->idle_start + NXT_ROUTER_IDLE_QUIT_LOOK <= now) {
+                if (nxt_msec_diff(now, port->idle_start)
+                    >= NXT_ROUTER_IDLE_QUIT_LOOK)
+                {
                     port->idle_start = now;
                     nxt_atomic_xchg(&port->quit_sent, state + 1);
                 }
@@ -9932,9 +9943,7 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
 
         wait = expired ? NXT_ROUTER_IDLE_QUIT_WAIT : NXT_ROUTER_IDLE_REQ_WAIT;
 
-        if (expired
-            || (requests_wait && port->idle_start + wait <= threshold))
-        {
+        if (expired || (requests_wait && waited >= wait)) {
             nxt_log(task, NXT_LOG_WARN, "app '%V' process %PI has not exited "
                     "%d ms after an idle QUIT%s; its slot is given back",
                     &app->name, port->pid, wait,
@@ -9961,7 +9970,7 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
 
         } else if (nowork && port->detached == 0) {
             /* A request that comes while the process exits must not wait. */
-            next = threshold + NXT_ROUTER_IDLE_WAIT_RETRY;
+            next = NXT_ROUTER_IDLE_WAIT_RETRY;
         }
 
     } nxt_queue_loop;
@@ -9977,7 +9986,8 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
     nxt_int_t           ret;
     nxt_bool_t          queued, start_process, requests_wait, freed;
     nxt_port_t          *port, *quit_port;
-    nxt_msec_t          timeout, threshold, quit_timeout;
+    nxt_msec_t          threshold;
+    nxt_msec_int_t      waited, delay, quit_delay;
     nxt_queue_link_t    *lnk;
     nxt_event_engine_t  *engine;
 
@@ -9992,7 +10002,7 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
     nxt_assert(app->engine == engine);
 
     threshold = engine->timers.now + app->joint->idle_timer.bias;
-    timeout = 0;
+    delay = 0;
     freed = 0;
 
     nxt_thread_mutex_lock(&app->mutex);
@@ -10036,19 +10046,25 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
             continue;
         }
 
-        timeout = port->idle_start + app->idle_timeout;
+        /*
+         * The times wrap every 49 days: only a difference is compared.  It
+         * is negative if ->idle_start is from an engine whose clock is ahead.
+         */
 
-        nxt_debug(task, "app '%V' pid %PI, start %M, timeout %M, threshold %M",
-                  &app->name, port->pid,
-                  port->idle_start, timeout, threshold);
+        waited = nxt_msec_diff(threshold, port->idle_start);
+        delay = app->idle_timeout - nxt_max(waited, 0);
 
-        if (timeout > threshold) {
+        nxt_debug(task, "app '%V' pid %PI, start %M, threshold %M, delay %d",
+                  &app->name, port->pid, port->idle_start, threshold,
+                  (int) delay);
+
+        if (delay > 0) {
             break;
         }
 
         requests_wait = nxt_router_app_requests_wait(app);
 
-        if (requests_wait && timeout + NXT_ROUTER_IDLE_REQ_WAIT > threshold) {
+        if (requests_wait && delay + NXT_ROUTER_IDLE_REQ_WAIT > 0) {
             /*
              * The process may be the one a waiting request is for.  Keep
              * it, and look again shortly: the requests either reach a
@@ -10059,7 +10075,7 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
             nxt_debug(task, "app '%V' requests wait, keep idle port %PI:%d",
                       &app->name, port->pid, port->id);
 
-            timeout = threshold + NXT_ROUTER_IDLE_WAIT_RETRY;
+            delay = NXT_ROUTER_IDLE_WAIT_RETRY;
             break;
         }
 
@@ -10116,7 +10132,7 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
                 app->adjust_idle_work.data = NULL;
             }
 
-            timeout = threshold + 1000;
+            delay = 1000;
             break;
         }
 
@@ -10136,11 +10152,11 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
         }
     }
 
-    quit_timeout = nxt_router_app_quit_expire(task, app, threshold, &freed,
-                                              &quit_port);
+    quit_delay = nxt_router_app_quit_expire(task, app, threshold, &freed,
+                                            &quit_port);
 
-    if (quit_timeout != 0 && (timeout <= threshold || quit_timeout < timeout)) {
-        timeout = quit_timeout;
+    if (quit_delay != 0 && (delay <= 0 || quit_delay < delay)) {
+        delay = quit_delay;
     }
 
     /*
@@ -10170,8 +10186,8 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
         nxt_router_app_release_posted(task, app);
     }
 
-    if (timeout > threshold) {
-        nxt_timer_add(engine, &app->joint->idle_timer, timeout - threshold);
+    if (delay > 0) {
+        nxt_timer_add(engine, &app->joint->idle_timer, delay);
 
     } else {
         nxt_timer_disable(engine, &app->joint->idle_timer);
