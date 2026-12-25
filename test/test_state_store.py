@@ -375,33 +375,11 @@ def restart_and_get_timeout(statedir):
     return client.conf_get('settings/http/header_read_timeout')
 
 
-def test_state_store_survives_exit(requires_restart):
-    """A configuration answered with 200 is stored even when SIGTERM
-    reaches main while the store runs."""
-
-    unit_stop()
-
-    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
-
-    try:
-        temp_dir = put_and_terminate(statedir, 1)
-
-        stored = stored_timeout(statedir)
-        loaded = restart_and_get_timeout(statedir)
-
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-        assert stored == 30, 'stored before exit'
-        assert loaded == 30, 'loaded on restart'
-
-    finally:
-        unit_stop()
-        shutil.rmtree(statedir, ignore_errors=True)
-
-
-def test_state_store_many_at_exit(requires_restart):
-    """Four accepted configurations leave the last one on disk when SIGTERM
-    follows the last answer, and no store child outlives main.
+@pytest.mark.parametrize('count', [1, 4])
+def test_state_store_at_exit(requires_restart, count):
+    """A configuration answered with 200 is stored when SIGTERM follows the
+    last answer: the only one, or the last of four.  No store child outlives
+    main.
 
     Every answer waits for its store, so no store waits in line here.  The
     C test nxt_main_store_test() covers a store that waits behind another,
@@ -410,17 +388,18 @@ def test_state_store_many_at_exit(requires_restart):
     unit_stop()
 
     statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    expected = 30 + count - 1
 
     try:
-        temp_dir = put_and_terminate(statedir, 4)
+        temp_dir = put_and_terminate(statedir, count)
 
         stored = stored_timeout(statedir)
         loaded = restart_and_get_timeout(statedir)
 
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-        assert stored == 33, 'the last store won'
-        assert loaded == 33, 'loaded on restart'
+        assert stored == expected, 'the last store won'
+        assert loaded == expected, 'loaded on restart'
 
     finally:
         unit_stop()
