@@ -73,6 +73,16 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        skipped; this is deprecated, and 1.38 will not load it. Thanks to
        theraw.
 
+    *) Bugfix: unitd stayed running and served nothing when the discovery
+       process failed before it reported the language modules, for example
+       as root without the SETGID capability. A request to the control API
+       hung. The failure is now logged, and unitd exits with status 1.
+
+    *) Bugfix: an unitd that runs without the capability to switch users
+       refused an application whose "user" or "group" was the one unitd runs
+       as, when that was not the default user. It accepted the default user
+       instead. It now accepts both.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
