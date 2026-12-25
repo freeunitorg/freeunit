@@ -237,8 +237,6 @@ static nxt_int_t nxt_conf_vldt_target(nxt_conf_validation_t *vldt,
     nxt_str_t *name, nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_argument(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
-static nxt_int_t nxt_conf_vldt_wasm_dir(nxt_conf_validation_t *vldt,
-    nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_php(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_php_option(nxt_conf_validation_t *vldt,
@@ -1372,7 +1370,7 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_access_members[] = {
         .name       = nxt_string("filesystem"),
         .type       = NXT_CONF_VLDT_ARRAY,
         .validator  = nxt_conf_vldt_array_iterator,
-        .u.array    = nxt_conf_vldt_wasm_dir,
+        .u.array    = nxt_conf_vldt_argument,
     },
 
     NXT_CONF_VLDT_END
@@ -5195,28 +5193,6 @@ nxt_conf_vldt_argument(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
                                    "contain strings with null character.",
                                    name);
     }
-
-    return NXT_OK;
-}
-
-
-/* A stored entry is only deprecated: 1.38 is to refuse it like a new one. */
-
-static nxt_int_t
-nxt_conf_vldt_wasm_dir(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
-{
-    nxt_int_t  ret;
-
-    ret = nxt_conf_vldt_argument(vldt, value);
-
-    if (ret != NXT_DECLINED || !vldt->restored) {
-        return ret;
-    }
-
-    nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has a "
-                         "deprecated value at \"%V\": %V  Correct it: unitd "
-                         "1.38 will not load this configuration.",
-                         &vldt->pointer, &vldt->error);
 
     return NXT_OK;
 }

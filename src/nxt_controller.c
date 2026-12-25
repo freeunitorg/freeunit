@@ -525,8 +525,8 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     if (nxt_slow_path(ret != NXT_OK)) {
 
         if (ret == NXT_DECLINED) {
-            nxt_alert(task, "the previous configuration is invalid: %V",
-                      &vldt.error);
+            nxt_alert(task, "the previous configuration is invalid: %V  "
+                      "Location: \"%V\".", &vldt.error, &vldt.pointer);
 
             nxt_controller_stored_refused(task);
 
