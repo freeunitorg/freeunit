@@ -308,6 +308,14 @@ struct nxt_app_s {
  */
 #define NXT_ROUTER_IDLE_REQ_WAIT   2000
 
+/*
+ * The configuration allows "idle_timeout" up to the limit of nxt_msec_diff(),
+ * 24.8 days.  This is 10 seconds less, so that a process idle for a bit longer,
+ * as requests wait or the timer is late, does not look like one that has just
+ * become idle.
+ */
+#define NXT_ROUTER_IDLE_TIMEOUT_MAX  (NXT_INT32_T_MAX - 10000)
+
 /* How often the idle timer looks at the processes that it stopped, in ms. */
 #define NXT_ROUTER_IDLE_QUIT_LOOK  1000
 
