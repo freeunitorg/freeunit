@@ -1164,8 +1164,9 @@ nxt_port_fail_test_quit_log_level(nxt_thread_t *thr)
 static nxt_int_t
 nxt_port_fail_test_rpc_stream_wrap(nxt_task_t *task, nxt_port_t *port)
 {
-    void      *ex;
-    uint32_t  stream[2], saved_stream;
+    void        *ex;
+    nxt_uint_t  i;
+    uint32_t    stream[2], saved_stream, last, prev;
 
     stream[0] = 0;
     stream[1] = 0;
@@ -1185,15 +1186,52 @@ nxt_port_fail_test_rpc_stream_wrap(nxt_task_t *task, nxt_port_t *port)
         nxt_port_rpc_cancel(task, port, stream[0]);
     }
 
-    nxt_port_rpc_test_set_stream_ident(saved_stream);
-
     if (stream[0] != UINT32_MAX || stream[1] == 0
         || port->use_count != 1 || !nxt_lvlhsh_is_empty(&port->rpc_streams))
     {
+        nxt_port_rpc_test_set_stream_ident(saved_stream);
         nxt_log_error(NXT_LOG_NOTICE, task->log,
                       "port failure test rpc stream wrap: %uD then %uD, "
                       "use_count %D", stream[0], stream[1],
                       (int32_t) port->use_count);
+        return NXT_ERROR;
+    }
+
+    /* Batch boundary wrap: 0 lands on the last cached slot before refill. */
+
+    (void) nxt_port_rpc_test_set_stream_ident(UINT32_MAX - 254);
+
+    prev = 0;
+    last = 0;
+
+    for (i = 0; i < 256; i++) {
+        ex = nxt_port_rpc_register_handler_ex(task, port, NULL, NULL, 0);
+        if (ex == NULL) {
+            nxt_port_rpc_test_set_stream_ident(saved_stream);
+            return NXT_ERROR;
+        }
+
+        prev = last;
+        last = nxt_port_rpc_ex_stream(ex);
+        nxt_port_rpc_cancel(task, port, last);
+
+        if (last == 0) {
+            nxt_port_rpc_test_set_stream_ident(saved_stream);
+            nxt_log_error(NXT_LOG_NOTICE, task->log,
+                          "port failure test rpc batch wrap: got stream 0 at "
+                          "step %ui (prev %uD)", i, prev);
+            return NXT_ERROR;
+        }
+    }
+
+    nxt_port_rpc_test_set_stream_ident(saved_stream);
+
+    if (prev != UINT32_MAX || last != 1
+        || port->use_count != 1 || !nxt_lvlhsh_is_empty(&port->rpc_streams))
+    {
+        nxt_log_error(NXT_LOG_NOTICE, task->log,
+                      "port failure test rpc batch wrap: %uD then %uD, "
+                      "use_count %D", prev, last, (int32_t) port->use_count);
         return NXT_ERROR;
     }
 

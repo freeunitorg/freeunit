@@ -154,6 +154,9 @@ struct nxt_thread_s {
     void                     *data;
 
     nxt_random_t             random;
+
+    uint32_t                 rpc_stream_next;
+    uint32_t                 rpc_stream_rem;
 };
 
 
