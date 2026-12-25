@@ -5554,6 +5554,45 @@ nxt_router_test_http_request_error(nxt_task_t *task, void *obj, void *data)
 #endif
 
 
+/*
+ * "processes": {"max"} is a soft limit for processes that do not exit after a
+ * QUIT: say so when it is passed.  Called after a new process is counted.
+ * The counters are atomic and the caller need not hold app->mutex.
+ */
+
+static void
+nxt_router_app_check_max(nxt_task_t *task, nxt_app_t *app)
+{
+    uint32_t  processes, lingering;
+
+    processes = nxt_atomic_load(&app->processes);
+    lingering = nxt_atomic_load(&app->lingering_processes);
+
+    if (nxt_slow_path(lingering != 0
+                      && processes + lingering > app->max_processes))
+    {
+        nxt_log(task, NXT_LOG_WARN, "app '%V' runs %uD processes, more than "
+                "\"processes\": {\"max\": %uD}: %uD of them have not exited "
+                "after a QUIT. A later version will keep to the limit",
+                &app->name, processes + lingering, app->max_processes,
+                lingering);
+    }
+}
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_router_idle_quit_test.c. */
+
+void
+nxt_router_test_app_check_max(nxt_task_t *task, nxt_app_t *app)
+{
+    nxt_router_app_check_max(task, app);
+}
+
+#endif
+
+
 static void
 nxt_router_app_prefork_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
@@ -5599,6 +5638,8 @@ nxt_router_app_prefork_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_atomic_fetch_add(&app->pending_processes, -1);
     nxt_atomic_fetch_add(&app->processes, 1);
     nxt_atomic_fetch_add(&app->idle_processes, 1);
+
+    nxt_router_app_check_max(task, app);
 
     engine = task->thread->engine;
 
@@ -7940,6 +7981,8 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_port_hash_add(&app->port_hash, port);
     nxt_atomic_fetch_add(&app->port_hash_count, 1);
 
+    nxt_router_app_check_max(task, app);
+
     nxt_thread_mutex_unlock(&app->mutex);
 
     /*
@@ -9148,7 +9191,10 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
         nxt_router_app_spare_rebalance(task, app, port);
     }
 
-    if (!slot_free) {
+    if (slot_free) {
+        nxt_atomic_fetch_add(&app->lingering_processes, -1);
+
+    } else {
         nxt_atomic_fetch_add(&app->processes, -1);
     }
 
@@ -9797,6 +9843,7 @@ nxt_router_app_quit_slot_free(nxt_app_t *app, nxt_port_t *port)
     nxt_atomic_xchg(&port->quit_sent, NXT_PORT_QUIT_SLOT_FREE);
 
     nxt_atomic_fetch_add(&app->processes, -1);
+    nxt_atomic_fetch_add(&app->lingering_processes, 1);
     nxt_atomic_fetch_add(&app->port_hash_count,
                          (nxt_atomic_int_t) port->active_requests - readers);
 }

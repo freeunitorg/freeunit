@@ -221,6 +221,14 @@ struct nxt_app_s {
      */
     nxt_atomic_t           unaccounted_processes;
 
+    /*
+     * Processes that were told to quit, have not exited, and have given their
+     * slot back: see nxt_router_app_quit_slot_free().  They are not in
+     * ->processes, so only this counter tells that "processes": {"max"} is
+     * passed.
+     */
+    nxt_atomic_t           lingering_processes;
+
     uint32_t               max_processes;
     uint32_t               spare_processes;
     uint32_t               max_pending_processes;
@@ -675,6 +683,7 @@ void nxt_router_test_app_start_failed(nxt_task_t *task, nxt_app_t *app,
 void nxt_router_test_app_resend_post(nxt_task_t *task, nxt_app_t *app);
 void nxt_router_test_app_port_ready(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, uint32_t generation);
+void nxt_router_test_app_check_max(nxt_task_t *task, nxt_app_t *app);
 void nxt_router_test_http_request_error(nxt_task_t *task, void *obj,
     void *data);
 extern nxt_bool_t  nxt_router_test_app_start_hold;
