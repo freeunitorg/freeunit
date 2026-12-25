@@ -403,6 +403,26 @@ def test_node_application_get_header_type():
     assert client.get()['headers']['X-Type'] == 'number', 'get header type'
 
 
+def test_node_application_header_line_break(wait_for_record):
+    client.load('header_line_break')
+
+    resp = client.get()
+    assert resp['status'] == 200
+
+    headers = resp['headers']
+    assert headers['X-Value'] == 'a  b'
+    assert headers['X-List'] == ['a', 'b c']
+    assert headers['X-Nul'] == 'a b'
+    assert headers['X-Latin1'] == 'a b'
+    assert headers['X-Later'] == 'a b'
+    assert headers['X-Na_me'] == '1'
+
+    assert (
+        wait_for_record(r'\[warn\].*CR, LF or NUL in a response header value')
+        is not None
+    )
+
+
 def test_node_application_header_name_case():
     client.load('header_name_case')
 
