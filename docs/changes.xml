@@ -97,6 +97,16 @@ with some hundreds of applications, or with very long names of applications,
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+the "access" "filesystem" array of a "wasm" or "wasm-wasi-component"
+application accepted entries that are not strings or have a NUL.  The control
+API now rejects them.  A stored configuration with one still loads, with a
+warning, and the entry is skipped; this is deprecated, and 1.38 will not load
+it.  Thanks to theraw.
+</para>
+</change>
+
 </changes>
 
 
