@@ -4138,6 +4138,8 @@ nxt_h1p_peer_read_done(nxt_task_t *task, void *obj, void *data)
     out = c->read;
     c->read = NULL;
 
+    peer->num_buffers++;
+
     nxt_h1p_peer_body_process(task, peer, out);
 }
 

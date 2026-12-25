@@ -1,6 +1,9 @@
 """unitd command-line options that the shared unitd of the suite never uses."""
 
+import grp
 import json
+import os
+import pwd
 import signal
 import time
 from pathlib import Path
@@ -8,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from unit.option import option
+from unit.unitd import STOPPED_EARLY
 from unit.unitd import Unitd
 from unit.utils import waitforfiles
 
@@ -19,6 +23,20 @@ def unitd():
     yield instance
 
     instance.stop()
+
+
+def write_state(unitd):
+    Path(unitd.state).mkdir()
+    Path(f'{unitd.state}/conf.json').write_text(
+        json.dumps(unitd.returning(204)), encoding='utf-8'
+    )
+
+
+def left(unitd):
+    """What a unitd that has exited left in its directory."""
+    return sorted(
+        p.name for p in Path(unitd.dir).iterdir() if p.name != 'state'
+    )
 
 
 def test_unitd_pid_none(unitd):
@@ -110,7 +128,7 @@ def test_unitd_log_cannot_be_reopened(unitd):
 
 
 def test_unitd_state_certificate_not_loaded(unitd):
-    if 'openssl' not in option.available['modules']:
+    if not option.available['modules'].get('openssl'):
         pytest.skip('requires OpenSSL')
 
     certs = Path(f'{unitd.state}/certs')
@@ -126,3 +144,109 @@ def test_unitd_state_certificate_not_loaded(unitd):
         f'open("{certs}/gone") failed',
     ):
         unitd.wait_for(lambda: text in unitd.read_log(), text)
+
+
+def test_unitd_pid_none_exit(unitd):
+    """With no pid file there is none to remove at exit, and no alert about
+    one that could not be removed."""
+
+    write_state(unitd)
+
+    unitd.start(pid='none')
+
+    unitd.applied()
+    assert unitd.get()['status'] == 204, 'running'
+
+    assert unitd.quit() == 0, 'exit status'
+    assert unitd.alerts() == [], 'no alert'
+    assert left(unitd) == ['stderr.log', 'unit.log'], 'nothing is left'
+
+
+def test_unitd_control_none_exit(unitd):
+    write_state(unitd)
+
+    unitd.start(control='none')
+
+    assert waitforfiles(unitd.listener), unitd.read_log()
+    assert unitd.get()['status'] == 204, 'running'
+
+    assert unitd.alerts() == [], 'no alert'
+    assert unitd.quit() == 0, 'exit status'
+    assert unitd.alerts(skip=STOPPED_EARLY) == [], 'no alert at exit'
+    assert left(unitd) == ['stderr.log', 'unit.log'], 'nothing is left'
+
+
+def test_unitd_control_none_socket_options(unitd):
+    """The options for the owner and the mode of the control socket may stay
+    in a command line that turns the socket off."""
+
+    write_state(unitd)
+
+    unitd.start(
+        '--control-mode',
+        '0660',
+        '--control-user',
+        pwd.getpwuid(os.geteuid()).pw_name,
+        '--control-group',
+        grp.getgrgid(os.getegid()).gr_name,
+        control='none',
+    )
+
+    assert waitforfiles(unitd.listener), unitd.read_log()
+    assert unitd.get()['status'] == 204, 'running'
+
+    assert not Path(unitd.control).exists(), 'no control socket'
+    assert unitd.alerts() == [], 'no alert'
+
+
+def test_unitd_none_is_a_word(unitd):
+    """Only the word "none" turns a file off: a path that ends in it names a
+    file, as it did before 1.37.4."""
+
+    for name in ('pid', 'control'):
+        os.mkdir(f'{unitd.dir}/{name}')
+
+    unitd.pid = f'{unitd.dir}/pid/none'
+    unitd.control = f'{unitd.dir}/control/none'
+
+    write_state(unitd)
+
+    unitd.start()
+
+    unitd.applied()
+
+    assert Path(unitd.control).is_socket(), 'a control socket named "none"'
+    assert (
+        Path(unitd.pid).read_text(encoding='utf-8')
+        == f'{unitd.process.pid}\n'
+    ), 'a pid file named "none"'
+
+    assert unitd.quit() == 0, 'exit status'
+    assert unitd.alerts() == [], 'no alert'
+    assert not Path(unitd.pid).exists(), 'pid file removed'
+    assert not Path(unitd.control).exists(), 'control socket removed'
+
+
+@pytest.mark.parametrize('option', ['--pid', '--control'])
+def test_unitd_none_last_option_wins(unitd, option):
+    """An option that is given twice has its last value, so "none" can be
+    added to the command line of an image, and can be taken back."""
+
+    write_state(unitd)
+
+    path = unitd.pid if option == '--pid' else unitd.control
+    value = path if option == '--pid' else f'unix:{path}'
+
+    # Unitd.start() gives its own "--pid" and "--control" first.
+    unitd.start(option, 'none')
+
+    assert waitforfiles(unitd.listener), unitd.read_log()
+    assert unitd.get()['status'] == 204, 'running'
+    assert not Path(path).exists(), '"none" after a path'
+
+    assert unitd.quit() == 0, 'exit status'
+
+    unitd.start(option, value, **{option[2:]: 'none'})
+
+    assert waitforfiles(unitd.listener, path), unitd.read_log()
+    assert unitd.get()['status'] == 204, 'running'

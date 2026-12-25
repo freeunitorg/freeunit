@@ -137,6 +137,8 @@ static void nxt_unit_msg_test_stall_step(const nxt_port_msg_t *msg);
 /* grok-713 harness: a port_send callback that blocks like the Go adapter. */
 int nxt_unit_port_send_flags(nxt_unit_ctx_t *ctx) __attribute__((weak));
 static int  nxt_unit_msg_test_full_fd = -1;
+
+static int  nxt_unit_msg_test_recv_fd = -1;
 static int  nxt_unit_msg_test_wake_cb;
 static int  nxt_unit_msg_test_wake_dropped;
 static int  nxt_unit_msg_test_quit_dropped;
@@ -530,13 +532,46 @@ static ssize_t
 nxt_unit_msg_test_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *buf,
     size_t buf_size, void *oob, size_t *oob_size)
 {
-    *oob_size = 0;
+    struct cmsghdr  *cmsg;
+    nxt_port_msg_t  msg;
 
     if (nxt_unit_msg_test_recv_hook != NULL) {
+        *oob_size = 0;
+
         return nxt_unit_msg_test_recv_hook(port, buf, buf_size);
     }
 
-    return 0;
+    if (nxt_unit_msg_test_recv_fd == -1) {
+        *oob_size = 0;
+
+        return 0;
+    }
+
+    /* One MMAP message with this descriptor. */
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = getpid();
+    msg.type = _NXT_PORT_MSG_MMAP;
+    msg.last = 1;
+
+    memcpy(buf, &msg, sizeof(msg));
+
+    cmsg = oob;
+
+    memset(cmsg, 0, CMSG_SPACE(sizeof(int)));
+
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+
+    memcpy(CMSG_DATA(cmsg), &nxt_unit_msg_test_recv_fd, sizeof(int));
+
+    *oob_size = CMSG_SPACE(sizeof(int));
+
+    nxt_unit_msg_test_recv_fd = -1;
+
+    return sizeof(msg);
 }
 
 
@@ -4621,6 +4656,71 @@ nxt_unit_msg_test_shm_ack_case(void *data)
 
 
 /*
+ * The router's segment is lost while nxt_unit_wait_shm_ack() reads on, which
+ * it does under a request handler.  The process must not quit there: a quit
+ * frees the request whose handler is on the stack.  The wait goes on to the
+ * ack, and the QUIT is sent to the own port for later.
+ */
+static int
+nxt_unit_msg_test_shm_ack_lost_case(void *data)
+{
+    int              notify;
+    void             *queue;
+    size_t           held;
+    uint8_t          marker;
+    nxt_port_msg_t   msg;
+    nxt_unit_port_t  *port;
+
+    port = nxt_unit_test_ctx_read_port(nxt_unit_msg_test_ctx);
+    queue = nxt_unit_test_port_queue(port);
+
+    if (queue == NULL) {
+        printf("unit msg test: the read port has no queue\n");
+        return 1;
+    }
+
+    /* A segment of no size is refused, as a lost one is. */
+    nxt_unit_msg_test_recv_fd = nxt_unit_msg_test_shm(0);
+    if (nxt_unit_msg_test_recv_fd == -1) {
+        return 1;
+    }
+
+    marker = _NXT_PORT_MSG_READ_SOCKET;
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = getpid();
+    msg.type = _NXT_PORT_MSG_SHM_ACK;
+
+    if (nxt_port_queue_send(queue, &marker, 1, &notify) != NXT_OK
+        || nxt_port_queue_send(queue, &msg, sizeof(msg), &notify) != NXT_OK)
+    {
+        return 2;
+    }
+
+    if (nxt_unit_test_wait_shm_ack(nxt_unit_msg_test_ctx, &held)
+        != NXT_UNIT_OK)
+    {
+        return 3;
+    }
+
+    if (!nxt_unit_test_ctx_online(nxt_unit_msg_test_ctx)) {
+        return 4;
+    }
+
+    /* The QUIT waits in the read port; read it as the read loop does. */
+
+    (void) nxt_unit_process_port_msg(nxt_unit_msg_test_ctx, port);
+
+    if (nxt_unit_test_ctx_online(nxt_unit_msg_test_ctx)) {
+        return 5;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
  * nxt_unit_memcasecmp() folds the case of two bytes only when the bytes
  * differ.  Its results, value and sign, must stay those of the old loop
  * that folded every byte.  The reference below is that loop, with its own
@@ -4906,9 +5006,11 @@ main(void)
     nxt_port_mmap_msg_t  rec[2];
 
     static const int  whole_frame = 1, short_frame = 0,
-                      retained_frame = 11,
-                      retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
+                      retained_frame = 11;
+#ifndef NXT_MMAP_TINY_CHUNK
+    static const int  retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
                       retained_kept = PORT_MMAP_CHUNK_SIZE / 4 + 1;
+#endif
     static const int  get_port_fails = 1, process_not_found = 0;
     static const int  ctx_freed = 0, ctx_quit = 1, ctx_stays = 2;
 
@@ -5222,6 +5324,9 @@ main(void)
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_frame, NXT_UNIT_OK);
 
+#ifndef NXT_MMAP_TINY_CHUNK
+    /* A quarter of a tiny chunk is less than the header of a frame. */
+
     nxt_unit_msg_test_in_child("the largest websocket frame that is copied",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_copied, NXT_UNIT_OK);
@@ -5230,6 +5335,7 @@ main(void)
                                "its chunk",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_kept, NXT_UNIT_OK);
+#endif
 
     nxt_unit_msg_test_in_child("truncated websocket frame is refused",
                                nxt_unit_msg_test_websocket_case,
@@ -5248,6 +5354,11 @@ main(void)
     nxt_unit_msg_test_in_child("messages read while waiting for SHM_ACK "
                                "wait shrunk",
                                nxt_unit_msg_test_shm_ack_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a segment lost under a request handler "
+                               "does not quit there",
+                               nxt_unit_msg_test_shm_ack_lost_case, NULL,
                                NXT_UNIT_OK);
 
     /*

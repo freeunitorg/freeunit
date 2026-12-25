@@ -1,0 +1,202 @@
+[
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "10.1.2.3"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "none",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "255.1.2.3"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "short-8",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "192.168.1.1"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "octet",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "255.255.1.1"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "short-16",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "127.0.0.1"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "none",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "128.0.0.1"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "octet",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "8.8.8.8"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "none",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/zero",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "8.8.8.8"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "zero",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/zero",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "2001:db8::1"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "not-zero",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/destination",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Real-IP": "8.8.8.8"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "none",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ }
+]

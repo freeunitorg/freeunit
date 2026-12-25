@@ -243,6 +243,9 @@ static const nxt_port_handlers_t  nxt_proto_process_port_handlers = {
     .start_process   = nxt_proto_start_process_handler,
     .rpc_ready       = nxt_port_rpc_handler,
     .rpc_error       = nxt_port_rpc_handler,
+#if (NXT_USE_CMSG_PID)
+    .new_port_refused = nxt_port_new_port_refused_handler,
+#endif
 };
 
 
