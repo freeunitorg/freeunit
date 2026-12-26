@@ -54,12 +54,8 @@ def test_variables_dollar():
 def test_variables_request_time(wait_for_record):
     set_format('$uri $request_time')
 
-    sock = client.http(b'', raw=True, no_recv=True)
-
-    time.sleep(1)
-
-    assert client.get(url='/r_time_1', sock=sock)['status'] == 200
-    assert wait_for_record(r'\/r_time_1 0\.\d{3}', 'access.log') is not None
+    # The time starts at the first byte of the request, not at the connect.
+    idle = client.http(b'', raw=True, no_recv=True)
 
     sock = client.http(
         b"""G""",
@@ -68,6 +64,9 @@ def test_variables_request_time(wait_for_record):
     )
 
     time.sleep(2)
+
+    assert client.get(url='/r_time_1', sock=idle)['status'] == 200
+    assert wait_for_record(r'\/r_time_1 0\.\d{3}', 'access.log') is not None
 
     client.http(
         b"""ET /r_time_2 HTTP/1.1
@@ -78,7 +77,10 @@ Connection: close
         sock=sock,
         raw=True,
     )
-    assert wait_for_record(r'\/r_time_2 [1-9]\.\d{3}', 'access.log') is not None
+    assert (
+        wait_for_record(r'\/r_time_2 [1-9]\d*\.\d{3}', 'access.log')
+        is not None
+    )
 
 
 def test_variables_method(search_in_file, wait_for_record):

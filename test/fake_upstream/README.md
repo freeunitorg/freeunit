@@ -81,7 +81,6 @@ single `grep` finds every side of a case. E.g. token `chunked_response`:
 | 7978 | — | — (plain-Python upstream in the test file) | — | `test_proxy_head.py` (bodyless upstream response: header block, with or without trailing bytes, then close — not a `fake_upstream` mode, reserved here so the 79xx block stays in one registry) |
 | 7979 | `dup_cl` | `dup-cl` | `respond_dup_cl` | `test_proxy_dup_cl_keepalive_disabled` (duplicate upstream Content-Length disables downstream keepalive for a keep-alive client; complete body keeps its terminal chunk) — out of the 7983–7999 block below, which is exhausted; 7980–7982 are `fake_otlp`, so 7974–7979 is the free gap |
 | 7983 | `dup_cl` | `dup-cl` | `respond_dup_cl` | `test_proxy_dup_cl_raw` (zero raw `Content-Length` occurrences on the wire, complete re-framed chunked body) |
-| 7984 | `dup_cl` | `dup-cl` | `respond_dup_cl` | `test_proxy_dup_cl` (duplicate upstream Content-Length → neither forwarded, body re-framed, #113) |
 | 7985 | `chunked_ext` | `chunked-ext` | `respond_chunked_edge` | `test_proxy_chunked_ext` (chunk-extensions stripped, body intact) |
 | 7986 | `chunked_trailer` | `chunked-trailer` | `respond_chunked_edge` | `test_proxy_chunked_trailer` (trailer after terminal chunk, body intact) |
 | 7987 | `overrun_cl_ka` | `overrun-cl-ka` | `respond_overrun_cl_ka` | `test_proxy_overrun_cl_keepalive` (inconsistent flag closes downstream conn) |

@@ -22,6 +22,42 @@ def setup_method_fixture():
     )
 
 
+def send_split(cases, pause):
+    """Send each case, a list of writes, on a connection of its own.
+
+    A pause before each write puts it in its own read of the router.  The
+    cases run side by side and share the pauses.  Returns what each
+    connection got until the server closed it.
+    """
+
+    socks = []
+
+    for _ in cases:
+        sock = socket.create_connection(('127.0.0.1', port_map.port(8080)))
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        socks.append(sock)
+
+    for i in range(max(len(writes) for writes in cases)):
+        if i > 0:
+            time.sleep(pause)
+
+        for sock, writes in zip(socks, cases):
+            if i < len(writes):
+                try:
+                    sock.sendall(writes[i])
+                except OSError:
+                    # The router closed it: the response tells the reason.
+                    pass
+
+    resps = []
+
+    for sock in socks:
+        resps.append(client.recvall(sock, read_timeout=15))
+        sock.close()
+
+    return resps
+
+
 def test_chunked():
     def chunks(chunks=[]):
         body = ''
@@ -197,39 +233,35 @@ def test_chunked_max_body_size_later_read():
         {'max_body_size': 8, 'chunked_transform': True}, 'settings/http'
     )
 
-    def send(writes, connection_close):
-        head = (
-            b'POST / HTTP/1.1\r\nHost: localhost\r\n'
-            b'Transfer-Encoding: chunked\r\n'
-        )
+    head = (
+        b'POST / HTTP/1.1\r\nHost: localhost\r\n'
+        b'Transfer-Encoding: chunked\r\n'
+    )
 
-        if connection_close:
-            head += b'Connection: close\r\n'
-
-        sock = client.http(head + b'\r\n', raw=True, no_recv=True)
-
-        # Each write ends with the CRLF after the chunk data, and goes in
-        # its own read.
-        for w in writes:
-            time.sleep(0.3)
-            sock.sendall(w)
-
-        resp = client.recvall(sock, read_timeout=10)
-        sock.close()
-
-        return resp
+    # Each write ends with the CRLF after the chunk data, and goes in its own
+    # read.
+    over, control = send_split(
+        [
+            [head + b'\r\n', b'5\r\nhello\r\n', b'6\r\nworld!\r\n'],
+            [
+                head + b'Connection: close\r\n\r\n',
+                b'5\r\nhello\r\n',
+                b'3\r\nabc\r\n',
+                b'0\r\n\r\n',
+            ],
+        ],
+        0.3,
+    )
 
     # The request does not ask to close, so "Connection: close" in the
     # response shows that keep-alive was turned off.  The rest of the body
     # is never read.
-    resp = send([b'5\r\nhello\r\n', b'6\r\nworld!\r\n'], False)
-    assert resp.startswith(b'HTTP/1.1 413 '), resp
-    assert b'\r\nConnection: close\r\n' in resp, resp
+    assert over.startswith(b'HTTP/1.1 413 '), over
+    assert b'\r\nConnection: close\r\n' in over, over
 
     # Control: exactly 8 bytes is not over the limit.
-    resp = send([b'5\r\nhello\r\n', b'3\r\nabc\r\n', b'0\r\n\r\n'], True)
-    assert resp.startswith(b'HTTP/1.1 200 '), resp
-    assert resp.endswith(b'\r\n\r\nhelloabc'), resp
+    assert control.startswith(b'HTTP/1.1 200 '), control
+    assert control.endswith(b'\r\n\r\nhelloabc'), control
 
 
 def test_chunked_malformed_later_read():
@@ -269,35 +301,26 @@ def test_chunked_read_ends_after_chunk_data():
         b'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n'
     )
 
-    def send(writes, expect_body):
-        sock = client.http(writes[0], raw=True, no_recv=True)
+    cases = [
+        # The read after the header read ends after the chunk data.
+        ([head, b'5\r\nhello', b'\r\n0\r\n\r\n'], b'hello'),
+        # The same, with a second chunk after the CRLF.
+        (
+            [head, b'5\r\nhello', b'\r\n6\r\nworld!', b'\r\n0\r\n\r\n'],
+            b'helloworld!',
+        ),
+        # The header read itself ends after the chunk data.
+        ([head + b'5\r\nhello', b'\r\n0\r\n\r\n'], b'hello'),
+        # Controls: the read ends inside the data, or after its CRLF.
+        ([head, b'5\r\nhel', b'lo\r\n0\r\n\r\n'], b'hello'),
+        ([head, b'5\r\nhello\r\n', b'0\r\n\r\n'], b'hello'),
+    ]
 
-        # The pause puts each write in its own read.
-        for w in writes[1:]:
-            time.sleep(0.3)
-            sock.sendall(w)
+    resps = send_split([writes for writes, _ in cases], 0.3)
 
-        resp = client.recvall(sock, read_timeout=10)
-        sock.close()
-
+    for (writes, expect_body), resp in zip(cases, resps):
         assert resp.startswith(b'HTTP/1.1 200 '), (writes, resp)
         assert resp.endswith(b'\r\n\r\n' + expect_body), (writes, resp)
-
-    # The read after the header read ends after the chunk data.
-    send([head, b'5\r\nhello', b'\r\n0\r\n\r\n'], b'hello')
-
-    # The same, with a second chunk after the CRLF.
-    send(
-        [head, b'5\r\nhello', b'\r\n6\r\nworld!', b'\r\n0\r\n\r\n'],
-        b'helloworld!',
-    )
-
-    # The header read itself ends after the chunk data.
-    send([head + b'5\r\nhello', b'\r\n0\r\n\r\n'], b'hello')
-
-    # Controls: the read ends inside the data, or after its CRLF.
-    send([head, b'5\r\nhel', b'lo\r\n0\r\n\r\n'], b'hello')
-    send([head, b'5\r\nhello\r\n', b'0\r\n\r\n'], b'hello')
 
 
 def test_chunked_after_last():
@@ -729,77 +752,51 @@ def test_chunked_split_reads():
         b'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n'
     )
 
-    def check(writes, expect_body, with_head=True):
-        sock = socket.create_connection(('127.0.0.1', port_map.port(8080)))
-        sock.settimeout(15)
+    cases = [
+        # Chunk-size line alone, then data, then the terminal section.
+        ([req_head, b'5\r\n', b'hello\r\n', b'0\r\n\r\n'], b'hello'),
+        # Several framing-only reads in a row, across two chunks.
+        (
+            [
+                req_head,
+                b'4\r\n',
+                b'abcd\r\n',
+                b'3\r\n',
+                b'xyz\r\n',
+                b'0\r\n\r\n',
+            ],
+            b'abcdxyz',
+        ),
+        # Terminal section split from the body.
+        ([req_head, b'5\r\nhello\r\n', b'0\r\n', b'\r\n'], b'hello'),
+        # The headers and the chunk-size line in one read, the data later.
+        # Here the framing-only buffer is the *header* buffer, which stays
+        # linked in h1p->buffers with the parsed fields pointing into it, so
+        # recycling it crashed at request close (double completion) rather
+        # than on the next read.
+        ([req_head + b'5\r\n', b'hello\r\n', b'0\r\n\r\n'], b'hello'),
+        # Control: an empty chunked body complete in the first read.  A
+        # complete terminal section returns from inside the parse loop, so
+        # this shape never reaches the recycle -- it is here to keep it that
+        # way if that early return is ever refactored.
+        ([req_head + b'0\r\n\r\n'], b''),
+        # Trailer-shaped variants of the same boundary, reachable only now
+        # that the terminal section is parsed instead of erroring at its
+        # first byte: the first read ends inside a trailer field line, so the
+        # header buffer is framing-only and the trailer section's final CRLF
+        # arrives later.
+        ([req_head + b'5\r\nhello\r\n0\r\nX-T: v', b'\r\n\r\n'], b'hello'),
+        ([req_head + b'0\r\n', b'X-T: v\r\n', b'\r\n'], b''),
+    ]
 
-        try:
-            if with_head:
-                sock.sendall(req_head)
+    # A short pause keeps each write in its own segment; without it the
+    # kernel may coalesce them into a single read and the framing-only buffer
+    # never occurs.
+    resps = send_split([writes for writes, _ in cases], 0.2)
 
-            for w in writes:
-                # A short pause keeps each write in its own segment; without it
-                # the kernel may coalesce them into a single read and the
-                # framing-only buffer never occurs.
-                time.sleep(0.2)
-                sock.sendall(w)
-
-            resp = b''
-            while True:
-                part = sock.recv(4096)
-                if not part:
-                    break
-                resp += part
-
-        finally:
-            sock.close()
-
+    for (writes, expect_body), resp in zip(cases, resps):
         assert resp != b'', f'router dropped the connection: {writes}'
 
         head, _, body = resp.partition(b'\r\n\r\n')
         assert head.split(b'\r\n')[0].split()[1] == b'200', f'status: {writes}'
         assert expect_body in body, f'body: {writes}'
-
-    # Chunk-size line alone, then data, then the terminal section.
-    check([b'5\r\n', b'hello\r\n', b'0\r\n\r\n'], b'hello')
-
-    # Several framing-only reads in a row, across two chunks.
-    check(
-        [b'4\r\n', b'abcd\r\n', b'3\r\n', b'xyz\r\n', b'0\r\n\r\n'],
-        b'abcdxyz',
-    )
-
-    # Terminal section split from the body.
-    check([b'5\r\nhello\r\n', b'0\r\n', b'\r\n'], b'hello')
-
-    # The headers and the chunk-size line in one read, the data later.  Here
-    # the framing-only buffer is the *header* buffer, which stays linked in
-    # h1p->buffers with the parsed fields pointing into it, so recycling it
-    # crashed at request close (double completion) rather than on the next
-    # read.
-    check(
-        [req_head + b'5\r\n', b'hello\r\n', b'0\r\n\r\n'],
-        b'hello',
-        with_head=False,
-    )
-
-    # Control: an empty chunked body complete in the first read.  A complete
-    # terminal section returns from inside the parse loop, so this shape never
-    # reaches the recycle -- it is here to keep it that way if that early
-    # return is ever refactored.
-    check([req_head + b'0\r\n\r\n'], b'', with_head=False)
-
-    # Trailer-shaped variants of the same boundary, reachable only now that
-    # the terminal section is parsed instead of erroring at its first byte:
-    # the first read ends inside a trailer field line, so the header buffer is
-    # framing-only and the trailer section's final CRLF arrives later.
-    check(
-        [req_head + b'5\r\nhello\r\n0\r\nX-T: v', b'\r\n\r\n'],
-        b'hello',
-        with_head=False,
-    )
-    check(
-        [req_head + b'0\r\n', b'X-T: v\r\n', b'\r\n'],
-        b'',
-        with_head=False,
-    )

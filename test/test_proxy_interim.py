@@ -373,20 +373,20 @@ def handshake(target):
 
             data += part
 
+        # Any other response keeps the connection open: do not wait for more.
         if data.startswith(b'HTTP/1.1 101'):
             mask = b'\x01\x02\x03\x04'
             payload = bytes(b ^ mask[i % 4] for i, b in enumerate(b'hello'))
             sock.sendall(b'\x81\x85' + mask + payload)
 
-        # A 502 keeps the connection open, so stop after a short wait.
-        sock.settimeout(1)
+            sock.settimeout(1)
 
-        while True:
-            part = sock.recv(4096)
-            if not part:
-                break
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
 
-            data += part
+                data += part
 
     except (socket.timeout, ConnectionError):
         pass
@@ -397,9 +397,8 @@ def handshake(target):
     return data.decode('latin-1')
 
 
-@pytest.mark.parametrize(
-    'target',
-    [
+def test_proxy_interim_consumed():
+    for target in [
         '/ok',  # control
         '/continue',  # interim and final in one read
         '/hints',  # final in a later read
@@ -408,14 +407,17 @@ def handshake(target):
         '/split',  # empty line of the 1xx in two reads
         '/framing',  # framing fields of the 1xx are dropped
         '/ten',  # exactly the cap
-    ],
-)
-def test_proxy_interim_consumed(target):
-    raw = get(target)
+    ]:
+        # pytest shows it when a check fails.
+        print(f'target {target}')
 
-    check(raw)
+        raw = get(target)
 
-    assert 'Content-Length: 3' not in raw, f'1xx framing relayed: {raw!r}'
+        check(raw)
+
+        assert (
+            'Content-Length: 3' not in raw
+        ), f'{target}: 1xx framing relayed: {raw!r}'
 
 
 def test_proxy_interim_expect_continue():
@@ -511,19 +513,20 @@ def test_proxy_interim_websocket_refused_is_relayed():
     assert raw.startswith('HTTP/1.1 400'), f'expected 400: {raw[:200]!r}'
 
 
-@pytest.mark.parametrize(
-    'target',
-    [
+def test_proxy_interim_bad_gateway():
+    for target in [
         '/truncated',  # upstream closes after a 1xx
         '/eleven',  # one past the cap
         '/oversized',  # a 1xx bigger than the buffer
-    ],
-)
-def test_proxy_interim_bad_gateway(target):
-    raw = get_alone(target)
+    ]:
+        raw = get_alone(target)
 
-    assert raw.startswith('HTTP/1.1 502'), f'expected 502: {raw[:200]!r}'
-    assert 'HTTP/1.1 200' not in raw, f'final relayed: {raw[:200]!r}'
+        assert raw.startswith(
+            'HTTP/1.1 502'
+        ), f'{target}: expected 502: {raw[:200]!r}'
+        assert (
+            'HTTP/1.1 200' not in raw
+        ), f'{target}: final relayed: {raw[:200]!r}'
 
 
 def test_proxy_interim_fill_oversized():

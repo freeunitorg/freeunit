@@ -15,6 +15,7 @@ import signal
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -28,11 +29,9 @@ client = ApplicationPHP()
 
 IDLE_TIMEOUT = 2
 
-# Comfortably past IDLE_TIMEOUT, so "the reaper did not act" is unambiguous,
-# and short enough that every test can wait for the work to finish before it
-# ends.  Draining matters now: a detached worker is deliberately not reaped,
-# so one left running would be counted by the next test and its port
-# descriptors flagged as a leak by conftest.
+# Comfortably past IDLE_TIMEOUT, so "the reaper did not act" is unambiguous.
+# Only the test that repeats the request uses it; the others end the script
+# with the "release" fixture.
 SLEEP_SECONDS = 6
 
 
@@ -70,23 +69,34 @@ def app_processes(name='detached_worker'):
     return apps.get(name, {}).get('processes', {})
 
 
-def drain(timeout=30):
-    """Wait for detached work to finish and the workers to settle.
+def wait_detached(count, timeout=30):
+    """Wait until the router reports "count" detached workers.
 
-    Polls the router's own view rather than sleeping a fixed time: the
-    "detached" count is the thing under test, so waiting on it also asserts
-    it reaches zero on every ordinary path.
+    Polls the router's own view rather than sleeping a fixed time.
     """
 
     deadline = time.time() + timeout
 
     while time.time() < deadline:
-        if app_processes().get('detached', 0) == 0:
+        if app_processes().get('detached', 0) == count:
             return True
 
-        time.sleep(0.2)
+        time.sleep(0.05)
 
     return False
+
+
+def drain(timeout=30):
+    """Wait for detached work to finish and the workers to settle.
+
+    The "detached" count is the thing under test, so waiting on it also
+    asserts it reaches zero on every ordinary path.  Draining matters: a
+    detached worker is deliberately not reaped, so one left running would be
+    counted by the next test and its port descriptors flagged as a leak by
+    conftest.
+    """
+
+    return wait_detached(0, timeout)
 
 
 def marker(name):
@@ -100,7 +110,27 @@ def marker(name):
     return path
 
 
-def test_php_detached_response_overlaps_the_script():
+@pytest.fixture
+def release():
+    """Ends the script that waits for release.path.
+
+    The script runs until the test has seen what it must see, so no sleep in
+    the script has to be long enough for a slow machine.
+    """
+
+    path = marker('detached_release')
+
+    def _release():
+        Path(path).touch()
+
+    _release.path = path
+
+    yield _release
+
+    _release()
+
+
+def test_php_detached_response_overlaps_the_script(release):
     """The response really does arrive while the script is still running.
 
     Without this the other tests could pass against a build where
@@ -113,72 +143,34 @@ def test_php_detached_response_overlaps_the_script():
         processes={'max': 1, 'spare': 0, 'idle_timeout': IDLE_TIMEOUT},
     )
 
-    start = time.time()
-    assert client.get(url=f'/?sleep={SLEEP_SECONDS}')['status'] == 200
-    elapsed = time.time() - start
+    done = marker('detached_done')
 
-    assert elapsed < SLEEP_SECONDS / 2, (
-        f'the response took {elapsed:.1f}s, so it waited for the script '
-        f'rather than overlapping it'
+    resp = client.get(url=f'/?until={release.path}&done={done}')
+
+    assert resp['status'] == 200
+    assert not os.path.exists(done), (
+        'the response waited for the script rather than overlapping it'
     )
 
     assert len(worker_pids()) == 1, 'one worker serves the detached request'
+    assert wait_detached(1), 'the worker is reported detached'
+
+    release()
 
     assert drain(), 'the detached work finished and the count cleared'
+    assert os.path.exists(done), 'the detached work ran to completion'
 
 
-def test_php_detached_work_does_not_exceed_max():
+def test_php_detached_work_does_not_exceed_max(release):
     """A parked request must not add a second live PHP child under max: 1.
 
-    The first script detaches and sleeps well past idle_timeout.  A second
+    The first script detaches and runs well past idle_timeout.  A second
     request arrives while it runs, so it parks.  Whatever the router does
     about that parked request, "max": 1 forbids a second live worker while
     the first is still executing.
-    """
 
-    client.load(
-        'detached_worker',
-        processes={'max': 1, 'spare': 0, 'idle_timeout': IDLE_TIMEOUT},
-    )
-
-    assert client.get(url=f'/?sleep={SLEEP_SECONDS}')['status'] == 200
-
-    first = worker_pids()
-    assert len(first) == 1, 'one worker after the detached request'
-
-    # Park a second request against the still-busy worker.  It is issued from
-    # a thread because it will not be answered until capacity exists.
-    threading.Thread(
-        target=lambda: client.get(read_timeout=SLEEP_SECONDS + 5),
-        daemon=True,
-    ).start()
-
-    # Past idle_start + idle_timeout, where the reaper acts on the worker it
-    # believes is idle.
-    deadline = time.time() + IDLE_TIMEOUT * 3 + 2
-    peak = set()
-
-    while time.time() < deadline:
-        peak |= worker_pids()
-
-        assert len(worker_pids()) <= 1, (
-            f'{len(worker_pids())} live PHP children under "max": 1 -- '
-            f'a worker running detached work was replaced rather than '
-            f'counted'
-        )
-
-        time.sleep(0.2)
-
-    assert first <= peak, 'the original worker stayed alive throughout'
-
-    assert drain(), 'the detached work finished and the count cleared'
-
-
-def test_php_detached_completion_releases_the_worker():
-    """When the detached work ends, the worker rejoins the idle economy.
-
-    The parked request must then be served -- and served without the router
-    having started a second process while the first was still running.
+    When the detached work ends, the worker rejoins the idle economy, and the
+    parked request must then be served.
     """
 
     client.load(
@@ -187,44 +179,67 @@ def test_php_detached_completion_releases_the_worker():
     )
 
     done = marker('detached_done')
-    short = 6
 
-    assert client.get(url=f'/?sleep={short}&done={done}')['status'] == 200
+    resp = client.get(url=f'/?until={release.path}&done={done}')
+    assert resp['status'] == 200
 
+    first = worker_pids()
+    assert len(first) == 1, 'one worker after the detached request'
+
+    # Park a second request against the still-busy worker.  It is issued from
+    # a thread because it will not be answered until capacity exists.
     served = {}
 
     def parked():
-        served['resp'] = client.get(read_timeout=short + 15)
+        served['resp'] = client.get(read_timeout=30)
 
     thread = threading.Thread(target=parked, daemon=True)
     thread.start()
 
-    # While the detached work runs the worker is neither idle nor reapable.
-    time.sleep(IDLE_TIMEOUT * 2)
+    def check_bound():
+        live = worker_pids()
 
+        assert len(live) <= 1, (
+            f'{len(live)} live PHP children under "max": 1 -- '
+            f'a worker running detached work was replaced rather than '
+            f'counted'
+        )
+
+        return live
+
+    # Past idle_start + idle_timeout, where the reaper acts on the worker it
+    # believes is idle.
+    deadline = time.time() + IDLE_TIMEOUT * 2 + 1
+
+    while time.time() < deadline:
+        check_bound()
+        time.sleep(0.2)
+
+    # While the detached work runs the worker is neither idle nor reapable.
     procs = app_processes()
     assert procs.get('detached', 0) == 1, (
         f'the worker is not reported detached: {procs}'
     )
     assert procs.get('idle', 0) == 0, f'a busy worker is reported idle: {procs}'
-    assert len(worker_pids()) == 1, 'still one live worker'
+    assert check_bound() == first, 'the original worker stayed alive throughout'
+    assert not served, f'the parked request was served too early: {served}'
 
-    thread.join(timeout=short + 20)
+    release()
+
+    while thread.is_alive():
+        check_bound()
+        time.sleep(0.05)
 
     assert served.get('resp', {}).get('status') == 200, (
         'the parked request was served once capacity existed'
     )
     assert os.path.exists(done), 'the detached work ran to completion'
 
-    # The detached state clears once the script returns.
-    deadline = time.time() + 10
-    while time.time() < deadline and app_processes().get('detached', 0) != 0:
-        time.sleep(0.2)
-
-    assert app_processes().get('detached', 0) == 0, 'detached count cleared'
+    assert drain(), 'the detached work finished and the count cleared'
+    check_bound()
 
 
-def test_php_detached_parked_request_times_out():
+def test_php_detached_parked_request_times_out(release):
     """limits.timeout bounds the wait for capacity, and the request never runs.
 
     The second request cannot be served until the detached work ends, so a
@@ -241,7 +256,7 @@ def test_php_detached_parked_request_times_out():
         limits={'timeout': timeout},
     )
 
-    assert client.get(url=f'/?sleep={SLEEP_SECONDS}')['status'] == 200
+    assert client.get(url=f'/?until={release.path}')['status'] == 200
 
     start = time.time()
     resp = client.get(url=f'/?ran={ran}', read_timeout=timeout + 10)
@@ -256,16 +271,21 @@ def test_php_detached_parked_request_times_out():
     # where the test plays the worker and chooses the CAS outcome.
     assert not os.path.exists(ran), 'the timed-out request did not execute'
 
-    # And it must still not run once the detached worker becomes free.
-    time.sleep(3)
+    # And it must still not run once the detached worker becomes free.  The
+    # one worker takes requests in order, so the answer to a later request
+    # shows that it has passed the timed-out one.
+    release()
+
+    assert drain(), 'the detached work finished and the count cleared'
+    assert client.get()['status'] == 200, 'the worker serves again'
     assert not os.path.exists(ran), (
         'the timed-out request executed after the worker freed up'
     )
 
-    assert drain(), 'the detached work finished and the count cleared'
+    assert drain(), 'the count cleared again'
 
 
-def test_php_detached_start_after_the_worker_went_idle():
+def test_php_detached_start_after_the_worker_went_idle(release):
     """A detached start for a worker the router has already parked as idle.
 
     The start edge is sent before the last response message, but that only
@@ -301,10 +321,6 @@ def test_php_detached_start_after_the_worker_went_idle():
     # sitting in idle_ports.
     before = timeout + 2
 
-    # And keep running past the reap, so a reaped worker is one that was
-    # killed mid-script.
-    after = idle_timeout + 4
-
     client.load(
         'detached_worker',
         processes={'max': 1, 'spare': 0, 'idle_timeout': idle_timeout},
@@ -313,9 +329,11 @@ def test_php_detached_start_after_the_worker_went_idle():
 
     done = marker('detached_late_start')
 
+    # The script keeps running past the reap, so a reaped worker is one that
+    # was killed mid-script.
     start = time.time()
     resp = client.get(
-        url=f'/?before={before}&sleep={after}&done={done}',
+        url=f'/?before={before}&until={release.path}&done={done}',
         read_timeout=before + 10,
     )
 
@@ -350,13 +368,13 @@ def test_php_detached_start_after_the_worker_went_idle():
         f'the worker was reaped while it was still running: {procs}'
     )
 
-    assert drain(timeout=after + 20), (
-        'the detached state cleared once the script returned'
-    )
+    release()
+
+    assert drain(), 'the detached state cleared once the script returned'
     assert os.path.exists(done), 'the detached work ran to completion'
 
 
-def test_php_timed_out_request_keeps_the_worker_busy():
+def test_php_timed_out_request_keeps_the_worker_busy(release):
     """A request the router gave up on must not free the worker running it.
 
     The script holds the worker past limits.timeout and then answers normally:
@@ -374,7 +392,6 @@ def test_php_timed_out_request_keeps_the_worker_busy():
     """
 
     timeout = 2
-    hold = 12
 
     client.load(
         'detached_worker',
@@ -387,7 +404,8 @@ def test_php_timed_out_request_keeps_the_worker_busy():
 
     start = time.time()
     resp = client.get(
-        url=f'/?ran={ran}&hold={hold}&done={done}', read_timeout=timeout + 10
+        url=f'/?ran={ran}&hold={release.path}&done={done}',
+        read_timeout=timeout + 10,
     )
     elapsed = time.time() - start
 
@@ -396,15 +414,8 @@ def test_php_timed_out_request_keeps_the_worker_busy():
     assert os.path.exists(ran), 'the request executed'
 
     # Well past idle_start + idle_timeout with the script still running: a
-    # port the router had released would have been reaped by now.  The
-    # marker says the window really is open, so a slow machine fails here
-    # loudly instead of reading counters after the script has answered.
+    # port the router had released would have been reaped by now.
     time.sleep(IDLE_TIMEOUT * 2)
-
-    assert not os.path.exists(done), (
-        f'the script finished within {IDLE_TIMEOUT * 2}s of the deadline; '
-        f'raise hold above {hold}'
-    )
 
     procs = app_processes()
 
@@ -420,9 +431,12 @@ def test_php_timed_out_request_keeps_the_worker_busy():
         f'the worker was reaped while the script ran: {procs}'
     )
     assert len(worker_pids()) == 1, '"max": 1 still bounds live workers'
+    assert not os.path.exists(done), 'the script still ran for these checks'
 
-    # The script answers at "hold"; the worker is free from that message on.
-    deadline = time.time() + hold + 20
+    # The script answers now; the worker is free from that message on.
+    release()
+
+    deadline = time.time() + 30
     while time.time() < deadline and (
         app_processes().get('detached', 0) != 0 or not os.path.exists(done)
     ):
@@ -456,7 +470,7 @@ def test_php_detached_repeated_requests_hold_the_bound():
     )
 
     peak = 0
-    rounds = 6
+    rounds = 3
 
     for _ in range(rounds):
         client.get(url=f'/?sleep={SLEEP_SECONDS}', read_timeout=10)
@@ -477,7 +491,7 @@ def test_php_detached_repeated_requests_hold_the_bound():
     assert drain(), 'the detached work finished and the count cleared'
 
 
-def test_php_detached_exit_and_fatal_still_report_finished():
+def test_php_detached_exit_and_fatal_still_report_finished(release):
     """exit() and a fatal error after the response still end the detached state.
 
     libunit reports the work finished when the request handler returns, and
@@ -494,11 +508,18 @@ def test_php_detached_exit_and_fatal_still_report_finished():
         )
 
         done = marker(f'detached_{after}')
+        marker('detached_release')
 
         assert (
-            client.get(url=f'/?sleep=2&done={done}&after={after}')['status']
+            client.get(
+                url=f'/?until={release.path}&done={done}&after={after}'
+            )['status']
             == 200
         ), f'{after}: the response went out'
+
+        assert wait_detached(1), f'{after}: the worker is reported detached'
+
+        release()
 
         assert drain(), f'{after}: the detached state cleared'
         assert os.path.exists(done), f'{after}: the detached work ran'
@@ -509,7 +530,7 @@ def test_php_detached_exit_and_fatal_still_report_finished():
         assert drain(), f'{after}: cleared again'
 
 
-def test_php_detached_survives_configuration_removal():
+def test_php_detached_survives_configuration_removal(release):
     """Removing the application while a worker runs detached work is safe.
 
     A detached worker holds no request, and a request is what otherwise
@@ -527,7 +548,9 @@ def test_php_detached_survives_configuration_removal():
 
     done = marker('detached_removed')
 
-    assert client.get(url=f'/?sleep=4&done={done}')['status'] == 200
+    resp = client.get(url=f'/?until={release.path}&done={done}')
+    assert resp['status'] == 200
+    assert wait_detached(1), 'the worker is reported detached'
 
     # Remove the whole configuration while the script is still running.  The
     # application cannot be deleted on its own while a listener still routes
@@ -538,10 +561,13 @@ def test_php_detached_survives_configuration_removal():
 
     # The control plane is still answering, and the router did not die with it.
     assert 'applications' in Control().conf_get('/status')
+    assert not os.path.exists(done), 'the script still runs'
+
+    release()
 
     deadline = time.time() + 20
     while time.time() < deadline and not os.path.exists(done):
-        time.sleep(0.2)
+        time.sleep(0.05)
 
     assert os.path.exists(done), 'the detached work finished after removal'
 

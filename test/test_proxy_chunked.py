@@ -50,10 +50,16 @@ def run_server(server_port):
     sock.bind(server_address)
     sock.listen(10)
 
+    def complete(data):
+        head, sep, body = data.partition(b'\r\n\r\n')
+        length = re.search(rb'(?im)^Content-Length:\s*(\d+)', head)
+
+        return sep and length and len(body) >= int(length.group(1))
+
     def recvall(sock):
         buff_size = 4096 * 4096
         data = b''
-        while True:
+        while not complete(data):
             rlist = select.select([sock], [], [], 0.1)
 
             if not rlist[0]:

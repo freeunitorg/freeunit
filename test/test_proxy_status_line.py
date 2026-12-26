@@ -92,26 +92,21 @@ def setup_method_fixture():
     ), 'proxy configuration'
 
 
-@pytest.mark.parametrize(
-    'target', ['/ok', '/no-reason', '/no-space', '/http10']
-)
-def test_proxy_status_line_valid(target):
-    resp = client.get(url=target)
+def test_proxy_status_line_valid():
+    for target in ['/ok', '/no-reason', '/no-space', '/http10']:
+        resp = client.get(url=target)
 
-    assert resp['status'] == 200, f'status: {resp}'
-    assert resp['body'] == BODY, f'body: {resp}'
+        assert resp['status'] == 200, f'{target}: status: {resp}'
+        assert resp['body'] == BODY, f'{target}: body: {resp}'
 
 
-@pytest.mark.parametrize(
-    'target',
-    [
+def test_proxy_status_line_invalid():
+    for target in [
         '/four-digits',
         '/no-sep',
         '/tab',
         '/two-spaces',
         '/bare-cr',
         '/bare-cr-reason',
-    ],
-)
-def test_proxy_status_line_invalid(target):
-    assert client.get(url=target)['status'] == 502, 'status'
+    ]:
+        assert client.get(url=target)['status'] == 502, f'{target}: status'
