@@ -497,6 +497,56 @@ def test_php_worker_other_target_500(skip_alert, findall):
     assert len(alerts) == 1, 'one alert per process'
 
 
+def test_php_worker_beside_classic():
+    """A worker and a classic application on one listener, as in the docs."""
+
+    root = f'{option.test_dir}/php/{WORKER_DIR}'
+
+    def app(**kwargs):
+        return {
+            "type": client.get_application_type(),
+            "processes": {"spare": 0, "max": 1},
+            **kwargs,
+        }
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {
+                    "match": {"uri": "/classic"},
+                    "action": {"pass": "applications/classic"},
+                },
+                {"action": {"pass": "applications/worker"}},
+            ],
+            "applications": {
+                "worker": app(root=root, script="index.php", worker=True),
+                "classic": app(root=f'{root}/classic', script="count.php"),
+            },
+        }
+    ), 'load both applications'
+
+    def get(url):
+        resp = client.get(url=url)
+        assert resp['status'] == 200, resp
+        return _header(resp, 'X-Pid'), _header(resp, 'X-Count')
+
+    pid, count = get('/')
+    assert count == '1', 'worker: first request'
+    assert get('/classic')[1] == '1', 'classic: first request'
+    assert get('/') == (pid, '2'), 'worker: keeps its state'
+    assert get('/classic')[1] == '1', 'classic: starts again'
+
+    assert 'success' in Control().conf_get(
+        '/control/applications/worker/restart'
+    ), 'restart the worker application'
+
+    new_pid, count = get('/')
+    assert new_pid != pid, 'a new worker process'
+    assert count == '1', 'worker: state is gone after the restart'
+    assert get('/classic')[1] == '1', 'classic: still served'
+
+
 def test_php_worker_ignored_false(wait_for_record):
     _load(script='ignore_false.php')
 
