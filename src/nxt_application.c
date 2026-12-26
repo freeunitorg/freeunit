@@ -1132,6 +1132,13 @@ nxt_proto_setup(nxt_task_t *task, nxt_process_t *process)
 
     app_conf = process->data.app;
 
+    /* The module and the workers need only a counter of their own. */
+
+    if (nxt_slow_path(nxt_port_rpc_unshare() != NXT_OK)) {
+        nxt_alert(task, "cannot make the stream counter private");
+        return NXT_ERROR;
+    }
+
     nxt_queue_init(&nxt_proto_children);
 
     nxt_app_conf = app_conf;
