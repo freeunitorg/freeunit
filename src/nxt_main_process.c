@@ -2518,7 +2518,7 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
         /* The socket works without this too, so a failure is only logged. */
 
-        (void) nxt_file_socket_access((nxt_file_name_t *)
+        (void) nxt_file_socket_access(s, (nxt_file_name_t *)
                                           sa->u.sockaddr_un.sun_path,
                                       0666, (uid_t) -1, (gid_t) -1);
 

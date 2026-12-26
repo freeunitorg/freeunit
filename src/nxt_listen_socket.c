@@ -157,7 +157,7 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
         name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
 
         /* The ids were resolved once, in nxt_runtime_controller_socket(). */
-        if (nxt_file_socket_access(name, access, rt->control_uid,
+        if (nxt_file_socket_access(s, name, access, rt->control_uid,
                                    rt->control_gid)
             != NXT_OK)
         {

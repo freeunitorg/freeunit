@@ -206,8 +206,8 @@ NXT_EXPORT nxt_int_t nxt_file_info(nxt_file_t *file, nxt_file_info_t *fi);
 NXT_EXPORT nxt_int_t nxt_file_delete(nxt_file_name_t *name);
 NXT_EXPORT nxt_int_t nxt_file_owner_ids(const char *owner, const char *group,
     uid_t *uid, gid_t *gid);
-NXT_EXPORT nxt_int_t nxt_file_socket_access(nxt_file_name_t *name,
-    nxt_file_access_t access, uid_t uid, gid_t gid);
+NXT_EXPORT nxt_int_t nxt_file_socket_access(nxt_fd_t s,
+    nxt_file_name_t *name, nxt_file_access_t access, uid_t uid, gid_t gid);
 NXT_EXPORT nxt_int_t nxt_file_rename(nxt_file_name_t *old_name,
     nxt_file_name_t *new_name);
 

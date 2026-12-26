@@ -1,4 +1,7 @@
+import json
 import os
+import pwd
+import re
 import shutil
 import socket
 import stat
@@ -12,6 +15,7 @@ from conftest import unit_run
 from conftest import unit_stop
 from unit.control import Control
 from unit.option import option
+from unit.unitd import Unitd
 
 client = Control()
 
@@ -184,3 +188,77 @@ def test_control_unix_mode_other_file(kind, tmp_path):
     assert after.st_uid == before.st_uid, 'the owner of the other file'
     assert code not in (0, None), 'unitd did not start'
     assert b'is not the socket that was created' in log, 'the reason'
+
+
+@pytest.fixture
+def unitd():
+    instance = Unitd()
+
+    yield instance
+
+    instance.stop()
+
+
+def start_without_socket_file(unitd, monkeypatch, path, *args):
+    """Starts unitd as a process without CAP_NET_ADMIN, with a listener."""
+
+    if option.configure_flag['asan']:
+        pytest.skip('AddressSanitizer must be the first library')
+
+    lib = path / 'no_siocunixfile.so'
+
+    subprocess.check_call(
+        ['cc', '-shared', '-fPIC', '-o', str(lib)]
+        + [f'{option.test_dir}/no_siocunixfile.c', '-ldl']
+    )
+
+    Path(unitd.state).mkdir()
+    Path(f'{unitd.state}/conf.json').write_text(
+        json.dumps(unitd.returning(200)), encoding='utf-8'
+    )
+
+    with monkeypatch.context() as context:
+        context.setenv('LD_PRELOAD', str(lib))
+        unitd.start(*args)
+
+
+def answers(unitd):
+    try:
+        return unitd.get()['status'] == 200
+
+    except (pytest.fail.Exception, OSError, KeyError):
+        return False
+
+
+@requires_swap
+def test_unix_mode_no_warning(monkeypatch, tmp_path, unitd):
+    """bind() gives the mode, so there is nothing to change or to report."""
+
+    start_without_socket_file(unitd, monkeypatch, tmp_path)
+
+    unitd.wait_for(lambda: answers(unitd), 'no answer from the listener')
+
+    assert mode(Path(unitd.control)) == 0o600, 'the control socket'
+    assert mode(Path(unitd.listener)) == 0o666, 'the listener socket'
+    assert 'cannot check that' not in unitd.read_log()
+
+
+@requires_swap
+def test_control_unix_owner_warning(monkeypatch, tmp_path, unitd):
+    """The owner is set as before, with a warning about 1.38."""
+
+    if os.geteuid() != 0:
+        pytest.skip('requires root')
+
+    start_without_socket_file(
+        unitd, monkeypatch, tmp_path, '--control-user', 'nobody'
+    )
+
+    unitd.wait_for(lambda: answers(unitd), 'no answer from the listener')
+
+    owner = Path(unitd.control).lstat().st_uid
+
+    assert owner == pwd.getpwnam('nobody').pw_uid, 'the owner of the option'
+    assert re.search(
+        r'deprecated: cannot check that "[^"]+control[^"]+"', unitd.read_log()
+    )
