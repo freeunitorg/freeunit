@@ -41,6 +41,10 @@ on:
         description: 'Version tag (e.g. 1.37.1)'
         required: true
         type: string
+      cyclonedx:
+        description: 'Export CycloneDX as a workflow artifact for each image and architecture'
+        type: boolean
+        default: false
       variants:
         description: 'Optional comma-separated list of variants or prefixes to rebuild (e.g. php or php-8.5,python-3.14); empty = all'
         required: false
@@ -265,6 +269,7 @@ jobs:
           echo "Base image: ${base_name}@${base_digest} (runtime_version=${runtime_version})"
 
       - name: Build and push (${{ matrix.arch.name }})
+        id: push
         uses: docker/build-push-action@v7
         with:
           context: pkg/docker
@@ -298,6 +303,28 @@ jobs:
             org.freeunit.runtime.version=${{ steps.base.outputs.runtime_version }}
           cache-from: type=gha,scope=${{ matrix.arch.name }}-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch.name }}-${{ matrix.variant }}
+
+      - name: Resolve the image manifest for CycloneDX
+        if: inputs.cyclonedx
+        id: manifest
+        env:
+          INDEX: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+          ARCH: ${{ matrix.arch.name }}
+        run: |
+          digest=$(docker buildx imagetools inspect --raw "$INDEX" |
+            jq -er --arg arch "$ARCH" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          echo "image=${INDEX%@*}@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Export CycloneDX for this image
+        if: inputs.cyclonedx
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
+        with:
+          image: ${{ steps.manifest.outputs.image }}
+          format: cyclonedx-json
+          artifact-name: freeunit-${{ needs.setup.outputs.version }}-${{ matrix.variant }}-${{ matrix.arch.name }}.cdx.json
+          upload-release-assets: false
 
       - name: Verify PHP image (${{ matrix.arch.name }})
         if: startsWith(matrix.variant, 'php-')
