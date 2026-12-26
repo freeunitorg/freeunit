@@ -1,6 +1,13 @@
 
 Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
+    *) Change: the Java 26 Docker image (java-26) is no longer built. Java
+       26 reached upstream end-of-life in September 2026 and receives no fix
+       for CVE-2026-114938, a heap overflow in the Base64 decoder on x86-64
+       with AVX-512. Use java-27. The 1.37 releases still build java-26;
+       its published tags stay in both registries with the image of the last
+       1.37 release.
+
     *) Change: with a PCRE2 library built with Unicode support, route
        regexes match in UTF-8 mode: "." and a character class match one
        whole UTF-8 character, not one byte, and "\xHH" is a code point, so
