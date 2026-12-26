@@ -165,6 +165,51 @@ paths:
         "500":
           $ref: "#/components/responses/responseInternalError"
 
+    delete:
+      operationId: deleteCertBundle
+      summary: "Delete the certificate bundle"
+      description: "Deletes the stored certificate bundle.  A bundle that the
+        running or the stored configuration uses is not deleted."
+
+      tags:
+        - certificates
+
+      parameters:
+        - $ref: "#/components/parameters/bundleName"
+
+      responses:
+        "200":
+          description: "OK; the bundle was deleted."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonSuccessMessage"
+
+              examples:
+                example1:
+                  value:
+                    success: "Certificate deleted."
+
+        "400":
+          description: "Bad Request; the name is invalid, or the running or
+            stored configuration uses the bundle."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+        "500":
+          description: "Internal server error; the bundle was not deleted."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
   /certificates/{bundleName}/key:
     summary: "Endpoint for the certificate bundle key"
     get:
@@ -5171,6 +5216,171 @@ paths:
         "404":
           $ref: "#/components/responses/responseNotFound"
 
+  /js_modules:
+    summary: "Endpoint for the `js_modules` object"
+    get:
+      operationId: getJsModules
+      summary: "Retrieve the JavaScript modules object"
+      description: "Retrieves the entire `/js_modules` section that represents
+        Unit's [stored JavaScript modules]
+        (https://docs.freeunit.org/scripting/).  Unit has this section only
+        when it is built with njs."
+
+      tags:
+        - js modules
+
+      responses:
+        "200":
+          description: "OK; an object with the source text of each module."
+
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
+
+              examples:
+                example1:
+                  value:
+                    http: "export default {}"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+  /js_modules/{moduleName}:
+    summary: "Endpoint for a JavaScript module"
+    get:
+      operationId: getJsModule
+      summary: "Retrieve the JavaScript module"
+      description: "Retrieves the source text of the stored module as a JSON
+        string."
+
+      tags:
+        - js modules
+
+      parameters:
+        - $ref: "#/components/parameters/moduleName"
+
+      responses:
+        "200":
+          description: "OK; the module exists."
+
+          content:
+            application/json:
+              schema:
+                type: string
+
+              examples:
+                example1:
+                  value: "export default {}"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+    put:
+      operationId: putJsModule
+      summary: "Store the JavaScript module"
+      description: "Stores a new module; the body is its source text.  An
+        existing module is not replaced: delete it first.  To use the module,
+        name it in `/config/settings/js_module`."
+
+      tags:
+        - js modules
+
+      parameters:
+        - $ref: "#/components/parameters/moduleName"
+
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+
+      responses:
+        "200":
+          description: "OK; the module was stored."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonSuccessMessage"
+
+              examples:
+                example1:
+                  value:
+                    success: "JS module uploaded."
+
+        "400":
+          description: "Bad Request; the module already exists, its name is
+            invalid, or njs cannot compile it."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
+        "413":
+          description: "Payload Too Large; the module is over 16 MiB."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
+        "500":
+          description: "Internal server error; the module was not stored."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
+    delete:
+      operationId: deleteJsModule
+      summary: "Delete the JavaScript module"
+      description: "Deletes the stored module."
+
+      tags:
+        - js modules
+
+      parameters:
+        - $ref: "#/components/parameters/moduleName"
+
+      responses:
+        "200":
+          description: "OK; the module was deleted."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonSuccessMessage"
+
+              examples:
+                example1:
+                  value:
+                    success: "JS module deleted."
+
+        "400":
+          description: "Bad Request; the name is invalid, or the running or
+            stored configuration uses the module."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+        "500":
+          description: "Internal server error; the module was not deleted."
+
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/jsonErrorMessage"
+
   /status:
     summary: "Endpoint for the `status` object"
     get:
@@ -6023,6 +6233,19 @@ components:
         are reserved for the certificate store).  An invalid name gives
         400 on PUT and DELETE."
       name: bundleName
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: "^[^.].*"
+
+    moduleName:
+      in: path
+      description: "A JavaScript module's name.  It is not empty, it is
+        255 bytes or less, and it does not start with \".\".  An invalid
+        name gives 400 on PUT and DELETE."
+      name: moduleName
       required: true
       schema:
         type: string
@@ -8704,6 +8927,12 @@ tags:
     description: Everything about the /control section in Unit's control API
     externalDocs:
       url: https://docs.freeunit.org/controlapi/
+
+  - name: js modules
+    description:
+      Everything about the /js_modules section in Unit's control API
+    externalDocs:
+      url: https://docs.freeunit.org/scripting/
 
   - name: listeners
     description: Everything about listeners in the /config section
