@@ -7,10 +7,14 @@
  * An RPC answer is queued even if there is no memory for the message
  * (nxt_port_msg_reserve() in src/nxt_port_socket.c).  Only an answer without
  * a buffer and a descriptor is, and the number of such messages is limited.
+ *
+ * The test also checks when a closed port is released: not before the
+ * handlers that are queued for it have run.
  */
 
 #include <nxt_main.h>
 #include <nxt_port.h>
+#include <nxt_port_queue.h>
 #include <nxt_event_engine.h>
 #include <nxt_router.h>
 #include <nxt_runtime.h>
@@ -52,6 +56,13 @@ nxt_port_reserve_test_signal(nxt_event_engine_t *engine, nxt_uint_t signo)
 static void
 nxt_port_reserve_test_marker(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_port_t  *port;
+
+    /* Stands for the write handler: it counts itself back down. */
+    port = obj;
+    if (port != NULL && port->socket.handler_queued != 0) {
+        port->socket.handler_queued--;
+    }
 }
 
 
@@ -122,12 +133,15 @@ nxt_port_reserve_test_foreign(nxt_task_t *task, nxt_port_t *port,
 
     port->engine = &other;
     port->socket.write = NXT_EVENT_LEVEL;
+    /* The write handler is in the queue: on eventport it is counted. */
+    port->socket.handler_queued = 1;
 
     nxt_port_close(task, port);
 
     port->socket.write = NXT_EVENT_INACTIVE;
 
     if (port->use_count != 2) {
+        port->engine = engine;
         nxt_work_queue_cache_destroy(&other.work_queue_cache);
         return NXT_ERROR;
     }
@@ -146,6 +160,149 @@ nxt_port_reserve_test_foreign(nxt_task_t *task, nxt_port_t *port,
     nxt_work_queue_cache_destroy(&other.work_queue_cache);
 
     return (port->use_count == 1) ? NXT_OK : NXT_ERROR;
+}
+
+
+static void
+nxt_port_reserve_test_event(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
+{
+}
+
+
+/*
+ * A read handler that finds the peer gone queues the error handler and
+ * counts it once, so close waits for exactly this handler.  "queued" selects
+ * the handler of a port with a shared memory queue.
+ */
+
+static nxt_int_t
+nxt_port_reserve_test_read_error(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_bool_t queued)
+{
+    void                *obj, *data;
+    nxt_int_t           ret;
+    nxt_port_t          *port;
+    nxt_task_t          *work_task;
+    nxt_work_handler_t  handler;
+
+    engine->event.enable_read = nxt_port_reserve_test_event;
+    engine->event.block_read = nxt_port_reserve_test_event;
+
+    port = nxt_port_new(task, 2, nxt_pid, NXT_PROCESS_ROUTER);
+    if (nxt_slow_path(port == NULL)) {
+        return NXT_ERROR;
+    }
+
+    port->pair[0] = -1;
+    port->pair[1] = -1;
+
+    ret = NXT_ERROR;
+
+    if (queued) {
+        port->queue = nxt_zalloc(sizeof(nxt_port_queue_t));
+        if (nxt_slow_path(port->queue == NULL)) {
+            goto done;
+        }
+
+        nxt_port_queue_init(port->queue);
+    }
+
+    if (nxt_socketpair_create(task, port->pair) != NXT_OK) {
+        goto done;
+    }
+
+    /* The peer is gone: a read returns 0. */
+
+    nxt_fd_close(port->pair[1]);
+    port->pair[1] = -1;
+
+    port->max_size = 1024;
+
+    /* The socket functions log with it in a debug build. */
+    port->socket.task = task;
+
+    nxt_port_read_enable(task, port);
+
+    port->socket.read_ready = 1;
+    port->socket.read_handler(task, &port->socket, NULL);
+
+    if (port->socket.handler_queued != 1) {
+        goto done;
+    }
+
+    handler = nxt_work_queue_pop(&engine->fast_work_queue, &work_task, &obj,
+                                 &data);
+    handler(work_task, obj, data);
+
+    if (port->socket.handler_queued == 0
+        && engine->fast_work_queue.head == NULL
+        && port->use_count == 1)
+    {
+        ret = NXT_OK;
+    }
+
+done:
+
+    /* The queue is not mapped memory: close must not unmap it. */
+    nxt_free(port->queue);
+    port->queue = NULL;
+
+    if (port->pair[0] != -1) {
+        nxt_fd_close(port->pair[0]);
+        port->pair[0] = -1;
+    }
+
+    port->engine = NULL;
+    nxt_port_use(task, port, -1);
+
+    return ret;
+}
+
+
+/*
+ * A port is closed from another engine and the work for its own engine
+ * cannot be posted.  The port is left in place, and so are its static
+ * messages: its engine can be sending one of them.
+ */
+
+static nxt_int_t
+nxt_port_reserve_test_no_post(nxt_task_t *task, nxt_port_t *port,
+    nxt_event_engine_t *engine)
+{
+    nxt_int_t           ret;
+    nxt_uint_t          n;
+    nxt_event_engine_t  other;
+
+    nxt_memzero(&other, sizeof(nxt_event_engine_t));
+
+    port->pair[1] = dup(0);
+
+    n = nxt_port_reserve_test_fill(task, port);
+
+    port->engine = &other;
+
+    nxt_port_test_post_failures = 1;
+
+    nxt_port_close(task, port);
+
+    nxt_port_test_post_failures = 0;
+
+    port->engine = engine;
+
+    /* The references of the messages, and one that keeps the port. */
+
+    ret = (n == NXT_PORT_RESERVE_TEST_MSGS
+           && !nxt_queue_is_empty(&port->messages)
+           && port->use_count == n + 2)
+          ? NXT_OK : NXT_ERROR;
+
+    nxt_port_test_run_error_handler(task, port);
+
+    if (ret == NXT_OK) {
+        nxt_port_use(task, port, -1);
+    }
+
+    return ret;
 }
 
 
@@ -193,6 +350,8 @@ nxt_port_reserve_test_listener(nxt_task_t *task, nxt_port_t *main_port,
 
     for (reply_port = 0; reply_port < 2; reply_port++) {
         nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+        msg.port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
+        msg.port_msg.pid = nxt_pid + 1;
         msg.port_msg.reply_port = reply_port;
 
         nxt_router_test_listen_socket_lost(task, &msg, sa);
@@ -204,10 +363,36 @@ nxt_port_reserve_test_listener(nxt_task_t *task, nxt_port_t *main_port,
         nxt_port_test_run_error_handler(task, main_port);
     }
 
+    /* A synthetic error from our own close asks for nothing. */
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+    msg.port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
+    msg.port_msg.pid = nxt_pid;
+
+    nxt_router_test_listen_socket_lost(task, &msg, sa);
+
+    if (!nxt_queue_is_empty(&main_port->messages)) {
+        goto done;
+    }
+
     /* With a message there is no socket, whatever the reply port is. */
 
     nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
     msg.size = 1;
+
+    nxt_router_test_listen_socket_lost(task, &msg, sa);
+
+    if (!nxt_queue_is_empty(&main_port->messages)) {
+        goto done;
+    }
+
+    /* Main is gone: the file of a socket is left alone. */
+
+    rt.port_by_type[NXT_PROCESS_MAIN] = NULL;
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+    msg.port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
+    msg.port_msg.pid = nxt_pid + 1;
 
     nxt_router_test_listen_socket_lost(task, &msg, sa);
 
@@ -254,11 +439,13 @@ nxt_port_reserve_test(nxt_thread_t *thr)
     engine.fast_work_queue.cache = &engine.work_queue_cache;
     nxt_work_queue_name(&engine.fast_work_queue, "fast");
     engine.task.thread = thr;
+    engine.task.log = thr->log;
 
     saved_engine = thr->engine;
     thr->engine = &engine;
 
     ret = NXT_ERROR;
+    last = NULL;
 
     port = nxt_port_new(task, 0, nxt_pid, NXT_PROCESS_ROUTER);
     if (nxt_slow_path(port == NULL)) {
@@ -287,6 +474,30 @@ nxt_port_reserve_test(nxt_thread_t *thr)
         goto done;
     }
 
+    /* Nor is an answer that carries a descriptor. */
+
+    {
+        nxt_fd_t  fd;
+
+        fd = dup(0);
+        nxt_port_test_msg_alloc_failures(1);
+
+        if (nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, fd,
+                                  1, 0, NULL)
+            != NXT_ERROR
+            || !nxt_queue_is_empty(&port->messages))
+        {
+            nxt_port_test_msg_alloc_failures(0);
+            nxt_fd_close(fd);
+            nxt_log_alert(thr->log, "port reserve test: an answer with a "
+                          "descriptor was queued without memory");
+            goto done;
+        }
+
+        nxt_port_test_msg_alloc_failures(0);
+        nxt_fd_close(fd);
+    }
+
     if (nxt_port_reserve_test_write(task, port, NXT_PORT_MSG_RPC_READY_LAST,
                                     1, NULL) != NXT_OK)
     {
@@ -312,6 +523,16 @@ nxt_port_reserve_test(nxt_thread_t *thr)
     if (n != NXT_PORT_RESERVE_TEST_MSGS) {
         nxt_log_alert(thr->log, "port reserve test: %ui errors were queued "
                       "without memory", n);
+        goto done;
+    }
+
+    /* The 17th bare answer must be refused: the pool is exhausted. */
+
+    if (nxt_port_reserve_test_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                    n + 1, NULL) != NXT_ERROR)
+    {
+        nxt_log_alert(thr->log, "port reserve test: the 17th answer was "
+                      "queued without memory");
         goto done;
     }
 
@@ -362,11 +583,13 @@ nxt_port_reserve_test(nxt_thread_t *thr)
 
     port->engine = &engine;
     port->socket.write = NXT_EVENT_LEVEL;
+    /* The write handler is in the queue: on eventport it is counted. */
+    port->socket.handler_queued = 1;
 
     /* Stands for the write handler, which the engine has queued. */
 
     nxt_work_queue_add(&engine.fast_work_queue, nxt_port_reserve_test_marker,
-                       &engine.task, NULL, NULL);
+                       &engine.task, port, NULL);
 
     nxt_port_close(task, port);
 
@@ -399,6 +622,7 @@ nxt_port_reserve_test(nxt_thread_t *thr)
     /* The same when the descriptor was closed before. */
 
     port->socket.write = NXT_EVENT_LEVEL;
+    port->socket.handler_queued = 1;
 
     nxt_port_close(task, port);
 
@@ -417,6 +641,20 @@ nxt_port_reserve_test(nxt_thread_t *thr)
     if (nxt_port_reserve_test_foreign(task, port, &engine) != NXT_OK) {
         nxt_log_alert(thr->log, "port reserve test: a port closed from another "
                       "engine does not wait for its own");
+        goto done;
+    }
+
+    if (nxt_port_reserve_test_no_post(task, port, &engine) != NXT_OK) {
+        nxt_log_alert(thr->log, "port reserve test: a port that could not "
+                      "post its close lost its static messages");
+        goto done;
+    }
+
+    if (nxt_port_reserve_test_read_error(task, &engine, 0) != NXT_OK
+        || nxt_port_reserve_test_read_error(task, &engine, 1) != NXT_OK)
+    {
+        nxt_log_alert(thr->log, "port reserve test: a read error was not "
+                      "counted once");
         goto done;
     }
 
@@ -481,18 +719,31 @@ nxt_port_reserve_test(nxt_thread_t *thr)
     nxt_port_use(task, last, -1);
 
     nxt_port_close(task, last);
+    last = NULL;
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "port reserve test passed");
 
     ret = NXT_OK;
 
 done:
+    if (last != NULL) {
+        nxt_port_test_run_error_handler(task, last);
+        nxt_port_close(task, last);
+        nxt_port_use(task, last, -1);
+    }
 
     if (port != NULL) {
-        /* No work queue runs any more, so close must not give it one. */
+        nxt_port_test_run_error_handler(task, port);
+
+        /*
+         * The fake engine's queue is abandoned here, stale items and
+         * all: do not defer the release to it.  No work queue runs
+         * any more, so close must not give it one either.
+         */
+        port->socket.handler_queued = 0;
+        port->socket.write = NXT_EVENT_INACTIVE;
         port->engine = NULL;
 
-        nxt_port_test_run_error_handler(task, port);
         nxt_port_close(task, port);
         nxt_port_use(task, port, -1);
     }

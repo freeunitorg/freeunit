@@ -160,11 +160,24 @@ nxt_port_new(nxt_task_t *task, nxt_port_id_t id, nxt_pid_t pid,
 }
 
 
+#if (NXT_TESTS)
+/* The next calls of nxt_port_post() to another engine fail. */
+nxt_uint_t  nxt_port_test_post_failures;
+#endif
+
+
 /* nxt_port_post() holds the port until its engine has come to this. */
 
 static void
 nxt_port_close_post_handler(nxt_task_t *task, nxt_port_t *port, void *data)
 {
+    /*
+     * On the port's own engine now: no write pass of this port is in
+     * flight, so its static messages can be given back.  From the
+     * closing engine this raced nxt_port_write_msgs(), which peeks the
+     * head message and unlocks before it sends.
+     */
+    nxt_port_release_reserved_msgs(task, port);
 }
 
 
@@ -229,15 +242,24 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
      * and without memory for it the port is left in place.
      */
 
-#if (NXT_HAVE_EVENTPORT)
     /*
-     * The eventport engine makes the event inactive as soon as it has queued
-     * the handler, so the state of the event does not tell.
+     * The engines count the write and error handlers they queue, and
+     * the handlers count themselves back down: the event state alone
+     * does not tell (eventport makes it inactive as soon as it queues
+     * the handler, and nxt_port_fd_disable_write() can clear it under
+     * a handler already queued on the other engines).  From another
+     * engine the counter and the event state are not read at all --
+     * they belong to the port's engine -- and the close is always
+     * handed to that engine, which also gives the static messages
+     * back there (see nxt_port_close_post_handler()).
      */
-    queued = 1;
-#else
-    queued = nxt_fd_event_is_active(port->socket.write);
-#endif
+    if (port->engine != NULL && port->engine != task->thread->engine) {
+        queued = 1;
+
+    } else {
+        queued = (port->socket.handler_queued != 0
+                  || nxt_fd_event_is_active(port->socket.write));
+    }
 
     if (port->engine != NULL && nxt_atomic_load(&port->use_count) != 0
         && queued)
@@ -249,10 +271,20 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
                                nxt_port_release_work_handler,
                                &port->engine->task, port, NULL);
 
-        } else if (nxt_port_post(task, port, nxt_port_close_post_handler, NULL)
-                   != NXT_OK)
-        {
-            nxt_port_inc_use(port);
+        } else {
+            /*
+             * The static messages are for the port's engine to give back,
+             * also when the work cannot be posted: that engine can be
+             * sending one of them now.
+             */
+            if (nxt_port_post(task, port, nxt_port_close_post_handler, NULL)
+                != NXT_OK)
+            {
+                nxt_port_inc_use(port);
+            }
+
+            nxt_port_queue_unmap(port);
+            return;
         }
     }
 
@@ -1897,6 +1929,13 @@ nxt_port_post(nxt_task_t *task, nxt_port_t *port,
 
         return NXT_OK;
     }
+
+#if (NXT_TESTS)
+    if (nxt_port_test_post_failures != 0) {
+        nxt_port_test_post_failures--;
+        return NXT_ERROR;
+    }
+#endif
 
     pw = nxt_zalloc(sizeof(nxt_port_work_t));
 

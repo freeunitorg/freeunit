@@ -19,7 +19,9 @@
  *   - when nxt_router_temp_conf() fails, the router closes the shared memory
  *     descriptor of the configuration.  Nothing else owns it then;
  *   - when a job ends the apply, the waiting configuration does not start
- *     with the task of the job, which is freed with the apply.
+ *     with the task of the job, which is freed with the apply;
+ *   - without a port of main, asking for a listening socket fails the
+ *     apply, which ends it.
  */
 
 #include <nxt_main.h>
@@ -53,6 +55,8 @@ nxt_router_conf_overlap_test(nxt_thread_t *thr)
     nxt_joint_job_t         *job;
     nxt_queue_link_t        *lnk;
     nxt_port_send_msg_t     *sm;
+    nxt_socket_conf_t       skcf;
+    nxt_listen_socket_t     ls;
 
     nxt_thread_time_update(thr);
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "router conf overlap test started");
@@ -208,7 +212,21 @@ nxt_router_conf_overlap_test(nxt_thread_t *thr)
     /* nxt_router_conf_send() answers on it and drops a reference for it. */
     nxt_port_use(task, port, 1);
 
-    nxt_router_conf_error(task, tmcf);
+    /* Main is gone: the runtime has no port of it. */
+
+    nxt_memzero(&skcf, sizeof(nxt_socket_conf_t));
+    nxt_memzero(&ls, sizeof(nxt_listen_socket_t));
+    skcf.listen = &ls;
+
+    ls.sockaddr = nxt_sockaddr_alloc(mp, sizeof(struct sockaddr_in),
+                                     NXT_INET_ADDR_STR_LEN);
+    if (nxt_slow_path(ls.sockaddr == NULL)) {
+        goto done;
+    }
+
+    ls.sockaddr->u.sockaddr_in.sin_family = AF_INET;
+
+    nxt_router_test_listen_socket_rpc_create(task, tmcf, &skcf);
 
     if (nxt_router_test_conf_applying()) {
         nxt_log_error(NXT_LOG_NOTICE, thr->log,

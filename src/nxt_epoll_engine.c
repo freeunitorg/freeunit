@@ -713,6 +713,7 @@ nxt_epoll_commit_changes(nxt_event_engine_t *engine)
             nxt_alert(ev->task, "epoll_ctl(%d, %d, %d) failed %E",
                       engine->u.epoll.fd, change->op, ev->fd, nxt_errno);
 
+            ev->handler_queued++;
             nxt_work_queue_add(&engine->fast_work_queue,
                                nxt_epoll_error_handler, ev->task, ev, ev->data);
 
@@ -1092,6 +1093,7 @@ nxt_epoll_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
                     ev->write = NXT_EVENT_DISABLED;
                 }
 
+                ev->handler_queued++;
                 nxt_work_queue_add(ev->write_work_queue, ev->write_handler,
                                    ev->task, ev, ev->data);
 
@@ -1120,6 +1122,7 @@ nxt_epoll_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
             continue;
         }
 
+        ev->handler_queued++;
         nxt_work_queue_add(&engine->fast_work_queue, nxt_epoll_error_handler,
                            ev->task, ev, ev->data);
     }

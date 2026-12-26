@@ -425,6 +425,7 @@ nxt_poll_commit_changes(nxt_event_engine_t *engine)
             break;
         }
 
+        ev->handler_queued++;
         nxt_work_queue_add(&engine->fast_work_queue, ev->error_handler,
                            ev->task, ev, ev->data);
 
@@ -627,6 +628,7 @@ nxt_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
             /* Mark the poll entry to ignore it by the kernel. */
             pfd->fd = -1;
 
+            ev->handler_queued++;
             nxt_work_queue_add(&engine->fast_work_queue,
                                ev->error_handler, ev->task, ev, ev->data);
             goto next;
@@ -682,6 +684,7 @@ nxt_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
                 nxt_poll_change(engine, ev, NXT_POLL_DELETE, 0);
             }
 
+            ev->handler_queued++;
             nxt_work_queue_add(ev->write_work_queue, ev->write_handler,
                                ev->task, ev, ev->data);
         }

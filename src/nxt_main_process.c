@@ -1581,7 +1581,8 @@ nxt_main_process_whoami_ready(nxt_task_t *task, nxt_port_t *port,
 
 /*
  * Answer a refused WHOAMI with RPC_ERROR on the descriptor that came with
- * it, or on the port taken from it if the reply could not be sent.  The sender has registered the stream, so its error handler runs, and
+ * it, or on the port taken from it if the reply could not be sent.  The
+ * sender has registered the stream, so its error handler runs, and
  * it logs the refusal and exits.
  *
  * The sender is not trusted, and it chooses both the descriptor and the
@@ -2317,8 +2318,14 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
                                out->parent);
         }
 
-        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
-                                     msg->port_msg.stream, no_socket, NULL);
+        if (type != NXT_PORT_MSG_RPC_ERROR || ls.socket != -1
+            || out != NULL)
+        {
+            (void) nxt_port_socket_write(task, port,
+                                         NXT_PORT_MSG_RPC_ERROR, -1,
+                                         msg->port_msg.stream, no_socket,
+                                         NULL);
+        }
     }
 }
 
@@ -4017,8 +4024,11 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
                 nxt_file_close(task, &file);
             }
 
-            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
-                                         -1, msg->port_msg.stream, 0, NULL);
+            if (type != NXT_PORT_MSG_RPC_ERROR) {
+                (void) nxt_port_socket_write(task, port,
+                                             NXT_PORT_MSG_RPC_ERROR, -1,
+                                             msg->port_msg.stream, 0, NULL);
+            }
         }
 
     } else if (file.fd != -1) {

@@ -148,6 +148,7 @@ nxt_select_enable_read(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
     nxt_debug(ev->task, "select enable read: fd:%d", fd);
 
     if (fd < 0 || fd >= (nxt_fd_t) FD_SETSIZE) {
+        ev->handler_queued++;
         nxt_work_queue_add(&engine->fast_work_queue, nxt_select_error_handler,
                            ev->task, ev, ev->data);
         return;
@@ -175,6 +176,7 @@ nxt_select_enable_write(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
     nxt_debug(ev->task, "select enable write: fd:%d", fd);
 
     if (fd < 0 || fd >= (nxt_fd_t) FD_SETSIZE) {
+        ev->handler_queued++;
         nxt_work_queue_add(&engine->fast_work_queue, nxt_select_error_handler,
                            ev->task, ev, ev->data);
         return;
@@ -374,6 +376,7 @@ nxt_select_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
                 nxt_select_disable_write(engine, ev);
             }
 
+            ev->handler_queued++;
             nxt_work_queue_add(ev->write_work_queue, ev->write_handler,
                                ev->task, ev, ev->data);
             found = 1;
