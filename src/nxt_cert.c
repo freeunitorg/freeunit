@@ -1607,8 +1607,7 @@ error:
 
     if (nxt_port_socket_write(task, port, type, file.fd,
                               msg->port_msg.stream, 0, NULL)
-        != NXT_OK
-        && file.fd != -1)
+        != NXT_OK)
     {
         /*
          * On send failure (e.g. malloc failure inside the port machinery)
@@ -1618,8 +1617,13 @@ error:
          * file.name has already been freed above and the latter would
          * dereference it through "%FN" on a close-failure log path.
          */
-        nxt_fd_close(file.fd);
-        file.fd = -1;
+        if (file.fd != -1) {
+            nxt_fd_close(file.fd);
+            file.fd = -1;
+        }
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, 0, NULL);
     }
 }
 

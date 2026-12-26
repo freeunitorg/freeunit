@@ -27,6 +27,13 @@
  * If that reply cannot be sent, main must send RPC_ERROR on the port it
  * took, so that the worker does not wait for ever.
  *
+ * A process forked by main sends no descriptor.  If RPC_READY cannot be sent
+ * to it, main must send RPC_ERROR on the port it has.
+ *
+ * The same process state serves the answer to the router's request for a
+ * listening socket: if main can neither make it nor get memory for the
+ * reason, the error goes without the reason and with the reply port 1.
+ *
  * The answer goes only to a socket that the named prototype created.  An
  * application holds the router's port, and before that check main wrote
  * RPC_ERROR there, which passes the router's sender checks.  So the test
@@ -563,6 +570,138 @@ nxt_main_whoami_refused(nxt_thread_t *thr, nxt_mp_t *mp, nxt_runtime_t *rt,
 }
 
 
+static nxt_int_t
+nxt_main_whoami_forked(nxt_thread_t *thr, nxt_mp_t *mp, nxt_runtime_t *rt,
+    nxt_pid_t pid)
+{
+    int                  pair[2];
+    nxt_int_t            ret;
+    nxt_port_t           *port;
+    nxt_port_recv_msg_t  msg;
+
+    if (socketpair(AF_UNIX, NXT_MAIN_WHOAMI_SOCKET, 0, pair) != 0) {
+        nxt_log_alert(thr->log, "main whoami test: socketpair() failed");
+        return NXT_ERROR;
+    }
+
+    /* As main leaves the port of a process that it has forked. */
+
+    port = nxt_main_whoami_port(thr->task, rt, pid, NXT_PROCESS_CONTROLLER);
+    if (port == NULL) {
+        nxt_fd_close(pair[0]);
+        nxt_fd_close(pair[1]);
+        return NXT_ERROR;
+    }
+
+    port->pair[1] = pair[0];
+    port->max_size = 16 * 1024;
+    port->max_share = 64 * 1024;
+    port->socket.task = thr->task;
+
+    nxt_fd_nonblocking(thr->task, pair[0]);
+    nxt_port_write_enable(thr->task, port);
+
+    nxt_main_test_whoami_ready_failures(1);
+
+    ret = nxt_main_whoami_send(thr, mp, pid, nxt_pid, -1, &msg);
+
+    nxt_main_test_whoami_ready_failures(0);
+
+    if (ret == NXT_OK) {
+        ret = nxt_main_whoami_reply(thr, pair[1], _NXT_PORT_MSG_RPC_ERROR,
+                                    "forked by main, RPC_READY failed");
+    }
+
+    nxt_main_whoami_port_release(thr->task, port);
+
+    nxt_fd_close(pair[1]);
+
+    return ret;
+}
+
+
+static nxt_int_t
+nxt_main_whoami_no_listener(nxt_thread_t *thr, nxt_mp_t *mp,
+    nxt_port_t *router)
+{
+    nxt_int_t            ret;
+    nxt_buf_t            *buf;
+    nxt_sockaddr_t       *sa;
+    nxt_port_send_msg_t  *m;
+    nxt_port_recv_msg_t  msg;
+
+    static const char    path[] = "/nxt-test-no-such-directory/socket";
+
+    sa = nxt_sockaddr_alloc(mp, sizeof(struct sockaddr_un),
+                            sizeof("unix:") + sizeof(path));
+    if (sa == NULL) {
+        return NXT_ERROR;
+    }
+
+    /* The directory does not exist, so bind() fails. */
+
+    sa->type = SOCK_STREAM;
+    sa->u.sockaddr_un.sun_family = AF_UNIX;
+    nxt_memcpy(sa->u.sockaddr_un.sun_path, path, sizeof(path));
+
+    nxt_sockaddr_text(sa);
+
+    buf = nxt_buf_mem_alloc(mp, 1, 0);
+    if (buf == NULL) {
+        return NXT_ERROR;
+    }
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    /* The router sends the address itself. */
+
+    buf->mem.pos = (u_char *) sa;
+    buf->mem.free = buf->mem.pos + nxt_sockaddr_size(sa);
+
+    msg.buf = buf;
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port_msg.type = _NXT_PORT_MSG_SOCKET;
+    msg.port_msg.pid = router->pid;
+    msg.port_msg.stream = NXT_MAIN_WHOAMI_STREAM;
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = router->pid;
+#endif
+
+    /* No memory for the message with the reason. */
+
+    nxt_port_test_msg_alloc_failures(1);
+
+    nxt_main_test_run_port_handler(thr->task, &msg);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    ret = NXT_ERROR;
+
+    if (!nxt_queue_is_empty(&router->messages)) {
+        m = nxt_queue_link_data(nxt_queue_first(&router->messages),
+                                nxt_port_send_msg_t, link);
+
+        if (m->port_msg.type == _NXT_PORT_MSG_RPC_ERROR
+            && m->port_msg.stream == NXT_MAIN_WHOAMI_STREAM
+            && m->port_msg.reply_port == 1
+            && m->buf == NULL)
+        {
+            ret = NXT_OK;
+        }
+
+        nxt_port_test_run_error_handler(thr->task, router);
+    }
+
+    if (ret != NXT_OK) {
+        nxt_log_alert(thr->log, "main whoami test: no listener and no memory: "
+                      "a wrong answer to the router");
+    }
+
+    return ret;
+}
+
+
 static int
 nxt_main_whoami_run(void *data)
 {
@@ -685,6 +824,14 @@ nxt_main_whoami_run(void *data)
     }
 
     if (nxt_main_whoami_accepted(thr, mp, rt, proto, base + 5, 1) != NXT_OK) {
+        goto done;
+    }
+
+    if (nxt_main_whoami_forked(thr, mp, rt, base + 6) != NXT_OK) {
+        goto done;
+    }
+
+    if (nxt_main_whoami_no_listener(thr, mp, router_port) != NXT_OK) {
         goto done;
     }
 
