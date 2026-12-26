@@ -848,6 +848,7 @@ nxt_port_release_reserved_msgs(nxt_task_t *task, nxt_port_t *port)
             nxt_port_msg_fd_uncount_locked(port, msg);
             nxt_port_msg_close_fd(msg);
             nxt_queue_remove(&msg->link);
+            msg->link.next = NULL;
             use_delta--;
 
             nxt_port_release_send_msg(msg);
@@ -1921,6 +1922,11 @@ nxt_port_write_handler(nxt_task_t *task, void *obj, void *data)
 
     port = nxt_container_of(obj, nxt_port_t, socket);
 
+    /* The engine counted this handler, see nxt_port_close(). */
+    if (port->socket.handler_queued != 0) {
+        port->socket.handler_queued--;
+    }
+
     /*
      * The handler was queued when the port was closed, and the number of the
      * descriptor can be another socket by now.  What waits is dropped, as
@@ -2256,6 +2262,17 @@ nxt_port_msg_insert_tail(nxt_port_t *port, nxt_port_send_msg_t *msg)
         msg = nxt_port_msg_alloc(msg);
 
         if (nxt_slow_path(msg == NULL)) {
+            nxt_thread_mutex_unlock(&port->write_mutex);
+
+            return NULL;
+        }
+
+        /* As in nxt_port_msg_chk_insert(): a closed port keeps it. */
+        if (nxt_slow_path(port->pair[1] == -1
+                          && nxt_port_msg_is_reserved(msg)))
+        {
+            nxt_port_release_send_msg(msg);
+
             nxt_thread_mutex_unlock(&port->write_mutex);
 
             return NULL;
@@ -2964,6 +2981,7 @@ nxt_port_read_handler(nxt_task_t *task, void *obj, void *data)
 
 fail:
         /* n == 0 || error  */
+        port->socket.handler_queued++;
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            nxt_port_error_handler, task, &port->socket, NULL);
         return;
@@ -3138,6 +3156,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
                       (int) port->pid, (int) port->id, port->socket.fd);
             nxt_fd_event_block_read(task->thread->engine, &port->socket);
             nxt_atomic_fetch_add(&queue->nitems, -1);
+            port->socket.handler_queued++;
             nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                                nxt_port_error_handler, task, &port->socket,
                                NULL);
@@ -3380,6 +3399,7 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
         nxt_atomic_fetch_add(&queue->nitems, -1);
         nxt_port_buf_free(port, b);
 
+        port->socket.handler_queued++;
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            nxt_port_error_handler, task, &port->socket, NULL);
         return;
@@ -4047,6 +4067,10 @@ nxt_port_error_handler(nxt_task_t *task, void *obj, void *data)
 
     if (obj == data) {
         use_delta--;
+
+    } else if (port->socket.handler_queued != 0) {
+        /* Counted when it was queued, see nxt_port_close(). */
+        port->socket.handler_queued--;
     }
 
     wq = &task->thread->engine->fast_work_queue;

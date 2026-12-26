@@ -692,8 +692,11 @@ error:
             file.fd = -1;
         }
 
-        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
-                                     msg->port_msg.stream, 0, NULL);
+        if (type != NXT_PORT_MSG_RPC_ERROR || file.fd != -1) {
+            (void) nxt_port_socket_write(task, port,
+                                         NXT_PORT_MSG_RPC_ERROR, -1,
+                                         msg->port_msg.stream, 0, NULL);
+        }
     }
 }
 

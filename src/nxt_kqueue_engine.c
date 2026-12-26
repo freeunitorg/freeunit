@@ -581,6 +581,7 @@ nxt_kqueue_error(nxt_event_engine_t *engine)
         case EVFILT_READ:
         case EVFILT_WRITE:
             ev = nxt_kevent_get_udata(kev->udata);
+            ev->handler_queued++;
             nxt_work_queue_add(wq, nxt_kqueue_fd_error_handler,
                                ev->task, ev, ev->data);
             break;
@@ -910,6 +911,12 @@ nxt_kqueue_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
 #endif
 
             continue;
+        }
+
+        if (kev->filter == EVFILT_WRITE
+            || (kev->filter == EVFILT_READ && error))
+        {
+            ev->handler_queued++;
         }
 
         nxt_work_queue_add(wq, handler, task, obj, data);
