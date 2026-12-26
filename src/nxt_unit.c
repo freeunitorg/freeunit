@@ -7234,6 +7234,17 @@ retry:
     }
 
     /*
+     * The datagram of a mark can be in socket_rbuf already: it was read
+     * before its mark.  poll() does not report it, so take it here.
+     */
+    if (port_impl->from_socket > 0
+        && port_impl->socket_rbuf != NULL
+        && port_impl->socket_rbuf->size > 0)
+    {
+        return nxt_unit_ctx_port_recv(ctx, ctx_impl->read_port, rbuf);
+    }
+
+    /*
      * The READ_SOCKET marker says that a message is in the socket of the
      * context, for example a request body.  Take it before a new request:
      * while the shared queue is never empty, the poll() below is not
