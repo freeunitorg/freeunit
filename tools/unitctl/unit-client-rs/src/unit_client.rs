@@ -504,8 +504,6 @@ pub struct UnitStatusApplication {
 
 #[cfg(test)]
 mod tests {
-    use crate::unitd_instance::UnitdInstance;
-
     use super::*;
 
     /// The four strings a control API error body carries are the server's text,
@@ -708,58 +706,131 @@ mod tests {
 
     // Integration tests
 
-    #[tokio::test]
-    async fn can_connect_to_unit_api() {
-        match UnitdInstance::running_unitd_instances().await.first() {
-            Some(unit_instance) => {
-                let control_api_socket_address = unit_instance
-                    .control_api_socket_address()
-                    .expect("No control API socket path found");
-                let control_socket = ControlSocket::try_from(control_api_socket_address)
-                    .expect("Unable to parse control socket address");
-                let unit_client = UnitClient::new(control_socket);
-                assert!(unit_client.is_running().await);
+    /// The live tests below talk to a running unitd only through the control
+    /// socket named in UNITCTL_TEST_CONTROL_SOCKET, for example
+    /// "unix:@unit-test", "unix:/run/unit/control.sock" or
+    /// "http://127.0.0.1:8081".  They never search the host for unitd
+    /// processes: a host can run several, and the first one found can belong
+    /// to someone else.  When the variable is unset or empty, the live tests
+    /// skip.  When it is set, they fail if the address does not parse or no
+    /// unitd answers on it.
+    const TEST_CONTROL_SOCKET_VAR: &str = "UNITCTL_TEST_CONTROL_SOCKET";
+
+    #[derive(Debug)]
+    enum TestControlSocket {
+        Skip,
+        Use(ControlSocket),
+    }
+
+    /// Decides from the value of UNITCTL_TEST_CONTROL_SOCKET what a live test
+    /// does.  It reads no environment and opens no connection.
+    fn test_control_socket_from(value: Option<String>) -> Result<TestControlSocket, UnitClientError> {
+        match value {
+            None => Ok(TestControlSocket::Skip),
+            Some(value) if value.is_empty() => Ok(TestControlSocket::Skip),
+            Some(value) => ControlSocket::try_from(value).map(TestControlSocket::Use),
+        }
+    }
+
+    /// Returns the control socket a live test must use, or None when the
+    /// test is to skip.  Panics when the variable holds an address that does
+    /// not parse or that is not valid Unicode.
+    fn live_test_control_socket(test_name: &str) -> Option<ControlSocket> {
+        let value = match std::env::var(TEST_CONTROL_SOCKET_VAR) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(value)) => {
+                panic!("{} is not valid Unicode: {:?}", TEST_CONTROL_SOCKET_VAR, value)
             }
-            None => {
-                eprintln!("No running unitd instances found - skipping test");
+        };
+        match test_control_socket_from(value) {
+            Ok(TestControlSocket::Skip) => {
+                eprintln!(
+                    "{}: skipped, {} is not set (example: {}=unix:@unit-test)",
+                    test_name, TEST_CONTROL_SOCKET_VAR, TEST_CONTROL_SOCKET_VAR
+                );
+                None
+            }
+            Ok(TestControlSocket::Use(control_socket)) => {
+                eprintln!("{}: using control socket {}", test_name, control_socket);
+                Some(control_socket)
+            }
+            Err(error) => panic!(
+                "{} does not hold a control socket address: {}",
+                TEST_CONTROL_SOCKET_VAR, error
+            ),
+        }
+    }
+
+    #[test]
+    fn an_unset_test_control_socket_skips() {
+        assert!(matches!(test_control_socket_from(None), Ok(TestControlSocket::Skip)));
+    }
+
+    #[test]
+    fn an_empty_test_control_socket_skips() {
+        assert!(matches!(
+            test_control_socket_from(Some(String::new())),
+            Ok(TestControlSocket::Skip)
+        ));
+    }
+
+    #[test]
+    fn a_test_control_socket_is_used_as_given() {
+        for (value, expected) in [
+            ("unix:@unit-test", "unix:@unit-test"),
+            ("unix:/run/unit/control.sock", "unix:/run/unit/control.sock"),
+            ("http://127.0.0.1:8081", "http://127.0.0.1:8081/"),
+        ] {
+            match test_control_socket_from(Some(value.to_string())) {
+                Ok(TestControlSocket::Use(control_socket)) => assert_eq!(control_socket.to_string(), expected),
+                other => panic!("{} gave {:?}", value, other),
             }
         }
+    }
+
+    #[test]
+    fn an_invalid_test_control_socket_is_an_error() {
+        match test_control_socket_from(Some("http://not a host".to_string())) {
+            Err(error) => assert!(
+                error.to_string().contains("http://not a host"),
+                "the error does not name the address: {}",
+                error
+            ),
+            other => panic!("an invalid address gave {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn can_connect_to_unit_api() {
+        let Some(control_socket) = live_test_control_socket("can_connect_to_unit_api") else {
+            return;
+        };
+        let unit_client = UnitClient::new(control_socket.clone());
+        assert!(
+            unit_client.is_running().await,
+            "no unitd answered on {}",
+            control_socket
+        );
     }
 
     #[tokio::test]
     async fn can_get_unit_status() {
-        match UnitdInstance::running_unitd_instances().await.first() {
-            Some(unit_instance) => {
-                let control_api_socket_address = unit_instance
-                    .control_api_socket_address()
-                    .expect("No control API socket path found");
-                let control_socket = ControlSocket::try_from(control_api_socket_address)
-                    .expect("Unable to parse control socket address");
-                let unit_client = UnitClient::new(control_socket);
-                let status = unit_client.status().await.expect("Unable to get unit status");
-                println!("Unit status: {:?}", status);
-            }
-            None => {
-                eprintln!("No running unitd instances found - skipping test");
-            }
-        }
+        let Some(control_socket) = live_test_control_socket("can_get_unit_status") else {
+            return;
+        };
+        let unit_client = UnitClient::new(control_socket);
+        let status = unit_client.status().await.expect("Unable to get unit status");
+        println!("Unit status: {:?}", status);
     }
 
     #[tokio::test]
     async fn can_get_unit_listeners() {
-        match UnitdInstance::running_unitd_instances().await.first() {
-            Some(unit_instance) => {
-                let control_api_socket_address = unit_instance
-                    .control_api_socket_address()
-                    .expect("No control API socket path found");
-                let control_socket = ControlSocket::try_from(control_api_socket_address)
-                    .expect("Unable to parse control socket address");
-                let unit_client = UnitClient::new(control_socket);
-                unit_client.listeners().await.expect("Unable to get Unit listeners");
-            }
-            None => {
-                eprintln!("No running unitd instances found - skipping test");
-            }
-        }
+        let Some(control_socket) = live_test_control_socket("can_get_unit_listeners") else {
+            return;
+        };
+        let unit_client = UnitClient::new(control_socket);
+        let listeners = unit_client.listeners().await.expect("Unable to get Unit listeners");
+        println!("Unit listeners: {:?}", listeners.keys().collect::<Vec<_>>());
     }
 }
