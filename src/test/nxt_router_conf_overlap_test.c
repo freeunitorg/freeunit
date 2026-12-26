@@ -120,13 +120,13 @@ nxt_router_conf_overlap_test(nxt_thread_t *thr)
 
     nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
 
-    b = nxt_buf_mem_alloc(mp, sizeof(size_t), 0);
+    b = nxt_buf_mem_alloc(mp, sizeof(nxt_router_conf_msg_t), 0);
     if (nxt_slow_path(b == NULL)) {
         goto done;
     }
 
-    nxt_memzero(b->mem.free, sizeof(size_t));
-    b->mem.free += sizeof(size_t);
+    nxt_memzero(b->mem.free, sizeof(nxt_router_conf_msg_t));
+    b->mem.free += sizeof(nxt_router_conf_msg_t);
 
     msg.port_msg.pid = nxt_pid;
     msg.port_msg.reply_port = port->id;

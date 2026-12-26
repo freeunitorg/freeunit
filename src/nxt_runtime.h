@@ -72,6 +72,7 @@ struct nxt_runtime_s {
     const char             *ver_tmp;
     const char             *conf;
     const char             *conf_tmp;
+    const char             *conf_rejected;
     const char             *tmp;
     const char             *control;           /* NULL with "--control none" */
     const char             *config_file;       /* "--config", or NULL */

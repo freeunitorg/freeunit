@@ -43,6 +43,7 @@ typedef struct {
     nxt_pid_t             pid;        /* The running store child, or 0. */
     nxt_bool_t            version;    /* It also stores the version file. */
     nxt_bool_t            killed;     /* Main sent it SIGKILL. */
+    nxt_bool_t            keep;       /* Keep conf.json before a store. */
     nxt_main_store_job_t  *job;       /* Its job, or NULL for conf.json. */
     u_char                *pending;   /* The next conf.json store, or NULL. */
     size_t                pending_size;
@@ -109,6 +110,8 @@ static void nxt_main_store_close_fds(void);
 #if (NXT_LINUX)
 static nxt_int_t nxt_main_store_close_proc_fds(void);
 #endif
+static nxt_int_t nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt);
+static nxt_int_t nxt_main_store_copy(nxt_task_t *task, nxt_runtime_t *rt);
 static nxt_int_t nxt_main_store_files(nxt_task_t *task, u_char *p,
     size_t size, nxt_bool_t version);
 static void nxt_main_start_exit(nxt_task_t *task);
@@ -116,6 +119,9 @@ static void nxt_main_store_cancel(nxt_task_t *task);
 static nxt_bool_t nxt_main_store_cancelled(nxt_pid_t pid, int status);
 static nxt_bool_t nxt_main_store_exited(nxt_task_t *task, nxt_pid_t pid,
     int status);
+static nxt_int_t nxt_main_file_replace(nxt_task_t *task, const char *dir,
+    const char *tmp_name, const char *name, u_char *buf, size_t size,
+    nxt_bool_t inherit);
 static nxt_int_t nxt_main_file_store_inherit(nxt_task_t *task,
     nxt_file_t *tmp, const char *name);
 static void nxt_main_port_access_log_handler(nxt_task_t *task,
@@ -2864,11 +2870,12 @@ nxt_app_lang_compare(const void *v1, const void *v2)
 static void
 nxt_main_port_conf_store_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    void           *p;
-    size_t         size;
-    uint32_t       stream;
-    nxt_port_t     *ctl_port;
-    nxt_runtime_t  *rt;
+    void                       *p;
+    size_t                     size;
+    uint32_t                   stream;
+    nxt_port_t                 *ctl_port;
+    nxt_runtime_t              *rt;
+    nxt_main_conf_store_msg_t  store;
 
     rt = task->thread->runtime;
 
@@ -2906,13 +2913,14 @@ nxt_main_port_conf_store_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto error;
     }
 
-    if (nxt_buf_mem_used_size(&msg->buf->mem) != sizeof(size_t)) {
+    if (nxt_buf_mem_used_size(&msg->buf->mem) != sizeof(store)) {
         nxt_alert(task, "conf_store_handler: unexpected buffer size (%d)",
                   (int) nxt_buf_mem_used_size(&msg->buf->mem));
         goto error;
     }
 
-    nxt_memcpy(&size, msg->buf->mem.pos, sizeof(size_t));
+    nxt_memcpy(&store, msg->buf->mem.pos, sizeof(store));
+    size = store.size;
 
     p = nxt_mem_mmap(NULL, size, PROT_READ, MAP_SHARED, msg->fd[0], 0);
 
@@ -2936,6 +2944,8 @@ nxt_main_port_conf_store_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_main_store.reply_pid = ctl_port->pid;
     nxt_main_store.reply_port = ctl_port->id;
     nxt_main_store.stream = stream;
+
+    nxt_main_store.keep = store.keep;
 
     /* The scheduler owns the mapping from here on. */
     nxt_main_store_schedule(task, p, size);
@@ -3311,8 +3321,12 @@ nxt_main_store_start(nxt_task_t *task, u_char *p, size_t size)
         /* Do not lose the store: do it in main, as before the child. */
         ret = nxt_main_store_files(task, p, size, version);
 
-        if (ret == NXT_OK && version) {
-            nxt_conf_ver = NXT_VERNUM;
+        if (ret == NXT_OK) {
+            nxt_main_store.keep = 0;
+
+            if (version) {
+                nxt_conf_ver = NXT_VERNUM;
+            }
         }
 
         nxt_mem_munmap(p, size);
@@ -3595,6 +3609,17 @@ nxt_main_store_files(nxt_task_t *task, u_char *p, size_t size,
 
     rt = task->thread->runtime;
 
+    /*
+     * First, so that a copy that cannot be made leaves no version file: with
+     * one, the next start takes a foreign conf.json for a file of unitd.
+     */
+    if (nxt_main_store.keep) {
+        ret = nxt_main_store_keep(task, rt);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            goto fail;
+        }
+    }
+
     if (version) {
         n = nxt_sprintf(ver, ver + NXT_INT_T_LEN, "%d", NXT_VERNUM) - ver;
 
@@ -3615,6 +3640,121 @@ fail:
     nxt_alert(task, "failed to store current configuration");
 
     return NXT_ERROR;
+}
+
+
+/*
+ * Keep conf.json as "conf.json.rejected" before a store replaces it.  unitd
+ * could not apply this file at start and runs an empty configuration, so the
+ * store holds none of its listeners and applications.  Only the last refused
+ * file is kept.
+ *
+ * A hard link needs no space and keeps the mode and the owner.  rename() then
+ * replaces an older copy.  Where a link cannot be made, for example on a file
+ * system without hard links, the content is copied.  conf.json stays in place
+ * in both cases, so a store that fails loses nothing.
+ */
+static nxt_int_t
+nxt_main_store_keep(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    nxt_int_t    ret;
+    struct stat  lst, st;
+
+    if (nxt_slow_path(unlink(rt->conf_tmp) != 0 && nxt_errno != NXT_ENOENT)) {
+        nxt_alert(task, "unlink(\"%s\") failed %E", rt->conf_tmp, nxt_errno);
+        return NXT_ERROR;
+    }
+
+    if (lstat(rt->conf, &lst) == 0 && S_ISLNK(lst.st_mode)
+        && stat(rt->conf, &st) == 0)
+    {
+        /* link() would keep the link, and not what it points to. */
+        ret = nxt_main_store_copy(task, rt);
+
+    } else if (link(rt->conf, rt->conf_tmp) == 0) {
+        ret = nxt_file_rename((nxt_file_name_t *) rt->conf_tmp,
+                              (nxt_file_name_t *) rt->conf_rejected);
+
+        /*
+         * rename() leaves the old name when it fails, and also when both
+         * names are links to one file, after a store that failed.
+         */
+        (void) unlink(rt->conf_tmp);
+
+    } else if (nxt_errno == NXT_ENOENT) {
+        /* An operator has moved the file away. */
+        return NXT_OK;
+
+    } else {
+        ret = nxt_main_store_copy(task, rt);
+    }
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_alert(task, "\"%s\" cannot be kept as \"%s\", so it is not "
+                  "replaced",
+                  rt->conf, rt->conf_rejected);
+        return NXT_ERROR;
+    }
+
+    nxt_log(task, NXT_LOG_WARN, "\"%s\" is kept as \"%s\" before a "
+            "change replaces it", rt->conf, rt->conf_rejected);
+
+    return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_main_store_copy(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    u_char           *buf;
+    size_t           size;
+    ssize_t          n;
+    nxt_int_t        ret;
+    nxt_file_t       file;
+    nxt_file_info_t  fi;
+
+    nxt_memzero(&file, sizeof(nxt_file_t));
+
+    file.name = (nxt_file_name_t *) rt->conf;
+    file.log_level = NXT_LOG_ERR;
+
+    ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN, 0);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    buf = NULL;
+
+    ret = nxt_file_info(&file, &fi);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    ret = NXT_ERROR;
+    size = nxt_file_size(&fi);
+
+    /* An empty file is refused at start too. */
+    buf = nxt_malloc(size + 1);
+    if (nxt_slow_path(buf == NULL)) {
+        goto done;
+    }
+
+    n = nxt_file_read(&file, buf, size, 0);
+    if (nxt_slow_path(n != (ssize_t) size)) {
+        nxt_alert(task, "read(\"%s\") returned %z of %uz bytes", rt->conf, n,
+                  size);
+        goto done;
+    }
+
+    ret = nxt_main_file_store_private(task, rt->state, rt->conf_tmp,
+                                      rt->conf_rejected, buf, size);
+
+done:
+
+    nxt_free(buf);
+    nxt_file_close(task, &file);
+
+    return ret;
 }
 
 
@@ -3666,6 +3806,8 @@ nxt_main_store_exited(nxt_task_t *task, nxt_pid_t pid, int status)
         nxt_main_store_job_done(task, job, ok ? NXT_OK : NXT_ERROR);
 
     } else if (ok) {
+        nxt_main_store.keep = 0;
+
         if (nxt_main_store.version) {
             nxt_conf_ver = NXT_VERNUM;
         }
@@ -3733,6 +3875,27 @@ nxt_int_t
 nxt_main_file_store(nxt_task_t *task, const char *dir, const char *tmp_name,
     const char *name, u_char *buf, size_t size)
 {
+    return nxt_main_file_replace(task, dir, tmp_name, name, buf, size, 1);
+}
+
+
+/*
+ * The same for a file that is a copy of another one.  An older copy may be
+ * readable for more users than the new content, so its mode and ownership
+ * are not carried over: the file is always 0600 and belongs to unitd.
+ */
+nxt_int_t
+nxt_main_file_store_private(nxt_task_t *task, const char *dir,
+    const char *tmp_name, const char *name, u_char *buf, size_t size)
+{
+    return nxt_main_file_replace(task, dir, tmp_name, name, buf, size, 0);
+}
+
+
+static nxt_int_t
+nxt_main_file_replace(nxt_task_t *task, const char *dir, const char *tmp_name,
+    const char *name, u_char *buf, size_t size, nxt_bool_t inherit)
+{
     size_t      written;
     ssize_t     n;
     nxt_int_t   ret;
@@ -3798,10 +3961,11 @@ nxt_main_file_store(nxt_task_t *task, const char *dir, const char *tmp_name,
         }
     }
 
-    if (nxt_slow_path(nxt_main_file_store_inherit(task, &file, name)
-                      != NXT_OK))
-    {
-        goto fail;
+    if (inherit) {
+        ret = nxt_main_file_store_inherit(task, &file, name);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            goto fail;
+        }
     }
 
     /*

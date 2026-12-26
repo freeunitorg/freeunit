@@ -310,7 +310,7 @@ static void nxt_router_remove_pid_finish(nxt_task_t *task, void *obj,
 
 static nxt_router_temp_conf_t *nxt_router_temp_conf(nxt_task_t *task);
 static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
-    uint32_t stream, nxt_fd_t fd, size_t size);
+    uint32_t stream, nxt_fd_t fd, size_t size, nxt_bool_t restored);
 static void nxt_router_conf_end(nxt_task_t *task);
 static void nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj,
     void *data);
@@ -356,6 +356,8 @@ static void nxt_router_listen_socket_error(nxt_task_t *task,
 #if (NXT_TLS)
 static void nxt_router_tls_rpc_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static nxt_int_t nxt_router_tls_listener_drop(nxt_task_t *task,
+    nxt_router_temp_conf_t *tmcf, nxt_socket_conf_t *skcf);
 static nxt_int_t nxt_router_conf_tls_insert(nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *value, nxt_socket_conf_t *skcf, nxt_tls_init_t *tls_init,
     nxt_bool_t last);
@@ -709,6 +711,7 @@ static struct {
     uint32_t        stream;
     nxt_fd_t        fd;
     size_t          size;
+    nxt_bool_t      restored;
 } nxt_router_conf_deferred;
 
 
@@ -2155,9 +2158,10 @@ nxt_router_test_msg_sender_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 static void
 nxt_router_conf_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
-    size_t      size;
-    nxt_fd_t    fd;
-    nxt_port_t  *port;
+    size_t                 size;
+    nxt_fd_t               fd;
+    nxt_port_t             *port;
+    nxt_router_conf_msg_t  conf;
 
     port = nxt_runtime_port_find(task->thread->runtime,
                                  msg->port_msg.pid,
@@ -2168,7 +2172,7 @@ nxt_router_conf_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    if (nxt_buf_mem_used_size(&msg->buf->mem) != sizeof(size_t)) {
+    if (nxt_buf_mem_used_size(&msg->buf->mem) != sizeof(conf)) {
         nxt_alert(task, "conf_data_handler: unexpected buffer size (%d)",
                   (int) nxt_buf_mem_used_size(&msg->buf->mem));
 
@@ -2179,7 +2183,8 @@ nxt_router_conf_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    nxt_memcpy(&size, msg->buf->mem.pos, sizeof(size_t));
+    nxt_memcpy(&conf, msg->buf->mem.pos, sizeof(conf));
+    size = conf.size;
 
     /* The configuration descriptor is ours from here on. */
 
@@ -2232,6 +2237,7 @@ nxt_router_conf_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         nxt_router_conf_deferred.stream = msg->port_msg.stream;
         nxt_router_conf_deferred.fd = fd;
         nxt_router_conf_deferred.size = size;
+        nxt_router_conf_deferred.restored = conf.restored;
 
 #if (NXT_TESTS)
         nxt_router_test_confs_deferred++;
@@ -2240,13 +2246,14 @@ nxt_router_conf_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
-    nxt_router_conf_start(task, port, msg->port_msg.stream, fd, size);
+    nxt_router_conf_start(task, port, msg->port_msg.stream, fd, size,
+                          conf.restored);
 }
 
 
 static void
 nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port, uint32_t stream,
-    nxt_fd_t fd, size_t size)
+    nxt_fd_t fd, size_t size, nxt_bool_t restored)
 {
     void                    *p;
     nxt_int_t               ret;
@@ -2279,6 +2286,7 @@ nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port, uint32_t stream,
     tmcf->router_conf->router = nxt_router;
     tmcf->stream = stream;
     tmcf->port = port;
+    tmcf->restored = restored;
 
     nxt_port_use(task, tmcf->port, 1);
 
@@ -2351,6 +2359,7 @@ nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj, void *data)
 {
     size_t      size;
     uint32_t    stream;
+    nxt_bool_t  restored;
     nxt_fd_t    fd;
     nxt_port_t  *port;
 
@@ -2364,10 +2373,11 @@ nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj, void *data)
     stream = nxt_router_conf_deferred.stream;
     fd = nxt_router_conf_deferred.fd;
     size = nxt_router_conf_deferred.size;
+    restored = nxt_router_conf_deferred.restored;
 
     nxt_router_conf_deferred.port = NULL;
 
-    nxt_router_conf_start(task, port, stream, fd, size);
+    nxt_router_conf_start(task, port, stream, fd, size, restored);
 
     nxt_port_use(task, port, -1);
 }
@@ -5340,7 +5350,72 @@ nxt_router_tls_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
 fail:
 
+    if (tmcf->restored
+        && nxt_router_tls_listener_drop(task, tmcf, tls->socket_conf) == NXT_OK)
+    {
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           nxt_router_conf_apply, task, tmcf, NULL);
+        return;
+    }
+
     nxt_router_conf_error(task, tmcf);
+}
+
+
+/*
+ * A listener of a restored configuration whose TLS cannot be set up, for
+ * example because a new OpenSSL does not know a stored command, is not
+ * opened.  The other listeners run.  A listener that is open already keeps
+ * its old configuration, so the whole new one fails then, as for a change
+ * from a client.
+ */
+static nxt_int_t
+nxt_router_tls_listener_drop(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
+    nxt_socket_conf_t *skcf)
+{
+    nxt_queue_link_t      *qlk, *next;
+    nxt_router_tlssock_t  *tls;
+
+    for (qlk = nxt_queue_first(&creating_sockets);
+         qlk != &skcf->link;
+         qlk = nxt_queue_next(qlk))
+    {
+        if (qlk == nxt_queue_tail(&creating_sockets)) {
+            return NXT_DECLINED;
+        }
+    }
+
+    nxt_alert(task, "failed to set up TLS for the listener \"%*s\" of the "
+              "restored configuration: the listener is not opened, "
+              "the rest of the configuration runs",
+              (size_t) skcf->listen->sockaddr->length,
+              nxt_sockaddr_start(skcf->listen->sockaddr));
+
+    nxt_queue_remove(&skcf->link);
+    skcf->router_conf->count--;
+
+    /* The other certificates of the listener. */
+    for (qlk = nxt_queue_first(&tmcf->tls);
+         qlk != nxt_queue_tail(&tmcf->tls);
+         qlk = next)
+    {
+        next = nxt_queue_next(qlk);
+        tls = nxt_queue_link_data(qlk, nxt_router_tlssock_t, link);
+
+        if (tls->socket_conf == skcf) {
+            nxt_queue_remove(qlk);
+        }
+    }
+
+    if (skcf->tls != NULL && skcf->tls->bundle != NULL) {
+        task->thread->runtime->tls->server_free(task, skcf->tls);
+    }
+
+    nxt_socket_close(task, skcf->listen->socket);
+    nxt_router_listen_socket_unlink(task, skcf->listen->sockaddr);
+    nxt_free(skcf->listen);
+
+    return NXT_OK;
 }
 
 #endif

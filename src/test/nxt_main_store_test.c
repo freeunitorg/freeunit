@@ -1149,10 +1149,10 @@ static nxt_int_t
 nxt_main_store_test_conf(nxt_task_t *task, nxt_main_store_test_paths_t *paths,
     nxt_port_t *port, const char *content, uint32_t stream)
 {
-    size_t               size;
-    nxt_fd_t             fd;
-    nxt_buf_t            b;
-    nxt_port_recv_msg_t  msg;
+    nxt_fd_t                   fd;
+    nxt_buf_t                  b;
+    nxt_port_recv_msg_t        msg;
+    nxt_main_conf_store_msg_t  store;
 
     if (nxt_main_store_test_write(paths->bundle, content) != NXT_OK) {
         return NXT_ERROR;
@@ -1163,9 +1163,11 @@ nxt_main_store_test_conf(nxt_task_t *task, nxt_main_store_test_paths_t *paths,
         return NXT_ERROR;
     }
 
-    size = nxt_strlen(content);
+    nxt_memzero(&store, sizeof(store));
 
-    nxt_main_store_test_msg(&msg, &b, (u_char *) &size, sizeof(size_t), port,
+    store.size = nxt_strlen(content);
+
+    nxt_main_store_test_msg(&msg, &b, (u_char *) &store, sizeof(store), port,
                             stream, fd);
     msg.port_msg.type = _NXT_PORT_MSG_CONF_STORE;
 

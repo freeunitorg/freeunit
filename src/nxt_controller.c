@@ -8,6 +8,7 @@
 #include <nxt_main.h>
 #include <nxt_runtime.h>
 #include <nxt_main_process.h>
+#include <nxt_router.h>
 #include <nxt_conf.h>
 #include <nxt_status.h>
 #include <nxt_cert.h>
@@ -96,6 +97,7 @@ static void nxt_controller_remove_pid_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_controller_conf_release(void);
 static nxt_int_t nxt_controller_conf_default(void);
+static void nxt_controller_stored_refused(nxt_task_t *task);
 static void nxt_controller_conf_init_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_controller_flush_requests(nxt_task_t *task);
@@ -190,8 +192,6 @@ static nxt_lvlhsh_t            nxt_controller_fields_hash;
 static nxt_uint_t              nxt_controller_listening;
 static nxt_uint_t              nxt_controller_conf_rejected;
 static nxt_uint_t              nxt_controller_router_ready;
-/* conf.json holds a refused configuration that the next store replaces. */
-static nxt_bool_t              nxt_controller_stored_lost;
 static nxt_controller_conf_t   nxt_controller_conf;
 /*
  * The configuration on the disk while it differs from the running one: while
@@ -206,6 +206,26 @@ static nxt_bool_t              nxt_controller_waiting_init_conf;
 static nxt_uint_t              nxt_controller_router_deaths;
 /* The configuration is applied, and main still stores it. */
 static nxt_bool_t              nxt_controller_conf_storing;
+
+/*
+ * The stored configuration was refused, and conf.json still holds it.  Main
+ * keeps a copy before the next store replaces it.  The router can restart
+ * while that store runs and refuse the new configuration too, so the end of
+ * the store clears only the state that the store was sent with.
+ */
+static enum {
+    NXT_CONTROLLER_STORED_ACCEPTED = 0,
+    NXT_CONTROLLER_STORED_REJECTED,
+    NXT_CONTROLLER_STORED_KEEPING,   /* A store that keeps a copy runs. */
+} nxt_controller_stored_state;
+
+/*
+ * The configuration comes from a conf.json that unitd has not written: there
+ * is no version file beside it.  A program that starts unitd with its own file
+ * looks at the listeners to learn whether the file was applied, so such a file
+ * applies as a whole or not at all.
+ */
+static nxt_bool_t              nxt_controller_conf_foreign;
 #if (NXT_TLS)
 static nxt_bool_t              nxt_controller_cert_storing;
 static nxt_bool_t              nxt_controller_cert_deleting;
@@ -285,7 +305,8 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
     */
     nxt_conf_ver = 12500;
 
-    nxt_controller_stored_lost = 0;
+    nxt_controller_stored_state = NXT_CONTROLLER_STORED_ACCEPTED;
+    nxt_controller_conf_foreign = 0;
 
     ret = nxt_controller_file_read(task, rt->conf, &ctrl_init.conf, mp);
     if (nxt_slow_path(ret == NXT_ERROR)) {
@@ -297,6 +318,8 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
         if (nxt_slow_path(ret == NXT_ERROR)) {
             return NXT_ERROR;
         }
+
+        nxt_controller_conf_foreign = (ret == NXT_DECLINED);
 
         if (ret == NXT_OK) {
             /* unitd writes no line end, but an editor may add one. */
@@ -422,7 +445,9 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     nxt_mp_t               *mp;
     nxt_int_t              ret;
     nxt_str_t              *json;
+    nxt_uint_t             line, column;
     nxt_conf_value_t       *conf;
+    nxt_conf_json_error_t  error;
     nxt_conf_validation_t  vldt;
     nxt_controller_init_t  *init;
 
@@ -467,10 +492,25 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
         return NXT_ERROR;
     }
 
-    conf = nxt_conf_json_parse_str(mp, json);
+    nxt_memzero(&error, sizeof(nxt_conf_json_error_t));
+
+    conf = nxt_conf_json_parse(mp, json->start, json->start + json->length,
+                               &error);
     if (nxt_slow_path(conf == NULL)) {
-        nxt_alert(task, "failed to restore previous configuration: "
-                  "file is corrupted or not enough memory");
+        if (error.pos != NULL) {
+            line = 0;
+            column = 0;
+
+            nxt_conf_json_position(json->start, error.pos, &line, &column);
+
+            nxt_alert(task, "failed to restore previous configuration: "
+                      "invalid JSON at line %ui, column %ui: %s",
+                      line, column, error.detail);
+
+        } else {
+            nxt_alert(task, "failed to restore previous configuration: "
+                      "not enough memory");
+        }
 
         nxt_controller_stored_refused(task);
 
@@ -525,8 +565,8 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     if (nxt_slow_path(ret != NXT_OK)) {
 
         if (ret == NXT_DECLINED) {
-            nxt_alert(task, "the previous configuration is invalid: %V",
-                      &vldt.error);
+            nxt_alert(task, "the previous configuration is invalid at \"%V\": "
+                      "%V", &vldt.pointer, &vldt.error);
 
             nxt_controller_stored_refused(task);
 
@@ -879,25 +919,29 @@ nxt_controller_conf_default(void)
 }
 
 
-/* The reason is in the log already; say what runs and what to do. */
+/* The reason is in the log already; say what runs and where the file is. */
 static void
 nxt_controller_stored_refused(nxt_task_t *task)
 {
+    nxt_runtime_t  *rt;
+
+    rt = task->thread->runtime;
+
+    nxt_controller_stored_state = NXT_CONTROLLER_STORED_REJECTED;
+
     if (nxt_controller_stored_conf.pool != NULL) {
-        /* A router restart; conf.json is older than what was refused. */
+        /* A router restart; conf.json is older than what was not applied. */
         nxt_log(task, NXT_LOG_WARN, "unitd runs with an empty configuration, "
-                "because the last one, which was not stored, was refused");
+                "because the last one, which was not stored, was not applied; "
+                "an older \"%s\" is kept as \"%s\" before a change of the "
+                "configuration replaces it", rt->conf, rt->conf_rejected);
         return;
     }
 
-    nxt_controller_stored_lost = 1;
-
     nxt_log(task, NXT_LOG_WARN, "unitd runs with an empty configuration, "
-            "because the stored one was not applied, the reason is above; the "
-            "next change of the configuration replaces \"%s\", so correct the "
-            "cause and restart unitd, or save a copy first (FreeUnit 1.38 "
-            "will keep a copy)",
-            task->thread->runtime->conf);
+            "because the stored one was not applied, the reason is above; "
+            "\"%s\" is not changed, and is kept as \"%s\" before a change of "
+            "the configuration replaces it", rt->conf, rt->conf_rejected);
 }
 
 
@@ -993,15 +1037,16 @@ static nxt_int_t
 nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
     nxt_port_rpc_handler_t handler, void *data)
 {
-    void           *mem;
-    u_char         *end;
-    size_t         size;
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_int_t      rc;
-    nxt_buf_t      *b;
-    nxt_port_t     *router_port, *controller_port;
-    nxt_runtime_t  *rt;
+    void                   *mem;
+    u_char                 *end;
+    size_t                 size;
+    uint32_t               stream;
+    nxt_fd_t               fd;
+    nxt_int_t              rc;
+    nxt_buf_t              *b;
+    nxt_port_t             *router_port, *controller_port;
+    nxt_runtime_t          *rt;
+    nxt_router_conf_msg_t  msg;
 
     rt = task->thread->runtime;
 
@@ -1017,7 +1062,7 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
         return NXT_ERROR;
     }
 
-    b = nxt_buf_mem_alloc(mp, sizeof(size_t), 0);
+    b = nxt_buf_mem_alloc(mp, sizeof(msg), 0);
     if (nxt_slow_path(b == NULL)) {
         return NXT_ERROR;
     }
@@ -1038,7 +1083,16 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
 
     size = end - (u_char *) mem;
 
-    b->mem.free = nxt_cpymem(b->mem.pos, &size, sizeof(size_t));
+    nxt_memzero(&msg, sizeof(msg));
+
+    msg.size = size;
+
+    /* A "--config" file applies as a whole, or unitd ends. */
+    msg.restored = (handler == nxt_controller_conf_init_handler
+                    && rt->config_file == NULL
+                    && !nxt_controller_conf_foreign);
+
+    b->mem.free = nxt_cpymem(b->mem.pos, &msg, sizeof(msg));
 
     stream = nxt_port_rpc_register_handler(task, controller_port,
                                            handler, handler,
@@ -3514,19 +3568,21 @@ nxt_controller_process_conf_store(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         resp.title = (u_char *) "Failed to store the configuration.";
         resp.offset = -1;
 
+        if (nxt_controller_stored_state == NXT_CONTROLLER_STORED_KEEPING) {
+            nxt_controller_stored_state = NXT_CONTROLLER_STORED_REJECTED;
+        }
+
     } else {
         /* The running configuration is on the disk now. */
         nxt_mp_destroy(nxt_controller_stored_conf.pool);
         nxt_controller_stored_conf.root = NULL;
         nxt_controller_stored_conf.pool = NULL;
 
-        if (nxt_controller_stored_lost) {
-            nxt_controller_stored_lost = 0;
-
-            nxt_log(task, NXT_LOG_WARN, "a change of the configuration has "
-                    "replaced \"%s\", which was not applied before",
-                    task->thread->runtime->conf);
+        if (nxt_controller_stored_state == NXT_CONTROLLER_STORED_KEEPING) {
+            nxt_controller_stored_state = NXT_CONTROLLER_STORED_ACCEPTED;
         }
+
+        nxt_controller_conf_foreign = 0;
 
         resp.status = 200;
         resp.title = (u_char *) "Reconfiguration done.";
@@ -3691,15 +3747,16 @@ static nxt_int_t
 nxt_controller_conf_store(nxt_task_t *task, nxt_conf_value_t *conf,
     nxt_controller_request_t *req)
 {
-    void           *mem;
-    u_char         *end;
-    size_t         size;
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_int_t      rc;
-    nxt_buf_t      *b;
-    nxt_port_t     *main_port, *controller_port;
-    nxt_runtime_t  *rt;
+    void                       *mem;
+    u_char                     *end;
+    size_t                     size;
+    uint32_t                   stream;
+    nxt_fd_t                   fd;
+    nxt_int_t                  rc;
+    nxt_buf_t                  *b;
+    nxt_port_t                 *main_port, *controller_port;
+    nxt_runtime_t              *rt;
+    nxt_main_conf_store_msg_t  msg;
 
     rt = task->thread->runtime;
 
@@ -3729,12 +3786,17 @@ nxt_controller_conf_store(nxt_task_t *task, nxt_conf_value_t *conf,
 
     size = end - (u_char *) mem;
 
-    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, sizeof(size_t), 0);
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, sizeof(msg), 0);
     if (nxt_slow_path(b == NULL)) {
         goto fail;
     }
 
-    b->mem.free = nxt_cpymem(b->mem.pos, &size, sizeof(size_t));
+    nxt_memzero(&msg, sizeof(msg));
+
+    msg.size = size;
+    msg.keep = (nxt_controller_stored_state != NXT_CONTROLLER_STORED_ACCEPTED);
+
+    b->mem.free = nxt_cpymem(b->mem.pos, &msg, sizeof(msg));
 
     stream = nxt_port_rpc_register_handler(task, controller_port,
                                            nxt_controller_process_conf_store,
@@ -3763,6 +3825,10 @@ nxt_controller_conf_store(nxt_task_t *task, nxt_conf_value_t *conf,
                            b->completion_handler, task, b, b->parent);
 
         return NXT_ERROR;
+    }
+
+    if (msg.keep) {
+        nxt_controller_stored_state = NXT_CONTROLLER_STORED_KEEPING;
     }
 
     return NXT_OK;

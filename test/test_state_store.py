@@ -42,6 +42,7 @@ from conftest import unit_run, unit_stop
 from unit.applications.proto import ApplicationProto
 from unit.applications.tls import ApplicationTLS
 from unit.log import Log
+from unit.status import Status
 from unit import port as port_map
 from unit.utils import waitforsocket
 
@@ -547,8 +548,8 @@ def test_state_store_version_invalid(requires_restart, skip_alert, version):
 
 @pytest.mark.parametrize('reason', ['json', 'invalid', 'version', 'bind'])
 def test_state_store_refused_logged(requires_restart, skip_alert, reason):
-    """The log says that unitd runs an empty configuration, and that a change
-    replaces the refused file."""
+    """The log says that unitd runs an empty configuration, and that the
+    refused file is kept before a change replaces it."""
 
     if reason == 'bind':
         try:
@@ -579,7 +580,10 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
         '"routes": []}',
     }[reason]
 
-    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was not applied'
+    kept = (
+        r'\[warn\] \S+ ".+conf\.json" is kept as ".+conf\.json\.rejected" '
+        r'before a change replaces it'
+    )
 
     try:
         conf_json.write_text(content)
@@ -591,17 +595,17 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
 
         assert Log.wait_for_record(
             r'\[warn\].+unitd runs with an empty configuration, because the '
-            r'stored one was not applied, .+ replaces ".+conf\.json", so '
-            r'correct the cause'
+            r'stored one was not applied, .+; ".+conf\.json" is .+ kept as '
+            r'".+conf\.json\.rejected"'
         ), 'the log says what runs'
         assert conf_json.read_text() == content, 'the start keeps the file'
-        assert not Log.findall(replaced), 'nothing replaced yet'
+        assert not Log.findall(kept), 'nothing kept yet'
 
         assert 'success' in client.conf('[]', 'routes'), 'change'
-        assert Log.wait_for_record(replaced), 'the log says so'
+        assert Log.wait_for_record(kept), 'the log says so'
 
         assert 'success' in client.conf('[]', 'routes'), 'second change'
-        assert len(Log.findall(replaced)) == 1, 'said once'
+        assert len(Log.findall(kept)) == 1, 'said once'
 
     finally:
         unit_stop()
@@ -690,10 +694,342 @@ def test_state_store_refused_not_stored(requires_restart, skip_alert):
 
             assert Log.wait_for_record(
                 r'\[warn\].+unitd runs with an empty configuration, because '
-                r'the last one, which was not stored, was refused'
+                r'the last one, which was not stored, was not applied'
             ), 'the log says what was refused'
 
-        assert not Log.findall(r'correct the cause'), 'conf.json is not named'
+        assert not Log.findall(r'the stored one'), 'conf.json is not blamed'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+# What unitd runs after it refused the stored file, and where the file goes.
+REFUSED = (
+    r'\[warn\].+runs with an empty configuration, because the stored one was '
+    r'not applied, .+; ".+conf\.json" is .+ kept as ".+conf\.json\.rejected"'
+)
+
+REJECTED_CONF = {
+    "listeners": {
+        "*:8080": {"pass": "routes"},
+        "*:8081": {
+            "pass": "routes",
+            "tls": {
+                "certificate": "default",
+                "conf_commands": {"NoSuchCommand": "1"},
+            },
+        },
+    },
+    "routes": [{"action": {"return": 204}}],
+}
+
+
+@pytest.mark.parametrize('reason', ['corrupted', 'invalid', 'router'])
+def test_state_store_rejected_kept(
+    requires_restart, skip_alert, reason
+):
+    """The first store after a refused start keeps the refused file.
+
+    unitd runs an empty configuration then, so a PUT of one section stores
+    a file without the listeners and applications of the refused one."""
+
+    if reason == 'router':
+        try:
+            with open('/proc/sys/net/ipv4/ip_nonlocal_bind') as f:
+                if f.read().strip() != '0':
+                    pytest.skip('ip_nonlocal_bind lets 192.0.2.1 be bound')
+        except OSError:
+            pass
+
+    skip_alert(
+        r'failed to restore previous configuration',
+        r'the previous configuration is invalid',
+        r'failed to apply previous configuration',
+        r'failed to apply new conf',
+        r'bind\(.+\) failed',
+        r'unlink\(".+conf\.json\.tmp"\) failed',
+        r'failed to store current configuration',
+        r'state store child \d+ failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    rejected = statedir / 'conf.json.rejected'
+
+    try:
+        if reason == 'router':
+            # An address for documentation (RFC 5737): bind() fails.
+            content = '{"listeners": {"192.0.2.1:8080": {"pass": "routes"}}, '
+            content += '"routes": []}'
+            why = r'bind\(.+\) failed'
+
+        elif reason == 'invalid':
+            content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+            why = r'the previous configuration is invalid at "/listeners.+": .'
+
+        else:
+            content = '{"listeners": {"*:8080": {"pass": "rou'
+            why = r'invalid JSON at line 1, column \d+: .'
+
+        conf_json.write_text(content)
+        conf_json.chmod(0o640)
+        rejected.write_text('an older copy')
+
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('listeners') == {}, 'nothing restored'
+        assert conf_json.read_text() == content, 'the start keeps the file'
+        assert rejected.read_text() == 'an older copy', 'no copy yet'
+        assert Log.wait_for_record(rf'\[alert\].+{why}'), 'the log says why'
+        assert Log.wait_for_record(REFUSED), 'the log names the file'
+
+        # A store that fails must not use up the copy.
+        (statedir / 'conf.json.tmp').mkdir()
+        assert 'error' in client.conf('[]', 'routes'), 'failed store'
+        assert conf_json.read_text() == content, 'the file is still there'
+        (statedir / 'conf.json.tmp').rmdir()
+
+        assert 'success' in client.conf('[]', 'routes'), 'first store'
+
+        assert rejected.read_text() == content, 'copy'
+        assert rejected.stat().st_mode & 0o777 == 0o640, 'mode of the copy'
+        assert json.loads(conf_json.read_text())['listeners'] == {}, 'stored'
+        assert Log.wait_for_record(
+            r'\[warn\].+conf\.json" is kept as ".+conf\.json\.rejected"'
+        ), 'the log names the copy'
+
+        assert 'success' in client.conf(SMALL_CONF), 'second store'
+        assert rejected.read_text() == content, 'the copy stays'
+
+        unit_stop()
+        unit_run(state_dir=str(statedir))
+
+        assert 'success' in client.conf({}, 'settings'), 'store after a restart'
+        assert rejected.read_text() == content, 'a good start keeps no copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_symlink(requires_restart, skip_alert):
+    """The copy of a conf.json that is a symlink holds what it points to."""
+
+    skip_alert(r'the previous configuration is invalid')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    target = statedir / 'target'
+    rejected = statedir / 'conf.json.rejected'
+    content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+
+    try:
+        target.write_text(content)
+        (statedir / 'conf.json').symlink_to(target)
+
+        unit_run(state_dir=str(statedir))
+
+        assert 'success' in client.conf('[]', 'routes'), 'store'
+        assert not rejected.is_symlink(), 'a file'
+        assert rejected.read_text() == content, 'copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_not_kept(requires_restart, skip_alert):
+    """A refused file that cannot be kept is not replaced, and the log says
+    so."""
+
+    skip_alert(
+        r'the previous configuration is invalid',
+        r'rename\(.+\) failed',
+        r'cannot be kept as',
+        r'failed to store current configuration',
+        r'state store child \d+ failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    content = '{"listeners": {"*:8080": {"pass": "blah"}}}'
+
+    try:
+        conf_json.write_text(content)
+        (statedir / 'conf.json.rejected').mkdir()
+
+        unit_run(state_dir=str(statedir))
+
+        assert 'error' in client.conf('[]', 'routes'), 'store'
+        assert conf_json.read_text() == content, 'the file is still there'
+        assert not (statedir / 'conf.json.tmp').exists(), 'no temporary'
+        assert not (statedir / 'version').exists(), 'no version'
+        assert Log.wait_for_record(
+            r'\[alert\].+conf\.json" cannot be kept as '
+            r'".+conf\.json\.rejected", so it is not replaced'
+        ), 'the log says so'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_tls_listener(
+    requires_restart, require, skip_alert
+):
+    """A TLS listener that cannot be set up at start does not stop the
+    others, and the configuration stays."""
+
+    require({'modules': {'openssl': 'any'}})
+
+    skip_alert(r'failed to set up TLS', r'SSL_CONF_cmd', r'failed to apply')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        unit_run(state_dir=str(statedir))
+        client_tls.certificate()
+        assert 'success' in client.conf(SMALL_CONF), 'unitd writes "version"'
+        unit_stop()
+
+        conf = port_map.expected(REJECTED_CONF)
+        (statedir / 'conf.json').write_text(json.dumps(conf))
+
+        unit_run(state_dir=str(statedir))
+        waitforsocket(port_map.port(8080))
+
+        assert client.get()['status'] == 204, 'the plain listener'
+        assert client.conf_get('listeners') == conf['listeners'], 'conf stays'
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(('127.0.0.1', port_map.port(8081)))
+
+        # The test wrote this conf.json over the one of unitd, and the log is
+        # the only sign for the one who did it.
+        assert Log.wait_for_record(
+            r'\[alert\].+failed to set up TLS for the listener '
+            rf'"[^"]*:{port_map.port(8081)}" .+ the listener is not opened'
+        ), 'the log names the listener'
+        assert Log.wait_for_record(r'NoSuchCommand'), 'the log says why'
+
+        # A change from a client is still all or nothing.
+        assert 'error' in client.conf('[]', 'routes'), 'refused change'
+        assert client.get()['status'] == 204, 'still runs'
+
+        # The operator corrects the value.
+        assert 'success' in client.conf_delete(
+            f'listeners/*:{port_map.port(8081)}/tls/conf_commands'
+        ), 'correct'
+        assert (
+            client_tls.get_ssl(port=8081)['status'] == 204
+        ), 'the TLS listener'
+        assert not (statedir / 'conf.json.rejected').exists(), 'no copy'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_tls_listener_foreign(
+    requires_restart, require, skip_alert
+):
+    """A conf.json that unitd has not written, with no version file, applies
+    as a whole: whoever wrote it sees no listener when it was refused."""
+
+    require({'modules': {'openssl': 'any'}})
+
+    skip_alert(
+        r'failed to apply previous configuration',
+        r'failed to apply new conf',
+        r'SSL_CONF_cmd',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        unit_run(state_dir=str(statedir))
+        client_tls.certificate()
+        unit_stop()
+
+        assert not (statedir / 'version').exists(), 'nothing stored yet'
+
+        conf = json.dumps(port_map.expected(REJECTED_CONF))
+        (statedir / 'conf.json').write_text(conf)
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(
+            r'failed to apply previous configuration'
+        ), 'refused'
+        assert Log.wait_for_record(REFUSED), 'the log names the file'
+        assert client.conf_get('listeners') == {}, 'no listener'
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(('127.0.0.1', port_map.port(8080)))
+
+        assert 'success' in client.conf(SMALL_CONF), 'a new store'
+        assert (statedir / 'conf.json.rejected').read_text() == conf, 'kept'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_rejected_tls_listener_released(
+    requires_restart, require, skip_alert, monkeypatch
+):
+    """The configuration that ran without its TLS listener is released."""
+
+    require({'modules': {'openssl': 'any', 'python': 'any'}})
+
+    skip_alert(r'failed to set up TLS', r'SSL_CONF_cmd')
+
+    # unit_run() checks that /status lists no application.
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        unit_run(state_dir=str(statedir))
+        client_tls.certificate()
+        assert 'success' in client.conf(SMALL_CONF), 'unitd writes "version"'
+        unit_stop()
+
+        conf = json.loads(json.dumps(REJECTED_CONF))
+        conf['listeners']['*:8080']['pass'] = 'applications/empty'
+        conf['applications'] = {
+            "empty": {
+                "type": "python",
+                "processes": 1,
+                "path": f'{Path(__file__).parent}/python/empty',
+                "module": "wsgi",
+            }
+        }
+        (statedir / 'conf.json').write_text(
+            json.dumps(port_map.expected(conf))
+        )
+
+        unit_run(state_dir=str(statedir))
+        waitforsocket(port_map.port(8080))
+
+        assert client.get()['status'] == 200, 'the plain listener'
+        assert 'success' in client.conf(
+            {"listeners": {}, "applications": {}}
+        ), 'remove all'
+
+        assert Log.wait_for_record(
+            r'app process \d+ exited'
+        ), 'the application stops'
 
     finally:
         unit_stop()

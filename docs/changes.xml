@@ -125,6 +125,27 @@ both.
 </para>
 </change>
 
+
+<change type="bugfix">
+<para>
+a stored configuration that could not be applied at start was lost: unitd ran
+an empty one, and the next change of any part replaced conf.json.  The refused
+file is now kept beside it as conf.json.rejected, and the log names it.  Only
+the last refused file is kept.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+a value in "conf_commands" of a stored TLS listener that the TLS library does
+not accept at start, for example after an update of OpenSSL, stopped the whole
+configuration; now only this listener stays closed, and the others run.
+A conf.json that unitd has not written itself, without a "version" file beside
+it, still applies as a whole or not at all.
+</para>
+</change>
+
+
 </changes>
 
 
