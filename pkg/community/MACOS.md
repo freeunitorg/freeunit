@@ -2,9 +2,10 @@
 
 Main is Linux-first. macOS jobs do not run on pull requests. The C macOS
 job runs after a merge: a push to `master` or `1.37` that touches C paths,
-or by hand. The unitctl darwin builds run on a release tag, on a unitctl
-push to `master` or `1.37`, weekly and by hand. Main publishes no macOS
-unitd packages.
+or by hand. Main publishes no macOS unitd packages. The unitctl darwin
+binaries are built and released by
+[freeunitorg/unitctl](https://github.com/freeunitorg/unitctl); on the
+`1.37` branch they still come from its unitctl workflow on a release tag.
 
 An earlier plan was to move macOS support to a separate fork,
 [freeunitorg/freeunit-macos](https://github.com/freeunitorg/freeunit-macos).
@@ -27,7 +28,9 @@ was revived on 2026-11-24
 
 The `unit` formula builds `unitd` with njs from `freeunitorg/njs` and pins
 the source revision. The `unitctl` resource downloads the released darwin
-and linux binaries and pins their sha256 sums. The module formulas build
+and linux binaries and pins their sha256 sums. For 1.37 they come from the
+`unitctl/X.Y.Z` releases of this repository. From 1.38 they come from the
+`vX.Y.Z` releases of freeunitorg/unitctl, whose version is its own. The module formulas build
 against the matching `unit` formula. The PHP module formulas use the
 `php-embed` formulas of the tap.
 
@@ -55,13 +58,14 @@ workflows name the runners.
 ### Bump the tap on a release
 
 Each FreeUnit release needs a tap update. Do it after the release tag is
-pushed and the `unitctl/X.Y.Z` release exists. The tag push creates that
-release.
+pushed. A 1.37.x tag also creates the `unitctl/1.37.x` release; wait for
+it. From 1.38 the server tag makes no unitctl release.
 
 1. In `Formula/unit.rb`, point the source at the tag `X.Y.Z` and its
    revision, and set the version.
-2. In `Formula/unit.rb`, set the `unitctl` version to `X.Y.Z` and update
-   the four sha256 sums.
+2. In `Formula/unit.rb`, set the `unitctl` version and update the four
+   sha256 sums: for 1.37.x the `unitctl/1.37.x` release, from 1.38 the
+   latest `vX.Y.Z` release of freeunitorg/unitctl.
 3. Update the module formulas to the same version and revision,
    including `depends_on "unit@X.Y.Z"`.
 4. Rename the alias in `Aliases/` to `unit@X.Y.Z`.

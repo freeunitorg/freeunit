@@ -5,15 +5,13 @@ updates:
     schedule:
       interval: weekly
 
-  # Every Cargo.toml that has its own Cargo.lock.  tools/unitctl is one
-  # workspace, so its root covers the three member crates.  The tests build
+  # Every Cargo.toml that has its own Cargo.lock.  The tests build
   # a copy of each test/wasm_component fixture with "cargo component build",
   # which writes src/bindings.rs again.  The exports come from
   # wasi::http::proxy::export!, so a bump cannot break a fixture through
   # that file.
   - package-ecosystem: cargo
     directories:
-      - "/tools/unitctl"
       - "/src/otel"
       - "/src/wasm-wasi-component"
       - "/pkg/eol"

@@ -17,30 +17,23 @@ You should create a new branch for doing this work. E.g.
 This is the one way to set the version.  The files that carry it are
 listed in `.github/scripts/version-sites`, and the script reads that list.
 It sets the version in the `version` file (`NXT_VERSION` and
-`NXT_VERNUM`), the title of `docs/unit-openapi.yaml`, the three unitctl
-crates and their `Cargo.lock` entries, `tools/unitctl/openapi-config.json`
-and `tools/unitctl/unit-openapi/README.md`.  It regenerates the
+`NXT_VERNUM`) and the title of `docs/unit-openapi.yaml`.  It regenerates the
 Dockerfiles in pkg/docker with `make -B dockerfiles`, and sets the default
 of `UNIT_VERSION` in the three hand-written files in pkg/docker/local/.
 
 It then runs `.github/scripts/check-version.sh`, which names what still
-needs a person: docs/changes.xml, CHANGES, the unitctl CHANGELOG and
-SECURITY.md (see below).  Edit those, run the check again until it
+needs a person: docs/changes.xml, CHANGES and SECURITY.md (see
+below).  Edit those, run the check again until it
 passes, and commit.  The script does not commit.  The same check runs on
 every pull request, on every push to master and on the release tag.
 
-Earlier releases made one commit per file by hand (3144710fe for
-unitctl, 4d627c8f8 for unit-openapi.yaml, f7771378f for the Dockerfiles);
-do not edit those files by hand any more.
+Earlier releases made one commit per file by hand (4d627c8f8 for
+unit-openapi.yaml, f7771378f for the Dockerfiles); do not edit those files
+by hand any more.
 
 If pkg/eol.json dropped a runtime version, `make dockerfiles` no longer
 writes its Dockerfile, and check-version.sh names the file that is left
 over; `git rm` it.
-
-## unitctl CHANGELOG
-
-Add a `## [X.Y.Z]` section and its `[X.Y.Z]:` link to
-tools/unitctl/CHANGELOG.md.
 
 ## SECURITY.md
 
@@ -111,11 +104,12 @@ The tag can be pushed just as the branch is. E.g.
 
     $ git push <upstream> 1.33.0
 
-Do not create the `unitctl/X.Y.Z` tag by hand.  Pushing `X.Y.Z` runs
-.github/workflows/unitctl.yml, whose release job creates `unitctl/X.Y.Z`
-and its release itself; a tag that already exists makes that step fail.
-The same push runs build-deb.yml, release-docker.yml and
-release-source.yml.  release-docker.yml logs in to Docker Hub, so the
+Pushing `X.Y.Z` runs build-deb.yml, release-docker.yml and
+release-source.yml.  Since 1.38 a server tag makes no `unitctl/X.Y.Z`
+release: unitctl is released from
+[freeunitorg/unitctl](https://github.com/freeunitorg/unitctl) with its
+own version.  The 1.37 branch still has unitctl.yml, so a 1.37.x tag
+still creates `unitctl/1.37.x`.  release-docker.yml logs in to Docker Hub, so the
 DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets have to be set before the
 tag is pushed.
 
@@ -216,8 +210,7 @@ source/CHANGES.txt
 
 # The Homebrew tap
 
-After the release tag is pushed and the `unitctl/X.Y.Z` release exists,
-bump the tap
+After the release tag is pushed, bump the tap
 [freeunitorg/homebrew-unit](https://github.com/freeunitorg/homebrew-unit).
 The steps are in `pkg/community/MACOS.md`, section
 "Bump the tap on a release".

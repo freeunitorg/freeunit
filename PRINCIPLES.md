@@ -95,9 +95,10 @@ organization settings and credentials stay under human control.
 
 Give a job write access only when an approved operation needs it. For
 example, when a maintainer pushes the server tag, the
-[unitctl workflow](.github/workflows/unitctl.yml) creates the matching
-`unitctl` tag and release, as the [release process][tag] says. Its other
-jobs have read access only.
+[source release workflow](.github/workflows/release-source.yml) attaches
+the source tarball to the release for that tag, as the
+[release process][tag] says. The workflow itself has read access only;
+only its upload job may write.
 
 ## 7. Make failures actionable
 
