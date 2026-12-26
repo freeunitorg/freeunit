@@ -294,6 +294,10 @@ def test_python_idle_reap_stuck_process(threads, skip_alert, wait_for_record):
             r'has not exited 5000 ms after an idle QUIT'
         ) is not None
 
+        assert wait_for_record(
+            r'runs 2 processes, more than "processes": \{"max": 1\}'
+        ) is not None, 'no warning about the passed limit'
+
         assert 'success' in client.conf(
             {"listeners": {}, "applications": {}}
         )
