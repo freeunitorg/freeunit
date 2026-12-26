@@ -444,6 +444,7 @@ nxt_file_socket_access(nxt_file_name_t *name, nxt_file_access_t access,
 #if defined(O_PATH) && defined(AT_EMPTY_PATH)
     int          fd;
     char         path[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
+    nxt_err_t    err;
     nxt_int_t    ret;
     nxt_bool_t   chmod_file;
     struct stat  st;
@@ -476,19 +477,21 @@ nxt_file_socket_access(nxt_file_name_t *name, nxt_file_access_t access,
         goto done;
     }
 
-    if (chmod_file) {
+    /*
+     * fchmodat() with AT_EMPTY_PATH needs Linux 6.6, and chmod() needs
+     * a mounted /proc.  Without both the mode stays as bind() made it,
+     * and it never has more permissions than "access".
+     */
+    if (chmod_file && fchmodat(fd, "", access, AT_EMPTY_PATH) != 0) {
+        err = nxt_errno;
+
         (void) nxt_sprintf((u_char *) path, (u_char *) path + sizeof(path),
                            "/proc/self/fd/%d%Z", fd);
 
-        /*
-         * fchmodat() with AT_EMPTY_PATH needs Linux 6.6, and chmod() needs
-         * a mounted /proc.  Without both the mode stays as bind() made it,
-         * and it never has more permissions than "access".
-         */
-        if (fchmodat(fd, "", access, AT_EMPTY_PATH) != 0
-            && nxt_slow_path(chmod(path, access) != 0))
-        {
-            nxt_thread_log_alert("chmod(\"%FN\") failed %E", name, nxt_errno);
+        if (nxt_slow_path(chmod(path, access) != 0)) {
+            nxt_thread_log_alert("fchmodat(\"%FN\") failed %E, "
+                                 "chmod(\"%s\") failed %E",
+                                 name, err, path, nxt_errno);
         }
     }
 
