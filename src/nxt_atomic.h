@@ -118,6 +118,10 @@ typedef volatile nxt_atomic_uint_t  nxt_atomic_t;
     __sync_and_and_fetch(ptr, val)
 
 
+#define nxt_atomic_fetch_and(ptr, val)                                        \
+    __sync_fetch_and_and(ptr, val)
+
+
 #if (__i386__ || __i386 || __amd64__ || __amd64)
 #define nxt_cpu_pause()                                                       \
     __asm__ ("pause")
