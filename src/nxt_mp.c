@@ -85,7 +85,7 @@ typedef enum {
      */
     NXT_MP_EMBEDDED_BLOCK,
     /*
-     * Block of large allocation, NXT_MP_LARGE_CACHE_SIZE bytes in total.
+     * Block of large allocation of one of the nxt_mp_large_size() sizes.
      * The block is allocated as above, and the memory goes to the cache
      * of the thread that frees it.
      */
@@ -254,11 +254,11 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  * block of the group is freed, so the next request often maps the memory
  * again: mmap(), munmap() and page faults.
  *
- * The cache holds up to NXT_MP_CLUSTER_CACHE_MAX clusters of at most
- * NXT_MP_CLUSTER_CACHE_SIZE bytes, so a thread keeps at most 192 KiB.  It
- * holds up to NXT_MP_CLUSTER_CACHE_SAME clusters of one size and alignment,
- * so the 1024-byte clusters of closed connections leave room for the
- * 4096-byte clusters of request pools, and the other way round.  A pool
+ * The cache holds blocks of at most NXT_MP_CLUSTER_CACHE_SIZE bytes in a few
+ * bins, one for each size and alignment, so the 1024-byte clusters of closed
+ * connections leave room for the 4096-byte clusters of request pools, and the
+ * other way round.  nxt_mp_t and the descriptors of clusters are kept too.
+ * The limits are at NXT_MP_CLUSTER_CACHE_BINS.  A pool
  * takes a cluster of the same size and alignment from the cache of the
  * thread that allocates the cluster.  A pool returns its clusters to the
  * cache of the thread that frees them.  This may be another thread than the
@@ -275,7 +275,7 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  *
  * A reused cluster still holds the data of its last pool.  nxt_memalign()
  * does not zero memory either.  The page map of a cluster is in its block
- * descriptor, which nxt_zalloc() allocates apart.  Callers that need zeroed
+ * descriptor, which nxt_mp_header_alloc() zeroes.  Callers that need zeroed
  * memory use nxt_mp_zalloc(), nxt_mp_zalign() or nxt_mp_zget().
  *
  * Valgrind sees a cached cluster as allocated memory, so it does not report
@@ -289,9 +289,9 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  * block descriptor, except a size that is a power of two or an alignment
  * over NXT_MAX_ALIGNMENT.  Every request has at least one:
  * nxt_http_request_t is larger than a page of the request pool, and it is
- * about 1000 bytes in a 32-bit build and 1700 bytes in a 64-bit one.  Such
- * an allocation always takes NXT_MP_LARGE_CACHE_SIZE bytes, so any of them
- * can reuse the memory.
+ * about 1000 bytes in a 32-bit build and 1700 bytes in a 64-bit one.  A copy
+ * of the response header fields is often larger.  Such an allocation always
+ * takes 2048 or 4096 bytes, so others can reuse the memory.
  */
 
 
@@ -306,38 +306,84 @@ static nxt_atomic_t  nxt_mp_test_cluster_drains;
 #endif
 
 
+/*
+ * nxt_mp_t and the descriptors of clusters have one size, so that they share
+ * one bin of the cache.
+ */
+
+#define NXT_MP_HEADER_SIZE  256
+
+
 #if (NXT_MP_CLUSTER_CACHE)
 
 /*
- * The limits fit the three sizes of today: 16 connection clusters of 1024
- * bytes, 16 request clusters of 4096 bytes and 16 large allocations of 2048
- * bytes fill the 48 slots.  The cache removes nothing to make room.  Memory
- * that finds no room is freed, so a fourth size gets a slot only when the
- * other three leave one.
+ * A bin keeps blocks of one size and alignment.  The router uses five bins:
+ * request clusters of 4096 bytes, connection clusters of 1024 bytes, large
+ * allocations of 2048 and of 4096 bytes, and the headers: nxt_mp_t and the
+ * descriptors of clusters.  An event engine runs one handler for all ready
+ * connections before it runs the next one, so many requests hold their
+ * memory at once.  With 16 blocks in a bin, a thread with more than 16 ready
+ * connections gives memory back to malloc() and takes it again on every
+ * pass.  A bin keeps up to 64 blocks and 128 KiB, so with these sizes a
+ * thread keeps at most 464 KiB.  A block that finds no room is freed.
  */
 
-#define NXT_MP_CLUSTER_CACHE_MAX   48
-#define NXT_MP_CLUSTER_CACHE_SAME  16
+#define NXT_MP_CLUSTER_CACHE_BINS  5
+#define NXT_MP_CLUSTER_CACHE_SAME  64
+#define NXT_MP_CLUSTER_CACHE_BIN   (128 * 1024)
 #define NXT_MP_CLUSTER_CACHE_SIZE  4096
 
 #define NXT_MP_LARGE_CACHE_MIN     768
-#define NXT_MP_LARGE_CACHE_SIZE    2048
+#define NXT_MP_LARGE_CACHE_SIZE    4096
+
+/* The size that a cached large allocation of "size" bytes takes. */
+#define nxt_mp_large_size(size)                                               \
+    (((size) <= NXT_MP_LARGE_CACHE_SIZE / 2) ? NXT_MP_LARGE_CACHE_SIZE / 2    \
+                                             : NXT_MP_LARGE_CACHE_SIZE)
 
 
 typedef struct {
-    void                     *start;
     uint32_t                 size;
     uint32_t                 alignment;
-} nxt_mp_cached_cluster_t;
+    nxt_uint_t               count;
+    void                     *blocks[NXT_MP_CLUSTER_CACHE_SAME];
+} nxt_mp_cluster_bin_t;
 
 
 typedef struct {
-    nxt_uint_t               count;
-    nxt_mp_cached_cluster_t  clusters[NXT_MP_CLUSTER_CACHE_MAX];
+    nxt_mp_cluster_bin_t     bins[NXT_MP_CLUSTER_CACHE_BINS];
 } nxt_mp_cluster_cache_t;
 
 
 static nxt_thread_declare_data(nxt_mp_cluster_cache_t, nxt_mp_cluster_cache);
+
+
+/* Returns the bin of this size, or an empty bin, or NULL. */
+
+nxt_inline nxt_mp_cluster_bin_t *
+nxt_mp_cluster_bin(uint32_t size, uint32_t alignment)
+{
+    nxt_uint_t              i;
+    nxt_mp_cluster_bin_t    *bin, *empty;
+    nxt_mp_cluster_cache_t  *cache;
+
+    cache = nxt_thread_get_data(nxt_mp_cluster_cache);
+    empty = NULL;
+
+    for (i = 0; i < NXT_MP_CLUSTER_CACHE_BINS; i++) {
+        bin = &cache->bins[i];
+
+        if (bin->size == size && bin->alignment == alignment) {
+            return bin;
+        }
+
+        if (bin->count == 0 && empty == NULL) {
+            empty = bin;
+        }
+    }
+
+    return empty;
+}
 
 
 /* Returns NULL if the cache has no memory of this size and alignment. */
@@ -345,81 +391,56 @@ static nxt_thread_declare_data(nxt_mp_cluster_cache_t, nxt_mp_cluster_cache);
 static void *
 nxt_mp_cluster_get(uint32_t size, uint32_t alignment)
 {
-    void                     *p;
-    nxt_uint_t               i;
-    nxt_mp_cluster_cache_t   *cache;
-    nxt_mp_cached_cluster_t  *c;
+    nxt_mp_cluster_bin_t  *bin;
 
-    cache = nxt_thread_get_data(nxt_mp_cluster_cache);
+    bin = nxt_mp_cluster_bin(size, alignment);
 
-    for (i = 0; i < cache->count; i++) {
-        c = &cache->clusters[i];
-
-        if (c->size == size && c->alignment == alignment) {
-            p = c->start;
-
-            cache->count--;
-            *c = cache->clusters[cache->count];
-
-            return p;
-        }
+    if (bin == NULL || bin->count == 0) {
+        return NULL;
     }
 
-    return NULL;
+    return bin->blocks[--bin->count];
 }
 
 
 /*
- * A cluster is put once: nxt_mp_destroy() and nxt_mp_chunk_free() put it
+ * A block is put once: nxt_mp_destroy() and nxt_mp_chunk_free() put it
  * after it leaves the block tree of its pool.
  */
 
 static void
 nxt_mp_cluster_put(nxt_mp_t *mp, void *p, uint32_t size, uint32_t alignment)
 {
-    nxt_uint_t               i, same;
-    nxt_mp_cluster_cache_t   *cache;
-    nxt_mp_cached_cluster_t  *c;
+    nxt_uint_t            i;
+    nxt_mp_cluster_bin_t  *bin;
 
-    if (size > NXT_MP_CLUSTER_CACHE_SIZE) {
-        nxt_free(p);
-        return;
-    }
+    bin = (size <= NXT_MP_CLUSTER_CACHE_SIZE)
+          ? nxt_mp_cluster_bin(size, alignment) : NULL;
 
-    cache = nxt_thread_get_data(nxt_mp_cluster_cache);
-
-    same = 0;
-
-    for (i = 0; i < cache->count; i++) {
-        c = &cache->clusters[i];
-
+    if (bin != NULL) {
         /*
-         * The cluster is freed twice.  A second copy in the cache would give
-         * one cluster to two pools, so keep one.  This finds the second free
-         * only while the cluster is still in the cache of this thread.  If
+         * The block is freed twice.  A second copy in the cache would give
+         * one block to two pools, so keep one.  This finds the second free
+         * only while the block is still in the cache of this thread.  If
          * the first copy went to a live pool, the second put is not found,
-         * and the cache holds a cluster that the pool owns.
+         * and the cache holds a block that the pool owns.
          */
-        if (nxt_slow_path(c->start == p)) {
-            nxt_thread_log_alert("mp %p: cluster %p is freed twice", mp, p);
+        for (i = 0; i < bin->count; i++) {
+            if (nxt_slow_path(bin->blocks[i] == p)) {
+                nxt_thread_log_alert("mp %p: cluster %p is freed twice", mp, p);
+                return;
+            }
+        }
+
+        if (bin->count < NXT_MP_CLUSTER_CACHE_SAME
+            && bin->count < NXT_MP_CLUSTER_CACHE_BIN / size)
+        {
+            bin->size = size;
+            bin->alignment = alignment;
+            bin->blocks[bin->count++] = p;
+
             return;
         }
-
-        if (c->size == size && c->alignment == alignment) {
-            same++;
-        }
-    }
-
-    if (same < NXT_MP_CLUSTER_CACHE_SAME
-        && cache->count < NXT_MP_CLUSTER_CACHE_MAX)
-    {
-        c = &cache->clusters[cache->count++];
-
-        c->start = p;
-        c->size = size;
-        c->alignment = alignment;
-
-        return;
     }
 
     nxt_free(p);
@@ -434,18 +455,26 @@ nxt_mp_cluster_put(nxt_mp_t *mp, void *p, uint32_t size, uint32_t alignment)
 void
 nxt_mp_cluster_cache_drain(void)
 {
+    nxt_uint_t              i;
+    nxt_mp_cluster_bin_t    *bin;
     nxt_mp_cluster_cache_t  *cache;
 
     cache = nxt_thread_get_data(nxt_mp_cluster_cache);
 
-    while (cache->count != 0) {
-        cache->count--;
+    for (i = 0; i < NXT_MP_CLUSTER_CACHE_BINS; i++) {
+        bin = &cache->bins[i];
+
+        while (bin->count != 0) {
+            bin->count--;
 
 #if (NXT_TESTS)
-        (void) nxt_atomic_fetch_add(&nxt_mp_test_cluster_drains, 1);
+            if (bin->size != NXT_MP_HEADER_SIZE) {
+                (void) nxt_atomic_fetch_add(&nxt_mp_test_cluster_drains, 1);
+            }
 #endif
 
-        nxt_free(cache->clusters[cache->count].start);
+            nxt_free(bin->blocks[bin->count]);
+        }
     }
 }
 
@@ -463,6 +492,59 @@ nxt_mp_cluster_cache_drain(void)
 #endif
 
 
+/* nxt_mp_t and the descriptors of clusters, zeroed. */
+
+static void *
+nxt_mp_header_alloc(size_t size)
+{
+    void  *p;
+
+    if (nxt_slow_path(size > NXT_MP_HEADER_SIZE)) {
+        return nxt_zalloc(size);
+    }
+
+    p = nxt_mp_cluster_get(NXT_MP_HEADER_SIZE, NXT_MAX_ALIGNMENT);
+
+    if (p == NULL) {
+        p = nxt_memalign(NXT_MAX_ALIGNMENT, NXT_MP_HEADER_SIZE);
+    }
+
+    if (nxt_fast_path(p != NULL)) {
+        nxt_memzero(p, size);
+    }
+
+    return p;
+}
+
+
+static void
+nxt_mp_header_free(nxt_mp_t *mp, void *p, size_t size)
+{
+    if (nxt_slow_path(size > NXT_MP_HEADER_SIZE)) {
+        nxt_free(p);
+        return;
+    }
+
+    nxt_mp_cluster_put(mp, p, NXT_MP_HEADER_SIZE, NXT_MAX_ALIGNMENT);
+}
+
+
+nxt_inline size_t
+nxt_mp_size(uint32_t page_size_shift, uint32_t chunk_size_shift)
+{
+    return sizeof(nxt_mp_t)
+           + (page_size_shift - chunk_size_shift) * sizeof(nxt_queue_t);
+}
+
+
+nxt_inline size_t
+nxt_mp_cluster_descriptor_size(nxt_mp_t *mp)
+{
+    return sizeof(nxt_mp_block_t)
+           + (mp->cluster_size >> mp->page_size_shift) * sizeof(nxt_mp_page_t);
+}
+
+
 nxt_mp_t *
 nxt_mp_create(size_t cluster_size, size_t page_alignment, size_t page_size,
     size_t min_chunk_size)
@@ -476,7 +558,7 @@ nxt_mp_create(size_t cluster_size, size_t page_alignment, size_t page_size,
 
     pages = page_size_shift - chunk_size_shift;
 
-    mp = nxt_zalloc(sizeof(nxt_mp_t) + pages * sizeof(nxt_queue_t));
+    mp = nxt_mp_header_alloc(nxt_mp_size(page_size_shift, chunk_size_shift));
 
     if (nxt_fast_path(mp != NULL)) {
         mp->retain = 1;
@@ -566,11 +648,19 @@ nxt_mp_test_cluster_put_twice(nxt_mp_t *mp, void *p)
 nxt_uint_t
 nxt_mp_test_cluster_cache_count(void)
 {
+    nxt_uint_t              i, count;
     nxt_mp_cluster_cache_t  *cache;
 
     cache = nxt_thread_get_data(nxt_mp_cluster_cache);
+    count = 0;
 
-    return cache->count;
+    for (i = 0; i < NXT_MP_CLUSTER_CACHE_BINS; i++) {
+        if (cache->bins[i].size != NXT_MP_HEADER_SIZE) {
+            count += cache->bins[i].count;
+        }
+    }
+
+    return count;
 }
 
 #endif
@@ -609,7 +699,7 @@ nxt_mp_destroy(nxt_mp_t *mp)
         p = block->start;
 
         if (block->type == NXT_MP_CLUSTER_BLOCK) {
-            nxt_free(block);
+            nxt_mp_header_free(mp, block, nxt_mp_cluster_descriptor_size(mp));
             nxt_mp_cluster_put(mp, p, mp->cluster_size, mp->page_alignment);
             continue;
         }
@@ -617,7 +707,8 @@ nxt_mp_destroy(nxt_mp_t *mp)
         nxt_mp_free_large(mp, block);
     }
 
-    nxt_free(mp);
+    nxt_mp_header_free(mp, mp,
+                       nxt_mp_size(mp->page_size_shift, mp->chunk_size_shift));
 }
 
 
@@ -947,7 +1038,7 @@ nxt_mp_alloc_cluster(nxt_mp_t *mp)
 
     n = mp->cluster_size >> mp->page_size_shift;
 
-    cluster = nxt_zalloc(sizeof(nxt_mp_block_t) + n * sizeof(nxt_mp_page_t));
+    cluster = nxt_mp_header_alloc(nxt_mp_cluster_descriptor_size(mp));
 
     if (nxt_slow_path(cluster == NULL)) {
         return NULL;
@@ -966,7 +1057,8 @@ nxt_mp_alloc_cluster(nxt_mp_t *mp)
 
         cluster->start = nxt_memalign(mp->page_alignment, mp->cluster_size);
         if (nxt_slow_path(cluster->start == NULL)) {
-            nxt_free(cluster);
+            nxt_mp_header_free(mp, cluster,
+                               nxt_mp_cluster_descriptor_size(mp));
             return NULL;
         }
     }
@@ -1051,7 +1143,7 @@ nxt_mp_alloc_large(nxt_mp_t *mp, size_t alignment, size_t size,
             && alignment <= NXT_MAX_ALIGNMENT)
         {
             type = NXT_MP_CACHED_BLOCK;
-            alloc_size = NXT_MP_LARGE_CACHE_SIZE;
+            alloc_size = nxt_mp_large_size(alloc_size);
             alignment = NXT_MAX_ALIGNMENT;
 
             p = nxt_mp_cluster_get(alloc_size, alignment);
@@ -1082,7 +1174,10 @@ nxt_mp_alloc_large(nxt_mp_t *mp, size_t alignment, size_t size,
 static void
 nxt_mp_free_large(nxt_mp_t *mp, nxt_mp_block_t *block)
 {
-    void  *p;
+    u_char  *p;
+#if (NXT_MP_CLUSTER_CACHE)
+    size_t  size;
+#endif
 
     p = block->start;
 
@@ -1090,7 +1185,10 @@ nxt_mp_free_large(nxt_mp_t *mp, nxt_mp_block_t *block)
 
 #if (NXT_MP_CLUSTER_CACHE)
     case NXT_MP_CACHED_BLOCK:
-        nxt_mp_cluster_put(mp, p, NXT_MP_LARGE_CACHE_SIZE, NXT_MAX_ALIGNMENT);
+        /* The block descriptor follows the data. */
+        size = (u_char *) block - p + sizeof(nxt_mp_block_t);
+
+        nxt_mp_cluster_put(mp, p, nxt_mp_large_size(size), NXT_MAX_ALIGNMENT);
         return;
 #endif
 
@@ -1304,7 +1402,7 @@ nxt_mp_chunk_free(nxt_mp_t *mp, nxt_mp_block_t *cluster, u_char *p)
 
     p = cluster->start;
 
-    nxt_free(cluster);
+    nxt_mp_header_free(mp, cluster, nxt_mp_cluster_descriptor_size(mp));
     nxt_mp_cluster_put(mp, p, mp->cluster_size, mp->page_alignment);
 
     return NULL;
