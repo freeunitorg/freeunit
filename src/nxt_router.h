@@ -229,6 +229,9 @@ struct nxt_app_s {
      */
     nxt_atomic_t           lingering_processes;
 
+    /* Set once the warning is logged, until ->lingering_processes is zero. */
+    nxt_atomic_t           max_warned;
+
     uint32_t               max_processes;
     uint32_t               spare_processes;
     uint32_t               max_pending_processes;

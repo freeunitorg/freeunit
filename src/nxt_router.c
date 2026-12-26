@@ -5556,7 +5556,7 @@ nxt_router_test_http_request_error(nxt_task_t *task, void *obj, void *data)
 
 /*
  * "processes": {"max"} is a soft limit for processes that do not exit after a
- * QUIT: say so when it is passed.  Called after a new process is counted.
+ * QUIT: say so when it is passed, once until the last of them has exited.  Called after a new process is counted.
  * The counters are atomic and the caller need not hold app->mutex.
  */
 
@@ -5569,7 +5569,8 @@ nxt_router_app_check_max(nxt_task_t *task, nxt_app_t *app)
     lingering = nxt_atomic_load(&app->lingering_processes);
 
     if (nxt_slow_path(lingering != 0
-                      && processes + lingering > app->max_processes))
+                      && processes + lingering > app->max_processes
+                      && nxt_atomic_cmp_set(&app->max_warned, 0, 1)))
     {
         nxt_log(task, NXT_LOG_WARN, "app '%V' runs %uD processes, more than "
                 "\"processes\": {\"max\": %uD}: %uD of them have not exited "
@@ -9192,7 +9193,9 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
     }
 
     if (slot_free) {
-        nxt_atomic_fetch_add(&app->lingering_processes, -1);
+        if (nxt_atomic_fetch_add(&app->lingering_processes, -1) == 1) {
+            (void) nxt_atomic_cmp_set(&app->max_warned, 1, 0);
+        }
 
     } else {
         nxt_atomic_fetch_add(&app->processes, -1);

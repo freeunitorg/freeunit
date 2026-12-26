@@ -322,6 +322,19 @@ nxt_router_idle_quit_test_max(nxt_task_t *task)
         failed = 1;
     }
 
+    /* The next start says nothing new. */
+
+    app.processes = 3;
+    nxt_router_idle_quit_test_warnings = 0;
+    nxt_router_test_app_check_max(task, &app);
+
+    if (nxt_router_idle_quit_test_warnings != 0) {
+        nxt_log_alert(task->log, "router idle quit test: the warning was "
+                      "repeated (%ui); expected 0",
+                      nxt_router_idle_quit_test_warnings);
+        failed = 1;
+    }
+
     task->log = saved_log;
 
     return failed;
