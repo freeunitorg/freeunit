@@ -289,24 +289,23 @@ nxt_port_mmap_set_chunk_busy(nxt_free_map_t *m, nxt_chunk_id_t c)
 nxt_inline nxt_bool_t
 nxt_port_mmap_chk_set_chunk_busy(nxt_free_map_t *m, nxt_chunk_id_t c)
 {
-    nxt_free_map_t  *f;
-    nxt_free_map_t  free_val, busy_val;
+    nxt_free_map_t  *f, mask;
 
     f = m + FREE_IDX(c);
+    mask = FREE_MASK(c);
 
-    for ( ;; ) {
-        free_val = nxt_atomic_load(f);
+    /* Do not write to the shared cache line for a chunk that is busy. */
 
-        if ((free_val & FREE_MASK(c)) == 0) {
-            return 0;
-        }
-
-        busy_val = free_val & ~FREE_MASK(c);
-
-        if (nxt_atomic_cmp_set(f, free_val, busy_val) != 0) {
-            return 1;
-        }
+    if ((nxt_atomic_load(f) & mask) == 0) {
+        return 0;
     }
+
+    /*
+     * One atomic operation, not a compare-and-set loop: the peer can write
+     * the map, and each change of another bit would make the loop retry.
+     */
+
+    return (nxt_atomic_fetch_and(f, ~mask) & mask) != 0;
 }
 
 
