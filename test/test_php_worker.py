@@ -578,6 +578,105 @@ def test_php_worker_session_isolation(temp_dir):
     assert data['session_set'] is False, '$_SESSION reset'
 
 
+def test_php_worker_session_handler_dropped(temp_dir):
+    """A save handler of one request does not break the next one.
+
+    session_set_save_handler() sets "session.save_handler" to "user" and the
+    handler ends with its request.  A request without a handler of its own
+    must get the configured one again, as in classic mode.
+    """
+
+    _load(options=_admin(**{'session.save_path': temp_dir}))
+
+    if client.get(url='/?do=session')['body'] == 'no session':
+        pytest.skip('session extension is not loaded')
+
+    for _ in range(2):
+        resp = client.get(url='/?do=savehandler&set=1')
+        assert resp['body'] == 'user 1', 'a handler of the script'
+
+        resp = client.get(url='/?do=savehandler')
+        assert resp['status'] == 200, 'no handler'
+        assert resp['body'] == 'files 1', 'the configured handler'
+
+
+@pytest.mark.parametrize('kind', ['object', 'functions'])
+def test_php_worker_session_handler_boot(temp_dir, kind):
+    """A save handler that the script sets before the loop serves each request.
+
+    The one that a request sets ends with that request, and the first one is
+    back in the next.
+    """
+
+    _load(
+        script='savehandler.php',
+        environment={'HANDLER': kind},
+        options=_admin(**{'session.save_path': temp_dir}),
+    )
+
+    _, first = _json()
+    if first == 'no session':
+        pytest.skip('session extension is not loaded')
+
+    assert first == ['user', 'boot', 1], 'first request'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 2], 'second request'
+
+    _, body = _json(url='/?set=1')
+    assert body == ['user', 'request', 1], 'a handler of the request'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 3], 'the first handler is back'
+
+    _, body = _json(url='/?files=1')
+    assert body[0] == 'files', 'session.save_handler of the request'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 4], 'and back after it'
+
+    assert client.get(url='/?exit=1')['body'] == 'exit'
+
+    _, body = _json()
+    assert body == ['user', 'boot', 1], 'the handler of a new process'
+
+
+def test_php_worker_time_limit_reset():
+    _load()
+
+    limit = client.get(url='/?do=limit')['body']
+    assert limit != '77'
+
+    for _ in range(2):
+        assert client.get(url='/?do=limit&n=77')['body'] == '77'
+
+        resp = client.get(url='/?do=limit')
+        assert resp['body'] == limit, 'the limit of the next request'
+
+
+def test_php_worker_stat_cache_reset(temp_dir):
+    """PHP keeps the result of the last stat(); it ends with its request."""
+
+    _load()
+
+    path = f'{temp_dir}/stat'
+    url = f'/?do=stat&file={path}'
+
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('1234')
+
+    assert client.get(url=url)['body'] == '[true,4]'
+
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write('56')
+
+    assert client.get(url=url)['body'] == '[true,6]', 'the size changed'
+
+    os.remove(path)
+
+    assert client.get(url=url)['body'] == '[false,false]', 'no file'
+
+
 def test_php_worker_session_sid(temp_dir):
     # session.use_only_cookies=0 defines SID with the session id.  PHP 8.4
     # and later deprecate both.
@@ -661,6 +760,36 @@ def test_php_worker_api_in_classic_mode(wait_for_record):
         'worker mode'
     ), 'unit_handle_request()'
     assert wait_for_record(r'classic: finish true') is not None
+
+
+def test_php_worker_reset_statics():
+    _load()
+
+    def statics(reset=''):
+        resp = client.get(url=f'/?do=statics{reset}')
+        assert resp['status'] == 200, resp
+        return json.loads(resp['body'])
+
+    first = statics()
+    names = ('function', 'kept', 'method', 'other')
+    assert [first[n] for n in names] == [1, 1, 1, 1], 'first'
+    assert first['object'] is False, 'first object'
+
+    second = statics()
+    assert [second[n] for n in names] == [2, 2, second['method'], 2], 'stay'
+    assert second['method'] > 1, 'method stays'
+    assert second['object'] is True, 'object stays'
+
+    third = statics('&reset=1')
+    assert third['reset'] >= 3, 'number of functions'
+    assert third['function'] == 1, 'function reset'
+    assert third['method'] == 1, 'method reset'
+    assert third['child'] == first['child'], 'inherited method reset'
+    assert third['kept'] == 3, 'function in the keep list'
+    assert third['other'] == 3, 'class without the prefix'
+    assert third['object'] is False, 'object reset'
+
+    assert statics()['function'] == 2, 'counts again'
 
 
 def test_php_worker_nested_call():

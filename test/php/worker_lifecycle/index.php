@@ -6,6 +6,8 @@
  *
  * WORKER_BOOT_SLEEP:        microseconds to sleep before the loop starts.
  * WORKER_MAX:               leave the loop after this many requests.
+ * WORKER_BOOT_ONCE:         a directory for marks: return at once when this
+ *                           process runs the script a second time.
  * WORKER_GAP:               run code between two requests.
  * WORKER_EXCEPTION_HANDLER: set an exception handler that logs.
  * WORKER_ERROR_HANDLER:     set an error handler that throws ("throw"),
@@ -68,6 +70,17 @@ case 'echo':
 $count = 0;
 $gap_throw = false;
 
+if (getenv('WORKER_BOOT_ONCE')) {
+    $mark = getenv('WORKER_BOOT_ONCE') . '/boot-' . getmypid();
+
+    if (file_exists($mark)) {
+        unlink($mark);
+        return;
+    }
+
+    touch($mark);
+}
+
 if (($d = (int) getenv('WORKER_BOOT_SLEEP')) > 0) {
     usleep($d);
 }
@@ -88,6 +101,25 @@ $handler = static function () use (&$count, &$gap_throw): void {
             'version' => PHP_VERSION_ID,
         ]);
         break;
+
+    case 'opcache':
+        // null: no OPcache, or its restart cannot be asked for here.
+        $status = function_exists('opcache_get_status')
+                  ? @opcache_get_status(false) : false;
+
+        if ($status !== false && isset($_GET['reset'])) {
+            opcache_reset();
+        }
+
+        echo json_encode([
+            'pid' => getmypid(),
+            'php' => PHP_VERSION_ID,
+            'enabled' => $status['opcache_enabled'] ?? null,
+            'pending' => $status['restart_pending'] ?? null,
+            'restarts' => $status['opcache_statistics']['manual_restarts']
+                          ?? null,
+        ]);
+        return;
 
     case 'exception':
         echo 'before;';

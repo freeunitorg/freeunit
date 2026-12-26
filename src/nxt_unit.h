@@ -242,6 +242,15 @@ nxt_unit_request_info_t *nxt_unit_dequeue_request(nxt_unit_ctx_t *ctx);
 int nxt_unit_run_once(nxt_unit_ctx_t *ctx);
 
 /*
+ * Stop the context gracefully, as "limits.requests" does: it takes no new
+ * request, but keeps those it has, also a request that waits for its body.
+ * The "quit" callback runs when the last of them is done, and at once, in
+ * this call, when there is none.  Until then keep running the context.
+ * Call it on the main context, outside the callbacks.
+ */
+void nxt_unit_ctx_quit(nxt_unit_ctx_t *ctx);
+
+/*
  * Process one message from "port", for an integration that drives its own
  * event loop.  The call does not wait for a message.  It returns:
  *

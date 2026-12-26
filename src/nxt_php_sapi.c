@@ -11,6 +11,10 @@
 #include "ext/standard/php_standard.h"
 #if (PHP_VERSION_ID >= 80100)
 #include "ext/spl/spl_exceptions.h"
+#include "ext/standard/php_filestat.h"
+#if (HAVE_PHP_SESSION)
+#include "ext/session/php_session.h"
+#endif
 #include "ext/standard/php_fopen_wrappers.h"
 #include "Zend/zend_exceptions.h"
 #include "Zend/zend_smart_str.h"
@@ -77,6 +81,29 @@ typedef struct {
 
 #if (NXT_PHP_WORKER)
 
+/* The number of settings in nxt_php_worker_ini[]. */
+#define NXT_PHP_WORKER_INI      2
+
+
+#if (HAVE_PHP_SESSION)
+
+/* The save handler of session_set_save_handler(). */
+
+#define NXT_PHP_WORKER_SESSION_FUNCS                                          \
+    (sizeof(((php_ps_globals *) 0)->mod_user_names) / sizeof(zval))
+
+typedef struct {
+    zval                     funcs[NXT_PHP_WORKER_SESSION_FUNCS];
+    const ps_module          *default_mod;
+#if (PHP_VERSION_ID >= 80600)
+    nxt_bool_t               object_methods;
+#endif
+    nxt_bool_t               set;
+} nxt_php_worker_session_t;
+
+#endif
+
+
 /*
  * The state of a process that runs a worker target.  The members that a
  * zend_catch sets, or that are read after a zend_try, are here in static
@@ -93,6 +120,13 @@ typedef struct {
 
     zval                     error_handler; /* set_error_handler() */
 
+    /* Before the request; NULL: not known. */
+    zend_string              *ini[NXT_PHP_WORKER_INI];
+
+#if (HAVE_PHP_SESSION)
+    nxt_php_worker_session_t  session;
+#endif
+
     nxt_unit_request_info_t  *parked;       /* FIFO of overflow requests */
     nxt_unit_request_info_t  **parked_tail;
 
@@ -108,11 +142,14 @@ typedef struct {
     uint8_t                  in_call;       /* inside unit_handle_request() */
     uint8_t                  in_callback;   /* inside the libunit handler */
     uint8_t                  handled;       /* this call handled a request */
+    uint8_t                  served;        /* this run handled a request */
     uint8_t                  quit;          /* the libunit context is off */
     uint8_t                  ended;         /* the script has ended */
     uint8_t                  bailout;       /* a zend_try caught a bailout */
     uint8_t                  alerted;       /* L4 was logged */
     uint8_t                  reports;       /* exceptions reported in a row */
+
+    uint32_t                 restarts;      /* nxt_php_opcache_restarts seen */
 } nxt_php_worker_t;
 
 
@@ -210,6 +247,7 @@ static void nxt_php_flush(void *server_context);
 
 #if (NXT_PHP_WORKER)
 static int nxt_php_worker_run(void);
+static int nxt_php_worker_script(void);
 static void nxt_php_worker_request_handler(nxt_unit_request_info_t *req);
 static void nxt_php_worker_close_handler(nxt_unit_request_info_t *req);
 static void nxt_php_worker_quit_handler(nxt_unit_ctx_t *ctx);
@@ -232,6 +270,14 @@ static void nxt_php_worker_url_scanner_reset(url_adapt_state_ex_t *state);
 static void nxt_php_worker_park(nxt_unit_request_info_t *req);
 static nxt_unit_request_info_t *nxt_php_worker_unpark(void);
 static zend_long nxt_php_worker_max_execution_time(void);
+static void nxt_php_worker_ini_save(void);
+static void nxt_php_worker_ini_restore(nxt_bool_t restore);
+#if (HAVE_PHP_SESSION)
+static php_ps_globals *nxt_php_worker_session_globals(void);
+#endif
+static void nxt_php_worker_session_save(void);
+static void nxt_php_worker_session_restore(void);
+static void nxt_php_worker_session_release(void);
 static void nxt_php_worker_add_response_header(sapi_header_struct *h,
     zval *return_value);
 #endif
@@ -267,6 +313,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_unit_request_headers, 0, 0,
                                         IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_unit_reset_statics, 0, 1,
+                                        IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, prefixes, IS_ARRAY, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, keep, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_unit_response_headers, 0, 0,
                                         MAY_BE_ARRAY|MAY_BE_BOOL)
 ZEND_END_ARG_INFO()
@@ -275,6 +327,7 @@ ZEND_FUNCTION(unit_handle_request);
 ZEND_FUNCTION(unit_is_worker);
 ZEND_FUNCTION(unit_request_headers);
 ZEND_FUNCTION(unit_response_headers);
+ZEND_FUNCTION(unit_reset_statics);
 
 #endif
 
@@ -288,12 +341,29 @@ static const zend_function_entry  nxt_php_ext_functions[] = {
     ZEND_FE(unit_is_worker, arginfo_unit_is_worker)
     ZEND_FE(unit_request_headers, arginfo_unit_request_headers)
     ZEND_FE(unit_response_headers, arginfo_unit_response_headers)
+    ZEND_FE(unit_reset_statics, arginfo_unit_reset_statics)
 #endif
     ZEND_FE_END
 };
 
 #if (NXT_PHP_WORKER)
 static nxt_php_worker_t  nxt_php_worker;
+
+#if (PHP_VERSION_ID >= 80400)
+#define NXT_PHP_OPCACHE_RESTART  1
+
+/*
+ * OPcache restarts its cache only when no process is inside a PHP request,
+ * and a worker never leaves its request.  So the restarts that OPcache asked
+ * for are counted in memory that the processes of the application share, and
+ * each worker leaves its script after it has seen a new one.
+ */
+static uint32_t  *nxt_php_opcache_restarts;
+static void      (*nxt_php_opcache_hook)(int reason);
+
+static void nxt_php_opcache_restart_hook(int reason);
+static nxt_bool_t nxt_php_opcache_restart_pending(void);
+#endif
 #endif
 
 zend_auto_global  *nxt_php_server_ag;
@@ -613,6 +683,19 @@ nxt_php_setup(nxt_task_t *task, nxt_process_t *process,
             }
         }
     }
+
+#if (NXT_PHP_OPCACHE_RESTART)
+    nxt_php_opcache_restarts = mmap(NULL, sizeof(uint32_t),
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_ANON, -1, 0);
+    if (nxt_slow_path(nxt_php_opcache_restarts == MAP_FAILED)) {
+        nxt_php_opcache_restarts = NULL;
+
+    } else {
+        nxt_php_opcache_hook = zend_accel_schedule_restart_hook;
+        zend_accel_schedule_restart_hook = nxt_php_opcache_restart_hook;
+    }
+#endif
 
     if (nxt_slow_path(nxt_php_startup(&nxt_php_sapi_module) == FAILURE)) {
         nxt_alert(task, "failed to initialize SAPI module and extension");
@@ -2869,9 +2952,26 @@ static const char  *nxt_php_worker_modules[] = { "filter", "session" };
 
 
 /*
+ * The settings that PHP functions change for one request, and that a worker
+ * puts back after it.  set_time_limit() changes "max_execution_time": one
+ * long task would raise or remove the limit of every later request.
+ * session_set_save_handler() sets "session.save_handler" to "user", and the
+ * RSHUTDOWN of the session extension drops the handler: without the old
+ * value, session_start() of a later request that has no handler of its own
+ * would throw.  See also nxt_php_worker_session_save().  Other ini_set()
+ * changes stay: a framework makes them once for each process, often while
+ * it serves the first request.
+ */
+static const nxt_str_t  nxt_php_worker_ini[NXT_PHP_WORKER_INI] = {
+    nxt_string("max_execution_time"),
+    nxt_string("session.save_handler"),
+};
+
+
+/*
  * libunit calls this when it takes the context offline: a QUIT from the
- * router (a reconfiguration, the idle timer, "limits.requests"), or an
- * error.  nxt_unit_run_once() then returns without a request.  libunit's
+ * router (a reconfiguration, the idle timer, "limits.requests"), an OPcache
+ * restart, or an error.  nxt_unit_run_once() then returns without a request.  libunit's
  * "online" flag is not visible to the module, hence the copy.
  */
 static void
@@ -3294,6 +3394,13 @@ nxt_php_worker_deactivate(void)
 
     nxt_php_worker_report_exception();
 
+    /*
+     * As the RSHUTDOWN of the standard extension: the result of the last
+     * stat() would stay for the next request, after another process has
+     * changed or removed the file.
+     */
+    php_clear_stat_cache(0, NULL, 0);
+
     nxt_php_worker_url_scanner_reset(&BG(url_adapt_session_ex));
     nxt_php_worker_url_scanner_reset(&BG(url_adapt_output_ex));
 
@@ -3399,6 +3506,211 @@ nxt_php_worker_max_execution_time(void)
                               nxt_length("max_execution_time"));
 
     return (value != NULL) ? ZEND_STRTOL(ZSTR_VAL(value), NULL, 10) : 0;
+}
+
+
+static void
+nxt_php_worker_ini_save(void)
+{
+    nxt_uint_t   i;
+    zend_string  *value;
+
+    for (i = 0; i < NXT_PHP_WORKER_INI; i++) {
+        value = nxt_php_ini_value((char *) nxt_php_worker_ini[i].start,
+                                  nxt_php_worker_ini[i].length);
+
+        nxt_php_worker.ini[i] = (value != NULL) ? zend_string_copy(value)
+                                                : NULL;
+    }
+}
+
+
+/*
+ * Runs after the RSHUTDOWN of the session extension, which still uses the
+ * save handler.  With the "deactivate" stage PHP does not test whether the
+ * headers were sent.  No PHP code runs here.  Without "restore" the values
+ * are only released: the script ends with the settings of its last request.
+ */
+static void
+nxt_php_worker_ini_restore(nxt_bool_t restore)
+{
+    nxt_uint_t      i;
+    zend_string     *name, *value, *old;
+#if (HAVE_PHP_SESSION)
+    php_ps_globals  *ps;
+
+    /* PHP refuses the value "user" that it did not set itself. */
+    ps = nxt_php_worker_session_globals();
+
+    if (ps != NULL) {
+        ps->set_handler = 1;
+    }
+#endif
+
+    for (i = 0; i < NXT_PHP_WORKER_INI; i++) {
+        old = nxt_php_worker.ini[i];
+        nxt_php_worker.ini[i] = NULL;
+
+        if (old == NULL) {
+            continue;
+        }
+
+        value = nxt_php_ini_value((char *) nxt_php_worker_ini[i].start,
+                                  nxt_php_worker_ini[i].length);
+
+        if (restore && value != NULL && !zend_string_equals(value, old)) {
+            name = zend_string_init((char *) nxt_php_worker_ini[i].start,
+                                    nxt_php_worker_ini[i].length, 0);
+
+            (void) zend_alter_ini_entry(name, old, PHP_INI_USER,
+                                        PHP_INI_STAGE_DEACTIVATE);
+
+            zend_string_release(name);
+        }
+
+        zend_string_release(old);
+    }
+
+#if (HAVE_PHP_SESSION)
+    if (ps != NULL) {
+        ps->set_handler = 0;
+    }
+#endif
+}
+
+
+#if (HAVE_PHP_SESSION)
+
+/*
+ * The globals of the session extension, or NULL.  They are found through
+ * the module entry: the extension can be a shared one that is not loaded,
+ * so this module must not refer to its symbols.
+ */
+static php_ps_globals *
+nxt_php_worker_session_globals(void)
+{
+    zend_module_entry  *module;
+
+    module = zend_hash_str_find_ptr(&module_registry, "session",
+                                    nxt_length("session"));
+
+    if (module == NULL || module->globals_size != sizeof(php_ps_globals)) {
+        return NULL;
+    }
+
+#ifdef ZTS
+    return TSRMG_BULK(*module->globals_id_ptr, php_ps_globals *);
+#else
+    return module->globals_ptr;
+#endif
+}
+
+#endif
+
+
+/*
+ * Keeps the save handler that the script set outside of a request, as a
+ * framework does while it boots.  The RSHUTDOWN of the session extension
+ * drops it before and after each request, and nxt_php_worker_session_restore()
+ * puts it back.  A handler that a request sets ends with that request: it
+ * can hold objects of the request.
+ */
+static void
+nxt_php_worker_session_save(void)
+{
+#if (HAVE_PHP_SESSION)
+    zval                      *funcs;
+    nxt_uint_t                i;
+    php_ps_globals            *ps;
+    nxt_php_worker_session_t  *s;
+
+    s = &nxt_php_worker.session;
+    s->set = 0;
+
+    ps = nxt_php_worker_session_globals();
+
+    if (ps == NULL) {
+        return;
+    }
+
+    funcs = (zval *) &ps->mod_user_names;
+
+    /* The first one is "open", which each handler has. */
+    if (Z_ISUNDEF(funcs[0])) {
+        return;
+    }
+
+    for (i = 0; i < NXT_PHP_WORKER_SESSION_FUNCS; i++) {
+        ZVAL_COPY(&s->funcs[i], &funcs[i]);
+    }
+
+    s->default_mod = ps->default_mod;
+#if (PHP_VERSION_ID >= 80600)
+    s->object_methods = ps->mod_user_uses_object_methods_as_handlers;
+#endif
+    s->set = 1;
+#endif
+}
+
+
+/*
+ * Runs after the RSHUTDOWN of the session extension, so no handler is set.
+ * No PHP code runs here.
+ */
+static void
+nxt_php_worker_session_restore(void)
+{
+#if (HAVE_PHP_SESSION)
+    zval                      *funcs;
+    nxt_uint_t                i;
+    php_ps_globals            *ps;
+    nxt_php_worker_session_t  *s;
+
+    s = &nxt_php_worker.session;
+
+    if (!s->set) {
+        return;
+    }
+
+    ps = nxt_php_worker_session_globals();
+    funcs = (zval *) &ps->mod_user_names;
+
+    for (i = 0; i < NXT_PHP_WORKER_SESSION_FUNCS; i++) {
+        ZVAL_COPY(&funcs[i], &s->funcs[i]);
+    }
+
+    ps->default_mod = s->default_mod;
+#if (PHP_VERSION_ID >= 80600)
+    ps->mod_user_uses_object_methods_as_handlers = s->object_methods;
+#endif
+#endif
+}
+
+
+/* The last reference to a handler can run its destructor. */
+static void
+nxt_php_worker_session_release(void)
+{
+#if (HAVE_PHP_SESSION)
+    nxt_uint_t                i;
+    nxt_php_worker_session_t  *s;
+
+    s = &nxt_php_worker.session;
+
+    if (!s->set) {
+        return;
+    }
+
+    s->set = 0;
+
+    zend_try {
+        for (i = 0; i < NXT_PHP_WORKER_SESSION_FUNCS; i++) {
+            zval_ptr_dtor(&s->funcs[i]);
+        }
+    } zend_catch {
+        nxt_php_worker.bailout = 1;
+    } zend_end_try();
+#endif
 }
 
 
@@ -3645,6 +3957,7 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
     ctx = &w->ctx;
 
     w->handled = 1;
+    w->served = 1;
 
     /*
      * idle -> request.  As in nxt_php_execute(), the diagnostics of the
@@ -3654,8 +3967,11 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
     w->display_errors = PG(display_errors);
     PG(display_errors) = 0;
 
+    nxt_php_worker_session_save();
+
     zend_try {
         nxt_php_worker_deactivate();
+        nxt_php_worker_session_restore();
         nxt_php_worker_request_info(req);
         nxt_php_worker_request_startup(req);
 
@@ -3680,6 +3996,8 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
 
         exit(1);
     }
+
+    nxt_php_worker_ini_save();
 
     ZVAL_UNDEF(&retval);
 
@@ -3708,11 +4026,20 @@ nxt_php_worker_request(nxt_unit_request_info_t *req)
          * completes the response after php_request_shutdown(), as
          * nxt_php_execute() does.
          */
+        nxt_php_worker_ini_restore(0);
+
+        if (!w->bailout) {
+            nxt_php_worker_session_release();
+        }
+
         return;
     }
 
     /* request -> idle. */
     nxt_php_worker_deactivate();
+    nxt_php_worker_ini_restore(1);
+    nxt_php_worker_session_restore();
+    nxt_php_worker_session_release();
 
     /* NULL after unit_finish_request(). */
     if (ctx->req != NULL) {
@@ -3809,6 +4136,20 @@ PHP_FUNCTION(unit_handle_request)
     }
 
     w->called = 1;
+
+#if (NXT_PHP_OPCACHE_RESTART)
+    /* After a request, never before the first one: no fork loop. */
+    if (w->handled && w->parked == NULL && nxt_php_opcache_restarts != NULL
+        && w->restarts != __atomic_load_n(nxt_php_opcache_restarts,
+                                          __ATOMIC_RELAXED))
+    {
+        /*
+         * libunit can hold requests that wait for their bodies.  They are
+         * served first: the quit handler runs after the last of them.
+         */
+        nxt_unit_ctx_quit(nxt_php_unit_ctx);
+    }
+#endif
 
     /*
      * A shutdown function or a destructor after the script ended, by a
@@ -4039,24 +4380,284 @@ PHP_FUNCTION(unit_response_headers)
 }
 
 
+/* Drops the live static variables of one function, and counts it. */
+static zend_long
+nxt_php_worker_reset_function(zend_function *f)
+{
+    HashTable  *vars;
+
+    if (f->type != ZEND_USER_FUNCTION
+        || f->op_array.static_variables == NULL
+        || !ZEND_MAP_PTR(f->op_array.static_variables_ptr))
+    {
+        return 0;
+    }
+
+    vars = ZEND_MAP_PTR_GET(f->op_array.static_variables_ptr);
+
+    if (vars == NULL) {
+        return 0;
+    }
+
+    /* First the pointer: a destructor may call the function again. */
+    ZEND_MAP_PTR_SET(f->op_array.static_variables_ptr, NULL);
+    zend_array_destroy(vars);
+
+    return 1;
+}
+
+
+static nxt_bool_t
+nxt_php_worker_class_matches(zend_string *name, HashTable *prefixes)
+{
+    zval  *prefix;
+
+    ZEND_HASH_FOREACH_VAL(prefixes, prefix) {
+        if (Z_TYPE_P(prefix) == IS_STRING
+            && ZSTR_LEN(name) >= Z_STRLEN_P(prefix)
+            && zend_binary_strcasecmp(ZSTR_VAL(name), Z_STRLEN_P(prefix),
+                                      Z_STRVAL_P(prefix), Z_STRLEN_P(prefix))
+               == 0)
+        {
+            return 1;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return 0;
+}
+
+
 /*
- * Runs the worker script as one PHP request and returns the exit status of
- * the process.
+ * Resets "static $x" variables, which PHP code cannot reach, as
+ * shutdown_executor() does at the end of a classic request: the next call
+ * of the function starts from the declared value.
+ *
+ * The tables are walked by index and read again in each step, because a
+ * destructor can run any code: it can load a class, and the tables grow.
+ */
+PHP_FUNCTION(unit_reset_statics)
+{
+    Bucket            *b;
+    uint32_t          i, j;
+    zend_long         n;
+    HashTable         *prefixes, *keep;
+    zend_class_entry  *ce;
+
+    keep = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_ARRAY_HT(prefixes)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(keep)
+    ZEND_PARSE_PARAMETERS_END();
+
+    n = 0;
+
+    for (i = 0; i < EG(function_table)->nNumUsed; i++) {
+        b = &EG(function_table)->arData[i];
+
+        if (Z_TYPE(b->val) != IS_PTR || b->key == NULL
+            || (keep != NULL && zend_hash_exists(keep, b->key)))
+        {
+            continue;
+        }
+
+        n += nxt_php_worker_reset_function(Z_PTR(b->val));
+    }
+
+    for (i = 0; i < EG(class_table)->nNumUsed; i++) {
+        b = &EG(class_table)->arData[i];
+
+        /* Not IS_PTR: a class_alias(), the class has its own entry. */
+        if (Z_TYPE(b->val) != IS_PTR) {
+            continue;
+        }
+
+        ce = Z_PTR(b->val);
+
+        if (ce->type != ZEND_USER_CLASS
+            || !(ce->ce_flags & ZEND_HAS_STATIC_IN_METHODS)
+            || !nxt_php_worker_class_matches(ce->name, prefixes))
+        {
+            continue;
+        }
+
+        for (j = 0; j < ce->function_table.nNumUsed; j++) {
+            b = &ce->function_table.arData[j];
+
+            if (Z_TYPE(b->val) == IS_PTR) {
+                n += nxt_php_worker_reset_function(Z_PTR(b->val));
+            }
+        }
+    }
+
+    RETURN_LONG(n);
+}
+
+
+#if (NXT_PHP_OPCACHE_RESTART)
+
+static void
+nxt_php_opcache_restart_hook(int reason)
+{
+    __atomic_add_fetch(nxt_php_opcache_restarts, 1, __ATOMIC_RELAXED);
+
+    if (nxt_php_opcache_hook != NULL) {
+        nxt_php_opcache_hook(reason);
+    }
+}
+
+
+static nxt_bool_t
+nxt_php_opcache_restart_pending(void)
+{
+    zval           param, retval, *value;
+    nxt_bool_t     pending;
+    zend_function  *fn;
+
+    fn = zend_hash_str_find_ptr(EG(function_table), "opcache_get_status",
+                                nxt_length("opcache_get_status"));
+    if (fn == NULL) {
+        return 0;
+    }
+
+    ZVAL_FALSE(&param);
+    ZVAL_UNDEF(&retval);
+
+    zend_call_known_function(fn, NULL, NULL, &retval, 1, &param, NULL);
+
+    pending = 0;
+
+    if (Z_TYPE(retval) == IS_ARRAY) {
+        value = zend_hash_str_find(Z_ARRVAL(retval), "restart_pending",
+                                   nxt_length("restart_pending"));
+        pending = (value != NULL && Z_TYPE_P(value) == IS_TRUE);
+    }
+
+    zval_ptr_dtor(&retval);
+
+    return pending;
+}
+
+#endif
+
+
+/*
+ * Runs the worker script and returns the exit status of the process.
+ *
+ * The script can end by itself: exit(), a fatal error, the end of its loop.
+ * libunit can hold requests then, parked ones and ones that wait for their
+ * bodies, and the router cannot give them to another process.  So the
+ * context stops gracefully, and the script runs again, as a new PHP request,
+ * for the requests that are left.  It does not run without a request to
+ * serve, nor again after a run that served none, so this ends.
  */
 static int
 nxt_php_worker_run(void)
 {
-    int                      status, err;
-    const char               *filename;
+    int                      ret, status;
     nxt_php_worker_t         *w;
-    zend_file_handle         file_handle;
-    nxt_php_run_ctx_t        *ctx;
     nxt_unit_request_info_t  *req;
+
+    w = &nxt_php_worker;
+    status = 0;
+
+    for ( ;; ) {
+        ret = nxt_php_worker_script();
+
+        if (w->quit) {
+            break;
+        }
+
+        /* The status of the first run that failed. */
+        if (status == 0) {
+            status = ret;
+        }
+
+        /* It has been reported. */
+        if (!w->called) {
+            break;
+        }
+
+        if (w->served) {
+            nxt_unit_ctx_quit(nxt_php_unit_ctx);
+
+            /* The request handler parks a request: no script runs. */
+            while (!w->quit && w->parked == NULL) {
+                if (nxt_unit_run_once(nxt_php_unit_ctx) == NXT_UNIT_ERROR) {
+                    w->quit = 1;
+                }
+            }
+        }
+
+        if (!w->served || w->parked == NULL) {
+            nxt_unit_log(nxt_php_unit_ctx,
+                         (ret == 0) ? NXT_UNIT_LOG_NOTICE : NXT_UNIT_LOG_WARN,
+                         "PHP worker script ended with status %d, the worker "
+                         "exits", ret);
+            break;
+        }
+
+        nxt_unit_log(nxt_php_unit_ctx,
+                     (ret == 0) ? NXT_UNIT_LOG_NOTICE : NXT_UNIT_LOG_WARN,
+                     "PHP worker script ended with status %d, it runs again "
+                     "for the requests that the worker holds", ret);
+    }
+
+    /*
+     * No script serves the requests that are left.  Each is read to its end
+     * and gets an error: if the process just exited, the router would miss
+     * one that has not been acknowledged for two deadlines.
+     */
+    nxt_unit_ctx_quit(nxt_php_unit_ctx);
+
+    for ( ;; ) {
+        while ((req = nxt_php_worker_unpark()) != NULL) {
+            nxt_unit_req_warn(req, "PHP worker script ended, the request is "
+                              "not processed");
+
+            nxt_unit_request_done(req, NXT_UNIT_ERROR);
+        }
+
+        if (w->quit) {
+            break;
+        }
+
+        if (nxt_unit_run_once(nxt_php_unit_ctx) == NXT_UNIT_ERROR) {
+            break;
+        }
+    }
+
+    return status;
+}
+
+
+/*
+ * Runs the worker script once, as one PHP request, and returns its exit
+ * status.
+ */
+static int
+nxt_php_worker_script(void)
+{
+    int                status, err;
+    const char         *filename;
+    nxt_php_worker_t   *w;
+    zend_file_handle   file_handle;
+    nxt_php_run_ctx_t  *ctx;
 
     w = &nxt_php_worker;
     ctx = &w->ctx;
 
     nxt_memzero(ctx, sizeof(nxt_php_run_ctx_t));
+
+    w->called = 0;
+    w->left = 0;
+    w->in_call = 0;
+    w->handled = 0;
+    w->served = 0;
+    w->ended = 0;
+    w->bailout = 0;
+    w->reports = 0;
 
     ctx->root = &w->target->root;
     ctx->index = &w->target->index;
@@ -4090,6 +4691,21 @@ nxt_php_worker_run(void)
         return 1;
     }
 
+#if (NXT_PHP_OPCACHE_RESTART)
+    if (nxt_php_opcache_restarts != NULL) {
+        w->restarts = __atomic_load_n(nxt_php_opcache_restarts,
+                                      __ATOMIC_RELAXED);
+
+        /*
+         * Another worker still holds the cache, so this process runs without
+         * OPcache.  It serves one request and leaves too.
+         */
+        if (nxt_php_opcache_restart_pending()) {
+            w->restarts--;
+        }
+    }
+#endif
+
     /*
      * Once: classic mode sets the directory on every request, a worker
      * keeps it as it keeps all its state, a chdir() of the script included.
@@ -4097,7 +4713,7 @@ nxt_php_worker_run(void)
     nxt_php_vcwd_chdir(NULL, ctx->script_dirname.start);
 
     /*
-     * The script is opened once for the process, so the OPcache gate of
+     * The script is opened once for each run, so the OPcache gate of
      * nxt_php_execute() would save nothing.
      */
     zend_stream_init_filename(&file_handle, filename);
@@ -4155,29 +4771,13 @@ nxt_php_worker_run(void)
         ctx->req = NULL;
     }
 
-    while ((req = nxt_php_worker_unpark()) != NULL) {
-        nxt_unit_req_warn(req, "PHP worker script ended, the request is not "
-                          "processed");
-
-        nxt_unit_request_done(req, NXT_UNIT_ERROR);
-    }
-
-    if (w->quit) {
-        return 0;
-    }
-
-    if (!w->called) {
+    if (!w->called && !w->quit) {
         nxt_unit_alert(nxt_php_unit_ctx, "PHP worker script \"%s\" ended "
                        "without a call to unit_handle_request(), "
                        "the worker exits", filename);
 
         return (status != 0) ? status : 1;
     }
-
-    nxt_unit_log(nxt_php_unit_ctx,
-                 (status == 0) ? NXT_UNIT_LOG_NOTICE : NXT_UNIT_LOG_WARN,
-                 "PHP worker script ended with status %d, the worker exits",
-                 status);
 
     return status;
 }
