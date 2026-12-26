@@ -35,6 +35,26 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
        RUSTSEC-2026-0693: in the worst case a guest could crash the host or
        corrupt its memory.
 
+    *) Change: the router logs a warning when processes that have not
+       exited after a QUIT make an application run more processes than
+       the configured "max". The limit remains soft.
+
+    *) Change: the prototype process takes a private copy of the RPC
+       stream counter before loading a built-in language module.
+
+    *) Change: a worker thread can reuse memory for HTTP request objects,
+       reducing repeated memory mappings on musl. The per-thread pool
+       cache can now keep up to 192 KiB instead of 128 KiB.
+
+    *) Bugfix: the Node.js module now replaces CR, LF and NUL in response
+       headers with a space in values and an underscore in names, and
+       logs a warning.
+
+    *) Bugfix: a control request or an application start could wait
+       indefinitely when a busy port had no memory to queue an RPC
+       reply. A small reserve now lets the port queue replies that
+       carry neither a buffer nor a file descriptor.
+
     *) Bugfix: unitd did not exit when it could not create the pid file. The
        reason was not logged, and the main process stayed, with the control
        socket bound and no other process started. The failure is now logged
