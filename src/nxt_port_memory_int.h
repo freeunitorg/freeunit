@@ -137,7 +137,27 @@ struct nxt_port_mmap_handler_s {
     nxt_port_mmap_header_t  *hdr;
     nxt_atomic_t            use_count;
     nxt_fd_t                fd;
+
+    /*
+     * Who has to release each busy chunk of an outgoing segment, NULL for an
+     * incoming one.  It is the address of the buffer, which is even, from the
+     * allocation until the message is sent, and NXT_PORT_MMAP_HOLDER(pid)
+     * after that.  The receiver does not change the word when it releases the
+     * chunk, so the word means something only while the chunk is busy.  The
+     * segment header has no copy: the peers can write it, and libunit does
+     * not have to know about this.
+     */
+    nxt_atomic_t            *holders;
+
+    /*
+     * A process has this segment without the lock of nxt_port_mmap_fd_dup(),
+     * so nobody can tell when its chunks are out of use.  Under the mutex of
+     * the segments.
+     */
+    nxt_bool_t              unlocked;
 };
+
+#define NXT_PORT_MMAP_HOLDER(pid)  (((nxt_atomic_uint_t) (pid) << 1) | 1)
 
 /*
  * Element of nxt_process_t.incoming/outgoing, shared memory segment

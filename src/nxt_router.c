@@ -7694,6 +7694,9 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
     b = req_rpc_data->msg_info.buf;
 
     if (b != NULL) {
+        /* Only now it is known which process took it from the shared queue. */
+        nxt_port_mmap_buf_sent(app_port, b);
+
         /* First buffer is already sent.  Start from second. */
         b = b->next;
 
@@ -7788,6 +7791,16 @@ nxt_router_response_error_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
      * settle does nothing unless this request is one of those.
      */
     nxt_router_app_abandoned_settle(task, req_rpc_data);
+
+    /*
+     * nxt_router_app_port_close() has done this already.  But this engine
+     * could send more to the process until now, so do it again if it did.
+     */
+    if (msg->port_msg.type == _NXT_PORT_MSG_REMOVE_PID
+        && req_rpc_data->app != NULL)
+    {
+        nxt_port_mmaps_reclaim(task, &req_rpc_data->app->outgoing);
+    }
 
     /* TODO cancel message and return if cancelled. */
 
@@ -9165,6 +9178,8 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
     app = port->app;
 
     nxt_assert(app != NULL);
+
+    nxt_port_mmaps_reclaim(task, &app->outgoing);
 
     detached = 0;
 
@@ -11340,7 +11355,8 @@ nxt_router_prepare_msg(nxt_task_t *task, nxt_http_request_t *r,
             } else {
                 free_size = nxt_buf_mem_free_size(&buf->mem);
                 if (free_size < size
-                    && nxt_port_mmap_increase_buf(task, buf, size, 1)
+                    && nxt_port_mmap_increase_buf(task, &app->outgoing, buf,
+                                                  size, 1)
                        == NXT_OK)
                 {
                     free_size = nxt_buf_mem_free_size(&buf->mem);
@@ -12012,8 +12028,11 @@ static nxt_int_t
 nxt_router_send_mmap(nxt_task_t *task, nxt_port_t *port,
     const nxt_router_reply_t *reply)
 {
-    nxt_fd_t          fd;
-    nxt_port_mmaps_t  *mmaps;
+    nxt_fd_t                 fd, own_fd;
+    nxt_int_t                ret;
+    nxt_uint_t               type;
+    nxt_port_mmaps_t         *mmaps;
+    nxt_port_mmap_handler_t  *mmap_handler;
 
     mmaps = &port->app->outgoing;
     nxt_thread_mutex_lock(&mmaps->mutex);
@@ -12030,13 +12049,29 @@ nxt_router_send_mmap(nxt_task_t *task, nxt_port_t *port,
         return NXT_ERROR;
     }
 
-    fd = mmaps->elts[reply->id].mmap_handler->fd;
+    mmap_handler = mmaps->elts[reply->id].mmap_handler;
+
+    fd = mmap_handler->fd;
+    own_fd = nxt_port_mmap_fd_dup(task, mmap_handler, port->pid);
 
     nxt_thread_mutex_unlock(&mmaps->mutex);
 
     nxt_debug(task, "get mmap %PI:%d found", port->pid, (int) reply->id);
 
-    return nxt_port_socket_write(task, port, NXT_PORT_MSG_MMAP, fd, 0, 0, NULL);
+    type = NXT_PORT_MSG_MMAP;
+
+    if (nxt_fast_path(own_fd != -1)) {
+        fd = own_fd;
+        type |= NXT_PORT_MSG_CLOSE_FD;
+    }
+
+    ret = nxt_port_socket_write(task, port, type, fd, 0, 0, NULL);
+
+    if (nxt_slow_path(ret != NXT_OK && own_fd != -1)) {
+        nxt_fd_close(own_fd);
+    }
+
+    return ret;
 }
 
 
