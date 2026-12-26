@@ -635,6 +635,11 @@ static nxt_conf_map_t  nxt_http_route_action_conf[] = {
         offsetof(nxt_http_action_conf_t, set_headers)
     },
     {
+        nxt_string("access_log"),
+        NXT_CONF_MAP_PTR,
+        offsetof(nxt_http_action_conf_t, access_log)
+    },
+    {
         nxt_string("pass"),
         NXT_CONF_MAP_PTR,
         offsetof(nxt_http_action_conf_t, pass)
@@ -727,6 +732,12 @@ nxt_http_action_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
         if (nxt_slow_path(ret != NXT_OK)) {
             return ret;
         }
+    }
+
+    if (acf.access_log != NULL) {
+        action->access_log = nxt_conf_get_boolean(acf.access_log)
+                             ? NXT_HTTP_ACTION_LOG_ON
+                             : NXT_HTTP_ACTION_LOG_OFF;
     }
 
     if (acf.ret != NULL) {
@@ -1690,7 +1701,7 @@ nxt_http_route_handler(nxt_task_t *task, nxt_http_request_t *r,
         if (action != NULL) {
 
             if (action != NXT_HTTP_ACTION_ERROR) {
-                r->action = action;
+                nxt_http_request_action_set(r, action);
             }
 
             return action;

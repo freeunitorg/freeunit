@@ -1278,7 +1278,7 @@ nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data)
     if (!r->logged) {
         r->logged = 1;
 
-        if (rtcf->access_log != NULL) {
+        if (rtcf->access_log != NULL && !r->access_log_off) {
             access_log = rtcf->access_log;
 
             /* -1 means that the condition could not be rendered: no record. */
