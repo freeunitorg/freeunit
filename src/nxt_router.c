@@ -435,6 +435,8 @@ static void nxt_router_req_headers_ack_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, nxt_request_rpc_data_t *req_rpc_data);
 static void nxt_router_listen_socket_release(nxt_task_t *task,
     nxt_socket_conf_t *skcf);
+static void nxt_router_listen_socket_lost(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg, nxt_sockaddr_t *sa);
 static void nxt_router_listen_socket_unlink(nxt_task_t *task,
     nxt_sockaddr_t *sa);
 
@@ -2655,6 +2657,9 @@ fail:
 
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            b->completion_handler, task, b, b->parent);
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, 0, NULL);
     }
 }
 
@@ -5245,14 +5250,7 @@ nxt_router_listen_socket_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_debug(task, "%*s", out->mem.free - out->mem.pos, out->mem.pos);
 #endif
 
-    /*
-     * An error of main has a message.  Without one, the socket was made but
-     * its descriptor did not arrive: remove its file.
-     */
-    if (msg->size == 0) {
-        nxt_router_listen_socket_unlink(task,
-                                        rpc->socket_conf->listen->sockaddr);
-    }
+    nxt_router_listen_socket_lost(task, msg, rpc->socket_conf->listen->sockaddr);
 
     nxt_router_conf_error(task, tmcf);
 }
@@ -6540,6 +6538,14 @@ nxt_router_test_listen_socket_create(nxt_task_t *task, nxt_joint_job_t *job,
 
 
 void
+nxt_router_test_listen_socket_lost(nxt_task_t *task, nxt_port_recv_msg_t *msg,
+    nxt_sockaddr_t *sa)
+{
+    nxt_router_listen_socket_lost(task, msg, sa);
+}
+
+
+void
 nxt_router_test_listen_socket_update(nxt_task_t *task, nxt_joint_job_t *job,
     nxt_socket_conf_joint_t *joint)
 {
@@ -6800,6 +6806,22 @@ nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
     nxt_router_listen_socket_unlink(task, ls->sockaddr);
 
     nxt_free(ls);
+}
+
+
+/*
+ * An error without a message: the socket was made, but its descriptor did not
+ * arrive, so its file is removed.  The reply port is 1 if main could not make
+ * the socket and had no memory for the message.
+ */
+
+static void
+nxt_router_listen_socket_lost(nxt_task_t *task, nxt_port_recv_msg_t *msg,
+    nxt_sockaddr_t *sa)
+{
+    if (msg->size == 0 && msg->port_msg.reply_port == 0) {
+        nxt_router_listen_socket_unlink(task, sa);
+    }
 }
 
 

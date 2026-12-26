@@ -47,11 +47,10 @@
  * it goes to main alone as REMOVE_CHILD_PID.  The router must still see
  * nothing but the RPC error.
  *
- * The answer itself can fail to be written -- a full port queue or a failed
- * allocation, neither of which leaves anything for the initiator -- and then
- * ->stream must survive so that the REMOVE_PID carries it and the router turns
- * it into the RPC error the way it always has for a CREATED child.  Clearing
- * it regardless would rebuild the wedge, silently.
+ * The answer needs no free memory (nxt_port_msg_reserve()).  Only a write
+ * that the socket refuses can leave nothing behind; then ->stream must survive
+ * so that the REMOVE_PID carries it and the router turns it into the RPC error
+ * the way it always has for a CREATED child.
  *
  * All four cases are driven against one router port and one main port,
  * because the point is the split between them.
@@ -243,7 +242,7 @@ nxt_proto_creating_wedge_test(nxt_thread_t *thr)
     }
 
     router_port->pair[0] = -1;
-    router_port->pair[1] = -1;
+    router_port->pair[1] = dup(0);
     router_port->socket.fd = -1;
 
     /*
@@ -260,7 +259,7 @@ nxt_proto_creating_wedge_test(nxt_thread_t *thr)
     }
 
     main_port->pair[0] = -1;
-    main_port->pair[1] = -1;
+    main_port->pair[1] = dup(0);
     main_port->socket.fd = -1;
 
     /* The child being reaped.  Deliberately not in rt->processes: a
@@ -393,16 +392,9 @@ nxt_proto_creating_wedge_test(nxt_thread_t *thr)
     nxt_proto_wedge_drain(task, main_port);
 
     /*
-     * The same child, but the RPC error cannot be written.  The prototype
-     * maps no queue for a router port, so nxt_port_socket_write() answers
-     * NXT_ERROR here -- nxt_port_msg_chk_insert() failing to allocate -- and
-     * leaves nothing behind for the initiator.  Clearing ->stream regardless
-     * would send a streamless REMOVE_PID and restore the wedge with no
-     * diagnostic at all.  The stream must survive the failed write instead,
-     * so that the REMOVE_PID carries it and nxt_router_remove_pid_handler()
-     * turns it into the RPC error -- the fallback the CREATED case below has
-     * always relied on.  Only the allocation failure can be injected here; it
-     * exercises the same discarded return.
+     * The same child, but the allocation of the RPC error fails.  The bare
+     * error needs no memory (nxt_port_msg_reserve()) and is queued, so
+     * ->stream is cleared and the REMOVE_PID that follows is streamless.
      */
 
     process->state = NXT_PROCESS_STATE_CREATING;
@@ -414,21 +406,31 @@ nxt_proto_creating_wedge_test(nxt_thread_t *thr)
 
     nxt_port_test_msg_alloc_failures(0);
 
-    expect[0].type = _NXT_PORT_MSG_REMOVE_PID;
+    expect[0].type = _NXT_PORT_MSG_RPC_ERROR;
     expect[0].stream = NXT_PROTO_WEDGE_UNSENT_STREAM;
-    expect[0].pid = process->pid;
+    expect[0].pid = 0;
+    expect[1].type = _NXT_PORT_MSG_REMOVE_PID;
+    expect[1].stream = 0;
+    expect[1].pid = process->pid;
 
-    ret = nxt_proto_wedge_expect(thr, router_port, expect, 1,
+    ret = nxt_proto_wedge_expect(thr, router_port, expect, 2,
                                  "a child whose start error could not be "
                                  "written", "start initiator");
     if (nxt_slow_path(ret != NXT_OK)) {
         goto done;
     }
 
-    ret = nxt_proto_wedge_expect(thr, main_port, expect, 1,
+    ret = nxt_proto_wedge_expect(thr, main_port, &expect[1], 1,
                                  "a child whose start error could not be "
                                  "written", "main process");
     if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    if (nxt_slow_path(process->stream != 0)) {
+        nxt_log_alert(thr->log, "proto creating wedge test: the answered "
+                      "start request is still armed on the process");
+        ret = NXT_ERROR;
         goto done;
     }
 
@@ -436,24 +438,10 @@ nxt_proto_creating_wedge_test(nxt_thread_t *thr)
     nxt_proto_wedge_drain(task, main_port);
 
     /*
-     * Both at once: pid-isolated, and the RPC error cannot be written.  This
-     * is the one combination nothing can recover locally -- the direct answer
-     * is the only vehicle under isolation, and the REMOVE_PID that covers the
-     * failed write otherwise cannot be sent, because ->pid is the
-     * namespace-local one.
-     *
-     * What must not happen is a repair that looks like one: broadcasting that
-     * pid anyway would ask the router to remove whatever unrelated process
-     * holds the number.  So the router must stay silent here, and main gets
-     * REMOVE_CHILD_PID -- the injected failure is spent on the RPC error, so
-     * the report itself is written.
-     *
-     * The start RPC is left armed, which the code says out loud.  It is
-     * retired when the prototype itself dies -- the router keys that RPC on
-     * the prototype (nxt_port_rpc_ex_set_peer(), src/nxt_router.c), so the
-     * REMOVE_PID main sends for it reaches nxt_port_rpc_remove_peer() --
-     * or sooner by "limits": {"start_timeout"} where the application sets
-     * one.  ->stream is still cleared, since nothing may carry it later.
+     * Both at once: pid-isolated and the allocation of the RPC error fails.
+     * The error needs no free memory and still goes to the router, so the
+     * start is answered directly; main gets REMOVE_CHILD_PID, and no
+     * REMOVE_PID with the namespace-local pid may reach the router.
      */
 
     rt->is_pid_isolated = 1;
@@ -467,7 +455,11 @@ nxt_proto_creating_wedge_test(nxt_thread_t *thr)
 
     nxt_port_test_msg_alloc_failures(0);
 
-    ret = nxt_proto_wedge_expect(thr, router_port, expect, 0,
+    expect[0].type = _NXT_PORT_MSG_RPC_ERROR;
+    expect[0].stream = NXT_PROTO_WEDGE_STUCK_STREAM;
+    expect[0].pid = 0;
+
+    ret = nxt_proto_wedge_expect(thr, router_port, expect, 1,
                                  "a pid-isolated child whose start error "
                                  "could not be written", "start initiator");
     if (nxt_slow_path(ret != NXT_OK)) {
@@ -544,8 +536,8 @@ done:
      * ownership path rather than by destroying those pools directly --
      * nxt_port_mp_cleanup() asserts the descriptors are gone and the use
      * count is zero, so nxt_mp_destroy() here would abort a debug build while
-     * looking clean in a release one.  nxt_port_close() is a no-op on the
-     * -1 descriptors the fixture set; nxt_runtime_port_remove() drops the
+     * looking clean in a release one.  nxt_port_close() closes the
+     * descriptor of the fixture; nxt_runtime_port_remove() drops the
      * rt->ports reference, which is the last one, and frees the port.
      */
 

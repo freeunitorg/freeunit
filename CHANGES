@@ -35,26 +35,6 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
        RUSTSEC-2026-0693: in the worst case a guest could crash the host or
        corrupt its memory.
 
-    *) Change: the router logs a warning when processes that have not
-       exited after a QUIT make an application run more processes than
-       the configured "max". The limit remains soft.
-
-    *) Change: the prototype process takes a private copy of the RPC
-       stream counter before loading a built-in language module.
-
-    *) Change: a worker thread can reuse memory for HTTP request objects,
-       reducing repeated memory mappings on musl. The per-thread pool
-       cache can now keep up to 192 KiB instead of 128 KiB.
-
-    *) Bugfix: the Node.js module now replaces CR, LF and NUL in response
-       headers with a space in values and an underscore in names, and
-       logs a warning.
-
-    *) Bugfix: a control request or an application start could wait
-       indefinitely when a busy port had no memory to queue an RPC
-       reply. A small reserve now lets the port queue replies that
-       carry neither a buffer nor a file descriptor.
-
     *) Bugfix: unitd did not exit when it could not create the pid file. The
        reason was not logged, and the main process stayed, with the control
        socket bound and no other process started. The failure is now logged
@@ -485,6 +465,24 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
        requests in the last "idle_timeout" before each 49.7 days of system
        uptime.
 
+    *) Bugfix: unitd stayed running and served nothing when the discovery
+       process failed before it reported the language modules, for example
+       as root without the SETGID capability. A request to the control API
+       hung. The failure is now logged, and unitd exits with status 1.
+
+    *) Bugfix: an unitd that runs without the capability to switch users
+       refused an application whose "user" or "group" was the one unitd runs
+       as, when that was not the default user. It accepted the default user
+       instead. It now accepts both.
+
+    *) Bugfix: the Node.js module sent a CR, LF or NUL in a response header
+       name or value as is; such a byte is now replaced, with a space in a
+       value and "_" in a name, and a warning is logged.
+
+    *) Bugfix: the control API or a request could get no answer if there was
+       no free memory to queue an answer between the processes of the
+       server.
+
     *) Bugfix: the "access" "filesystem" array of a "wasm" or
        "wasm-wasi-component" application accepted entries that are not
        strings or have a NUL. The control API now rejects them. A stored
@@ -503,6 +501,9 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
     *) Bugfix: unitd did not log why it could not open its log file at start
        or at log rotation, or why it did not use a stored certificate or
        script.
+
+    *) Change: the router keeps the memory of the request object for the
+       next request; this can save CPU on systems with musl.
 
     *) Change: the mounts of a "rootfs" are made in a mount namespace of the
        application. They are not visible on the host, and applications with
@@ -530,6 +531,14 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
     *) Change: Java: request.login() is deprecated: the server has no login
        mechanism and does not check the password. A warning is now logged;
        in 1.38 the call will throw ServletException.
+
+    *) Change: the prototype process takes a private copy of the RPC stream
+       counter before loading a built-in language module.
+
+    *) Change: when a new process becomes ready, the router warns if the
+       total exceeds "max" and includes processes that gave up their slots
+       after a QUIT but have not exited. It warns only once until the last
+       such process exits. The limit remains soft.
 
     *) Change: announced for 1.38. The "java-26" Docker images will no
        longer be built: Java 26 is past its upstream end of life. Use

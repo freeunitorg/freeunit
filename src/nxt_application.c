@@ -1932,32 +1932,14 @@ nxt_proto_child_exited(nxt_task_t *task, nxt_process_t *process)
              * cleared only once the answer has actually been written or
              * queued, which is what makes the REMOVE_PID below streamless.
              *
-             * Three failures reach this call site, and none of them leaves
-             * a message behind.  The prototype maps no queue for a router
-             * port -- nxt_app_new_port_handler() closes the queue descriptor
-             * every NEW_PORT carries, and main maps a queue only for an
-             * application port -- so nxt_port_socket_write2() never takes
-             * the shared-ring path that answers NXT_AGAIN.  What is left is
-             * nxt_port_msg_chk_insert() failing to allocate; an inline
-             * write that hit EAGAIN with no memory left to hold it for a
-             * later attempt; and an inline write to a router port whose
-             * peer has died.
-             *
-             * Keeping ->stream then lets the REMOVE_PID carry it, and
-             * nxt_router_remove_pid_handler() turns that into the same RPC
-             * error -- the fallback the CREATED path has always used.
-             * Clearing it regardless would leave the start RPC armed and
-             * rebuild the wedge this function exists to close, silently.
-             *
-             * That fallback is a second chance, not a guarantee: the
-             * REMOVE_PID allocates a buffer and a message of its own from
-             * the same pools and can fail the same way, and then only the
-             * application's "limits.start_timeout" retires the start.  The
-             * alert below is what makes that case visible instead of
-             * silent.  After an EAGAIN, REMOVE_PID cannot rescue it either:
-             * the same EAGAIN cleared write_ready, so REMOVE_PID is queued
-             * rather than sent, and the error handler that runs next drains
-             * it too.
+             * The write fails if the peer has died, or if there is no memory
+             * and all messages of nxt_port_msg_reserve() are in use.  Neither
+             * leaves a message behind.  Then ->stream is kept, the REMOVE_PID
+             * carries it, and nxt_router_remove_pid_handler() turns it into
+             * the same RPC error.  That is a second chance, not a guarantee:
+             * the REMOVE_PID can fail the same way, and then only
+             * "limits.start_timeout" ends the start.  The alert below makes
+             * this case visible.
              */
             if (nxt_fast_path(ret == NXT_OK)) {
                 process->stream = 0;
@@ -1983,14 +1965,10 @@ nxt_proto_child_exited(nxt_task_t *task, nxt_process_t *process)
     /*
      * Under pid isolation the direct answer is the only vehicle: ->pid is the
      * namespace-local one, so no REMOVE_PID may be sent for this child at
-     * all.  When that answer could not be allocated above, the start RPC is
-     * therefore left armed.  What retires it then is the prototype's own
-     * death -- the router keys that RPC on the process it sent START_PROCESS
-     * to (nxt_port_rpc_ex_set_peer(), src/nxt_router.c), so main's REMOVE_PID
-     * for the prototype reaches nxt_port_rpc_remove_peer() -- or, sooner and
-     * per application, "limits": {"start_timeout"}, which defaults to none.
-     * Closing it here needs an answer that cannot fail to allocate, which
-     * this layer has no way to reserve; tracked with the record leak in #310.
+     * all.  If that answer could not be written above, the start RPC is left
+     * armed until the prototype dies (nxt_port_rpc_remove_peer()) or
+     * "limits": {"start_timeout"} expires.  The record leak is tracked in
+     * #310.
      */
 
     if (nxt_slow_path(rt->is_pid_isolated)) {

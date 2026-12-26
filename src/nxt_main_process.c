@@ -180,6 +180,7 @@ const nxt_sig_event_t  nxt_main_process_signals[] = {
 nxt_uint_t  nxt_conf_ver;
 
 static nxt_bool_t  nxt_exiting;
+static nxt_bool_t  nxt_main_modules_reported;
 
 static nxt_main_store_t  nxt_main_store;
 
@@ -1531,8 +1532,14 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * The worker waits for a reply on the port that main took.  If no
      * RPC_READY went out, send it RPC_ERROR there, as for a refusal.
      */
-    if (nxt_slow_path(!replied && taken)) {
-        nxt_main_process_whoami_refuse(task, port->pair[1], msg, pprocess);
+    if (nxt_slow_path(!replied)) {
+        if (taken) {
+            nxt_main_process_whoami_refuse(task, port->pair[1], msg,
+                                           pprocess);
+        } else {
+            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                         -1, msg->port_msg.stream, 0, NULL);
+        }
     }
 
 fail:
@@ -1584,8 +1591,9 @@ nxt_main_process_whoami_ready(nxt_task_t *task, nxt_port_t *port,
  * was created by the prototype that the message names, as a worker's port
  * is (nxt_process_start()).  Elsewhere the sender is not told.
  *
- * The message is one header with no payload, sent once and not queued: the
- * descriptor is not a port of main, and it is closed right after this call.
+ * The message is one header with no payload, sent once and not queued.  A
+ * socket that came with the WHOAMI is not a port of main, and it is closed
+ * right after this call.  A port that main has just taken is still empty.
  * The send does not block, so that a sender cannot stall main.  If the send
  * fails, the sender is not told; main logs that.
  */
@@ -2095,6 +2103,32 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
 
                 nxt_process_close_ports(task, process);
 
+                if (init.type == NXT_PROCESS_DISCOVERY
+                    && !nxt_main_modules_reported)
+                {
+                    /*
+                     * Main starts the controller and the router only when
+                     * discovery reports the modules, see
+                     * nxt_main_port_modules_handler(), and discovery is
+                     * not restarted.  Without this exit, main would stay
+                     * up with a control socket that no process accepts
+                     * on.  A unitd that runs as root without CAP_SETUID
+                     * or CAP_SETGID ends here: discovery cannot switch
+                     * to the unprivileged user.  The exit code does not
+                     * matter: a discovery that is stopped by SIGTERM
+                     * exits with 0, and one that did its work exits only
+                     * after main got the report.
+                     */
+                    nxt_alert(task, "discovery process %PI ended before "
+                              "it reported the modules, exiting", pid);
+
+                    nxt_main_start_exit(task);
+
+                    nxt_runtime_quit(task, 1);
+
+                    continue;
+                }
+
                 if (init.type == NXT_PROCESS_CONTROLLER
                     && rt->config_file != NULL
                     && WIFEXITED(status)
@@ -2186,6 +2220,7 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_buf_t               *b, *out;
     nxt_port_t              *port;
     nxt_sockaddr_t          *sa;
+    nxt_port_id_t           no_socket;
     nxt_port_msg_type_t     type;
     nxt_listening_socket_t  ls;
     u_char                  message[2048];
@@ -2251,8 +2286,15 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         type = NXT_PORT_MSG_RPC_ERROR;
     }
 
+    /*
+     * An error may have to go without a message.  No reply is expected to it,
+     * so its reply port tells the router if there is no socket: 1.  With 0 the
+     * router asks to remove the file of the socket.
+     */
+    no_socket = (ls.socket == -1);
+
     if (nxt_port_socket_write(task, port, type, ls.socket, msg->port_msg.stream,
-                              0, out)
+                              no_socket, out)
         != NXT_OK)
     {
         /*
@@ -2274,6 +2316,9 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
                                out->completion_handler, task, out,
                                out->parent);
         }
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, no_socket, NULL);
     }
 }
 
@@ -2795,6 +2840,8 @@ nxt_main_port_modules_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 fail:
 
     nxt_mp_destroy(mp);
+
+    nxt_main_modules_reported = 1;
 
     ret = nxt_process_init_start(task, nxt_controller_process);
     if (ret == NXT_OK) {
@@ -3959,15 +4006,19 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_fast_path(port != NULL)) {
         if (nxt_port_socket_write(task, port, type, file.fd,
                                   msg->port_msg.stream, 0, NULL)
-            != NXT_OK
-            && file.fd != -1)
+            != NXT_OK)
         {
             /*
              * Port layer never took ownership of the fd (e.g. malloc
              * failure inside nxt_port_msg_alloc); close it explicitly to
              * avoid leaking the open file in the main process.
              */
-            nxt_file_close(task, &file);
+            if (file.fd != -1) {
+                nxt_file_close(task, &file);
+            }
+
+            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                         -1, msg->port_msg.stream, 0, NULL);
         }
 
     } else if (file.fd != -1) {
