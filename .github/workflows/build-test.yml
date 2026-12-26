@@ -37,11 +37,11 @@ env:
   # OpenSSL patch version built from source (see "Build OpenSSL" step). Only the
   # patch level lives here; the 3.5 "slot" (/opt/openssl-3.5, OPENSSL35_* vars)
   # is stable across patch bumps and intentionally not templated.
-  OPENSSL_VERSION: 3.5.9
+  OPENSSL_VERSION: 3.5.10
   # SHA256 of openssl-${OPENSSL_VERSION}.tar.gz, from
-  # https://github.com/openssl/openssl/releases/tag/openssl-3.5.9 and the
+  # https://github.com/openssl/openssl/releases/tag/openssl-3.5.10 and the
   # .sha256 file next to the tarball on openssl.org.  Bump both together.
-  OPENSSL_SHA256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+  OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
   # The OpenSSL major that the Fedora container in hardening-strict-fedora is
   # expected to bring.  Fedora 45 ships the 4.0 line, so a 4.1 stays covered
   # while a 5.0 is a decision to take and a 3.x means the container moved.
