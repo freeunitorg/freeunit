@@ -422,6 +422,50 @@ nxt_file_owner_ids(const char *owner, const char *group, uid_t *uid,
 }
 
 
+/* <linux/un.h> has this ioctl, but it cannot be used with <sys/un.h>. */
+
+#if (NXT_LINUX && !defined SIOCUNIXFILE && defined SIOCPROTOPRIVATE)
+#define SIOCUNIXFILE  (SIOCPROTOPRIVATE + 0)
+#endif
+
+
+#if defined(O_PATH) && defined(AT_EMPTY_PATH)
+
+/*
+ * On Linux 4.13 and later, a process that has CAP_NET_ADMIN can get
+ * a descriptor of the file of a Unix socket from the socket.  1.38 changes
+ * only a file that it can check this way.
+ */
+
+static nxt_bool_t
+nxt_file_socket_checkable(nxt_fd_t s)
+{
+#if (NXT_LINUX)
+#if defined(SIOCUNIXFILE)
+    int  fd;
+
+    fd = ioctl(s, SIOCUNIXFILE);
+
+    if (fd != -1) {
+        (void) close(fd);
+        return 1;
+    }
+#endif
+
+    return 0;
+
+#else
+
+    /* Only Linux has SIOCUNIXFILE, so other systems get no warning. */
+
+    return 1;
+
+#endif
+}
+
+#endif
+
+
 /*
  * Sets the mode and the owner of a socket file that bind() has just made.
  * An id of -1 stays unchanged.
@@ -436,8 +480,8 @@ nxt_file_owner_ids(const char *owner, const char *group, uid_t *uid,
  */
 
 nxt_int_t
-nxt_file_socket_access(nxt_file_name_t *name, nxt_file_access_t access,
-    uid_t uid, gid_t gid)
+nxt_file_socket_access(nxt_fd_t s, nxt_file_name_t *name,
+    nxt_file_access_t access, uid_t uid, gid_t gid)
 {
     nxt_bool_t   chown_file;
 
@@ -474,6 +518,13 @@ nxt_file_socket_access(nxt_file_name_t *name, nxt_file_access_t access,
         nxt_thread_log_alert("\"%FN\" is not the socket that was created",
                              name);
         goto done;
+    }
+
+    if ((chmod_file || chown_file) && !nxt_file_socket_checkable(s)) {
+        nxt_thread_log_error(NXT_LOG_WARN, "deprecated: cannot check that "
+            "\"%FN\" is the socket that was created; FreeUnit 1.38 plans not "
+            "to change the mode or the owner of such a file.  The check needs "
+            "Linux 4.13 and CAP_NET_ADMIN", name);
     }
 
     if (chmod_file) {
