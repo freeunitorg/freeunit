@@ -994,6 +994,22 @@ throw ServletException.
 
 <change type="change">
 <para>
+the prototype process takes a private copy of the RPC stream counter
+before loading a built-in language module.
+</para>
+</change>
+
+<change type="change">
+<para>
+when a new process becomes ready, the router warns if the total exceeds
+"max" and includes processes that gave up their slots after a QUIT but
+have not exited.  It warns only once until the last such process exits.
+The limit remains soft.
+</para>
+</change>
+
+<change type="change">
+<para>
 announced for 1.38.  The "java-26" Docker images will no longer be built: Java
 26 is past its upstream end of life.  Use "java-27", or "java-25" for a
 long-term support version.  unitctl moves to
