@@ -5556,8 +5556,9 @@ nxt_router_test_http_request_error(nxt_task_t *task, void *obj, void *data)
 
 /*
  * "processes": {"max"} is a soft limit for processes that do not exit after a
- * QUIT: say so when it is passed, once until the last of them has exited.  Called after a new process is counted.
- * The counters are atomic and the caller need not hold app->mutex.
+ * QUIT: say so when it is passed, once until the last of them has exited.
+ * Called after a new process is counted.  The counters are atomic and the
+ * caller need not hold app->mutex.
  */
 
 static void
