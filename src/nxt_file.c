@@ -1036,6 +1036,39 @@ nxt_file_stderr(nxt_file_t *file)
 }
 
 
+/*
+ * A log can be a pipe, as "/dev/stderr" in a container.  Its descriptor is
+ * non-blocking, so a record is lost when the pipe is full, and a write of an
+ * application to its stderr fails with EAGAIN.  A larger pipe gives a slow
+ * reader more time.  The memory is used only while the pipe holds data.
+ *
+ * Nothing depends on the result: the size stays if the log is not a pipe, or
+ * if the system refuses a larger one.  A refusal is logged.
+ */
+
+#define NXT_FILE_PIPE_SIZE  (1024 * 1024)
+
+void
+nxt_file_pipe_grow(nxt_task_t *task, nxt_file_t *file)
+{
+#if defined(F_GETPIPE_SZ) && defined(F_SETPIPE_SZ)
+    int  size;
+
+    size = fcntl(file->fd, F_GETPIPE_SZ);
+
+    if (size == -1 || size >= NXT_FILE_PIPE_SIZE) {
+        return;
+    }
+
+    if (fcntl(file->fd, F_SETPIPE_SZ, NXT_FILE_PIPE_SIZE) == -1) {
+        nxt_log(task, NXT_LOG_NOTICE, "the pipe of log \"%FN\" stays at %d "
+                "bytes: fcntl(F_SETPIPE_SZ, %d) failed %E",
+                file->name, size, NXT_FILE_PIPE_SIZE, nxt_errno);
+    }
+#endif
+}
+
+
 nxt_int_t
 nxt_stderr_start(void)
 {
