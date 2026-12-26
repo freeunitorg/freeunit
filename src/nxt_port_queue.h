@@ -87,7 +87,14 @@ nxt_port_queue_send_pos(nxt_port_queue_t volatile *q, const void *p,
 
     i = nxt_atomic_fetch_add(&q->nitems, 1);
 
-    *notify = (i == 0);
+    /*
+     * A count of 0 means that the reader can be asleep.  So does a count
+     * below 0.  A sender that is killed between the enqueue above and the
+     * increment leaves the count one short for good: the reader takes the
+     * item and counts it down.  The count is also below 0 for a moment when
+     * the reader takes the item before the increment.
+     */
+    *notify = ((int32_t) i <= 0);
 
     return NXT_OK;
 }
@@ -133,6 +140,23 @@ nxt_port_queue_taken(nxt_port_queue_t volatile *q, nxt_nncq_atomic_t pos)
     }
 
     return (nxt_nncq_atomic_t) (pos - head) >= waiting;
+}
+
+
+/*
+ * Whether nxt_port_queue_recv() would find no item now.  Only the reader may
+ * call it: nobody else moves the head.  An item that is seen here was put in
+ * by a sender that had finished all it did before it.
+ */
+nxt_inline nxt_bool_t
+nxt_port_queue_is_empty(nxt_port_queue_t volatile *q)
+{
+    nxt_nncq_atomic_t  h, e;
+
+    h = nxt_nncq_head(&q->queue);
+    e = nxt_atomic_load_acquire(&q->queue.entries[nxt_nncq_map(&q->queue, h)]);
+
+    return nxt_nncq_cycle(&q->queue, e) != nxt_nncq_cycle(&q->queue, h);
 }
 
 

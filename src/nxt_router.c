@@ -2671,6 +2671,18 @@ nxt_router_app_process_remove_pid(nxt_task_t *task, nxt_port_t *port,
     u.data = data;
 
     nxt_port_rpc_remove_peer(task, port, u.removed_pid);
+
+    /*
+     * The process can have put a message or a READ_SOCKET marker into the
+     * empty queue of this engine port and gone before it sent the datagram.
+     * The queue is then not empty for the next senders, so they send no
+     * wake-up.  Read the port.
+     */
+    if (port->queue != NULL && port->pair[0] != -1
+        && port->socket.read_handler != NULL)
+    {
+        port->socket.read_handler(task, &port->socket, NULL);
+    }
 }
 
 

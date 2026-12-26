@@ -1931,10 +1931,10 @@ nxt_port_read_close(nxt_port_t *port)
 /*
  * Handles now every message that is already in the queue or the socket of
  * the port, on the engine that reads it.  The engine may not have seen the
- * socket event yet, so the socket is read until EAGAIN.  One limit: the read
- * stops at a READ_SOCKET mark whose socket message has not come yet, and the
- * queue messages behind that mark wait for it.  A port that does not read
- * yet, or no longer reads, is left alone.  Call it only from work
+ * socket event yet, so the socket is read until EAGAIN.  A READ_SOCKET mark
+ * whose socket message has not come yet does not stop the read: the queue
+ * messages behind it are handled.  A port that does not read yet, or no
+ * longer reads, is left alone.  Call it only from work
  * posted to that engine, never from a handler of the same port: there it
  * would handle the next messages before the current one is done.
  */
@@ -2242,16 +2242,47 @@ nxt_port_drop_ahead(nxt_port_t *port)
 }
 
 
+/*
+ * A sender puts a READ_SOCKET marker into the queue and then sends the
+ * datagram.  port->from_socket counts the markers taken from the queue whose
+ * datagram has not been read.  While it is above 0, the next datagram is
+ * handled at once.
+ *
+ * The datagram can come late, or never: its sender can be stopped, or killed
+ * before sendmsg().  A marker does not tell who sent it, so the reader cannot
+ * know which.  It does not have to, and the queue does not stop for it.  The
+ * order that the senders rely on is that a datagram is handled before the
+ * messages that its sender put into the queue later (nxt_unit_req_send()).
+ * A sender puts a message into the queue only after sendmsg() has returned
+ * for all its earlier datagrams.  So if there is an item in the queue, the
+ * reader first reads the socket until it is empty, and then takes that one
+ * item.  The item is not taken before the socket is read, because
+ * nxt_unit_req_queue_drain() sends a datagram as soon as its item is taken,
+ * and that datagram must not be handled before the item.
+ *
+ * With from_socket at 0 or below, the socket need not be read first.  At
+ * least as many datagrams have been read as markers taken, and datagrams are
+ * read in the order they were sent, each after its marker went in.  So a
+ * message that was sent after a datagram that is still unread has a marker
+ * ahead of it in the queue.
+ *
+ * A marker whose datagram never comes stays in from_socket for good.  It
+ * costs one more read of the socket for each item that is taken while
+ * from_socket is above 0.
+ */
+
 static void
 nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
 {
     ssize_t              n;
     nxt_buf_t            *b;
     nxt_int_t            ret;
+    nxt_bool_t           drained;
     nxt_port_t           *port;
     struct iovec         iov[2];
     nxt_recv_oob_t       oob;
     nxt_port_queue_t     *queue;
+    nxt_nncq_atomic_t    head, drained_head;
     nxt_port_recv_msg_t  msg, *smsg, older;
     uint8_t              qmsg[NXT_PORT_QUEUE_MSG_SIZE];
 
@@ -2262,6 +2293,9 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
 
     queue = port->queue;
     nxt_atomic_fetch_add(&queue->nitems, 1);
+
+    drained = 0;
+    drained_head = 0;
 
     for ( ;; ) {
 
@@ -2344,11 +2378,58 @@ nxt_port_queue_read_handler(nxt_task_t *task, void *obj, void *data)
             }
 
             n = -1;
-        }
 
-        if (n < 0 && !port->socket.read_ready) {
-            nxt_atomic_fetch_add(&queue->nitems, -1);
-            return;
+            if (!port->socket.read_ready) {
+
+                if (nxt_port_queue_is_empty(queue)) {
+                    nxt_atomic_fetch_add(&queue->nitems, -1);
+
+                    if (nxt_port_queue_is_empty(queue)) {
+                        return;
+                    }
+
+                    nxt_atomic_fetch_add(&queue->nitems, 1);
+                }
+
+                head = nxt_nncq_head(&queue->queue);
+
+                if (!drained || drained_head != head) {
+                    /*
+                     * Read the socket until EAGAIN clears read_ready.  That
+                     * is good for the item that is at the head now, and for
+                     * no other one.
+                     */
+                    drained = 1;
+                    drained_head = head;
+                    port->socket.read_ready = 1;
+
+                } else {
+                    n = nxt_port_queue_recv(queue, qmsg);
+
+                    if (nxt_slow_path(n < 0)) {
+                        /* Only a peer that breaks the queue causes it. */
+                        drained = 0;
+                        continue;
+                    }
+
+                    if (n == 1 && qmsg[0] == _NXT_PORT_MSG_READ_SOCKET) {
+                        /* The peer can put in any number of markers. */
+                        if (nxt_fast_path(port->from_socket
+                                          < NXT_INT32_T_MAX))
+                        {
+                            port->from_socket++;
+                        }
+
+                        nxt_debug(task, "port{%d,%d} %d: dequeue 1 "
+                                  "read_socket %d, the datagram of an "
+                                  "earlier one has not come",
+                                  (int) port->pid, (int) port->id,
+                                  port->socket.fd, port->from_socket);
+
+                        continue;
+                    }
+                }
+            }
         }
 
         b = nxt_port_buf_alloc(port);

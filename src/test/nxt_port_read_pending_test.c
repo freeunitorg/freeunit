@@ -17,10 +17,9 @@
  *     although the engine has not reported the socket event (read_ready is
  *     0);
  *   - a port that does not read is left alone;
- *   - a READ_SOCKET mark with no message in the socket stops the read.  The
- *     queue messages behind the mark stay in the queue until the socket
- *     message comes.  This is the limit of the function: it cannot read past
- *     the mark of another, live sender.
+ *   - a READ_SOCKET mark with no message in the socket does not stop the read.
+ *     The queue messages behind the mark are handled, and the mark stays
+ *     counted until its socket message comes.
  */
 
 #include <nxt_main.h>
@@ -272,10 +271,9 @@ nxt_port_read_pending_test(nxt_thread_t *thr)
     }
 
     /*
-     * The limit.  A live sender has put its mark in the queue and has not
-     * sent its message yet.  A queue message of the exited process is
-     * behind that mark.  The read stops at the mark, and the queue message
-     * stays in the queue.
+     * A live sender has put its mark in the queue and has not sent its
+     * message yet.  A queue message of the exited process is behind that
+     * mark.  The read finds the socket empty and takes the queue message.
      */
 
     if (nxt_slow_path(nxt_port_read_pending_test_mark(thr, queue) != NXT_OK
@@ -291,7 +289,7 @@ nxt_port_read_pending_test(nxt_thread_t *thr)
 
     nxt_port_read_pending(task, port);
 
-    if (nxt_port_read_pending_test_delivered != 0 || port->from_socket != 1) {
+    if (nxt_port_read_pending_test_delivered != 1 || port->from_socket != 1) {
         nxt_log_alert(thr->log, "port read pending test: behind a mark with "
                       "no socket message, %ui messages were handled and "
                       "from_socket is %d",
