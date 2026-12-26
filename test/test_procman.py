@@ -259,6 +259,7 @@ def test_python_restart(temp_dir):
     ), 'method incorrect'
 
 
+@pytest.mark.slow
 def test_python_restart_longstart():
     client.load(
         'restart',

@@ -256,6 +256,7 @@ def test_python_idle_reap_slow_exit(threads):
 
 
 @pytest.mark.parametrize('threads', [1, 4])
+@pytest.mark.slow
 def test_python_idle_reap_stuck_process(threads, skip_alert, wait_for_record):
     """The process does not exit after the QUIT: a thread that is not a
     daemon keeps the interpreter alive.  Its slot must be given back, so
@@ -368,6 +369,7 @@ def test_python_idle_reap_abandoned_script(skip_alert):
 
 
 @pytest.mark.parametrize('threads', [1, 4])
+@pytest.mark.slow
 def test_python_idle_reap_asgi_ignores_disconnect(threads, skip_alert):
     """The graceful QUIT waits for a request that never ends.  The process
     must get a QUIT that does not wait."""
@@ -387,6 +389,7 @@ def test_python_idle_reap_asgi_ignores_disconnect(threads, skip_alert):
         _kill(pid)
 
 
+@pytest.mark.slow
 def test_python_idle_reap_unread_message(skip_alert):
     """Shared memory is short, so the router sends SHM_ACK to each context.
     The one that has stopped never reads it.  The process must exit."""

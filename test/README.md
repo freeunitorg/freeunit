@@ -145,7 +145,32 @@ sudo pytest-3 --print-log --save-log test/
 
 # 8. Move the suite off the default base port 8080
 sudo pytest-3 --print-log --port 18080 test/
+
+# 9. Leave out the slow tests
+sudo pytest-3 --print-log -m "not slow" test/
+
+# 10. Run the suite in 4 processes at once
+sudo test/run-parallel.py -j 4
 ```
+
+### Slow tests and parallel runs
+
+The marker `slow` is on the tests that need 5 s or more on a 4-core x86-64
+machine. Most of them wait for a timeout of the server. A distribution that
+runs the suite when it builds a package can leave them out with
+`-m "not slow"`. CI runs all tests, so do not use the marker to hide a test
+that fails. Give the marker to a new test that needs 5 s or more, after you
+made its waits as short as the check allows.
+
+`test/run-parallel.py` splits the test files between several pytest processes
+and gives each process its own base port. Arguments after `--` go to pytest:
+
+```bash
+test/run-parallel.py -j 4 -- -m "not slow"
+```
+
+Do not use more processes than CPUs. Some tests measure time and fail on an
+overloaded machine.
 
 ### Base port (`--port`)
 
@@ -226,6 +251,7 @@ test/
 ├── pytest.ini            # pytest configuration
 ├── requirements.txt      # Python dependencies (pyOpenSSL, pytest)
 ├── run-local.sh          # Docker-based local test runner
+├── run-parallel.py       # Several pytest processes at once
 ├── unit/                 # Test utilities (HTTP helpers, status checks, logging)
 │   ├── port.py           # Base port map (--port)
 │   └── port_lint.py      # Finds port literals that bypass the map
