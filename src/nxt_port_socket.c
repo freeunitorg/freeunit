@@ -63,7 +63,7 @@ static void nxt_port_msg_fd_uncount(nxt_port_t *port,
 nxt_inline void nxt_port_msg_close_fd(nxt_port_send_msg_t *msg);
 nxt_inline void nxt_port_close_fds(nxt_fd_t *fd);
 static nxt_buf_t *nxt_port_buf_completion(nxt_task_t *task,
-    nxt_work_queue_t *wq, nxt_buf_t *b, size_t sent, nxt_bool_t mmap_mode);
+    nxt_port_t *port, nxt_buf_t *b, size_t sent, nxt_bool_t mmap_mode);
 static nxt_port_send_msg_t *nxt_port_msg_insert_tail(nxt_port_t *port,
     nxt_port_send_msg_t *msg);
 static void nxt_port_read_handler(nxt_task_t *task, void *obj, void *data);
@@ -451,11 +451,12 @@ nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port, nxt_uint_t type,
             }
 
             if (b != NULL && nxt_fast_path(res == NXT_OK)) {
+                b->mem.pos = b->mem.free;
+
                 if (qmsg.pm.mmap) {
                     b->is_port_mmap_sent = 1;
+                    nxt_port_mmap_buf_sent(port, b);
                 }
-
-                b->mem.pos = b->mem.free;
 
                 nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                                    b->completion_handler, task, b, b->parent);
@@ -1403,7 +1404,7 @@ next_fragment:
 
             nxt_port_msg_close_fd(msg);
 
-            msg->buf = nxt_port_buf_completion(task, wq, msg->buf, plain_size,
+            msg->buf = nxt_port_buf_completion(task, port, msg->buf, plain_size,
                                                m == NXT_PORT_METHOD_MMAP);
 
             if (msg->buf != NULL) {
@@ -1891,11 +1892,14 @@ nxt_port_close_fds(nxt_fd_t *fd)
 
 
 static nxt_buf_t *
-nxt_port_buf_completion(nxt_task_t *task, nxt_work_queue_t *wq, nxt_buf_t *b,
+nxt_port_buf_completion(nxt_task_t *task, nxt_port_t *port, nxt_buf_t *b,
     size_t sent, nxt_bool_t mmap_mode)
 {
-    size_t     size;
-    nxt_buf_t  *next;
+    size_t            size;
+    nxt_buf_t         *next;
+    nxt_work_queue_t  *wq;
+
+    wq = &task->thread->engine->fast_work_queue;
 
     while (b != NULL) {
 
@@ -1929,6 +1933,10 @@ nxt_port_buf_completion(nxt_task_t *task, nxt_work_queue_t *wq, nxt_buf_t *b,
                         b->file_pos += sent;
                     }
 
+                    if (b->is_port_mmap_sent) {
+                        nxt_port_mmap_buf_sent(port, b);
+                    }
+
                     break;
                 }
 
@@ -1937,6 +1945,10 @@ nxt_port_buf_completion(nxt_task_t *task, nxt_work_queue_t *wq, nxt_buf_t *b,
 
                 if (nxt_buf_is_file(b)) {
                     b->file_pos = b->file_end;
+                }
+
+                if (b->is_port_mmap_sent) {
+                    nxt_port_mmap_buf_sent(port, b);
                 }
 
                 sent -= size;
