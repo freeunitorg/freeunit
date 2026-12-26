@@ -346,7 +346,7 @@ nxt_port_mmap_read_test(nxt_thread_t *thr)
                                      PORT_MMAP_CHUNK_COUNT + i);
     }
 
-    (void) nxt_port_mmap_increase_buf(task, seg,
+    (void) nxt_port_mmap_increase_buf(task, &process->incoming, seg,
                                       nxt_buf_mem_free_size(&seg->mem)
                                       + 4 * PORT_MMAP_CHUNK_SIZE, 1);
 
