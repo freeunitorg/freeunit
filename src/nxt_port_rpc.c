@@ -69,6 +69,18 @@ nxt_port_rpc_test_set_stream_ident(uint32_t stream)
 }
 
 
+/*
+ * The current stream identifier.  The unshare test uses it to see whether a
+ * write from a forked child reaches this process.
+ */
+
+uint32_t
+nxt_port_rpc_test_stream_ident(void)
+{
+    return *nxt_stream_ident;
+}
+
+
 static nxt_bool_t
 nxt_port_rpc_test_should_fail(nxt_uint_t *failures)
 {
@@ -102,6 +114,36 @@ nxt_port_rpc_init(void)
 
     nxt_stream_ident = p;
     *nxt_stream_ident = 1;
+
+    return NXT_OK;
+}
+
+
+/*
+ * Give this process and its children a private copy of the stream counter.
+ * The shared one numbers the requests of the router.  A prototype and its
+ * workers need numbers that are unique only on their own ports.
+ */
+
+nxt_int_t
+nxt_port_rpc_unshare(void)
+{
+    void      *p;
+    uint32_t  stream;
+
+    stream = *nxt_stream_ident;
+
+    /* MAP_FIXED replaces the shared page with the private one. */
+
+    p = nxt_mem_mmap((void *) nxt_stream_ident, sizeof(*nxt_stream_ident),
+                     PROT_READ | PROT_WRITE,
+                     MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+
+    if (nxt_slow_path(p == MAP_FAILED)) {
+        return NXT_ERROR;
+    }
+
+    *nxt_stream_ident = stream;
 
     return NXT_OK;
 }

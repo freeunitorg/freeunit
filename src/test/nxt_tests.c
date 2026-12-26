@@ -686,6 +686,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_port_rpc_unshare_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_fd_event_change_test(thr) != NXT_OK) {
         return 1;
     }

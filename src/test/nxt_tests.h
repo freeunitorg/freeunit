@@ -88,6 +88,7 @@ nxt_int_t nxt_conf_map_bound_test(nxt_thread_t *thr);
 nxt_int_t nxt_conf_member_lookup_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_fail_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_reserve_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_rpc_unshare_test(nxt_thread_t *thr);
 nxt_int_t nxt_fd_event_change_test(nxt_thread_t *thr);
 nxt_int_t nxt_signalfd_test(nxt_thread_t *thr);
 nxt_int_t nxt_poll_engine_test(nxt_thread_t *thr);
