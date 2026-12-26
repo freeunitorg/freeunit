@@ -1,0 +1,7 @@
+package component:kv-counter;
+
+// The imports this test component uses from wasi:keyvalue.  The http
+// export comes from the `wasi` crate, as in hello_world.
+world kv {
+    import wasi:keyvalue/store@0.2.0-draft;
+}

@@ -126,6 +126,14 @@ typedef struct {
      * "limits": {"timeout"}, which the router arms for every app type.
      */
     nxt_msec_t        execution_timeout;
+
+    /*
+     * "keyvalue", or NULL when it is not configured.  When it is set, the
+     * module links wasi:keyvalue and keeps one in-memory store per worker
+     * process, so data survives between requests.  The module reads
+     * "max_size" from it.
+     */
+    nxt_conf_value_t  *keyvalue;
 } nxt_wasm_wc_app_conf_t;
 
 

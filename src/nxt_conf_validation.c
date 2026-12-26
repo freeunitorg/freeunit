@@ -229,6 +229,8 @@ static nxt_int_t nxt_conf_vldt_python_name(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_wasm_wc_kv_size(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets_exclusive(
     nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_targets(nxt_conf_validation_t *vldt,
@@ -329,6 +331,7 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_php_common_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_php_options_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_php_target_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_access_members[];
+static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_keyvalue_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_common_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_app_limits_members[];
 static nxt_conf_vldt_object_t  nxt_conf_vldt_app_processes_members[];
@@ -1361,9 +1364,25 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_members[] = {
         .name       = nxt_string("execution_timeout"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .validator  = nxt_conf_vldt_wasm_wc_timeout,
+    }, {
+        .name       = nxt_string("keyvalue"),
+        .type       = NXT_CONF_VLDT_OBJECT,
+        .validator  = nxt_conf_vldt_object,
+        .u.members  = nxt_conf_vldt_wasm_wc_keyvalue_members,
     },
 
     NXT_CONF_VLDT_NEXT(nxt_conf_vldt_common_members)
+};
+
+
+static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_wc_keyvalue_members[] = {
+    {
+        .name       = nxt_string("max_size"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+        .validator  = nxt_conf_vldt_wasm_wc_kv_size,
+    },
+
+    NXT_CONF_VLDT_END
 };
 
 
@@ -4665,6 +4684,33 @@ nxt_conf_vldt_wasm_wc_timeout(nxt_conf_validation_t *vldt,
         return nxt_conf_vldt_error(vldt, "The \"execution_timeout\" number "
                                    "must not exceed %d.",
                                    NXT_INT32_T_MAX / 1000);
+    }
+
+    return NXT_OK;
+}
+
+
+/*
+ * "keyvalue": {"max_size"} is the byte limit of the in-memory store that
+ * one worker process keeps.  It uses the common size check.  0 is refused:
+ * a store that can hold nothing is a configuration mistake, not a way to
+ * turn it off.  To turn the store off, remove "keyvalue".
+ */
+
+static nxt_int_t
+nxt_conf_vldt_wasm_wc_kv_size(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    nxt_int_t  ret;
+
+    ret = nxt_conf_vldt_size(vldt, value, (void *) "max_size");
+    if (ret != NXT_OK) {
+        return ret;
+    }
+
+    if (nxt_conf_get_number(value) == 0) {
+        return nxt_conf_vldt_error(vldt, "The \"max_size\" number must not "
+                                   "be 0.");
     }
 
     return NXT_OK;
