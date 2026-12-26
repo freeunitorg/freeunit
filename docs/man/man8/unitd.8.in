@@ -39,6 +39,7 @@
 .Op Fl Fl user Ar name
 .Op Fl Fl log Ar file
 .Op Fl Fl modulesdir Ar directory
+.Op Fl Fl tls-module Ar name
 .Op Fl Fl pid Ar file
 .Op Fl Fl statedir Ar directory
 .Nm
@@ -135,6 +136,13 @@ Overrides the pathname for the PID file of Unit's main process.
 writes no PID file.
 .It Fl Fl statedir Ar directory
 Overrides the directory path for Unit's state storage.
+.It Fl Fl tls-module Ar name
+Loads the TLS code from
+.Ar name Ns Pa .tls.so
+in the modules directory, if Unit was built without a TLS library.
+The default is the only
+.Pa *.tls.so
+file there; if there are several, none is loaded.
 .El
 .Sh Exit status
 Exit status is 0 on success, or 1 if the daemon encounters an error.

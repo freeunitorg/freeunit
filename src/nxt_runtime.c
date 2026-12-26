@@ -1122,6 +1122,10 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
     static const char  no_state[] =
                        "option \"--statedir\" requires directory\n";
     static const char  no_tmp[] = "option \"--tmpdir\" requires directory\n";
+#if (NXT_HAVE_TLS_MODULE)
+    static const char  no_tls_module[] =
+                       "option \"--tls-module\" requires a module name\n";
+#endif
 
     static const char  modules_deprecated[] =
            "option \"--modules\" is deprecated; use \"--modulesdir\" instead\n";
@@ -1162,6 +1166,11 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
         "  --modulesdir DIR     set modules directory name\n"
         "                       default: \"" NXT_MODULESDIR "\"\n"
         "\n"
+#if (NXT_HAVE_TLS_MODULE)
+        "  --tls-module NAME    load NAME.tls.so from the modules directory\n"
+        "                       default: the only *.tls.so file there\n"
+        "\n"
+#endif
         "  --statedir DIR       set state directory name\n"
         "                       default: \"" NXT_STATEDIR "\"\n"
         "\n"
@@ -1327,6 +1336,22 @@ modulesdir:
 
             continue;
         }
+
+#if (NXT_HAVE_TLS_MODULE)
+        if (nxt_strcmp(p, "--tls-module") == 0) {
+            if (*argv == NULL || **argv == '\0'
+                || strchr(*argv, '/') != NULL)
+            {
+                write(STDERR_FILENO, no_tls_module,
+                      nxt_length(no_tls_module));
+                return NXT_ERROR;
+            }
+
+            rt->tls_module = *argv++;
+
+            continue;
+        }
+#endif
 
         if (nxt_strcmp(p, "--state") == 0) {
             write(STDERR_FILENO, state_deprecated,

@@ -24,6 +24,7 @@ Package: %%PACKAGE%%
 Section: admin
 Architecture: any
 Depends: ${misc:Depends}, ${shlibs:Depends}
+Recommends: %%RECOMMENDS%%
 Provides: unit (= ${binary:Version}), %%RUNTIME%%-r%%UNIT_VERSION%%
 Conflicts: unit
 Replaces: unit

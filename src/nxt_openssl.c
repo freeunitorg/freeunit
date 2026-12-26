@@ -152,7 +152,14 @@ static void nxt_cdecl nxt_openssl_conn_error(nxt_task_t *task,
 static nxt_uint_t nxt_openssl_log_error_level(nxt_err_t err);
 
 
+static const uint32_t  nxt_openssl_compat[] = NXT_TLS_LIB_COMPAT;
+
+
 const nxt_tls_lib_t  nxt_openssl_lib = {
+    .version = NXT_TLS_LIB_VERSION,
+    .compat_length = sizeof(nxt_openssl_compat),
+    .compat = nxt_openssl_compat,
+
     .library_init = nxt_openssl_library_init,
     .library_free = nxt_openssl_library_free,
 
@@ -160,6 +167,12 @@ const nxt_tls_lib_t  nxt_openssl_lib = {
     .server_free = nxt_openssl_server_free,
 
     .conn_init = nxt_openssl_conn_init,
+
+    .cert_mem = nxt_openssl_cert_mem,
+    .cert_fd = nxt_openssl_cert_fd,
+    .cert_destroy = nxt_openssl_cert_destroy,
+    .cert_digest = nxt_openssl_cert_digest,
+    .cert_details = nxt_openssl_cert_details,
 };
 
 
@@ -199,6 +212,19 @@ nxt_openssl_library_init(nxt_task_t *task)
     nxt_log(task, NXT_LOG_INFO, "%s, %xl",
             OpenSSL_version(OPENSSL_VERSION), nxt_openssl_version);
 
+#if (NXT_HAVE_TLS_MODULE)
+
+    /*
+     * If the process already has a library of the same name, the dynamic
+     * linker gives that one to the module, whatever path the module names.
+     */
+    if ((nxt_openssl_version >> 20) < (OPENSSL_VERSION_NUMBER >> 20)) {
+        nxt_log(task, NXT_LOG_WARN, "the TLS module was built with \"%s\", "
+                "but runs with the older \"%s\"", OPENSSL_VERSION_TEXT,
+                OpenSSL_version(OPENSSL_VERSION));
+    }
+
+#endif
 
     index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
 

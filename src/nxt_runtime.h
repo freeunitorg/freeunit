@@ -67,6 +67,9 @@ struct nxt_runtime_s {
     const char             *pid;
     const char             *log;
     const char             *modules;
+#if (NXT_HAVE_TLS_MODULE)
+    const char             *tls_module;
+#endif
     const char             *state;
     const char             *ver;
     const char             *ver_tmp;

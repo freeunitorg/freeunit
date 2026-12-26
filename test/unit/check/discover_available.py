@@ -40,7 +40,9 @@ def discover_available(unit):
     option.available['modules']['go'] = check_go()
     option.available['modules']['njs'] = check_njs(output_version)
     option.available['modules']['node'] = check_node()
-    option.available['modules']['openssl'] = check_openssl(output_version)
+    option.available['modules']['openssl'] = check_openssl(
+        output_version, f'{option.current_dir}/build/lib/unit/modules'
+    )
     option.available['modules']['regex'] = check_regex(output_version)
 
     # Discover features using check. Features should be discovered after

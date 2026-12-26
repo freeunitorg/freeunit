@@ -40,6 +40,10 @@ BUILD_DEPENDS = $(BUILD_DEPENDS_unit)
 
 MODULES=
 
+# TLS_MODULE=YES builds unitd without a TLS library and puts the OpenSSL code
+# into a package of its own.  The default keeps OpenSSL in unitd.
+TLS_MODULE ?= NO
+
 ifeq ($(OSVER), centos8)
 include Makefile.php
 include Makefile.python312
@@ -131,6 +135,14 @@ include Makefile.jsc21
 include Makefile.wasm
 endif
 
+ifeq ($(TLS_MODULE), YES)
+include Makefile.tls-openssl
+CONFIGURE_ARGS_TLS = --tls-module
+UNIT_RECOMMENDS = Recommends: unit-$(MODULE_SUFFIX_$(TLS_OPENSSL))
+else
+CONFIGURE_ARGS_TLS = --openssl
+endif
+
 CONFIGURE_ARGS_COMMON=\
 	--prefix=/usr \
 	--statedir=%{_sharedstatedir}/unit \
@@ -143,7 +155,7 @@ CONFIGURE_ARGS_COMMON=\
 	--user=unit \
 	--group=unit \
 	--tests \
-	--openssl
+	$(CONFIGURE_ARGS_TLS)
 
 CONFIGURE_ARGS=\
 	$(CONFIGURE_ARGS_COMMON) \
@@ -195,6 +207,7 @@ rpmbuild/SPECS/unit.spec: unit.spec.in ../../docs/changes.xml | rpmbuild/SPECS
 		    -e "s#%%RELEASE%%#$(RELEASE)#g" \
 		    -e "s#%%CONFIGURE_ARGS%%#$(CONFIGURE_ARGS)#g" \
 		    -e "s#%%PACKAGE_VENDOR%%#$(PACKAGE_VENDOR)#g" \
+		    -e "s#%%RECOMMENDS%%#$(UNIT_RECOMMENDS)#g" \
 		> rpmbuild/SPECS/unit.spec
 	cd ../../docs && make ../build/unit.rpm-changelog
 ifneq ($(DEFAULT_VERSION)$(DEFAULT_RELEASE), $(VERSION)$(RELEASE))

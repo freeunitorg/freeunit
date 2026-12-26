@@ -8,6 +8,7 @@
 #include <nxt_main.h>
 #include <nxt_runtime.h>
 #include <nxt_main_process.h>
+#include <nxt_router.h>
 #include <nxt_conf.h>
 #include <nxt_status.h>
 #include <nxt_cert.h>
@@ -439,6 +440,12 @@ nxt_controller_start(nxt_task_t *task, nxt_process_data_t *data)
     init = &data->controller;
 
 #if (NXT_TLS)
+    /*
+     * The controller only reads certificates, so it does not call
+     * library_init().  Without a backend it runs on: no bundle is read.
+     */
+    task->thread->runtime->tls = nxt_tls_lib_load(task);
+
     if (init->certs != NULL) {
         nxt_cert_info_init(task, init->certs);
         nxt_cert_store_release(init->certs);
@@ -993,15 +1000,16 @@ static nxt_int_t
 nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
     nxt_port_rpc_handler_t handler, void *data)
 {
-    void           *mem;
-    u_char         *end;
-    size_t         size;
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_int_t      rc;
-    nxt_buf_t      *b;
-    nxt_port_t     *router_port, *controller_port;
-    nxt_runtime_t  *rt;
+    void                   *mem;
+    u_char                 *end;
+    size_t                 size;
+    uint32_t               stream;
+    nxt_fd_t               fd;
+    nxt_int_t              rc;
+    nxt_buf_t              *b;
+    nxt_port_t             *router_port, *controller_port;
+    nxt_runtime_t          *rt;
+    nxt_router_conf_msg_t  msg;
 
     rt = task->thread->runtime;
 
@@ -1017,7 +1025,7 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
         return NXT_ERROR;
     }
 
-    b = nxt_buf_mem_alloc(mp, sizeof(size_t), 0);
+    b = nxt_buf_mem_alloc(mp, sizeof(msg), 0);
     if (nxt_slow_path(b == NULL)) {
         return NXT_ERROR;
     }
@@ -1038,7 +1046,12 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
 
     size = end - (u_char *) mem;
 
-    b->mem.free = nxt_cpymem(b->mem.pos, &size, sizeof(size_t));
+    nxt_memzero(&msg, sizeof(msg));
+
+    msg.size = size;
+    msg.restored = (handler == nxt_controller_conf_init_handler);
+
+    b->mem.free = nxt_cpymem(b->mem.pos, &msg, sizeof(msg));
 
     stream = nxt_port_rpc_register_handler(task, controller_port,
                                            handler, handler,
@@ -1901,7 +1914,10 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
 
         count = 2;
 #if (NXT_TLS)
-        count++;
+        /* Without a TLS module the stored bundles were not read. */
+        if (task->thread->runtime->tls != NULL) {
+            count++;
+        }
 #endif
 #if (NXT_HAVE_NJS)
         count++;
@@ -1915,12 +1931,14 @@ nxt_controller_process_request(nxt_task_t *task, nxt_controller_request_t *req)
         i = 0;
 
 #if (NXT_TLS)
-        certs = nxt_cert_info_get_all(c->mem_pool);
-        if (nxt_slow_path(certs == NULL)) {
-            goto alloc_fail;
-        }
+        if (task->thread->runtime->tls != NULL) {
+            certs = nxt_cert_info_get_all(c->mem_pool);
+            if (nxt_slow_path(certs == NULL)) {
+                goto alloc_fail;
+            }
 
-        nxt_conf_set_member(value, &certificates, certs, i++);
+            nxt_conf_set_member(value, &certificates, certs, i++);
+        }
 #endif
 
 #if (NXT_HAVE_NJS)
@@ -2521,6 +2539,14 @@ nxt_controller_process_cert(nxt_task_t *task,
 
     c = req->conn;
 
+    /*
+     * Without a TLS module the stored bundles were not read, so "not found"
+     * or an empty list would be wrong.
+     */
+    if (nxt_slow_path(task->thread->runtime->tls == NULL)) {
+        goto no_tls;
+    }
+
     if (nxt_str_eq(&req->parser.method, "GET", 3)) {
 
         /*
@@ -2711,6 +2737,15 @@ invalid_name:
 
     resp.status = 400;
     resp.title = (u_char *) "Invalid certificate name.";
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+no_tls:
+
+    resp.status = 400;
+    resp.title = (u_char *) "TLS module is not loaded.";
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);

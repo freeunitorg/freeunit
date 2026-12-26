@@ -8,7 +8,6 @@
 #define _NXT_CERT_INCLUDED_
 
 
-typedef struct nxt_cert_s       nxt_cert_t;
 typedef struct nxt_cert_info_s  nxt_cert_info_t;
 
 nxt_cert_t *nxt_cert_mem(nxt_task_t *task, nxt_buf_mem_t *mbuf);
