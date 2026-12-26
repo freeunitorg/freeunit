@@ -31,7 +31,9 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     nxt_listen_socket_t *ls)
 {
     int                ret;
-    mode_t             mask;
+    mode_t             mask, mode;
+    nxt_gid_t          gid;
+    nxt_uid_t          uid;
     nxt_log_t          log, *old;
     nxt_uint_t         family;
     nxt_socket_t       s;
@@ -123,7 +125,19 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
 #endif
 
     rt = thr->runtime;
-    access = (rt->control_mode > 0 ? rt->control_mode : 0600) & 0777;
+
+    if (ls->sockaddr == rt->status_listen) {
+        mode = rt->status_mode;
+        uid = rt->status_uid;
+        gid = rt->status_gid;
+
+    } else {
+        mode = rt->control_mode;
+        uid = rt->control_uid;
+        gid = rt->control_gid;
+    }
+
+    access = (mode > 0 ? mode : 0600) & 0777;
 
     /*
      * bind() creates the file of a Unix socket with this mode.  The mask
@@ -145,16 +159,16 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
      * An abstract socket has no file: there is nothing to chown or to
      * unlink, and it has no mode.  The peer credential check in the
      * controller is all that guards it, see nxt_runtime_controller_socket().
+     * Only the control socket can be abstract: nxt_runtime_conf_init()
+     * refuses an abstract address for the status socket, which has no peer
+     * check.
      */
 
     if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
         name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
 
         /* The ids were resolved once, in nxt_runtime_controller_socket(). */
-        if (nxt_file_socket_access(name, access, rt->control_uid,
-                                   rt->control_gid)
-            != NXT_OK)
-        {
+        if (nxt_file_socket_access(name, access, uid, gid) != NXT_OK) {
             goto listen_fail;
         }
     }

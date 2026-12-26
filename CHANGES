@@ -47,6 +47,26 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Feature: a read-only status socket. The new "--status" option opens a
+       second control API socket that serves only "GET /status" with its
+       subpaths and "GET /metrics"; any other method gets 405 and any other
+       path gets 404. It leaves out the file names of the modules and of the
+       access log, and a warning is logged for a non-loopback IP address. It
+       does not check peer credentials: whoever can connect to it can read
+       /status but cannot change the configuration. "--status-mode",
+       "--status-user" and "--status-group" set the permissions of a
+       UNIX-domain status socket. The mode defaults to 0600, so an
+       application user, such as a web worker, can connect only when one of
+       them lets it. An abstract UNIX-domain address is refused, as it has
+       no file permissions. So that its peers cannot use up the connections
+       of the control API, the status socket serves at most 16 connections
+       at a time, and a client has 5 seconds to send its request. The socket
+       is not opened by default.
+
+    *) Feature: "GET /metrics" of the control API and of the status socket
+       gives the numbers of /status in the Prometheus text format, so
+       Prometheus can read them without an exporter.
+
     *) Bugfix: unitd did not exit when it could not create the pid file. The
        reason was not logged, and the main process stayed, with the control
        socket bound and no other process started. A container with a
@@ -65,6 +85,9 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
     *) Bugfix: with some hundreds of applications, or with very long names
        of applications, "GET /status" returned wrong names or the controller
        process crashed.
+
+    *) Bugfix: the numbers of requests and connections in "GET /status" fell
+       when the "listen_threads" option was decreased.
 
     *) Bugfix: the "access" "filesystem" array of a "wasm" or
        "wasm-wasi-component" application accepted entries that are not

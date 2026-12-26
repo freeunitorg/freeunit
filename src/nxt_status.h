@@ -53,7 +53,15 @@ typedef struct {
 } nxt_status_report_t;
 
 
-nxt_conf_value_t *nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp);
+/*
+ * The "/status" object.  Without "paths" it leaves out the file names of the
+ * modules and of the access log, for a reader that is not trusted with them.
+ */
+nxt_conf_value_t *nxt_status_get(nxt_status_report_t *report, nxt_mp_t *mp,
+    nxt_bool_t paths);
+
+/* The same numbers in the Prometheus text format 0.0.4. */
+nxt_buf_t *nxt_status_metrics(nxt_status_report_t *report, nxt_mp_t *mp);
 
 
 #endif /* _NXT_STATUS_H_INCLUDED_ */
