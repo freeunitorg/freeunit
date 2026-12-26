@@ -815,9 +815,12 @@ nxt_runtime_thread_pool_create(nxt_thread_t *thr, nxt_runtime_t *rt,
                                          thr->engine,
                                          nxt_runtime_thread_pool_exit);
 
-    if (nxt_fast_path(thread_pool != NULL)) {
-        *tp = thread_pool;
+    if (nxt_slow_path(thread_pool == NULL)) {
+        nxt_array_remove_last(rt->thread_pools);
+        return NXT_ERROR;
     }
+
+    *tp = thread_pool;
 
     return NXT_OK;
 }
