@@ -37,8 +37,9 @@ _POLL_ITER = 15
 # regression shows up as CLOSE_WAIT still present within the grace window.
 _IDLE_TIMEOUT = 5
 
-# recvall returns when idle for this long — must differ from default (60s).
-_READ_TIMEOUT = 0.5
+# The limit for a response that does not come.  The reads are framed, so
+# they do not wait for it on a connection that stays open.
+_READ_TIMEOUT = 5
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +108,7 @@ def test_idle_fin_no_close_wait(skip_fds_check):
             resp, sock = client.get(
                 headers={'Host': 'localhost', 'Connection': 'keep-alive'},
                 read_timeout=_READ_TIMEOUT,
+                framed=True,
                 start=True,
             )
             assert resp['status'] == 200, 'keepalive GET failed'
@@ -182,6 +184,7 @@ def test_idle_fin_fds_stable(unit_pid):
             resp, sock = client.get(
                 headers={'Host': 'localhost', 'Connection': 'keep-alive'},
                 read_timeout=_READ_TIMEOUT,
+                framed=True,
                 start=True,
             )
             assert resp['status'] == 200
@@ -193,8 +196,13 @@ def test_idle_fin_fds_stable(unit_pid):
             except OSError:
                 pass
 
-        time.sleep(_GRACE_S)
-        fds_after = _count_fds(router_pid)
+        for _ in range(_POLL_ITER):
+            fds_after = _count_fds(router_pid)
+
+            if fds_after <= fds_before:
+                break
+
+            time.sleep(_GRACE_S / _POLL_ITER)
 
     finally:
         for sock in socks:

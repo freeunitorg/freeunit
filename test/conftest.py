@@ -89,8 +89,8 @@ def pytest_addoption(parser):
     # does not stretch.  It is also above faulthandler_timeout in
     # pytest.ini, so the stack dump at 150 s comes first.  Above it, the
     # step that runs pytest in
-    # .github/workflows/build-test.yml, with timeout-minutes 12, that is
-    # 720 s.  That cap covers the whole run, so a hang costs a step its
+    # .github/workflows/build-test.yml, with timeout-minutes 20, that is
+    # 1200 s.  That cap covers the whole run, so a hang costs a step its
     # normal time plus this limit, and the step has to finish before the
     # cap kills the report.
     parser.addoption(

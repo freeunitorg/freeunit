@@ -1493,7 +1493,7 @@ nxt_http_pass_query(nxt_task_t *task, nxt_http_request_t *r,
         return;
     }
 
-    nxt_http_request_action(task, r, action);
+    nxt_http_request_action_run(task, r, action);
 }
 
 
@@ -2280,6 +2280,14 @@ nxt_http_route_pattern(nxt_http_request_t *r, nxt_http_route_pattern_t *pattern,
             if (nxt_slow_path(engine->regex_match == NULL)) {
                 return NXT_ERROR;
             }
+        }
+
+        /*
+         * A request without "?" or Host has no subject.  PCRE1, and PCRE2
+         * before 10.40, fail on NULL also when the length is zero.
+         */
+        if (start == NULL) {
+            start = (u_char *) "";
         }
 
         return nxt_regex_match(pattern->u.regex, start, length,

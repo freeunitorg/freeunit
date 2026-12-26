@@ -56,6 +56,8 @@ static void nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data);
 static void nxt_process_whoami_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data);
+static void nxt_process_whoami_timeout(nxt_task_t *task, void *obj,
+    void *data);
 static nxt_int_t nxt_process_send_created(nxt_task_t *task,
     nxt_process_t *process);
 static nxt_int_t nxt_process_send_ready(nxt_task_t *task,
@@ -104,6 +106,15 @@ uint8_t  nxt_proc_remove_notify_matrix[NXT_PROCESS_MAX][NXT_PROCESS_MAX] = {
     { 0, 0, 0, 1, 0, 0 },
     { 1, 0, 0, 1, 0, 0 },
 };
+
+
+/*
+ * Main answers WHOAMI at once.  If it had no free descriptor for the port of
+ * a worker, it has lost the message, and it has no other way to the worker.
+ */
+#define NXT_PROCESS_WHOAMI_TIMEOUT  10000
+
+static nxt_timer_t  nxt_process_whoami_timer;
 
 
 static const nxt_port_handlers_t  nxt_process_whoami_port_handlers = {
@@ -446,43 +457,40 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 
 #if (NXT_HAVE_LINUX_NS)
 
+/*
+ * SIGTERM and SIGINT stay blocked during the wait.  The event engine of main
+ * reads them afterwards.  Main has no handler for them here: if they were
+ * unblocked, the signal would kill main and leave its processes behind, or,
+ * when main is PID 1, the kernel would drop it and Unit would not stop.
+ */
 static nxt_int_t
 nxt_process_pipe_timer(nxt_fd_t fd, short event)
 {
-    int                           ret;
-    sigset_t                      mask;
-    struct pollfd                 pfd;
-
-    static const struct timespec  ts = { .tv_sec = 5 };
-
-    /*
-     * Temporarily block the signals we are handling, (except
-     * for SIGINT & SIGTERM) so that ppoll(2) doesn't get
-     * interrupted. After ppoll(2) returns, our old sigmask
-     * will be back in effect and any pending signals will be
-     * delivered.
-     *
-     * This is because while the kernel ppoll syscall updates
-     * the struct timespec with the time remaining if it got
-     * interrupted with EINTR, the glibc wrapper hides this
-     * from us so we have no way of knowing how long to retry
-     * the ppoll(2) for and if we just retry with the same
-     * timeout we could find ourselves in an infinite loop.
-     */
-    pthread_sigmask(SIG_SETMASK, NULL, &mask);
-    sigdelset(&mask, SIGINT);
-    sigdelset(&mask, SIGTERM);
+    int            ret;
+    struct pollfd  pfd;
 
     pfd.fd = fd;
     pfd.events = event;
 
-    ret = ppoll(&pfd, 1, &ts, &mask);
+    ret = poll(&pfd, 1, 5000);
     if (ret <= 0 || (ret == 1 && pfd.revents & POLLERR)) {
         return NXT_ERROR;
     }
 
     return NXT_OK;
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_pipe_timer(nxt_fd_t fd, short event)
+{
+    return nxt_process_pipe_timer(fd, event);
+}
+
+#endif
 
 
 static void
@@ -881,7 +889,7 @@ nxt_process_setup(nxt_task_t *task, nxt_process_t *process)
     rt     = thread->runtime;
 
     if (process->parent_port == rt->port_by_type[NXT_PROCESS_PROTOTYPE]) {
-        nxt_app_set_logs();
+        nxt_app_set_logs(process);
     }
 
     nxt_random_init(&thread->random);
@@ -1065,6 +1073,16 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, port, init->port_handlers);
 
+    /*
+     * A QUIT that came before the WHOAMI reply has started the exit, and the
+     * event loop ends it.  An application does not return to the event loop,
+     * so it must not start.
+     */
+    if (nxt_slow_path(task->thread->engine->shutdown)) {
+        nxt_debug(task, "%s is exiting, not started", process->name);
+        return NXT_OK;
+    }
+
     ret = init->setup(task, process);
     if (nxt_slow_path(ret != NXT_OK)) {
         return NXT_ERROR;
@@ -1101,15 +1119,29 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 }
 
 
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process)
+{
+    return nxt_process_do_start(task, process);
+}
+
+#endif
+
+
 static nxt_int_t
 nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
 {
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_buf_t      *buf;
-    nxt_int_t      ret;
-    nxt_port_t     *my_port, *main_port;
-    nxt_runtime_t  *rt;
+    uint32_t               stream;
+    nxt_fd_t               fd;
+    nxt_buf_t              *buf;
+    nxt_int_t              ret;
+    nxt_port_t             *my_port, *main_port;
+    nxt_runtime_t          *rt;
+    nxt_event_engine_t     *engine;
+    nxt_port_msg_whoami_t  whoami;
 
     rt = task->thread->runtime;
 
@@ -1120,12 +1152,16 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, my_port, &nxt_process_whoami_port_handlers);
 
-    buf = nxt_buf_mem_alloc(main_port->mem_pool, sizeof(nxt_pid_t), 0);
+    buf = nxt_buf_mem_alloc(main_port->mem_pool, sizeof(whoami), 0);
     if (nxt_slow_path(buf == NULL)) {
         return NXT_ERROR;
     }
 
-    buf->mem.free = nxt_cpymem(buf->mem.free, &nxt_ppid, sizeof(nxt_pid_t));
+    nxt_memzero(&whoami, sizeof(whoami));
+    whoami.ppid = nxt_ppid;
+    whoami.own_stderr = process->own_stderr;
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &whoami, sizeof(whoami));
 
     stream = nxt_port_rpc_register_handler(task, my_port,
                                            nxt_process_whoami_ok,
@@ -1150,7 +1186,32 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
         return NXT_ERROR;
     }
 
+    if (fd != -1) {
+        engine = task->thread->engine;
+
+        nxt_process_whoami_timer.bias = NXT_TIMER_DEFAULT_BIAS;
+        nxt_process_whoami_timer.work_queue = &engine->fast_work_queue;
+        nxt_process_whoami_timer.handler = nxt_process_whoami_timeout;
+        nxt_process_whoami_timer.task = &engine->task;
+        nxt_process_whoami_timer.log = engine->task.log;
+
+        nxt_timer_add(engine, &nxt_process_whoami_timer,
+                      NXT_PROCESS_WHOAMI_TIMEOUT);
+    }
+
     return NXT_OK;
+}
+
+
+static void
+nxt_process_whoami_timeout(nxt_task_t *task, void *obj, void *data)
+{
+    /* The parent sees the exit and ends the start with an error. */
+
+    nxt_alert(task, "no answer to WHOAMI in %d ms, exiting",
+              NXT_PROCESS_WHOAMI_TIMEOUT);
+
+    nxt_process_quit(task, 1);
 }
 
 
@@ -1164,6 +1225,10 @@ nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     nxt_runtime_t  *rt;
 
     process = data;
+
+    if (nxt_process_whoami_timer.enabled) {
+        nxt_timer_disable(task->thread->engine, &nxt_process_whoami_timer);
+    }
 
     buf = msg->buf;
 
@@ -1205,6 +1270,10 @@ nxt_process_whoami_error(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     nxt_process_t  *process;
 
     process = data;
+
+    if (nxt_process_whoami_timer.enabled) {
+        nxt_timer_disable(task->thread->engine, &nxt_process_whoami_timer);
+    }
 
     /*
      * Main refused the message and logged why, or main is gone.  The
@@ -1688,17 +1757,37 @@ nxt_process_type(nxt_process_t *process)
 void
 nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process)
 {
-    nxt_port_t  *port;
+    nxt_port_t  *port, *main_port;
 
     nxt_process_use(task, process, 1);
 
+    main_port = NULL;
+
     nxt_process_port_each(process, port) {
+
+        /*
+         * Close the main port of an application process last.  The router
+         * counts each open port of the process as a reader of the shared
+         * queue, and it decides whether to start a replacement when the
+         * main port closes.  The runtime holds the main port until
+         * nxt_runtime_port_remove() below.
+         */
+
+        if (port->main_app_port == port) {
+            main_port = port;
+            continue;
+        }
 
         nxt_port_close(task, port);
 
         nxt_runtime_port_remove(task, port);
 
     } nxt_process_port_loop;
+
+    if (main_port != NULL) {
+        nxt_port_close(task, main_port);
+        nxt_runtime_port_remove(task, main_port);
+    }
 
     nxt_process_use(task, process, -1);
 }

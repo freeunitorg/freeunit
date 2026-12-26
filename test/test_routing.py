@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
+import re
 import shutil
 import socket
 import tempfile
@@ -404,6 +405,104 @@ def test_routes_regex_match_limit_reuse(require, wait_for_record, findall):
     assert (
         len(findall(r'reached the match limit on 1500 bytes')) == 1
     ), 'warn once per pattern'
+
+
+def require_pcre2():
+    # PCRE 1 matches bytes in 1.38 too, so there is no warning.
+    config = Path(option.current_dir) / 'build/include/nxt_auto_config.h'
+
+    if 'NXT_HAVE_PCRE2' not in config.read_text(encoding='utf-8'):
+        pytest.skip('requires PCRE2')
+
+
+def test_routes_regex_byte_escape(require, wait_for_record, findall):
+    """1.38 matches a regex in UTF-8 mode.  A pattern with an escape for a
+    byte from 80 to FF still matches bytes, with a warning."""
+
+    require({'modules': {'regex': True}})
+    require_pcre2()
+
+    def load(pattern):
+        route_match({"uri": f'~{pattern}'})
+
+    def warnings():
+        return findall(r'\[warn\].+in a route regex matches a byte')
+
+    # The same requests match in 1.37 and, without the escape, in 1.38.
+
+    for pattern in (
+        '^/[^\\x00-\\x7f]+$',
+        '^/\u0430$',
+        '^/\\\\x80|\u0430$',
+        '^/(\\x7f|\u0430)$',
+        '^/(\\177|\u0430)$',
+        '^/(\\x{7f}|\\x{0007f}|\u0430)$',
+        '(*UTF)^/(\\x{80}|\u0430)$',
+        '(*CRLF)(*UTF)^/(\\x80|\u0430)$',
+    ):
+        load(pattern)
+        assert client.get(url='/%D0%B0')['status'] == 200, pattern
+
+    assert not warnings(), 'no byte escape'
+
+    for pattern, escape in (
+        ('^/[\\x80-\\xff]+$', '\\x80'),
+        ('^/\\xD0\\xb0$', '\\xD0'),
+        ('^/[\\x{80}-\\x{0ff}]+$', '\\x{80}'),
+        ('^/\\320\\260$', '\\320'),
+        ('(*CRLF)^/\\xd0\\xb0$', '\\xd0'),
+    ):
+        load(pattern)
+
+        assert client.get(url='/%D0%B0')['status'] == 200, pattern
+        assert client.get(url='/a')['status'] == 404, pattern
+        assert wait_for_record(
+            rf'\[warn\].+"{re.escape(escape)}" in a route regex matches a byte'
+        ), pattern
+
+    # A long regex does not cut off the explanation.
+
+    load('^/(\\xd0\\xb0|' + 'a' * 3000 + ')$')
+    assert wait_for_record(r'"\\xd0" in a route regex.+that are not ASCII')
+
+    count = len(warnings())
+
+    assert client.get(url='/%D0%B0')['status'] == 200
+    assert len(warnings()) == count, 'no warning for a request'
+
+
+def test_routes_regex_byte_escape_stored(
+    require, requires_restart, wait_for_record, findall
+):
+    """A stored configuration with such a pattern loads and works as before,
+    with one warning at start."""
+
+    require({'modules': {'regex': True}})
+    require_pcre2()
+
+    conf = client.conf_get()
+    conf['routes'] = [
+        {"match": {"uri": "~[\\x80-\\xff]"}, "action": {"return": 403}},
+        {"action": {"return": 200}},
+    ]
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.get(url='/%D0%B0')['status'] == 403, 'denied'
+        assert client.get()['status'] == 200, 'served'
+
+        assert wait_for_record(r'\[warn\].+in a route regex matches a byte')
+        assert len(findall(r'\[warn\].+in a route regex matches a byte')) == 1, 'once'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
 
 
 def test_routes_match_regex_captures(require):
@@ -914,6 +1013,125 @@ def test_routes_match_host_idn_stored(
     finally:
         unit_stop()
         shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_routes_source_malformed_stored(
+    requires_restart, wait_for_record, monkeypatch
+):
+    """Earlier versions accepted a malformed IPv4 address with a prefix below
+    32.  unitd still loads a stored configuration with one, warns, and matches
+    the same addresses as before.  The pattern does not stop an update of
+    another part of the configuration, and it can be corrected."""
+
+    routes = [
+        {"match": {"source": "10.0.0/8"}, "action": {"return": 403}},
+        {"match": {"destination": "192.168/16"}, "action": {"return": 403}},
+        {"match": {"source": "!10.0.0/8"}, "action": {"return": 200}},
+    ]
+    conf = client.conf_get()
+    conf['routes'] = routes
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('routes') == routes, 'stored configuration'
+
+        for pattern in ('10.0.0/8', '192.168/16', '!10.0.0/8'):
+            assert wait_for_record(
+                r'\[warn\].+the restored configuration has the address '
+                rf'pattern "{pattern}", which is not a valid IPv4 address'
+            ), pattern
+
+        assert client.get()['status'] == 200, 'served'
+
+        assert 'success' in client.conf(
+            {"http": {"idle_timeout": 60}}, 'settings'
+        ), 'update of another part'
+        assert 'success' in client.conf_post(
+            {"match": {"uri": "/new"}, "action": {"return": 204}}, 'routes'
+        ), 'new route'
+        assert len(client.conf_get('routes')) == 4, 'new route stored'
+        assert 'success' in client.conf_delete('routes/3'), 'delete'
+        assert 'success' in client.conf(routes, 'routes'), 'same routes'
+
+        assert client.get()['status'] == 200, 'served after the updates'
+
+        routes[0]['match']['source'] = '10.0.0.0/8'
+        routes[1]['match']['destination'] = '192.168.0.0/16'
+        routes[2]['match']['source'] = '!10.0.0.0/8'
+        assert 'success' in client.conf(routes, 'routes'), 'update'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_routes_source_malformed(wait_for_record):
+    """Earlier versions accepted a malformed IPv4 address with a prefix below
+    32 in the control API.  A container that applies its configuration at
+    each start depends on it, so the API accepts such a pattern with a
+    warning, and it matches the same addresses as before."""
+
+    assert 'success' in client.conf(
+        {
+            "*:8080": {
+                "pass": "routes",
+                "client_ip": {
+                    "header": "X-Forwarded-For",
+                    "source": ["127.0.0.1"],
+                },
+            }
+        },
+        'listeners',
+    )
+
+    def status(addr):
+        return client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Forwarded-For': addr,
+                'Connection': 'close',
+            }
+        )['status']
+
+    route_match({"source": "10.0.0/8"})
+    assert wait_for_record(
+        r'\[warn\].+the configuration has the address pattern "10.0.0/8", '
+        r'which is not a valid IPv4 address'
+    ), 'warning'
+
+    # The mask is applied to INADDR_NONE: this is 255.0.0.0/8.
+    assert status('10.1.2.3') == 404, 'as before'
+    assert status('255.1.2.3') == 200, 'as before 2'
+
+    route_match({"source": "!10.0.0/8"})
+    assert status('10.1.2.3') == 200, 'negative'
+
+    route_match({"destination": "192.168/16"})
+    assert client.get()['status'] == 404, 'destination'
+
+    # A valid address is still required with the prefix 32.
+    route_match_invalid({"source": "10.0.0/32"})
+
+    assert 'success' in client.conf(
+        {
+            "*:8080": {
+                "pass": "routes",
+                "client_ip": {
+                    "header": "X-Forwarded-For",
+                    "source": ["10.0.0/8"],
+                },
+            }
+        },
+        'listeners',
+    ), 'client_ip source'
 
 
 def test_routes_match_host_port():
@@ -2116,6 +2334,23 @@ def test_routes_source_cidr():
     assert get_ipv6()['status'] == 404, '0 ipv6'
 
 
+def test_routes_source_cidr_zero_prefix(findall):
+    # With the prefix 0 no bit of the address is compared, so the short
+    # forms name any IPv4 address, as they did before 1.37.4.
+    for pattern in ('0/0', '0.0/0', '0.0.0/0'):
+        route_match({"source": pattern})
+        assert client.get()['status'] == 200, pattern
+
+    route_match({"source": "!0/0"})
+    assert client.get()['status'] == 404, 'negative'
+
+    route_match({"destination": "0/0"})
+    assert client.get()['status'] == 200, 'destination'
+
+    # The patterns are valid, so there is no warning about them.
+    assert not findall(r'which is not a valid IPv4 address'), 'no warning'
+
+
 def test_routes_source_cidr_ipv6():
     assert 'success' in client.conf(
         {
@@ -2206,6 +2441,11 @@ def test_routes_match_source():
         }
     )
     route_match({"source": ["2001::", "[2002::]:8000", "[2003::]:8080-8090"]})
+    route_match({"source": ["1:2:3:4:5:6:7::", "1:2:3:4:5:6:7::/112"]})
+
+    # Not valid, but a stored configuration can have it.
+    route_match({"source": ["fe80::1:", "[fe80::1:]:8080"]})
+
     route_match(
         {
             "source": [
@@ -2483,3 +2723,22 @@ def test_route_return_101_websocket_handshake():
 
     # The fixture fails the test if the router process was restarted.
     assert client.get()['status'] == 101, 'router lost after the frame'
+
+
+def test_routes_match_regex_no_subject(require):
+    # Without "?" or Host the subject is NULL, which PCRE1, and PCRE2 before
+    # 10.40, refuse.
+    require({'modules': {'regex': True}})
+
+    def check(match, status, **kwargs):
+        route_match(match)
+        assert client.get(**kwargs)['status'] == status, match
+
+    check({"query": "~^$"}, 200)
+    check({"query": "~foo"}, 404)
+    check({"query": "!~foo"}, 200)
+
+    no_host = {'http_10': True, 'headers': {'Connection': 'close'}}
+
+    check({"host": "~^$"}, 200, **no_host)
+    check({"host": "!~foo"}, 200, **no_host)

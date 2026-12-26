@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.37.4] - 2026-12-29
+
+### Fixed
+- A control socket in the abstract namespace (`unix:@name`) is reached.
+  unitctl used to look for a file named `@name` and reported that the socket
+  was not found.
+
+### Changed
+- Version bump to track the FreeUnit 1.37.4 release.
+
 ## [1.37.3] - 2026-11-27
 
 ### Security
@@ -128,7 +138,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Previous releases
 See earlier versions for additional change history.
 
-[Unreleased]: https://github.com/freeunitorg/freeunit/compare/unitctl/1.37.3...HEAD
+[Unreleased]: https://github.com/freeunitorg/freeunit/compare/unitctl/1.37.4...HEAD
+[1.37.4]: https://github.com/freeunitorg/freeunit/releases/tag/unitctl/1.37.4
 [1.37.3]: https://github.com/freeunitorg/freeunit/releases/tag/unitctl/1.37.3
 [1.37.2]: https://github.com/freeunitorg/freeunit/releases/tag/unitctl/1.37.2
 [1.37.1]: https://github.com/freeunitorg/freeunit/releases/tag/unitctl/1.37.1

@@ -416,7 +416,7 @@ static nxt_int_t (*const nxt_security_tests[])(nxt_thread_t *) = {
 #if (NXT_HAVE_REGEX)
     nxt_regex_test,
 #endif
-    nxt_usdt_test, nxt_timer_rearm_test,
+    nxt_usdt_test, nxt_timer_rearm_test, nxt_http_proxy_send_test,
 };
 
 
@@ -523,6 +523,16 @@ main(int argc, char **argv)
     if (nxt_term_parse_test(thr) != NXT_OK) {
         return 1;
     }
+
+    if (nxt_time_parse_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+#if (NXT_INET6)
+    if (nxt_inet6_addr_test(thr) != NXT_OK) {
+        return 1;
+    }
+#endif
 
     if (nxt_msec_diff_test(thr, nxt_msec_less) != NXT_OK) {
         return 1;
@@ -672,6 +682,14 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_port_reserve_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_port_rpc_unshare_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_fd_event_change_test(thr) != NXT_OK) {
         return 1;
     }
@@ -780,11 +798,19 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_router_idle_quit_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_router_prepare_msg_test(thr) != NXT_OK) {
         return 1;
     }
 
     if (nxt_router_engine_port_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_router_restart_port_test(thr) != NXT_OK) {
         return 1;
     }
 
@@ -836,6 +862,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_port_read_pending_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_port_fd_test(thr) != NXT_OK) {
         return 1;
     }
@@ -867,6 +897,10 @@ main(int argc, char **argv)
     }
 
     if (nxt_conn_close_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_conn_sendfile_test(thr) != NXT_OK) {
         return 1;
     }
 

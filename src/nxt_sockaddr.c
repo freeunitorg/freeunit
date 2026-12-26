@@ -611,7 +611,6 @@ nxt_sockaddr_unix_parse(nxt_mp_t *mp, nxt_str_t *addr)
      *   (Null bytes in the name have no special significance.)
      */
     if (path[0] == '@') {
-        path[0] = '\0';
         socklen--;
 #if !(NXT_LINUX)
         nxt_thread_log_error(NXT_LOG_ERR,
@@ -638,6 +637,14 @@ nxt_sockaddr_unix_parse(nxt_mp_t *mp, nxt_str_t *addr)
     if (nxt_fast_path(sa != NULL)) {
         sa->u.sockaddr_un.sun_family = AF_UNIX;
         nxt_memcpy(sa->u.sockaddr_un.sun_path, path, length);
+
+        /*
+         * Write the NUL to the copy: "addr" can be a command line argument,
+         * which the process title shows later.
+         */
+        if (path[0] == '@') {
+            sa->u.sockaddr_un.sun_path[0] = '\0';
+        }
     }
 
     return sa;
@@ -795,7 +802,7 @@ nxt_inet_addr(u_char *buf, size_t length)
     in_addr_t   addr;
     nxt_uint_t  digit, octet, dots;
 
-    if (nxt_slow_path(*(buf + length - 1) == '.')) {
+    if (nxt_slow_path(length == 0 || *(buf + length - 1) == '.')) {
         return INADDR_NONE;
     }
 
@@ -838,16 +845,23 @@ nxt_inet_addr(u_char *buf, size_t length)
 
 #if (NXT_INET6)
 
+/*
+ * A single colon at the start of an address, or at the end of one that has
+ * "::", as in "fe80::1:", is not valid, but it has always been accepted.
+ * A stored configuration can have such an address, so it stays accepted.
+ */
+
 nxt_int_t
 nxt_inet6_addr(struct in6_addr *in6_addr, u_char *buf, size_t length)
 {
-    u_char      c, *addr, *zero_start, *ipv4, *dst, *src, *end;
+    u_char      c, *addr, *zero_start, *ipv4, *dst, *src, *start, *end;
     nxt_uint_t  digit, group, nibbles, groups_left;
 
     if (length == 0) {
         return NXT_ERROR;
     }
 
+    start = buf;
     end = buf + length;
 
     if (buf[0] == ':') {
@@ -967,6 +981,14 @@ nxt_inet6_addr(struct in6_addr *in6_addr, u_char *buf, size_t length)
 
     } else {
         if (zero_start == NULL) {
+            return NXT_OK;
+        }
+
+        /*
+         * "::" at the end after seven groups, as in "1:2:3:4:5:6:7::", is
+         * the last group, which has been written as zero.
+         */
+        if (nibbles == 0 && zero_start == addr - 2 && start[0] != ':') {
             return NXT_OK;
         }
     }

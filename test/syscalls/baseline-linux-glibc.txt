@@ -48,6 +48,8 @@ mprotect
 munmap
 newfstatat
 openat
+pipe2
+poll
 prctl
 pread64
 prlimit64
@@ -71,6 +73,7 @@ shutdown
 signalfd4
 socket
 socketpair
+umask
 uname
 unlink
 wait4

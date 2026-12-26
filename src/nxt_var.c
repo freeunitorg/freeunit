@@ -155,6 +155,11 @@ nxt_var_ref_get(nxt_tstr_state_t *state, nxt_str_t *name, nxt_mp_t *mp)
         return NULL;
     }
 
+    if (mp != state->pool) {
+        /* A run-time reference has no index, which is the cache key. */
+        ref->cacheable = 0;
+    }
+
 done:
 
     ref->name = nxt_str_dup(mp, NULL, name);
@@ -369,8 +374,10 @@ nxt_var_test(nxt_tstr_state_t *state, nxt_str_t *str, u_char *error)
             ref = nxt_var_ref_get(state, &part, NULL);
 
             if (ref == NULL) {
-                nxt_sprintf(error, error + NXT_MAX_ERROR_STR,
-                            "Unknown variable \"%V\"%Z", &part);
+                /* nxt_sprintf() drops a "%Z" that does not fit. */
+                p = nxt_sprintf(error, error + NXT_MAX_ERROR_STR - 1,
+                                "Unknown variable \"%V\"", &part);
+                *p = '\0';
 
                 return NXT_ERROR;
             }
