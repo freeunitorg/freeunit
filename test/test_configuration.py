@@ -321,7 +321,8 @@ def test_applications_cstring_nul():
         {"type": "external", "processes": {"spare": 0}, "executable": ""}
     ), 'executable empty'
 
-    # "module" and "callable" of a Python app, also inside "targets".
+    # "module" and "callable" of a Python app, also inside "targets".  1.37.3
+    # accepted these values, so they only get a warning; 1.38 refuses them.
     target = {"module": "wsgi", "callable": "app"}
     python = {"type": "python", "processes": {"spare": 0}}
 
@@ -329,8 +330,10 @@ def test_applications_cstring_nul():
         for value in ["app\0x", ""]:
             bad = {**target, field: value}
 
-            assert 'error' in conf_app({**python, **bad}), f'{field} {value!r}'
-            assert 'error' in conf_app(
+            assert 'success' in conf_app(
+                {**python, **bad}
+            ), f'{field} {value!r}'
+            assert 'success' in conf_app(
                 {**python, "targets": {"t": bad}}
             ), f'target {field} {value!r}'
 
@@ -360,7 +363,7 @@ def test_applications_python_name_stored(
     requires_restart, monkeypatch, wait_for_record, target, field, value
 ):
     """Earlier versions accepted these values.  unitd still loads a stored
-    configuration with one, and the control API refuses a new one."""
+    configuration with one, and accepts an update of it."""
 
     names = {'module': 'wsgi', 'callable': 'app', field: value}
     app = {'type': 'python', 'processes': {'spare': 0}}
@@ -389,14 +392,17 @@ def test_applications_python_name_stored(
         path = '/applications/app/' + ('targets/t/' if target else '') + field
 
         assert wait_for_record(
-            rf'\[warn\].+the restored configuration has a "{field}" value at '
-            rf'"{path}"'
+            rf'\[warn\].+the restored configuration has a deprecated value at '
+            rf'"{path}": The "{field}" value must not '
         ), 'warning'
 
         # The control API validates the whole configuration.
         resp = client.conf([{'action': {'return': 200}}], 'routes')
-        assert 'error' in resp, 'update refused'
-        assert resp['location']['path'] == path, 'pointer'
+        assert 'success' in resp, 'update'
+
+        assert wait_for_record(
+            rf'\[warn\].+the configuration has a deprecated value at "{path}"'
+        ), 'update warning'
 
     finally:
         unit_stop()

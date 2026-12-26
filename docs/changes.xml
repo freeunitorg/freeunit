@@ -489,16 +489,10 @@ the stored configuration names.
 
 <change type="bugfix">
 <para>
-a stored configuration that an earlier version accepted, with a number out of
-range in "uidmap" or "gidmap", or a Python "module" or "callable" that is
-empty or holds a null character, is loaded with a warning.  The control API
-refuses such values now, also from "/docker-entrypoint.d/" files, and accepts
-a change to such a stored configuration only if it corrects them too.  "wsgi\0x"
-loaded "wsgi".  A malformed IPv4 address
-with a prefix in "source" or "destination", such as "10.0.0/8", is still
-accepted, but it does not match the network that it seems to name: "10.0.0/8"
-matches 255.0.0.0/8, as before.  The log has a warning now; correct such an
-address.
+a malformed IPv4 address with a prefix in "source" or "destination", such as
+"10.0.0/8", is accepted, but it does not match the network that it seems to
+name: "10.0.0/8" matches 255.0.0.0/8, as before.  The log has a warning now;
+correct such an address.
 </para>
 </change>
 
@@ -923,12 +917,12 @@ application "type".
 
 <change type="bugfix">
 <para>
-the "access" "filesystem" array of a "wasm" or "wasm-wasi-component"
-application accepted entries that are not strings or have a NUL.  The control
-API now rejects them.  A stored configuration with one still loads, with a
-warning, and the entry is skipped; this is deprecated, and 1.38 will not load
-it.  The control API accepts a change to such a stored configuration only if
-it corrects the entry too.  Thanks to theraw.
+a "wasm" or "wasm-wasi-component" application could fail to start if its
+"access" "filesystem" array had an entry that is not a string, and a
+"wasm-wasi-component" application answered 500 if a path there had a null
+character.  Both modules now skip an entry that is not a string, and
+"wasm-wasi-component" also skips such a path, with a warning.  Thanks to
+theraw.
 </para>
 </change>
 
@@ -1037,6 +1031,14 @@ entrypoint now warns when that changes the result, and when the image is
 1.38 will not start when a regular file with data is at the path of the
 control socket, and will use only the bytes that "Content-Length" counts as
 the body of a control request.  Both now get a warning in the log.
+</para>
+<para>
+1.38 will refuse a configuration, also a stored one, with a Python "module" or
+"callable" that is empty or has a null character, a number out of the range 0
+to 4294967295 in "uidmap" or "gidmap", or an entry of the "access"
+"filesystem" array of a WebAssembly application that is not a string or has a
+null character.  Such a value is accepted as before and now gets a warning in
+the log.
 </para>
 <para>
 1.38 will keep to "processes": {"max"}: a process that has not exited after

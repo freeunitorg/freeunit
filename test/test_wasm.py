@@ -22,17 +22,24 @@ def test_wasm_hello():
     assert resp['body'] == 'Hello from wasm\n'
 
 
-def test_wasm_access_filesystem():
+def test_wasm_access_filesystem(wait_for_record):
     data = Path(option.temp_dir) / 'wasm_data'
     data.mkdir()
     (data / 'hello.txt').write_text('from the preopen\n')
 
-    client.load('hello', access_filesystem=[f'{data}/'])
+    # As in 1.37.3, a path with a NUL ends there.  1.38 refuses it.
+    for path in [f'{data}/', f'{data}/\0/etc']:
+        client.load('hello', access_filesystem=[path])
 
-    resp = client.get(url=f'{data}/hello.txt')
+        resp = client.get(url=f'{data}/hello.txt')
 
-    assert resp['status'] == 200
-    assert resp['body'] == 'from the preopen\n'
+        assert resp['status'] == 200
+        assert resp['body'] == 'from the preopen\n'
+
+    assert wait_for_record(
+        r'\[warn\].+a deprecated value at ".+/filesystem/0": '
+        r'The "filesystem" array must not contain strings with null character'
+    ), 'warning'
 
 
 def test_wasm_access_filesystem_denied():

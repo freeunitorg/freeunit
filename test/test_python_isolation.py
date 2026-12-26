@@ -1426,7 +1426,7 @@ def test_python_isolation_rootfs_dotdot_valid(is_su, require, temp_dir):
     ), 'rootfs with ".." is confined'
 
 
-def test_python_isolation_idmap_range(is_su, require):
+def test_python_isolation_idmap_range(is_su, require, wait_for_record):
     if not is_su:
         pytest.skip('requires root')
 
@@ -1453,9 +1453,27 @@ def test_python_isolation_idmap_range(is_su, require):
     for option in ['uidmap', 'gidmap']:
         for name in ['container', 'host', 'size']:
             for value in [-1, 4294967296, 99999999999999]:
+                # 1.37.3 accepted any number; 1.38 refuses these.
                 resp = check(option, name, value)
 
-                assert 'error' in resp, f'{option} {name} {value}'
-                assert f'"{name}" number' in resp['detail'], 'detail'
+                assert 'success' in resp, f'{option} {name} {value}'
+                assert wait_for_record(
+                    rf'\[warn\].+a deprecated value at '
+                    rf'".+/{option}/0/{name}": The "{name}" number must be'
+                ), f'{option} {name} warning'
 
         assert 'success' in check(option, 'size', 4294967295), f'{option} max'
+
+    # The kernel takes such a number modulo 2**32, so the application works.
+    idmap = [{'container': 0, 'host': 2**32, 'size': 2**32 - 1}]
+
+    client.load(
+        'empty',
+        isolation={
+            'namespaces': {'credential': True},
+            'uidmap': idmap,
+            'gidmap': idmap,
+        },
+    )
+
+    assert client.get()['status'] == 200, 'host out of range'

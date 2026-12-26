@@ -1067,6 +1067,27 @@ def test_python_application_callable(skip_alert):
     assert client.get()['status'] not in [200, 204], 'callable response inv'
 
 
+def test_python_application_name_deprecated(wait_for_record):
+    # As in 1.37.3, a name with a NUL ends there, and an empty "callable" is
+    # looked up as such.  1.38 refuses these names.
+    client.load('callable', module='wsgi\0ignored', callable='app\0ignored')
+
+    assert client.get()['status'] == 200, 'nul'
+
+    client.load('callable', callable='')
+
+    assert client.get()['status'] == 200, 'empty'
+
+    for name, text in [
+        ('module', 'contain null character'),
+        ('callable', 'contain null character'),
+        ('callable', 'be empty'),
+    ]:
+        assert wait_for_record(
+            rf'\[warn\].+a deprecated value at ".+/{name}": .+ must not {text}'
+        ), f'{name} {text}'
+
+
 def test_python_application_path():
     client.load('path')
 
