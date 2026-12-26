@@ -10,6 +10,15 @@
          date="2026-11-09" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
+<change type="feature">
+<para>
+an access log "format" of "json" writes one JSON object per request with the
+names of the OpenTelemetry semantic conventions, such as
+"http.request.method", "url.path" and "http.response.status_code"; the values
+of signature keys in "url.query" are written as "REDACTED".
+</para>
+</change>
+
 <change type="change">
 <para>
 with a PCRE2 library built with Unicode support, route regexes match in UTF-8
