@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 from conftest import unit_run, unit_stop
 from unit.applications.lang.python import ApplicationPython
-from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}, 'features': {'isolation': True}}
 
@@ -14,10 +13,10 @@ client = ApplicationPython()
 
 
 def test_python_isolation_idmap_range_stored(
-    is_su, require, requires_restart, monkeypatch, wait_for_record
+    is_su, require, requires_restart, skip_alert, wait_for_record
 ):
-    """Earlier versions accepted any number.  unitd still loads a stored
-    configuration with one out of the range."""
+    """Earlier versions accepted any number.  A stored configuration with one
+    out of the range is not loaded."""
 
     if not is_su:
         pytest.skip('requires root')
@@ -31,10 +30,16 @@ def test_python_isolation_idmap_range_stored(
         'isolation': {
             'namespaces': {'credential': True},
             'uidmap': [{'container': 0, 'host': 0, 'size': 4294967296}],
-            'gidmap': [{'container': -1, 'host': 0, 'size': 1}],
+            'gidmap': [{'container': 0, 'host': 0, 'size': 1}],
         },
     }
 
+    reason = (
+        'the previous configuration is invalid at '
+        '"/applications/app/isolation/uidmap/0/size": The "size" number'
+    )
+
+    skip_alert(reason)
     unit_stop()
 
     statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
@@ -42,26 +47,11 @@ def test_python_isolation_idmap_range_stored(
         json.dumps({'listeners': {}, 'applications': {'app': app}})
     )
 
-    # unit_run() checks that /status lists no application.  The stored
-    # configuration has one.
-    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
-
     try:
         unit_run(state_dir=str(statedir))
 
-        assert client.conf_get('applications/app') == app, 'stored'
-
-        for name, path in (
-            ('size', 'uidmap/0/size'),
-            ('container', 'gidmap/0/container'),
-        ):
-            assert wait_for_record(
-                rf'\[warn\].+the restored configuration has a "{name}" '
-                rf'number out of the range 0 to {2**32 - 1} at '
-                rf'"/applications/app/isolation/{path}"'
-            ), f'{name} warning'
-
-        assert 'error' in client.conf({}, 'settings'), 'update refused'
+        assert wait_for_record(reason)
+        assert client.conf_get('applications') == {}
 
     finally:
         unit_stop()

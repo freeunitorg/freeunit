@@ -12,6 +12,16 @@
 
 <change type="change">
 <para>
+a stored configuration with an empty "module" or "callable" of a Python
+application, or one with a NUL, or with a "uidmap" or "gidmap" number out of
+the range 0 to 4294967295, is no longer loaded: unitd starts with an empty
+configuration and logs the reason and the location of the value.  Correct the
+value before the upgrade.
+</para>
+</change>
+
+<change type="change">
+<para>
 with a PCRE2 library built with Unicode support, route regexes match in UTF-8
 mode: "." and a character class match one whole UTF-8 character, not one byte,
 and "\xHH" is a code point, so "\xff" matches U+00FF (the bytes C3 BF).  So a
