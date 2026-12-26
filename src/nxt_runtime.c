@@ -31,6 +31,7 @@ static nxt_int_t nxt_runtime_event_engine_change(nxt_task_t *task,
     nxt_runtime_t *rt);
 static nxt_int_t nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt);
 static nxt_int_t nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt);
+static mode_t nxt_runtime_control_mode(nxt_task_t *task, const char *mode);
 static nxt_int_t nxt_runtime_hostname(nxt_task_t *task, nxt_runtime_t *rt);
 static nxt_int_t nxt_runtime_log_files_init(nxt_runtime_t *rt);
 static nxt_int_t nxt_runtime_log_files_create(nxt_task_t *task,
@@ -1223,7 +1224,7 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
             p = *argv++;
 
-            rt->control_mode = strtoul(p, NULL, 8);
+            rt->control_mode = nxt_runtime_control_mode(task, p);
 
             continue;
         }
@@ -1464,6 +1465,40 @@ nxt_runtime_listen_sockets_unlink(nxt_runtime_t *rt)
 }
 
 #endif
+
+
+/*
+ * A mode that is not valid does not stop unitd, because it did not before.
+ * The log shows the mode that the control socket gets.
+ */
+
+static mode_t
+nxt_runtime_control_mode(nxt_task_t *task, const char *mode)
+{
+    char           *end;
+    mode_t         access;
+    unsigned long  n;
+
+    n = strtoul(mode, &end, 8);
+    access = n & 0777;
+
+    if (nxt_fast_path(nxt_isdigit(mode[0]) && *end == '\0' && n == access
+                      && n != 0))
+    {
+        return access;
+    }
+
+    /* As in nxt_listen_socket_create(). */
+    if ((mode_t) n == 0) {
+        access = 0600;
+    }
+
+    nxt_log(task, NXT_LOG_WARN, "option \"--control-mode %s\" is not an octal "
+            "mode from 0001 to 0777; the mode of the control socket is 0%d%d%d",
+            mode, access >> 6, (access >> 3) & 7, access & 7);
+
+    return (mode_t) n;
+}
 
 
 static nxt_int_t
