@@ -1752,9 +1752,10 @@ nxt_unit_msg_test_plain_body_case(void *data)
  * is not empty.  A reader that waits in recvmsg() gets the datagram, keeps
  * it, and returns the small message.
  *
- * nxt_unit_read_buf() then took the mark and waited in poll() for a
- * datagram that was already read.  The message stayed in socket_rbuf until
- * the next datagram for this port.  alarm() turns that wait into a failure.
+ * nxt_unit_read_buf() then takes the mark.  It must find the datagram in
+ * socket_rbuf, see nxt_unit_port_socket_ready().  poll() does not report a
+ * datagram that was already read, and the message would stay there until the
+ * next datagram for this port.  alarm() turns that wait into a failure.
  */
 
 static u_char  nxt_unit_msg_test_ahead_dgram[sizeof(nxt_port_msg_t)
