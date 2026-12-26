@@ -5,6 +5,9 @@
  */
 
 #include <nxt_main.h>
+#include <nxt_runtime.h>
+#include <nxt_application.h>
+#include <nxt_main_process.h>
 #include "nxt_tests.h"
 
 
@@ -722,6 +725,69 @@ nxt_mp_cluster_cache_test_child(void *data)
     return 0;
 }
 
+
+/* The clusters in the cache when the application starts. */
+static nxt_uint_t  nxt_mp_cc_app_cached;
+
+
+static nxt_int_t
+nxt_mp_cc_app_start(nxt_task_t *task, nxt_process_data_t *data)
+{
+    nxt_mp_cc_app_cached = nxt_mp_test_cluster_cache_count();
+
+    return NXT_OK;
+}
+
+
+/*
+ * A process of an application is forked from its prototype and gets a copy of
+ * the cache.  nxt_app_setup() must empty it before the application starts.
+ */
+
+static int
+nxt_mp_cluster_cache_app_test_child(void *data)
+{
+    nxt_int_t           ret;
+    nxt_uint_t          n;
+    nxt_thread_t        *thr;
+    nxt_process_t       *process;
+    nxt_process_init_t  *init;
+
+    thr = data;
+
+    process = nxt_zalloc(sizeof(nxt_process_t) + sizeof(nxt_process_init_t));
+    NXT_TEST_CHECK(thr->log, process != NULL,
+                   "mp cluster cache app test: process");
+
+    init = nxt_process_init(process);
+    *init = nxt_app_process;
+    init->start = nxt_mp_cc_app_start;
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(1024, 4, &n) == NXT_OK,
+                   "mp cluster cache app test: churn failed");
+
+    n = nxt_mp_test_cluster_cache_count();
+
+    NXT_TEST_CHECK(thr->log, n >= 4,
+                   "mp cluster cache app test: the cache has %ui clusters, "
+                   "not 4 or more", n);
+
+    nxt_mp_cc_app_cached = n;
+
+    ret = init->setup(thr->task, process);
+
+    NXT_TEST_CHECK(thr->log, ret == NXT_OK,
+                   "mp cluster cache app test: setup failed");
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_cc_app_cached == 0,
+                   "mp cluster cache app test: the application started with "
+                   "%ui cached clusters, not 0", nxt_mp_cc_app_cached);
+
+    nxt_free(process);
+
+    return 0;
+}
+
 #endif
 
 
@@ -752,6 +818,12 @@ nxt_mp_cluster_cache_test(nxt_thread_t *thr)
 
     NXT_TEST_CHECK(thr->log, rc == 0,
                    "mp cluster cache test failed (child status %d)", rc);
+
+    rc = nxt_test_in_child(thr, "mp cluster cache app test",
+                           nxt_mp_cluster_cache_app_test_child, thr);
+
+    NXT_TEST_CHECK(thr->log, rc == 0,
+                   "mp cluster cache app test failed (child status %d)", rc);
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "mp cluster cache test passed");
 
