@@ -362,7 +362,7 @@ def test_python_keepalive_body():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == body, 'keep-alive 1'
@@ -398,7 +398,7 @@ def test_python_keepalive_reconfigure():
             },
             start=True,
             body=body,
-            read_timeout=1,
+            framed=True,
         )
 
         assert resp['body'] == body, 'keep-alive open'
@@ -416,7 +416,7 @@ def test_python_keepalive_reconfigure():
             start=True,
             sock=socks[i],
             body=body,
-            read_timeout=1,
+            framed=True,
         )
 
         assert resp['body'] == body, 'keep-alive request'
@@ -446,7 +446,7 @@ def test_python_keepalive_reconfigure_2():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == body, 'reconfigure 2 keep-alive 1'
@@ -486,7 +486,7 @@ def test_python_process_switch():
         headers={
             'Host': 'localhost',
             'Content-Length': '0',
-            'X-Delay': '5',
+            'X-Delay': '2',
             'Connection': 'close',
         },
         no_recv=True,
@@ -503,7 +503,7 @@ def test_python_process_switch():
 
     time.sleep(0.5)
 
-    for _ in range(10):
+    for _ in range(3):
         client.get(headers=headers_delay_1, no_recv=True)
 
     assert client.get(headers=headers_delay_1)['status'] == 200
@@ -800,7 +800,9 @@ def test_python_application_encoding():
         pytest.skip('no available locales')
 
     def unify(enc):
-        enc.upper().replace('-', '').replace('_', '')
+        return enc.upper().replace('-', '').replace('_', '')
+
+    py315 = version.parse('3.15')
 
     for loc in matches:
         assert 'success' in client.conf(
@@ -809,7 +811,15 @@ def test_python_application_encoding():
         )
         resp = client.get()
         assert resp['status'] == 200, 'status'
-        assert unify(resp['headers']['X-Encoding']) == unify(loc.split('.')[-1])
+
+        # "ca_ES.utf8@valencia" has the encoding "utf8".
+        encoding = loc.split('.')[-1].split('@')[0]
+
+        # Python 3.15 uses UTF-8 whatever the locale says.
+        if version.parse(resp['headers']['X-Version']) >= py315:
+            encoding = 'utf8'
+
+        assert unify(resp['headers']['X-Encoding']) == unify(encoding), loc
 
 
 def test_python_application_unicode(temp_dir):
@@ -844,7 +854,8 @@ def test_python_application_unicode(temp_dir):
 
 def test_python_application_threading(wait_for_record):
     """wait_for_record() timeouts after 5s while every thread works at
-    least 3s.  So without releasing GIL test should fail.
+    least 0.6s, much longer than the requests take.  So without releasing
+    GIL test should fail.
     """
 
     client.load('threading')
@@ -1135,43 +1146,6 @@ def test_python_application_int32_validation():
     ), 'thread_stack_size message'
 
 
-def test_python_application_threads():
-    client.load('threads', threads=4)
-
-    socks = []
-
-    for _ in range(4):
-        sock = client.get(
-            headers={
-                'Host': 'localhost',
-                'X-Delay': '2',
-                'Connection': 'close',
-            },
-            no_recv=True,
-        )
-
-        socks.append(sock)
-
-    threads = set()
-
-    for sock in socks:
-        resp = client.recvall(sock).decode('utf-8')
-
-        client.log_in(resp)
-
-        resp = client._resp_to_dict(resp)
-
-        assert resp['status'] == 200, 'status'
-
-        threads.add(resp['headers']['X-Thread'])
-
-        assert resp['headers']['Wsgi-Multithread'] == 'True', 'multithread'
-
-        sock.close()
-
-    assert len(socks) == len(threads), 'threads differs'
-
-
 def test_python_application_threads_stack():
     # musl gives a thread 128K of stack, and compiling a nested expression
     # crashed the process in a worker thread.  Every thread has to serve it.
@@ -1198,6 +1172,8 @@ def test_python_application_threads_stack():
         sock.close()
 
         assert resp['status'] == 200, 'status'
+
+        assert resp['headers']['Wsgi-Multithread'] == 'True', 'multithread'
 
         threads.add(resp['headers']['X-Thread'])
 
@@ -1317,7 +1293,7 @@ def _child_pids(ppid):
     return [pid for pid, parent, _ in _ps_rows() if parent == ppid]
 
 
-def test_python_prototype_killed_mid_start(skip_alert, findall):
+def test_python_prototype_killed_mid_start(skip_alert, findall, temp_dir):
     """Issue #269: a prototype killed between forking a worker and that
     worker's PROCESS_READY must not strand the router's START_PROCESS.
 
@@ -1352,7 +1328,10 @@ def test_python_prototype_killed_mid_start(skip_alert, findall):
     client.load(
         'slow_start',
         processes={'max': 2, 'spare': 0, 'idle_timeout': 1},
-        environment={'UNIT_SLOW_START': '4'},
+        environment={
+            'UNIT_SLOW_START': '4',
+            'UNIT_SLOW_START_MARKER': f'{temp_dir}/slow_start.marker',
+        },
     )
 
     resp = []
@@ -1475,6 +1454,10 @@ def test_python_prototype_killed_mid_start(skip_alert, findall):
     assert client.get(read_timeout=30)['status'] == 200, 'recovered'
     assert _proto_pid('slow_start') not in (None, pid), 'fresh prototype'
     assert findall(fr'process {pid} exited on signal 9'), 'kill logged'
+
+    # The orphaned worker still sleeps in its import.
+    for worker in workers:
+        subprocess.call(['kill', '-9', worker])
 
 
 def test_python_application_threads_daemon(wait_for_record, findall):

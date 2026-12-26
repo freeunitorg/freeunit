@@ -8,7 +8,17 @@ import time
 # (src/python/nxt_python.c), so a sleep here lands squarely in that window,
 # while a sleep inside application() would not -- the process is ready long
 # before a request arrives.
-time.sleep(float(os.environ.get('UNIT_SLOW_START', '4')))
+#
+# With UNIT_SLOW_START_MARKER only the first start is slow: it makes that
+# file.  The process that starts after the kill then does not sleep.
+marker = os.environ.get('UNIT_SLOW_START_MARKER')
+
+if marker is None or not os.path.exists(marker):
+    if marker is not None:
+        with open(marker, 'w', encoding='utf-8'):
+            pass
+
+    time.sleep(float(os.environ.get('UNIT_SLOW_START', '4')))
 
 
 def application(environ, start_response):

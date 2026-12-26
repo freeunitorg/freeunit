@@ -5,6 +5,7 @@ import struct
 import threading
 import time
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -280,7 +281,7 @@ def stream_decoder(encoding):
 
 @pytest.mark.parametrize('length', ['known', 'none'])
 @pytest.mark.parametrize('encoding', ENCODINGS)
-def test_python_compression_part_flushed(encoding, length):
+def test_python_compression_part_flushed(encoding, length, temp_dir):
     # Each part of a streamed response must reach the client compressed and
     # complete before the next part is written (#788).  zstd held its output
     # until a full 128 KiB block or the end of the response.  With no
@@ -289,7 +290,8 @@ def test_python_compression_part_flushed(encoding, length):
     setup_compression(encoding)
 
     rid = 2001 if length == 'known' else 3002
-    headers = request_headers(rid, encoding, parts=2, delay=3)
+    headers = request_headers(rid, encoding, parts=2, delay=0)
+    headers['X-Gate'] = gate = f'{temp_dir}/part.gate'
     if length == 'none':
         headers['X-Content-Length'] = 'none'
 
@@ -308,10 +310,10 @@ def test_python_compression_part_flushed(encoding, length):
 
     sock.settimeout(1)
 
-    # The second part comes 3 s after the first.  Read for 2 s and decode
-    # each complete chunk: the first part must be in what arrived.
+    # The application writes the second part only when the gate file exists.
+    # Decode each complete chunk: the first part must arrive before that.
     decoded = b''
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 10
 
     while time.monotonic() < deadline:
         while True:
@@ -343,6 +345,8 @@ def test_python_compression_part_flushed(encoding, length):
         assert part, 'the response is still streaming'
         data += part
 
+    # Let the application end.
+    Path(gate).touch()
     sock.close()
 
     assert decoded == expected(rid, parts=1), 'the first part, decoded'
@@ -656,9 +660,13 @@ def test_python_compression_unknown_length_identity_refused():
 
 
 
-@pytest.mark.parametrize(
-    'status, accept',
-    [
+def test_python_compression_off_unknown_length():
+    # Without "compression", a response of unknown length skips negotiation
+    # when no Accept-Encoding field holds a weight.  A refusal of identity
+    # carries a weight, so it is still a 406, and the rest is served as is.
+    client.load('compression_stream', threads=32)
+
+    for status, accept in (
         (406, 'identity;q=0'),
         (406, 'IDENTITY;Q=0'),
         (406, 'gzip, identity;q=0'),
@@ -668,57 +676,31 @@ def test_python_compression_unknown_length_identity_refused():
         (200, 'gzip, deflate, br, zstd'),
         (200, 'identity'),
         (200, None),
-    ],
-)
-def test_python_compression_off_unknown_length(accept, status):
-    # Without "compression", a response of unknown length skips negotiation
-    # when no Accept-Encoding field holds a weight.  A refusal of identity
-    # carries a weight, so it is still a 406, and the rest is served as is.
-    client.load('compression_stream', threads=32)
+        # The refusal can sit in the second of two Accept-Encoding fields.
+        (406, ['gzip', 'identity;q=0']),
+    ):
+        headers = request_headers(3005, accept or '', 1)
+        headers['X-Content-Length'] = 'none'
 
-    headers = request_headers(3005, accept or '', 1)
-    headers['X-Content-Length'] = 'none'
+        if accept is None:
+            del headers['Accept-Encoding']
 
-    if accept is None:
-        del headers['Accept-Encoding']
+        resp = client.get(
+            headers=headers,
+            raw_resp=True,
+            encoding='latin1',
+            read_buffer_size=65536,
+        )
 
-    resp = client.get(
-        headers=headers,
-        raw_resp=True,
-        encoding='latin1',
-        read_buffer_size=65536,
-    )
+        head, _, body = resp.partition('\r\n\r\n')
 
-    head, _, body = resp.partition('\r\n\r\n')
+        assert int(head.split(' ', 2)[1]) == status, f'status, {accept}'
 
-    assert int(head.split(' ', 2)[1]) == status, 'status'
-
-    if status == 200:
-        assert 'Content-Encoding' not in head, 'not coded'
-        assert dechunk(body.encode('latin1')) == expected(3005, 1), 'body'
-
-
-def test_python_compression_off_identity_refused_split_fields():
-    # The refusal can sit in the second of two Accept-Encoding fields.
-    client.load('compression_stream', threads=32)
-
-    resp = client.http(
-        b"""GET / HTTP/1.1\r
-Host: localhost\r
-Accept-Encoding: gzip\r
-Accept-Encoding: identity;q=0\r
-X-Id: 3006\r
-X-Parts: 1\r
-X-Size: 4096\r
-X-Delay: 0\r
-X-Content-Length: none\r
-Connection: close\r
-\r
-""",
-        raw=True,
-    )
-
-    assert resp['status'] == 406, 'identity refused in the second field'
+        if status == 200:
+            assert 'Content-Encoding' not in head, f'not coded, {accept}'
+            assert dechunk(body.encode('latin1')) == expected(
+                3005, 1
+            ), f'body, {accept}'
 
 
 @pytest.mark.parametrize('length', ['known', 'none'])

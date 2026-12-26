@@ -1,3 +1,4 @@
+import os
 import time
 
 
@@ -51,10 +52,22 @@ def application(environ, start_response):
 
     start_response(status, headers)
 
+    # X-Gate names a file: the parts after the first wait until it exists.
+    gate = environ.get('HTTP_X_GATE')
+
     def body():
+        deadline = time.monotonic() + 60
+
         for i in range(parts):
             if i:
                 time.sleep(delay)
+
+                while (
+                    gate
+                    and not os.path.exists(gate)
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
 
             yield part
 

@@ -1318,15 +1318,13 @@ def test_asgi_websockets_5_1__5_20():
     ws.frame_write(sock, ws.OP_CONT, 'fragment2', fin=False)
     ws.frame_write(sock, ws.OP_PING, 'pongme 1!')
 
-    time.sleep(1)
+    frame = ws.frame_read(sock)
+    check_frame(frame, True, ws.OP_PONG, 'pongme 1!')
 
     ws.frame_write(sock, ws.OP_CONT, 'fragment3', fin=False)
     ws.frame_write(sock, ws.OP_CONT, 'fragment4', fin=False)
     ws.frame_write(sock, ws.OP_PING, 'pongme 2!')
     ws.frame_write(sock, ws.OP_CONT, 'fragment5')
-
-    frame = ws.frame_read(sock)
-    check_frame(frame, True, ws.OP_PONG, 'pongme 1!')
 
     frame = ws.frame_read(sock)
     check_frame(frame, True, ws.OP_PONG, 'pongme 2!')
@@ -1346,8 +1344,6 @@ def test_asgi_websockets_5_1__5_20():
 
     frame = ws.frame_read(sock)
     check_frame(frame, True, ws.OP_PONG, 'pongme 1!')
-
-    time.sleep(1)
 
     ws.frame_write(sock, ws.OP_CONT, 'fragment3', fin=False)
     ws.frame_write(sock, ws.OP_CONT, 'fragment4', fin=False)
@@ -2103,7 +2099,7 @@ def test_asgi_websockets_shm_segment_failure_after_app_close(
         assert data == b'', 'no frame after the application CLOSE'
 
 
-def test_asgi_websockets_second_frame_over_buffer_limit():
+def test_asgi_websockets_after_frame_over_buffer_limit():
     client.load('websockets/mirror')
 
     assert 'success' in client.conf(
@@ -2119,12 +2115,14 @@ def test_asgi_websockets_second_frame_over_buffer_limit():
     ), 'increase max_frame_size'
 
     _, sock, _ = ws.upgrade()
+    _, sock_close, _ = ws.upgrade()
 
     # The floor admits one over-limit frame into an empty queue and no more,
     # so the connection holds at most one.  Non-final, so it is suspended
     # whatever the application is doing.  Also a property test: an unfixed
     # build refuses the 12 MiB frame itself.
     ws.frame_write(sock, ws.OP_TEXT, '*' * 12 * 2**20, fin=False)
+    ws.frame_write(sock_close, ws.OP_TEXT, '*' * 12 * 2**20, fin=False)
 
     # Without this pause the CONT frame can reach the application before the
     # 12 MiB frame has been processed; on CI that failed with "Invalid state:
@@ -2134,6 +2132,13 @@ def test_asgi_websockets_second_frame_over_buffer_limit():
     ws.frame_write(sock, ws.OP_CONT, '*', fin=True)
 
     check_close(sock, 1009)  # 1009 - CLOSE_TOO_LARGE
+
+    # CLOSE is exempt from the accumulation limit: it is at most 125 bytes and
+    # refusing it would replace the disconnect the application is owed with a
+    # 1009.  Drop the exemption and this returns 1009 instead of 1000.
+    ws.frame_write(sock_close, ws.OP_CLOSE, ws.serialize_close())
+
+    check_close(sock_close)
 
 
 @pytest.mark.parametrize('delay', ['0', '1'])
@@ -2167,36 +2172,6 @@ def test_asgi_websockets_close_between_fragments(wait_for_record, delay):
     ), 'message, then disconnect'
 
     sock.close()
-
-
-def test_asgi_websockets_close_after_frame_over_buffer_limit():
-    client.load('websockets/mirror')
-
-    assert 'success' in client.conf(
-        {
-            'http': {
-                'websocket': {
-                    'max_frame_size': 33554432,
-                    'keepalive_interval': 0,
-                }
-            }
-        },
-        'settings',
-    ), 'increase max_frame_size'
-
-    _, sock, _ = ws.upgrade()
-
-    ws.frame_write(sock, ws.OP_TEXT, '*' * 12 * 2**20, fin=False)
-
-    # The same pause as above: let the 12 MiB frame be processed first.
-    time.sleep(2)
-
-    # CLOSE is exempt from the accumulation limit: it is at most 125 bytes and
-    # refusing it would replace the disconnect the application is owed with a
-    # 1009.  Drop the exemption and this returns 1009 instead of 1000.
-    ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close())
-
-    check_close(sock)
 
 
 # settings
@@ -2263,15 +2238,13 @@ def test_asgi_websockets_read_timeout():
     client.load('websockets/mirror')
 
     assert 'success' in client.conf(
-        {'http': {'websocket': {'read_timeout': 5}}}, 'settings'
+        {'http': {'websocket': {'read_timeout': 1}}}, 'settings'
     ), 'configure read_timeout'
 
     _, sock, _ = ws.upgrade()
 
     frame = ws.frame_to_send(ws.OP_TEXT, 'blah')
     sock.sendall(frame[:2])
-
-    time.sleep(2)
 
     check_close(sock, 1001)  # 1001 - CLOSE_GOING_AWAY
 
@@ -2280,15 +2253,13 @@ def test_asgi_websockets_keepalive_interval():
     client.load('websockets/mirror')
 
     assert 'success' in client.conf(
-        {'http': {'websocket': {'keepalive_interval': 5}}}, 'settings'
+        {'http': {'websocket': {'keepalive_interval': 1}}}, 'settings'
     ), 'configure keepalive_interval'
 
     _, sock, _ = ws.upgrade()
 
     frame = ws.frame_to_send(ws.OP_TEXT, 'blah')
     sock.sendall(frame[:2])
-
-    time.sleep(2)
 
     frame = ws.frame_read(sock)
     check_frame(frame, True, ws.OP_PING, '')  # PING frame

@@ -25,8 +25,9 @@ def test_asgi_websockets_timeout_quiet_session(skip_alert):
     resp, sock, _ = ws.upgrade()
     assert resp['status'] == 101, 'upgrade'
 
-    # frame_read() has no "nothing arrived" result.
-    sock.settimeout(3)
+    # frame_read() has no "nothing arrived" result.  The bug closed the
+    # session after limits.timeout, 1 s.
+    sock.settimeout(2)
 
     try:
         early = sock.recv(4096)
