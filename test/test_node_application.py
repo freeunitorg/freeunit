@@ -403,6 +403,20 @@ def test_node_application_get_header_type():
     assert client.get()['headers']['X-Type'] == 'number', 'get header type'
 
 
+def test_node_application_header_after_send(wait_for_record):
+    client.load('header_after_send')
+
+    resp = client.get()
+    assert resp['status'] == 200
+    assert 'X-Late' not in resp['headers']
+    assert resp['body'] == 'ok'
+
+    assert (
+        wait_for_record(r'setHeader\(\) after the headers were sent')
+        is not None
+    )
+
+
 def test_node_application_header_line_break(wait_for_record):
     client.load('header_line_break')
 
