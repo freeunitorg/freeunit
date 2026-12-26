@@ -109,6 +109,24 @@ it.  Thanks to theraw.
 
 <change type="bugfix">
 <para>
+unitd stayed running and served nothing when the discovery process failed
+before it reported the language modules, for example as root without the
+SETGID capability.  A request to the control API hung.  The failure is now
+logged, and unitd exits with status 1.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+an unitd that runs without the capability to switch users refused an
+application whose "user" or "group" was the one unitd runs as, when that was
+not the default user.  It accepted the default user instead.  It now accepts
+both.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 on SIGQUIT the router exited at once, so the responses of the requests that
 application processes completed during a graceful stop did not reach the
 clients.  Now the router refuses new connections, closes idle connections,
