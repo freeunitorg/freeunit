@@ -110,6 +110,22 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
     this.headers_count += count;
 };
 
+/* As in Node.js: a value is added to the values that the header has already. */
+ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
+    const entry = typeof name === 'string'
+                  && this.headers[name.toLowerCase()];
+
+    /* Not an array for "constructor" and "__proto__", which are not headers. */
+    if (Array.isArray(entry)) {
+        name = entry[0];
+        value = [].concat(entry[1], value);
+    }
+
+    this.setHeader(name, value);
+
+    return this;
+};
+
 ServerResponse.prototype.getHeader = function getHeader(name) {
     const entry = this.headers[name.toLowerCase()];
 
@@ -254,6 +270,11 @@ ServerResponse.prototype._sendHeaders = function _sendHeaders() {
 
 ServerResponse.prototype._write = unit_lib.response_write;
 
+function isUtf8(encoding) {
+    /* Buffer.byteLength() counts an unknown encoding as UTF-8. */
+    return !Buffer.isEncoding(encoding) || /^utf-?8$/i.test(encoding);
+}
+
 ServerResponse.prototype._writeBody = function(chunk, encoding, callback) {
     var contentLength = 0;
     var res, o;
@@ -280,7 +301,11 @@ ServerResponse.prototype._writeBody = function(chunk, encoding, callback) {
         if (typeof chunk === 'string') {
             contentLength = Buffer.byteLength(chunk, encoding);
 
-            if (contentLength > unit_lib.buf_min) {
+            /*
+             * response_write() copies a string as UTF-8, so a string in
+             * another encoding has to be converted here.
+             */
+            if (contentLength > unit_lib.buf_min || !isUtf8(encoding)) {
                 chunk = Buffer.from(chunk, encoding);
 
                 contentLength = chunk.length;
@@ -307,6 +332,16 @@ ServerResponse.prototype._writeBody = function(chunk, encoding, callback) {
 
             return false;
         }
+
+    } else if (this.server._output.some((o) => o.resp === this)) {
+        /*
+         * A part of this response still waits for shared memory.  Put the
+         * callback after it: the callback of end() finishes the response.
+         */
+        o = new BufferedOutput(this, 0, null, null, callback);
+        this.server._output.push(o);
+
+        return false;
     }
 
     if (typeof callback === 'function') {
@@ -340,7 +375,9 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
             if (typeof callback === 'function') {
                 callback(err);
             }
-        })
+        });
+
+        return false;
     }
 
     return this._writeBody(chunk, encoding, callback);
@@ -528,7 +565,10 @@ Server.prototype.emit_drain = function () {
     while (this._output.length > 0) {
         o = this._output[0];
 
-        if (typeof o.chunk === 'string') {
+        if (o.chunk === null) {
+            l = 0;
+
+        } else if (typeof o.chunk === 'string') {
             l = Buffer.byteLength(o.chunk, o.encoding);
 
         } else {
@@ -536,7 +576,7 @@ Server.prototype.emit_drain = function () {
         }
 
         try {
-            res = o.resp._write(o.chunk, o.offset, l);
+            res = (o.chunk !== null) ? o.resp._write(o.chunk, o.offset, l) : 0;
 
         } catch (e) {
             this._output.shift();
@@ -557,17 +597,18 @@ Server.prototype.emit_drain = function () {
         }
     }
 
-    for (var resp of this._drain_resp) {
-
-        if (resp.socket.writable) {
-            continue;
-        }
-
+    /*
+     * write() returned false for each of these responses, also for one that
+     * was queued only behind the output of another response.
+     */
+    for (const resp of this._drain_resp) {
         resp.socket.writable = true;
         resp.writable = true;
 
         process.nextTick(() => {
-            resp.emit("drain");
+            if (!resp.finished) {
+                resp.emit("drain");
+            }
         });
     }
 

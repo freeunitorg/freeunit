@@ -1,4 +1,5 @@
 import re
+import socket
 import time
 
 import pytest
@@ -302,6 +303,36 @@ def test_asgi_application_body_bytearray():
     assert resp['body'] == large_body, 'bytearray drain across shm_ack'
 
 
+def test_asgi_application_send_final_drain(wait_for_record):
+    client.load('send_drain', limits={'shm': 1})
+
+    length = 32 * 1024 * 1024
+
+    with socket.create_connection(('127.0.0.1', port_map.port(8080))) as sock:
+        sock.settimeout(10)
+        sock.sendall(
+            b'GET / HTTP/1.1\r\nHost: localhost\r\n'
+            b'X-Length: %d\r\n\r\n' % length
+        )
+
+        # Let the application run out of shared memory before reading.
+        time.sleep(1)
+
+        while length > 0:
+            data = sock.recv(1024 * 1024)
+            assert data, 'response'
+            length -= len(data)
+
+        # The connection stays open: only the response is complete.  send()
+        # returns before a receive() gets the disconnect.
+        assert (
+            wait_for_record(
+                r'drain: True send http.disconnect http.disconnect'
+            )
+            is not None
+        ), 'receive after the drained send'
+
+
 def test_asgi_keepalive_body():
     client.load('mirror')
 
@@ -598,3 +629,52 @@ def test_asgi_application_header_name_long(wait_for_record):
             wait_for_record(rf'\[error\].+name is too long \({length} bytes')
             is not None
         ), f'error log {length}'
+
+
+def test_asgi_application_header_iterator():
+    client.load('header_iterator')
+
+    # The headers are read once for their size and once for their value.
+    resp = client.get()
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['x-iterator'] == 'value', 'header'
+    assert resp['headers']['content-length'] == '4', 'content length'
+    assert resp['body'] == 'body', 'body'
+
+
+def test_asgi_application_receive_concurrent(wait_for_record):
+    client.load('receive_waiters')
+
+    resp = client.post(url='/waiters', body='body')
+
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == '3', 'all waiters pending'
+    assert (
+        wait_for_record(
+            r'waiters: http.disconnect,http.disconnect,http.disconnect'
+        )
+        is not None
+    ), 'every waiter disconnected'
+
+
+def test_asgi_application_receive_cancelled():
+    client.load('receive_waiters')
+
+    # The cancelled waiters behind a pending one are released.
+    assert client.get(url='/cancelled')['body'] == '0', 'released'
+
+
+def test_asgi_application_receive_send_after_done(wait_for_record):
+    client.load('receive_waiters')
+
+    assert client.get(url='/after_done')['body'] == 'first', 'first'
+    assert client.get(url='/next')['body'] == 'second', 'next request'
+
+    assert (
+        wait_for_record(r'send after done: .+after the request is done')
+        is not None
+    ), 'send after done'
+    assert (
+        wait_for_record(r'receive after done: http.disconnect') is not None
+    ), 'receive after done'

@@ -279,8 +279,6 @@ class LifecycleApp:
         # (built in src/nxt_main_process.c) survives for every runtime, and
         # its children are the workers.  ppid is read from ps rather than
         # via `--ppid`, which is procps-specific.
-        time.sleep(0.2)
-
         output = subprocess.check_output(
             ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
         ).decode()
@@ -300,11 +298,8 @@ class LifecycleApp:
 
         return {pid for pid, ppid, _ in rows if ppid in prototypes}
 
-    def wait_for_pids(self, count, timeout=15):
-        # `timeout` is nominal: pids() sleeps 0.2s of its own per sample, so
-        # the real ceiling is about twice this.  Left as-is rather than
-        # tightened, because the margin is what absorbs a slow sanitizer
-        # teardown; the name is the thing that lies, so it is documented.
+    def wait_for_pids(self, count, timeout=30):
+        # The margin absorbs a slow sanitizer teardown.
         for _ in range(timeout * 5):
             pids = self.pids()
 
@@ -718,10 +713,13 @@ def test_app_lifecycle_reconfigure_storm(app):
         # Both checks are needed.  wait_for_gone() names the processes that
         # were serving a moment ago and waits for those to die, which an
         # early prototype exit cannot fake; wait_for_pids(0) then confirms
-        # nothing was started to replace them.
+        # nothing was started to replace them.  The pause gives a late
+        # replacement the time to appear.
         assert (
             app.wait_for_gone(before) == set()
         ), f'{app.runtime}: pre-removal workers still alive'
+
+        time.sleep(0.2)
 
         assert app.wait_for_pids(0) == set(), f'{app.runtime}: workers gone'
 

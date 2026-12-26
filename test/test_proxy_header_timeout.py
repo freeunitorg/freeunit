@@ -11,6 +11,14 @@ thread.  It sends two rounds of N = 128 requests that time out, and it
 measures the growth from the end of the first round to the end of the
 second round.
 
+The client gets its 504 before the router frees the upstream connection:
+the router closes that connection and frees its buffer later, from its
+work queue.  So the resident memory read just after the last response can
+still hold the buffers of the round, and the growth then looks like a
+leak.  A CI run gave +5588 kB and another +6928 kB this way.  The test
+reads the memory once it is settled: when it has not changed for
+SETTLE_STABLE seconds.
+
 One round is not enough.  A round holds N buffers at the same time, so it
 needs that memory whether the buffers are freed after it or not, and the
 allocator can keep the memory resident.  The second round shows the
@@ -32,6 +40,7 @@ import select
 import socket
 import sys
 import threading
+import time
 
 import pytest
 
@@ -57,6 +66,13 @@ PARTIAL = (
 
 # The proxy timeout of the header read, in seconds.
 PROXY_TIMEOUT = 60
+
+# The resident memory is settled when it has not changed for this long, in
+# seconds.  It is read every SETTLE_POLL seconds, for SETTLE_LIMIT seconds
+# at most.
+SETTLE_STABLE = 0.5
+SETTLE_POLL = 0.01
+SETTLE_LIMIT = 10
 
 
 def run_server(server_port):
@@ -167,6 +183,29 @@ def rss(pid):
     return None
 
 
+def settled_rss(pid):
+    """Return VmRSS once it has not changed for SETTLE_STABLE seconds."""
+
+    value = rss(pid)
+    since = time.monotonic()
+    deadline = since + SETTLE_LIMIT
+
+    while time.monotonic() < deadline:
+        time.sleep(SETTLE_POLL)
+
+        current = rss(pid)
+        now = time.monotonic()
+
+        if current != value:
+            value = current
+            since = now
+
+        elif now - since >= SETTLE_STABLE:
+            return value
+
+    pytest.fail(f'router VmRSS did not settle in {SETTLE_LIMIT} s: {value}')
+
+
 @pytest.mark.skipif(
     sys.platform != 'linux', reason='reads the router /proc/<pid>/status'
 )
@@ -186,7 +225,7 @@ def test_proxy_header_timeout_releases_buffer():
         statuses = batch('/hold', PROXY_TIMEOUT + 30)
         assert statuses == ['HTTP/1.1 504'] * N, statuses[:3]
 
-        rounds.append(rss(router))
+        rounds.append(settled_rss(router))
 
     growth = rounds[1] - rounds[0]
 

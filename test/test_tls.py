@@ -14,7 +14,9 @@ import pytest
 
 from conftest import unit_run, unit_stop
 from unit.applications.tls import ApplicationTLS
+from unit.log import Log
 from unit.option import option
+from unit.status import Status
 from unit import port as port_map
 
 prerequisites = {'modules': {'python': 'any', 'openssl': 'any'}}
@@ -130,7 +132,7 @@ def req(name='localhost', subject=None):
     )
 
 
-def test_tls_listener_option_add():
+def test_tls_listener_option_add_remove():
     client.load('empty')
 
     client.certificate()
@@ -138,16 +140,6 @@ def test_tls_listener_option_add():
     add_tls()
 
     assert client.get_ssl()['status'] == 200, 'add listener option'
-
-
-def test_tls_listener_option_remove():
-    client.load('empty')
-
-    client.certificate()
-
-    add_tls()
-
-    client.get_ssl()
 
     remove_tls()
 
@@ -325,7 +317,7 @@ def test_tls_certificate_update_keepalive():
     (resp, sock) = client.get_ssl(
         headers={'Host': 'localhost', 'Connection': 'keep-alive'},
         start=True,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['status'] == 200, 'keepalive 1'
@@ -397,6 +389,11 @@ def test_tls_certificate_update_mismatch(skip_alert):
     assert cert_old == server_cert(), 'old certificate still served'
 
     assert 'chain' in client.conf_get('/certificates/default'), 'still listed'
+
+    # The same for a new name: a listener can never name such a bundle.
+    assert 'error' in client.certificate_load('other', 'default'), 'refused new'
+
+    assert 'error' in client.conf_get('/certificates/other'), 'not stored'
 
 
 def test_tls_certificate_update_store_fail(skip_alert):
@@ -551,14 +548,13 @@ def test_tls_certificate_upload_router_restart(
     def upload():
         body = ApplicationTLS().conf(bundle, '/certificates/slow')
         on_disk = stored.exists() and stored.read_bytes() == bundle
-        done['upload'] = (body, on_disk)
+        done['upload'] = (time.monotonic(), body, on_disk)
 
     def change():
-        start = time.monotonic()
         body = ApplicationTLS().conf(
             {"http": {"idle_timeout": 77}}, 'settings'
         )
-        done['change'] = (time.monotonic() - start, body)
+        done['change'] = (time.monotonic(), body)
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -589,13 +585,15 @@ def test_tls_certificate_upload_router_restart(
         tracer.terminate()
         tracer.wait(10)
 
-    assert 'success' in done['upload'][0], 'one 200 for the upload'
-    assert done['upload'][1], 'the bundle is on disk at the 200'
+    assert 'success' in done['upload'][1], 'one 200 for the upload'
+    assert done['upload'][2], 'the bundle is on disk at the 200'
     assert 'success' in done['change'][1], 'the change is applied'
 
-    # The store runs about 4 s, and it started about 1.5 s before the
-    # change was sent.  A change that did not wait takes milliseconds.
-    assert done['change'][0] > 1, 'the change waited for the store'
+    # Each store runs about 4 s.  The change was sent about 1.5 s after the
+    # upload, so a change that did not wait ends about 1.5 s after it too.
+    assert (
+        done['change'][0] - done['upload'][0] > 3
+    ), 'the change waited for the store'
 
     # Main has answered the upload; the controller must still run.
     time.sleep(0.5)
@@ -609,7 +607,7 @@ def test_tls_certificate_update_router_restart(
 ):
     """A listener uses the bundle, and the router restarts while main
     stores it.  The store ends while the new router still applies its
-    first configuration, because the application takes 8 s to start.  The
+    first configuration, because the application takes 6 s to start.  The
     controller sends the configuration again only after that apply ends.
     Before, it sent it at once.  The two applies ran at the same time in
     the router: the upload got 500, the listener stopped answering, and the
@@ -658,7 +656,7 @@ def test_tls_certificate_update_router_restart(
                     "path": app,
                     "working_directory": app,
                     "module": "wsgi",
-                    "environment": {"UNIT_SLOW_START": "8"},
+                    "environment": {"UNIT_SLOW_START": "6"},
                 }
             },
         }
@@ -684,9 +682,15 @@ def test_tls_certificate_update_router_restart(
         with ThreadPoolExecutor(max_workers=1) as pool:
             first = pool.submit(upload)
 
-            # The store child is in its first fsync(2) now.
-            time.sleep(1)
+            # Kill the router early in the store, so that the store ends
+            # about 2 s before the application has started.  The store child
+            # is a fork of main, with the title of main.
+            for _ in range(50):
+                if children('unit: main'):
+                    break
+                time.sleep(0.1)
 
+            assert children('unit: main'), 'the store runs'
             assert stored.read_bytes() == bundles['old'], 'store not done'
 
             skip_fds_check(router=True)
@@ -704,8 +708,8 @@ def test_tls_certificate_update_router_restart(
     assert body.get('success') == 'Certificate chain updated.', 'applied'
 
     # The store ends after about 4 s.  The first configuration of the new
-    # router ends after the application starts, 8 s after the kill.
-    assert elapsed > 6, 'the upload waited for the first configuration'
+    # router ends after the application starts, 6 s after the kill.
+    assert elapsed > 5, 'the upload waited for the first configuration'
 
     assert served() == der('new'), 'the new certificate'
 
@@ -982,24 +986,6 @@ def test_tls_certificate_too_large():
     assert 'error' in client.conf_get('/certificates/big'), 'not stored'
 
 
-def test_tls_certificate_key_incorrect(skip_alert):
-    skip_alert(r'certificate and private key do not match')
-
-    client.load('empty')
-
-    client.certificate('first', False)
-    client.certificate('second', False)
-
-    # The bundle is structurally valid (a private key + a certificate), but
-    # the key belongs to another certificate.  The store refuses it at
-    # upload, so a listener can never name it.
-    assert 'error' in client.certificate_load(
-        'first', 'second'
-    ), 'mismatched bundle refused'
-
-    assert 'error' in client.conf_get('/certificates/first'), 'not stored'
-
-
 def test_tls_certificate_dot_name():
     client.load('empty')
 
@@ -1039,7 +1025,8 @@ def test_tls_certificate_key_rsa():
     ), 'certificate key rsa'
 
 
-def test_tls_certificate_key_ec(temp_dir):
+@pytest.mark.parametrize('params', [False, True])
+def test_tls_certificate_key_ec(params, temp_dir):
     client.load('empty')
 
     client.openssl_conf()
@@ -1048,7 +1035,7 @@ def test_tls_certificate_key_ec(temp_dir):
         [
             'openssl',
             'ecparam',
-            '-noout',
+            *([] if params else ['-noout']),
             '-genkey',
             '-out',
             f'{temp_dir}/ec.key',
@@ -1057,6 +1044,9 @@ def test_tls_certificate_key_ec(temp_dir):
         ],
         stderr=subprocess.STDOUT,
     )
+
+    key = Path(f'{temp_dir}/ec.key').read_text(encoding='utf-8')
+    assert ('BEGIN EC PARAMETERS' in key) == params, 'parameters block'
 
     subprocess.check_output(
         [
@@ -1081,6 +1071,22 @@ def test_tls_certificate_key_ec(temp_dir):
     assert (
         client.conf_get('/certificates/ec/key') == 'ECDH'
     ), 'certificate key ec'
+
+    add_tls(cert='ec')
+
+    assert client.get_ssl()['status'] == 200, 'request with ec key'
+
+
+def test_tls_certificate_ec_parameters_only(skip_alert, temp_dir):
+    skip_alert(r'no key found')
+
+    client.load('empty')
+
+    params = subprocess.check_output(
+        ['openssl', 'ecparam', '-name', 'prime256v1']
+    )
+
+    assert 'error' in client.conf(params, '/certificates/ec'), 'no key'
 
 
 def test_tls_certificate_chain_options(date_to_sec_epoch, sec_epoch):
@@ -1334,7 +1340,7 @@ def test_tls_keepalive():
         },
         start=True,
         body='0123456789',
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == '0123456789', 'keepalive 1'
@@ -1367,9 +1373,22 @@ def test_tls_no_close_notify():
         }
     ), 'load application configuration'
 
-    (_, sock) = client.get_ssl(start=True)
+    Status.init()
 
-    time.sleep(5)
+    # The client reads the response up to EOF and sends no close_notify.
+    (resp, sock) = client.get_ssl(start=True)
+
+    assert resp['status'] == 200, 'response'
+
+    # The router must not wait for a close_notify: the TLS shutdown would
+    # give up only after 5 s (nxt_openssl_conn_io_shutdown()).
+    for _ in range(30):
+        if Status.get('/connections/closed') == 1:
+            break
+
+        time.sleep(0.1)
+
+    assert Status.get('/connections/closed') == 1, 'router closed'
 
     sock.close()
 
@@ -1583,7 +1602,7 @@ def test_tls_application_respawn(findall, skip_alert, wait_for_record):
         },
         start=True,
         body='0123456789',
-        read_timeout=1,
+        framed=True,
     )
 
     app_id = findall(r'(\d+)#\d+ "mirror" application started')[0]
@@ -1889,12 +1908,7 @@ def test_tls_handshake_bad_binder_log_level(temp_dir, wait_for_record, findall):
     assert not findall(rf'\[alert\].*{pattern}')
 
 
-def tls_alert_in_handshake(alert):
-    # Stop the server in SSL_do_handshake() with a fatal alert from the
-    # client.  The alert goes before ChangeCipherSpec, so it is a plaintext
-    # record and needs no TLS stack on the client.  The server turns alert N
-    # into reason SSL_AD_REASON_OFFSET + N (1000 + N).
-
+def tls_alert_listener():
     client.certificate()
 
     assert 'success' in client.conf(
@@ -1909,6 +1923,13 @@ def tls_alert_in_handshake(alert):
             "applications": {},
         }
     ), 'load configuration'
+
+
+def tls_alert_in_handshake(alert):
+    # Stop the server in SSL_do_handshake() with a fatal alert from the
+    # client.  The alert goes before ChangeCipherSpec, so it is a plaintext
+    # record and needs no TLS stack on the client.  The server turns alert N
+    # into reason SSL_AD_REASON_OFFSET + N (1000 + N).
 
     def ext(ext_type, data):
         length = len(data).to_bytes(2, 'big')
@@ -1981,62 +2002,69 @@ def tls_alert_in_handshake(alert):
             pass
 
 
-@pytest.mark.parametrize(
-    'alert, text',
-    [
-        (10, 'unexpected message'),
-        (20, 'bad record mac'),
-        (21, 'decryption failed'),
-        (22, 'record overflow'),
-        (30, 'decompression failure'),
-        (40, 'handshake failure'),
-        (47, 'illegal parameter'),
-        (110, 'unsupported extension'),
-        (112, 'unrecognized name'),
-    ],
-)
-def test_tls_handshake_alert_info_log_level(
-    alert, text, findall, wait_for_record
-):
+def check_alerts_level(alerts, level, other):
+    """Send each alert, and check the level of its log record.  The pattern
+    has the number of the alert, so a record cannot stand for another one."""
+
+    tls_alert_listener()
+
+    for alert in alerts:
+        tls_alert_in_handshake(alert)
+
+    wrong = []
+
+    for alert, text in alerts.items():
+        pattern = (
+            rf'SSL_do_handshake\(\d+\) failed \({1000 + alert}: [^)]*{text}'
+        )
+
+        if Log.wait_for_record(rf'\[{level}\].*{pattern}', wait=50) is None:
+            wrong.append(f'{alert}: not at {level}')
+
+        if Log.findall(rf'\[{other}\].*{pattern}'):
+            wrong.append(f'{alert}: at {other}')
+
+    assert wrong == []
+
+
+def test_tls_handshake_alert_info_log_level():
     # nxt_openssl_log_error_level() logs an alert from the peer at info in
     # two ways.  Alerts 10, 20, 21, 22, 30, 40 and 47 (reasons 1010 to 1047)
     # are in the explicit info list.  unsupported_extension (110) and
     # unrecognized_name (112), reasons 1110 and 1112, are in no list: an
     # alert in the 1000..1255 range that is not listed is the peer's
     # decision and reaches info through the range default.
-    tls_alert_in_handshake(alert)
+    alerts = {
+        10: 'unexpected message',
+        20: 'bad record mac',
+        21: 'decryption failed',
+        22: 'record overflow',
+        30: 'decompression failure',
+        40: 'handshake failure',
+        47: 'illegal parameter',
+        110: 'unsupported extension',
+        112: 'unrecognized name',
+    }
 
-    pattern = (
-        rf'SSL_do_handshake\(\d+\) failed \({1000 + alert}: [^)]*{text}\)'
-    )
-
-    assert wait_for_record(rf'\[info\].*{pattern}') is not None, 'info'
-    assert not findall(rf'\[alert\].*{pattern}'), 'no alert'
+    check_alerts_level(alerts, 'info', 'alert')
 
 
-# The alerts listed at err in nxt_openssl_log_error_level(): the
-# certificate alerts (bad_certificate is 42) and the others that point at
-# the server's setup.  None of them may fall into the info default of the
-# alert range.
-#
-# The source guards 1111, 1113 and 1114 with #ifdef.  On a library that
-# does not define SSL_R_TLSV1_CERTIFICATE_UNOBTAINABLE,
-# SSL_R_TLSV1_BAD_CERTIFICATE_STATUS_RESPONSE or
-# SSL_R_TLSV1_BAD_CERTIFICATE_HASH_VALUE, that reason reaches the range
-# default and logs at info, so the 111, 113 or 114 case fails there
-# although the code is correct.
-@pytest.mark.parametrize(
-    'alert',
-    [41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 60, 70, 71, 80, 90, 100]
-    + [111, 113, 114],
-)
-def test_tls_handshake_alert_err_log_level(alert, findall, wait_for_record):
-    tls_alert_in_handshake(alert)
+def test_tls_handshake_alert_err_log_level():
+    # The alerts listed at err in nxt_openssl_log_error_level(): the
+    # certificate alerts (bad_certificate is 42) and the others that point at
+    # the server's setup.  None of them may fall into the info default of the
+    # alert range.
+    #
+    # The source guards 1111, 1113 and 1114 with #ifdef.  On a library that
+    # does not define SSL_R_TLSV1_CERTIFICATE_UNOBTAINABLE,
+    # SSL_R_TLSV1_BAD_CERTIFICATE_STATUS_RESPONSE or
+    # SSL_R_TLSV1_BAD_CERTIFICATE_HASH_VALUE, that reason reaches the range
+    # default and logs at info, so 111, 113 or 114 fails there although the
+    # code is correct.
+    alerts = [41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 60, 70, 71, 80, 90]
+    alerts += [100, 111, 113, 114]
 
-    pattern = rf'SSL_do_handshake\(\d+\) failed \({1000 + alert}: '
-
-    assert wait_for_record(rf'\[error\].*{pattern}') is not None, 'error'
-    assert not findall(rf'\[info\].*{pattern}'), 'no info'
+    check_alerts_level(dict.fromkeys(alerts, ''), 'error', 'info')
 
 
 def test_tls_handshake_stalled_past_idle_timeout(findall):
@@ -2076,8 +2104,18 @@ def test_tls_handshake_stalled_past_idle_timeout(findall):
     ) as sock:
         sock.sendall(outgoing.read())
 
-        # The idle timeout (1 s) and the response write timer (10 s).
-        time.sleep(13)
+        start = time.monotonic()
 
-    assert not findall(r'exited on signal'), 'router survived'
+        # The router closes the connection after the idle timeout (1 s) and
+        # the response write timer (10 s).  It may send its part of the
+        # handshake first.
+        try:
+            while sock.recv(4096):
+                pass
+        except ConnectionResetError:
+            pass
+
+        assert time.monotonic() - start > 9, 'the write timer closed it'
+
     assert client.get_ssl()['status'] == 200, 'router serves'
+    assert not findall(r'exited on signal'), 'router survived'

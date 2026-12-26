@@ -41,7 +41,11 @@ nxt_cgo_run(uintptr_t handler)
 
     rc = nxt_unit_run_ctx(ctx);
 
-    nxt_unit_done(ctx);
+    /*
+     * No nxt_unit_done() here.  A goroutine that ends a request then calls
+     * nxt_unit_dequeue_request(), and the one in nxt_unit_run_shared() can
+     * still run.  Both use the context, so it stays until the process exits.
+     */
 
     return rc;
 }

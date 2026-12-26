@@ -518,6 +518,15 @@ jobs:
             docker buildx imagetools inspect "${REPO}:${VERSION}-${VARIANT}"
           done
 
+          # Check both published indexes before removing the per-arch tags.
+          for REPO in "${GHCR_REPO}" "${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}"; do
+            image="${REPO}:${VERSION}-${VARIANT}"
+            docker buildx imagetools inspect --format '{{json .SBOM}}' "${image}" |
+              jq -e 'all(.["linux/amd64", "linux/arm64"].SPDX.packages;
+                type == "array" and length > 0)' ||
+              { echo "::error::Missing or unreadable SPDX package list for ${image}"; exit 1; }
+          done
+
       # The marker names the per-arch images that went into the manifest.
       # The cleanup job deletes a per-arch tag only while it still points
       # at that image, so a marker of an earlier attempt of the run does

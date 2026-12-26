@@ -91,6 +91,22 @@ unsafe extern "C" fn setup(
                     );
                     let mut s = bindings::nxt_string("");
                     bindings::nxt_conf_get_string(value, &mut s);
+                    // Only a stored configuration can have such an entry.
+                    if bindings::nxt_conf_type(value)
+                        != bindings::nxt_conf_type_t_NXT_CONF_STRING as _
+                        || std::slice::from_raw_parts(s.start, s.length)
+                            .contains(&0)
+                    {
+                        (*(*task).log).handler.unwrap()(
+                            bindings::NXT_LOG_WARN as _,
+                            (*task).log,
+                            c"skipped \"filesystem\" entry %ui: \
+                              not a string, or has a null character"
+                                .as_ptr(),
+                            i,
+                        );
+                        continue;
+                    }
                     dirs.push(
                         std::str::from_utf8(std::slice::from_raw_parts(
                             s.start, s.length,
@@ -473,8 +489,13 @@ impl GlobalState {
             .context("failed to build URI")?;
         request = request.uri(uri);
 
+        // The value is a lossy UTF-8 copy and can contain U+FFFD. Since
+        // http 1.6, a string header value accepts only visible ASCII and
+        // tab. Give the bytes, which also accept octets 128 to 255.
         for (name, value) in info.fields() {
-            request = request.header(name.as_ref(), value.as_ref());
+            let value = http::HeaderValue::from_bytes(value.as_bytes())
+                .context("failed to convert a request header value")?;
+            request = request.header(name.as_ref(), value);
         }
         Ok(request)
     }

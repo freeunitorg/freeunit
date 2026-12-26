@@ -1,12 +1,18 @@
+import json
 import re
+import shutil
 import socket
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
+from conftest import unit_run, unit_stop
 
 from unit.control import Control
 from unit.log import Log
 from unit import port as port_map
+from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}}
 
@@ -315,10 +321,86 @@ def test_applications_cstring_nul():
         {"type": "external", "processes": {"spare": 0}, "executable": ""}
     ), 'executable empty'
 
+    # "module" and "callable" of a Python app, also inside "targets".
+    target = {"module": "wsgi", "callable": "app"}
+    python = {"type": "python", "processes": {"spare": 0}}
+
+    for field in target:
+        for value in ["app\0x", ""]:
+            bad = {**target, field: value}
+
+            assert 'error' in conf_app({**python, **bad}), f'{field} {value!r}'
+            assert 'error' in conf_app(
+                {**python, "targets": {"t": bad}}
+            ), f'target {field} {value!r}'
+
+    assert 'success' in conf_app({**python, **target}), 'module valid'
+    assert 'success' in conf_app({**python, "targets": {"t": target}}), 'target'
+
+    # The version in "type".
+    for tail in ["\0A", "\0" + "A" * 1000]:
+        assert 'error' in conf_app(
+            {
+                "type": f"external {tail}",
+                "processes": {"spare": 0},
+                "executable": "/bin/true",
+            }
+        ), 'type nul'
+
     # Valid values are still accepted.
     assert 'success' in conf_app(
         {**base, "working_directory": "/tmp", "home": "/tmp"}
     ), 'valid values'
+
+
+@pytest.mark.parametrize('value', ['', 'app\0x'])
+@pytest.mark.parametrize('field', ['module', 'callable'])
+@pytest.mark.parametrize('target', [False, True])
+def test_applications_python_name_stored(
+    requires_restart, monkeypatch, wait_for_record, target, field, value
+):
+    """Earlier versions accepted these values.  unitd still loads a stored
+    configuration with one, and the control API refuses a new one."""
+
+    names = {'module': 'wsgi', 'callable': 'app', field: value}
+    app = {'type': 'python', 'processes': {'spare': 0}}
+    app.update({'targets': {'t': names}} if target else names)
+
+    conf = {
+        'listeners': {},
+        'routes': [{'action': {'return': 204}}],
+        'applications': {'app': app},
+    }
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    # unit_run() checks that /status lists no application.  The stored
+    # configuration has one.
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('applications/app') == app, 'stored'
+
+        path = '/applications/app/' + ('targets/t/' if target else '') + field
+
+        assert wait_for_record(
+            rf'\[warn\].+the restored configuration has a "{field}" value at '
+            rf'"{path}"'
+        ), 'warning'
+
+        # The control API validates the whole configuration.
+        resp = client.conf([{'action': {'return': 200}}], 'routes')
+        assert 'error' in resp, 'update refused'
+        assert resp['location']['path'] == path, 'pointer'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
 
 
 def test_listeners_unix_path_nul(system):
@@ -394,6 +476,40 @@ def test_listeners_addr_error_2(skip_alert):
     skip_alert(r'bind.*failed', r'failed to apply new conf')
 
     assert 'error' in try_addr("[f607:7403:1e4b:6c66:33b2:843f:2517:da27]:8080")
+
+
+def test_listeners_addr_error_pending(skip_alert):
+    """The first listener cannot be bound, so the apply fails while the
+    second one still waits for its socket.  Its nxt_listen_socket_t leaked
+    on every such failure; the sanitizer build reports it as a leak, and
+    without a sanitizer the test only checks that the port is free again.
+
+    The router asks for the listen sockets one at a time, in the order of
+    the configuration, so the first listener fails while the second one is
+    pending."""
+    try:
+        with open('/proc/sys/net/ipv4/ip_nonlocal_bind') as f:
+            if f.read().strip() != '0':
+                pytest.skip('ip_nonlocal_bind lets 192.0.2.1 be bound')
+    except OSError:
+        pass
+
+    skip_alert(r'bind.*failed', r'failed to apply new conf')
+
+    for _ in range(3):
+        assert 'error' in client.conf(
+            {
+                "listeners": {
+                    # TEST-NET-1, RFC 5737: not on any local interface.
+                    "192.0.2.1:8080": {"pass": "routes"},
+                    "127.0.0.1:8081": {"pass": "routes"},
+                },
+                "routes": [{"action": {"return": 200}}],
+                "applications": {},
+            }
+        )
+
+    assert 'success' in try_addr("127.0.0.1:8081")
 
 
 def test_listeners_port_release():
@@ -726,3 +842,22 @@ def test_json_too_many_object_members():
     assert 'success' in client.conf(
         {"listeners": {}, "routes": [], "applications": {}}
     ), 'controller alive after large object'
+
+
+def test_unknown_variable_long_name():
+    # The name does not fit in the 2048-byte error buffer.  The validator
+    # read past the end of the buffer.
+    resp = client.conf(
+        {
+            "listeners": {},
+            "routes": [
+                {"action": {"return": 302, "location": f"${{{'b' * 3000}}}"}}
+            ],
+        }
+    )
+
+    prefix = 'Unknown variable "'
+
+    # A NUL ends the text in the first buffer, so its last byte in the second
+    # buffer is the space of ' in the "location" value.'.
+    assert resp['detail'] == prefix + 'b' * (2047 - len(prefix)) + ' '

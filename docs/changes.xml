@@ -82,6 +82,62 @@ than 8.1.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+unitd did not exit when it could not create the pid file.  The reason was not
+logged, and the main process stayed, with the control socket bound and no
+other process started.  A container with a read-only root file system, or a
+unitd started by an unprivileged user, with the pid file at a path that it
+could not write was "running" and served nothing.  The failure is now logged
+at alert level, and unitd exits with status 1.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with an abstract UNIX socket as the control socket, "--control unix:@name",
+unitd failed to start with 'chmod("") failed'.  It starts now, on Linux.  Such
+a socket has no file permissions: the peer credential check of the controller
+is its access control, and "--control-user" and "--control-group" only add to
+the peers that it accepts.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with some hundreds of applications, or with very long names of applications,
+"GET /status" returned wrong names or the controller process crashed.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+the "access" "filesystem" array of a "wasm" or "wasm-wasi-component"
+application accepted entries that are not strings or have a NUL.  The control
+API now rejects them.  A stored configuration with one still loads, with a
+warning, and the entry is skipped; this is deprecated, and 1.38 will not load
+it.  Thanks to theraw.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+unitd stayed running and served nothing when the discovery process failed
+before it reported the language modules, for example as root without the
+SETGID capability.  A request to the control API hung.  The failure is now
+logged, and unitd exits with status 1.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+an unitd that runs without the capability to switch users refused an
+application whose "user" or "group" was the one unitd runs as, when that was
+not the default user.  It accepted the default user instead.  It now accepts
+both.
+</para>
+</change>
+
 </changes>
 
 

@@ -33,6 +33,19 @@ def check_connections(accepted, active, idle, closed, timeout=50):
     assert conns == expected
 
 
+def wait_for_requests(total, timeout=50):
+    # The router counts a request when it starts it, after the first read.
+    for _ in range(timeout):
+        requests = Status.get('/requests/total')
+
+        if requests == total:
+            break
+
+        time.sleep(0.1)
+
+    return requests
+
+
 def app_default(name="empty", module="wsgi"):
     name_dir = f'{option.test_dir}/python/{name}'
     return {
@@ -102,9 +115,7 @@ Connection: close
 
     sock = client.get(port=8081, no_recv=True)
 
-    time.sleep(1)
-
-    assert Status.get('/requests/total') == 7, 'no receive'
+    assert wait_for_requests(7) == 7, 'no receive'
 
     sock.close()
 
@@ -135,7 +146,7 @@ def test_status_connections():
     (_, sock) = client.get(
         headers={'Host': 'localhost', 'Connection': 'keep-alive'},
         start=True,
-        read_timeout=1,
+        framed=True,
     )
 
     check_connections(2, 0, 1, 1)
@@ -145,15 +156,14 @@ def test_status_connections():
 
     # active
 
-    (_, sock) = client.get(
+    sock = client.get(
         headers={
             'Host': 'localhost',
             'X-Delay': '2',
             'Connection': 'close',
         },
         port=8081,
-        start=True,
-        read_timeout=1,
+        no_recv=True,
     )
     check_connections(3, 1, 0, 2)
 
@@ -177,7 +187,7 @@ def test_status_connections_keepalive_cycle():
     (resp, sock) = client.get(
         headers={'Host': 'localhost', 'Connection': 'keep-alive'},
         start=True,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['status'] == 200
@@ -187,7 +197,7 @@ def test_status_connections_keepalive_cycle():
         (resp, sock) = client.get(
             headers={'Host': 'localhost', 'Connection': 'keep-alive'},
             start=True,
-            read_timeout=1,
+            framed=True,
             sock=sock,
         )
 
@@ -202,11 +212,13 @@ def test_status_connections_keepalive_cycle():
 
 def test_status_applications():
     def check_applications(expert):
-        apps = list(client.conf_get('/status/applications').keys()).sort()
-        assert apps == expert.sort()
+        apps = sorted(client.conf_get('/status/applications'))
+        assert apps == sorted(expert)
 
-    def check_application(name, running, starting, idle, active):
-        assert Status.get(f'/applications/{name}') == {
+    def check_application(name, running, starting, idle, active, timeout=50):
+        # A request that was only sent reaches the counters later.  Poll as
+        # check_connections() does.
+        expected = {
             'processes': {
                 'running': running,
                 'starting': starting,
@@ -216,6 +228,16 @@ def test_status_applications():
             },
             'requests': {'active': active},
         }
+
+        for _ in range(timeout):
+            app = Status.get(f'/applications/{name}')
+
+            if app == expected:
+                break
+
+            time.sleep(0.1)
+
+        assert app == expected
 
     client.load('delayed')
     Status.init()
@@ -233,14 +255,13 @@ def test_status_applications():
 
     # active
 
-    (_, sock) = client.get(
+    sock = client.get(
         headers={
             'Host': 'localhost',
             'X-Delay': '2',
             'Connection': 'close',
         },
-        start=True,
-        read_timeout=1,
+        no_recv=True,
     )
     check_application('delayed', 4, 0, 3, 1)
     sock.close()
@@ -266,10 +287,12 @@ def test_status_applications():
     check_application('restart', 0, 0, 0, 0)
     check_application('delayed', 0, 0, 0, 0)
 
-    client.get(read_timeout=1)
+    sock = client.get(no_recv=True)
 
     check_application('restart', 0, 1, 0, 1)
     check_application('delayed', 0, 0, 0, 0)
+
+    sock.close()
 
 
 def test_status_proxy():
@@ -296,3 +319,18 @@ def test_status_proxy():
     assert client.get()['status'] == 200
     check_connections(2, 0, 0, 2)
     assert Status.get('/requests/total') == 2, 'proxy'
+
+
+def test_status_applications_many():
+    # A report of more than 16 KB comes to the controller in parts.  The
+    # names of the applications are at its end.
+    names = [f'{i:03}' + 'x' * 200 for i in range(120)]
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {},
+            "applications": {name: app_default() for name in names},
+        }
+    )
+
+    assert sorted(Status.control.conf_get('/status/applications')) == names
