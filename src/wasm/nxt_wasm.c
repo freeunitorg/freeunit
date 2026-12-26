@@ -433,7 +433,7 @@ static nxt_int_t
 nxt_wasm_setup(nxt_task_t *task, nxt_process_t *process,
                nxt_common_app_conf_t *conf)
 {
-    int                      n, i, j, err;
+    int                      n, i, err;
     nxt_conf_value_t         *dirs = NULL;
     nxt_wasm_app_conf_t      *c;
     nxt_wasm_func_handler_t  *fh;
@@ -473,24 +473,15 @@ nxt_wasm_setup(nxt_task_t *task, nxt_process_t *process,
         return NXT_ERROR;
     }
 
-    for (i = 0, j = 0; i < n; i++) {
+    for (i = 0; i < n; i++) {
         nxt_str_t         str;
         nxt_conf_value_t  *value;
 
         value = nxt_conf_get_array_element(dirs, i);
         nxt_conf_get_string(value, &str);
 
-        /* Only a stored configuration can have such an entry. */
-        if (nxt_conf_type(value) != NXT_CONF_STRING
-            || memchr(str.start, '\0', str.length) != NULL)
-        {
-            nxt_log(task, NXT_LOG_WARN, "skipped \"filesystem\" entry %d: "
-                    "not a string, or has a null character", i);
-            continue;
-        }
-
-        nxt_wasm_ctx.dirs[j] = nxt_zalloc(str.length + 1);
-        memcpy(nxt_wasm_ctx.dirs[j++], str.start, str.length);
+        nxt_wasm_ctx.dirs[i] = nxt_zalloc(str.length + 1);
+        memcpy(nxt_wasm_ctx.dirs[i], str.start, str.length);
     }
 
 out_init:
