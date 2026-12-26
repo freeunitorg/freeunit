@@ -1403,7 +1403,8 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     pprocess = nxt_runtime_process_find(rt, ppid);
     if (nxt_slow_path(pprocess == NULL)) {
-        nxt_alert(task, "whoami: parent process %PI not found", ppid);
+        /* Not an alert: a prototype can exit before main reads this. */
+        nxt_debug(task, "whoami: parent process %PI not found", ppid);
         goto fail;
     }
 
