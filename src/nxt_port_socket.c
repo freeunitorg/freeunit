@@ -2114,7 +2114,8 @@ nxt_port_oob_error_alert(nxt_task_t *task, nxt_port_t *port,
  * A lost reply is handled as an error reply.  A lost request is answered with
  * an error.  The kernel delivers the credentials before the descriptors, so
  * the sender is known.  A lost port of a new process is refused, and that ends
- * the process.
+ * the process.  A worker that has lost its shared memory or the port of one of
+ * its threads is replaced.
  */
 
 static void
@@ -2126,6 +2127,12 @@ nxt_port_truncated_msg_error(nxt_task_t *task, nxt_port_t *port,
     nxt_port_recv_msg_t  err;
 
     if (!oob->truncated || n < (ssize_t) sizeof(nxt_port_msg_t)) {
+        return;
+    }
+
+    if (msg->port_msg.type == _NXT_PORT_MSG_MMAP) {
+        /* Workers send it to the ports of the router threads, too. */
+        nxt_port_replace_sender(task, msg);
         return;
     }
 
@@ -2186,9 +2193,14 @@ nxt_port_truncated_msg_error(nxt_task_t *task, nxt_port_t *port,
         /*
          * An error means that the message is not from main or a prototype,
          * or that the sender is unknown.  Such a message must not end a start.
+         * A worker sends the ports of its threads itself, with no stream.
          */
 
-        (void) nxt_port_refuse_new_port(task, msg);
+        if (nxt_port_refuse_new_port(task, msg) != NXT_OK
+            && msg->port_msg.stream == 0)
+        {
+            nxt_port_replace_sender(task, msg);
+        }
 
         break;
 

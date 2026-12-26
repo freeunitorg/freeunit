@@ -180,6 +180,7 @@ const nxt_sig_event_t  nxt_main_process_signals[] = {
 nxt_uint_t  nxt_conf_ver;
 
 static nxt_bool_t  nxt_exiting;
+static nxt_bool_t  nxt_main_modules_reported;
 
 static nxt_main_store_t  nxt_main_store;
 
@@ -2102,6 +2103,32 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
 
                 nxt_process_close_ports(task, process);
 
+                if (init.type == NXT_PROCESS_DISCOVERY
+                    && !nxt_main_modules_reported)
+                {
+                    /*
+                     * Main starts the controller and the router only when
+                     * discovery reports the modules, see
+                     * nxt_main_port_modules_handler(), and discovery is
+                     * not restarted.  Without this exit, main would stay
+                     * up with a control socket that no process accepts
+                     * on.  A unitd that runs as root without CAP_SETUID
+                     * or CAP_SETGID ends here: discovery cannot switch
+                     * to the unprivileged user.  The exit code does not
+                     * matter: a discovery that is stopped by SIGTERM
+                     * exits with 0, and one that did its work exits only
+                     * after main got the report.
+                     */
+                    nxt_alert(task, "discovery process %PI ended before "
+                              "it reported the modules, exiting", pid);
+
+                    nxt_main_start_exit(task);
+
+                    nxt_runtime_quit(task, 1);
+
+                    continue;
+                }
+
                 if (init.type == NXT_PROCESS_CONTROLLER
                     && rt->config_file != NULL
                     && WIFEXITED(status)
@@ -2813,6 +2840,8 @@ nxt_main_port_modules_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 fail:
 
     nxt_mp_destroy(mp);
+
+    nxt_main_modules_reported = 1;
 
     ret = nxt_process_init_start(task, nxt_controller_process);
     if (ret == NXT_OK) {

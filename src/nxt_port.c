@@ -20,6 +20,8 @@ static void nxt_port_queue_unmap(nxt_port_t *port);
 #if (NXT_USE_CMSG_PID)
 static nxt_bool_t nxt_port_router_exited(nxt_runtime_t *rt);
 static void nxt_port_kill_unstarted(nxt_task_t *task, nxt_process_t *process);
+static void nxt_port_replace_handler(nxt_task_t *task, nxt_port_t *router_port,
+    void *data);
 #endif
 
 static nxt_atomic_uint_t nxt_port_last_id = 1;
@@ -754,6 +756,73 @@ fail:
 
 
 /*
+ * The router has lost a descriptor that a worker sends only once: a segment of
+ * shared memory, or the port of a thread.  The worker does not know it.  Its
+ * later responses in the segment would fail, or the thread would get no
+ * requests, until the worker exits.  So the worker gets a graceful QUIT: it
+ * ends its requests and exits, and the router starts a new one when it needs
+ * it, as after "limits": {"requests"}.
+ */
+
+void
+nxt_port_replace_sender(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+#if (NXT_USE_CMSG_PID)
+    nxt_pid_t   pid;
+    nxt_port_t  *router_port;
+
+    if (msg->port->type != NXT_PROCESS_ROUTER) {
+        return;
+    }
+
+    pid = nxt_recv_msg_cmsg_pid(msg);
+    router_port = task->thread->runtime->port_by_type[NXT_PROCESS_ROUTER];
+
+    /* Only the main thread may read rt->ports. */
+
+    if (nxt_slow_path(nxt_port_post(task, router_port,
+                                    nxt_port_replace_handler,
+                                    (void *) (intptr_t) pid)
+                      != NXT_OK))
+    {
+        nxt_alert(task, "process %PI is not replaced: no memory", pid);
+    }
+#endif
+}
+
+
+#if (NXT_USE_CMSG_PID)
+
+static void
+nxt_port_replace_handler(nxt_task_t *task, nxt_port_t *router_port, void *data)
+{
+    nxt_pid_t   pid;
+    nxt_port_t  *port;
+
+    pid = (nxt_pid_t) (intptr_t) data;
+
+    port = nxt_runtime_port_find(task->thread->runtime, pid, 0);
+
+    if (port == NULL
+        || port->type != NXT_PROCESS_APP
+        || port->pair[1] == -1
+        || port->process->replaced)
+    {
+        return;
+    }
+
+    /*
+     * The router asks the worker to quit and gives its capacity slot back
+     * through the drain accounting, so a replacement can start while this
+     * worker finishes the request it has already taken.
+     */
+    nxt_router_app_port_replace(task, port);
+}
+
+#endif
+
+
+/*
  * Copies the body of a NEW_PORT message.  The sender sets the size.  A body
  * shorter than nxt_port_msg_new_port_t is an error: the missing bytes would
  * come from an earlier message in the same buffer.  The sender also sets the
@@ -1455,7 +1524,11 @@ nxt_port_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto fail_close;
     }
 
-    nxt_port_incoming_port_mmap(task, process, msg->fd[0]);
+    if (nxt_slow_path(nxt_port_incoming_port_mmap(task, process, msg->fd[0])
+                      == NULL))
+    {
+        nxt_port_replace_sender(task, msg);
+    }
 
     /*
      * Before fail_close: that label is shared with the process == NULL path,

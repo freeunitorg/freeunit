@@ -31,6 +31,10 @@
 #define NXT_OTEL_SAMPLING_DEFAULT  1
 #endif
 
+/* How often a replaced worker gets its successor at once, in ms. */
+#define NXT_ROUTER_REPLACE_INTERVAL  10000
+
+
 typedef struct {
     nxt_str_t         type;
     uint32_t          processes;
@@ -1767,7 +1771,12 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             msg->fd[1] = -1;
 
             if (nxt_slow_path(res != NXT_OK)) {
-                (void) nxt_port_refuse_new_port(task, msg);
+                if (nxt_port_refuse_new_port(task, msg) != NXT_OK
+                    && msg->port_msg.stream == 0)
+                {
+                    nxt_port_replace_sender(task, msg);
+                }
+
                 return;
             }
         }
@@ -9103,7 +9112,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
     nxt_app_t           *app;
     nxt_port_t          *shared_port;
     nxt_bool_t          unchain, start_process, detached, rearm, alive;
-    nxt_bool_t          slot_free;
+    nxt_bool_t          slot_free, due;
     nxt_uint_t          requeue;
     nxt_queue_link_t    *link;
     nxt_http_request_t  *r;
@@ -9206,7 +9215,21 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
      */
     nxt_assert(alive || !detached);
 
+    /*
+     * A replaced worker with no request waiting keeps to the interval of
+     * nxt_router_app_port_replace(): while descriptors are short, "spare"
+     * would otherwise bring a row of starts.  The next request starts one.
+     */
+
+    due = port->process == NULL || !port->process->replaced
+          || nxt_atomic_load(&app->active_requests) > 0
+          || !app->replace_timed
+          || (nxt_msec_t) (task->thread->engine->timers.now
+                           - app->replace_time)
+             >= NXT_ROUTER_REPLACE_INTERVAL;
+
     start_process = alive
+                    && due
                     && !task->thread->engine->shutdown
                     && nxt_router_app_can_start(app)
                     && nxt_router_app_need_start(app);
@@ -9798,6 +9821,124 @@ nxt_router_app_quit_slot_free(nxt_app_t *app, nxt_port_t *port)
     nxt_atomic_fetch_add(&app->processes, -1);
     nxt_atomic_fetch_add(&app->port_hash_count,
                          (nxt_atomic_int_t) port->active_requests - readers);
+}
+
+
+static void
+nxt_router_app_replace_quit(nxt_task_t *task, nxt_port_t *port)
+{
+    if (nxt_slow_path(nxt_router_app_idle_quit(task, port) != NXT_OK)) {
+        nxt_alert(task, "process %PI: the QUIT was not sent", port->pid);
+    }
+}
+
+
+/*
+ * Take a worker out of service because the router could not keep a descriptor
+ * it sent.  The worker gets a graceful QUIT, so it finishes the requests it
+ * has taken.  Its slot is given back at once, as the idle timer does for a
+ * process that has not exited: otherwise a long request or a websocket holds
+ * the slot, and with "max: 1" no other process can start.
+ *
+ * Runs on the router main thread.
+ */
+
+void
+nxt_router_app_port_replace(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_app_t   *app;
+    nxt_bool_t  due, start_process, rearm;
+    nxt_port_t  *thread_port;
+
+    port->process->replaced = 1;
+
+    app = port->app;
+    start_process = 0;
+    rearm = 0;
+
+    if (nxt_fast_path(app != NULL)) {
+        nxt_thread_mutex_lock(&app->mutex);
+
+        if (port->app_link.next != NULL
+            && nxt_atomic_load(&port->quit_sent) == 0)
+        {
+            if (nxt_queue_chk_remove(&port->idle_link)) {
+                nxt_atomic_fetch_add(&app->idle_processes, -1);
+                nxt_router_app_spare_rebalance(task, app, port);
+            }
+
+            nxt_router_app_quit_slot_free(app, port);
+            port->idle_start = task->thread->engine->timers.now;
+
+            /*
+             * While descriptors are short, the successor can lose one too.
+             * So it is started at once only so often.  Requests that wait
+             * with no worker left to take them start it in any case:
+             * nothing else would.  Otherwise the next request or the exit
+             * of the old worker starts it, as for any exited worker.
+             */
+
+            due = !app->replace_timed
+                  || (nxt_msec_t) (port->idle_start - app->replace_time)
+                     >= NXT_ROUTER_REPLACE_INTERVAL
+                  || (nxt_atomic_load(&app->processes) == 0
+                      && nxt_atomic_load(&app->pending_processes) == 0
+                      && nxt_atomic_load(&app->active_requests) > 0);
+
+            start_process = due
+                            && !task->thread->engine->shutdown
+                            && nxt_router_app_can_start(app)
+                            && nxt_router_app_need_start(app)
+                            && nxt_router_app_use_unless_zero(app);
+
+            if (start_process) {
+                nxt_atomic_fetch_add(&app->pending_processes, 1);
+                app->replace_time = port->idle_start;
+                app->replace_timed = 1;
+            }
+
+            /* The idle timer ends the drain. */
+
+            if (app->adjust_idle_work.data == NULL
+                && nxt_router_app_use_unless_zero(app))
+            {
+                app->adjust_idle_work.data = app;
+                app->adjust_idle_work.next = NULL;
+                rearm = 1;
+            }
+        }
+
+        nxt_thread_mutex_unlock(&app->mutex);
+    }
+
+    nxt_log(task, NXT_LOG_NOTICE, "process %PI is asked to exit: the router "
+            "could not take a descriptor from it", port->pid);
+
+    /*
+     * libunit passes a QUIT on to its other threads only when the main thread
+     * reads it, and that thread may run a long request.  So each thread is
+     * told: an idle one must not take another request.
+     */
+
+    if (app == NULL) {
+        nxt_router_app_replace_quit(task, port);
+
+    } else {
+        nxt_process_port_each(port->process, thread_port) {
+
+            nxt_router_app_replace_quit(task, thread_port);
+
+        } nxt_process_port_loop;
+    }
+
+    if (rearm) {
+        nxt_event_engine_post(app->engine, &app->adjust_idle_work);
+    }
+
+    if (start_process) {
+        nxt_router_start_app_process(task, app);
+        nxt_router_app_release_posted(task, app);
+    }
 }
 
 

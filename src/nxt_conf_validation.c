@@ -237,6 +237,8 @@ static nxt_int_t nxt_conf_vldt_target(nxt_conf_validation_t *vldt,
     nxt_str_t *name, nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_argument(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
+static nxt_int_t nxt_conf_vldt_wasm_dir(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_php(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_php_option(nxt_conf_validation_t *vldt,
@@ -1369,6 +1371,8 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_wasm_access_members[] = {
     {
         .name       = nxt_string("filesystem"),
         .type       = NXT_CONF_VLDT_ARRAY,
+        .validator  = nxt_conf_vldt_array_iterator,
+        .u.array    = nxt_conf_vldt_wasm_dir,
     },
 
     NXT_CONF_VLDT_END
@@ -5174,19 +5178,45 @@ nxt_conf_vldt_clone_gidmap(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
 static nxt_int_t
 nxt_conf_vldt_argument(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
 {
-    nxt_str_t  str;
+    nxt_str_t  str, *name;
+
+    /* The array: "arguments", or "filesystem" of a wasm application. */
+    name = &vldt->path->prev->seg;
 
     if (nxt_conf_type(value) != NXT_CONF_STRING) {
-        return nxt_conf_vldt_error(vldt, "The \"arguments\" array "
-                                   "must contain only string values.");
+        return nxt_conf_vldt_error(vldt, "The \"%V\" array "
+                                   "must contain only string values.", name);
     }
 
     nxt_conf_get_string(value, &str);
 
     if (memchr(str.start, '\0', str.length) != NULL) {
-        return nxt_conf_vldt_error(vldt, "The \"arguments\" array must not "
-                                   "contain strings with null character.");
+        return nxt_conf_vldt_error(vldt, "The \"%V\" array must not "
+                                   "contain strings with null character.",
+                                   name);
     }
+
+    return NXT_OK;
+}
+
+
+/* A stored entry is only deprecated: 1.38 is to refuse it like a new one. */
+
+static nxt_int_t
+nxt_conf_vldt_wasm_dir(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
+{
+    nxt_int_t  ret;
+
+    ret = nxt_conf_vldt_argument(vldt, value);
+
+    if (ret != NXT_DECLINED || !vldt->restored) {
+        return ret;
+    }
+
+    nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has a "
+                         "deprecated value at \"%V\": %V  Correct it: unitd "
+                         "1.38 will not load this configuration.",
+                         &vldt->pointer, &vldt->error);
 
     return NXT_OK;
 }

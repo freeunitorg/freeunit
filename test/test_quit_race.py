@@ -21,20 +21,23 @@ client = ApplicationPython()
 QUIT_SIGNALS = [signal.SIGTERM, signal.SIGQUIT]
 
 
-def stop(pid):
-    """Send SIGSTOP and wait until the process has stopped."""
-
-    os.kill(pid, signal.SIGSTOP)
-
+def wait_for_state(pid, state):
     cmd = ['ps', '-o', 'state=', '-p', str(pid)]
 
     for _ in range(200):
-        if subprocess.check_output(cmd).decode().startswith('T'):
+        if subprocess.check_output(cmd).decode().startswith(state):
             return
 
         time.sleep(0.05)
 
-    pytest.fail(f'process {pid} did not stop')
+    pytest.fail(f'process {pid} did not get to the state {state}')
+
+
+def stop(pid):
+    """Send SIGSTOP and wait until the process has stopped."""
+
+    os.kill(pid, signal.SIGSTOP)
+    wait_for_state(pid, 'T')
 
 
 def assert_main_exits():
@@ -77,7 +80,9 @@ def test_quit_children_gone(requires_restart, unit_pid, signo):
     for pid in children:
         os.kill(pid, signal.SIGTERM)
 
-    time.sleep(1)
+    # Main is stopped and does not reap them, so they stay as zombies.
+    for pid in children:
+        wait_for_state(pid, 'Z')
 
     os.kill(unit_pid, signo)
     os.kill(unit_pid, signal.SIGCONT)

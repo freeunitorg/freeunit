@@ -7,12 +7,16 @@ apply, the lists lost the live listeners.  The router had no record of them
 then: they could not be changed or deleted, and their address stayed bound.
 """
 
+import os
+import signal
 import socket
+import subprocess
 import threading
 import time
 
 import pytest
 
+from conftest import pid_by_name
 from unit.control import Control
 from unit import port as port_map
 
@@ -21,19 +25,20 @@ prerequisites = {}
 client = Control()
 
 
-def _conf(listeners, status, command=None):
+def _conf(listeners, status, stuck=False):
     conf = {
         'listeners': {addr: {'pass': 'routes'} for addr in listeners},
         'routes': [{'action': {'return': status}}],
         'applications': {},
     }
 
-    if command is not None:
-        # The process ends without a READY message, so the apply fails.
-        conf['applications']['slow'] = {
+    if stuck:
+        # The process never sends a READY message: the apply lasts until
+        # _failed_apply() kills it, and then it fails.
+        conf['applications']['stuck'] = {
             'type': 'external',
-            'executable': '/bin/sh',
-            'arguments': ['-c', command],
+            'executable': '/bin/sleep',
+            'arguments': ['60'],
         }
 
     return conf
@@ -49,6 +54,28 @@ def _busy(port):
     return sock
 
 
+def _stuck_pid():
+    """Waits for the process of the application; returns its pid."""
+
+    for _ in range(300):
+        proto = pid_by_name('unit: "stuck" prototype')
+
+        if proto is not None:
+            out = subprocess.run(
+                ['pgrep', '-P', proto],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.split()
+
+            if out:
+                return int(out[0])
+
+        time.sleep(0.1)
+
+    pytest.fail('the application did not start')
+
+
 def _failed_apply(conf, sock, close):
     """Applies a bad configuration; closes sock in the middle of it."""
 
@@ -56,10 +83,23 @@ def _failed_apply(conf, sock, close):
     thread = threading.Thread(target=lambda: result.append(client.conf(conf)))
     thread.start()
 
-    time.sleep(1)
+    # The router starts the application last, so its lists are in use now.
+    pid = _stuck_pid()
 
-    if close:
-        sock.close()
+    try:
+        if close:
+            # Wait until the router closes its side, and then give it the time
+            # to release the listener configuration.
+            sock.shutdown(socket.SHUT_WR)
+
+            while sock.recv(4096):
+                pass
+
+            sock.close()
+            time.sleep(0.3)
+
+    finally:
+        os.kill(pid, signal.SIGKILL)
 
     thread.join(timeout=30)
 
@@ -68,7 +108,7 @@ def _failed_apply(conf, sock, close):
 
 @pytest.mark.parametrize('close', [False, True])
 def test_listener_stale_conf_keeping(skip_alert, close):
-    skip_alert(r'failed to apply', r'exited with code', r'process .* exited')
+    skip_alert(r'failed to apply', r'process .* exited')
 
     assert 'success' in client.conf(_conf(['*:8080'], 200))
 
@@ -77,7 +117,7 @@ def test_listener_stale_conf_keeping(skip_alert, close):
     assert 'success' in client.conf(_conf(['*:8080'], 201))
     assert client.get()['status'] == 201
 
-    _failed_apply(_conf(['*:8080'], 202, 'sleep 3; exit 1'), sock, close)
+    _failed_apply(_conf(['*:8080'], 202, stuck=True), sock, close)
 
     assert client.get()['status'] == 201, 'old configuration'
 
@@ -90,7 +130,7 @@ def test_listener_stale_conf_keeping(skip_alert, close):
 
 @pytest.mark.parametrize('close', [False, True])
 def test_listener_stale_conf_deleting(skip_alert, close):
-    skip_alert(r'failed to apply', r'exited with code', r'process .* exited')
+    skip_alert(r'failed to apply', r'process .* exited')
 
     assert 'success' in client.conf(_conf(['*:8080', '*:8081'], 200))
 
@@ -99,7 +139,7 @@ def test_listener_stale_conf_deleting(skip_alert, close):
     assert 'success' in client.conf(_conf(['*:8080'], 201))
 
     # 8080 is not in this configuration, so it waits in the deleting list.
-    _failed_apply(_conf(['*:8082'], 202, 'sleep 3; exit 1'), sock, close)
+    _failed_apply(_conf(['*:8082'], 202, stuck=True), sock, close)
 
     assert client.get()['status'] == 201, 'old configuration'
 

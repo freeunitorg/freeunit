@@ -84,6 +84,11 @@ static nxt_int_t nxt_isolation_set_new_privs(nxt_task_t *task,
     nxt_conf_value_t *isolation, nxt_process_t *process);
 #endif
 
+static nxt_bool_t nxt_isolation_is_own_user(nxt_process_t *process,
+    nxt_str_t *user);
+static nxt_bool_t nxt_isolation_is_own_group(nxt_process_t *process,
+    nxt_str_t *group);
+
 
 nxt_int_t
 nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
@@ -124,8 +129,17 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
         }
 
     } else {
+        /*
+         * Without CAP_SETUID and CAP_SETGID the application runs as the
+         * user of unitd.  That is the user unitd runs as, which is not
+         * the default "user" (the --user option or the build default)
+         * when unitd is started as another user, for example as the
+         * runAsUser of a Kubernetes pod.  Naming either one is accepted.
+         */
+
         if (!nxt_str_eq(&app_conf->user, (u_char *) rt->user_cred.user,
-                        nxt_strlen(rt->user_cred.user)))
+                        nxt_strlen(rt->user_cred.user))
+            && !nxt_isolation_is_own_user(process, &app_conf->user))
         {
             nxt_alert(task, "cannot set user \"%V\" for app \"%V\": "
                       "missing capabilities", &app_conf->user, &app_conf->name);
@@ -135,7 +149,8 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 
         if (app_conf->group.length > 0
             && !nxt_str_eq(&app_conf->group, (u_char *) rt->group,
-                           nxt_strlen(rt->group)))
+                           nxt_strlen(rt->group))
+            && !nxt_isolation_is_own_group(process, &app_conf->group))
         {
             nxt_alert(task, "cannot set group \"%V\" for app \"%V\": "
                             "missing capabilities", &app_conf->group,
@@ -182,6 +197,45 @@ nxt_isolation_main_prefork(nxt_task_t *task, nxt_process_t *process,
 #endif
 
     return NXT_OK;
+}
+
+
+/*
+ * Two names can have the same uid or gid, so the name is looked up and the
+ * number is compared.
+ */
+
+static nxt_bool_t
+nxt_isolation_is_own_user(nxt_process_t *process, nxt_str_t *user)
+{
+    char           *name;
+    struct passwd  *pwd;
+
+    name = nxt_str_cstrz(process->mem_pool, user);
+    if (nxt_slow_path(name == NULL)) {
+        return 0;
+    }
+
+    pwd = getpwnam(name);
+
+    return (pwd != NULL && pwd->pw_uid == nxt_euid);
+}
+
+
+static nxt_bool_t
+nxt_isolation_is_own_group(nxt_process_t *process, nxt_str_t *group)
+{
+    char          *name;
+    struct group  *grp;
+
+    name = nxt_str_cstrz(process->mem_pool, group);
+    if (nxt_slow_path(name == NULL)) {
+        return 0;
+    }
+
+    grp = getgrnam(name);
+
+    return (grp != NULL && grp->gr_gid == nxt_egid);
 }
 
 

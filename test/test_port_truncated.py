@@ -6,6 +6,7 @@ import json
 import os
 import resource
 import signal
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -267,3 +268,291 @@ def test_port_truncated_new_port_request(unitd):
         check_after(unitd)
 
     assert REFUSED in unitd.read_log()
+
+
+APP = """
+import os
+import time
+
+
+def application(environ, start_response):
+    time.sleep(float(environ.get('HTTP_X_DELAY', '0')))
+    body = str(os.getpid()).encode()
+    start_response('200', [('Content-Length', str(len(body)))])
+    return [body]
+"""
+
+ASGI_APP = """
+import os
+
+
+async def application(scope, receive, send):
+    assert scope['type'] == 'http'
+
+    await send({'type': 'http.response.start', 'status': 200})
+    await send(
+        {'type': 'http.response.body', 'body': str(os.getpid()).encode()}
+    )
+"""
+
+
+def put_worker(unitd, module='wsgi', **conf):
+    if 'python' not in option.available['modules']:
+        pytest.skip('requires the Python module')
+
+    path = Path(f'{unitd.dir}/app')
+    path.mkdir()
+    path.chmod(0o755)
+    (path / 'wsgi.py').write_text(APP, encoding='utf-8')
+    (path / 'asgi.py').write_text(ASGI_APP, encoding='utf-8')
+
+    conf = {
+        "listeners": {f'unix:{unitd.listener}': {"pass": "applications/app"}},
+        "applications": {
+            "app": {
+                "type": "python",
+                "path": str(path),
+                "module": module,
+                **conf,
+            }
+        },
+    }
+
+    body = client.put(
+        url='/config',
+        sock_type='unix',
+        addr=unitd.control,
+        body=json.dumps(conf),
+    )['body']
+
+    assert 'success' in body, unitd.read_log()
+
+
+def get_app(unitd, read_timeout=5, **headers):
+    return http.get(
+        sock_type='unix',
+        addr=unitd.listener,
+        headers={'Host': 'x', 'Connection': 'close', **headers},
+        read_timeout=read_timeout,
+    )
+
+
+def test_port_truncated_whoami(unitd):
+    """The port of a new worker, from the worker to main.  The worker gets no
+    answer and has to exit by itself."""
+
+    start(unitd)
+    put_worker(unitd, processes={"spare": 0, "max": 1, "idle_timeout": 1})
+
+    # The prototype stays, and the worker exits after its idle timeout.
+    assert get_app(unitd)['status'] == 200
+    unitd.wait_for(lambda: not app_processes(unitd), 'no worker')
+
+    with NoFreeDescriptor(unitd.process.pid):
+        with contextlib.suppress(OSError):
+            get_app(unitd, read_timeout=1)
+
+    assert 'truncated on message type' in unitd.read_log(), 'the port'
+
+    # The start ends with an error, and the next request starts a worker.
+    assert get_app(unitd, read_timeout=15).get('status') in (200, 503)
+    assert get_app(unitd)['status'] == 200
+
+
+def test_port_truncated_thread_port(unitd):
+    """The port of a thread of a worker, from the worker to the router."""
+
+    router = start(unitd)
+    put_worker(
+        unitd,
+        processes={"spare": 0, "max": 1, "idle_timeout": 60},
+        threads=3,
+    )
+
+    lost = 'truncated on message type 13 stream #0'
+
+    # How many descriptors the router takes before the port arrives depends on
+    # the build and on the number of its threads.
+    for spare in range(32):
+        with NoFreeDescriptor(router, spare):
+            with contextlib.suppress(OSError):
+                get_app(unitd, read_timeout=2)
+
+            # A thread can send its port after the request is answered.
+            time.sleep(0.5)
+
+        if lost in unitd.read_log():
+            break
+
+        assert 'success' in client.get(
+            url='/control/applications/app/restart',
+            sock_type='unix',
+            addr=unitd.control,
+        )['body']
+
+    assert lost in unitd.read_log()
+
+    unitd.wait_for(
+        lambda: 'is asked to exit' in unitd.read_log(), 'the worker is replaced'
+    )
+    time.sleep(0.5)
+
+    begin = time.monotonic()
+    socks = [
+        http.get(
+            sock_type='unix',
+            addr=unitd.listener,
+            headers={'Host': 'x', 'X-Delay': '1', 'Connection': 'close'},
+            no_recv=True,
+        )
+        for _ in range(3)
+    ]
+
+    for sock in socks:
+        assert b' 200 ' in http.recvall(sock, read_timeout=5)[:20]
+        sock.close()
+
+    assert time.monotonic() - begin < 2.5, 'three threads'
+
+
+@pytest.mark.parametrize('module', ['wsgi', 'asgi'])
+def test_port_truncated_worker(unitd, module):
+    """The port or the shared memory of the router, from the router to a
+    worker.  The worker asks for them once, so it has to be replaced."""
+
+    start(unitd)
+    put_worker(unitd, module=module, processes=1)
+
+    unitd.wait_for(lambda: app_processes(unitd), 'a worker')
+
+    worker = app_processes(unitd)[0]
+
+    # The worker exits meanwhile, so its limits cannot be restored.
+    with contextlib.suppress(ProcessLookupError):
+        with NoFreeDescriptor(int(worker)):
+            assert get_app(unitd, read_timeout=5).get('status') != 200
+
+    assert 'control data truncated' in unitd.read_log()
+
+    unitd.wait_for(
+        lambda: worker not in app_processes(unitd), 'the worker is replaced'
+    )
+
+    for _ in range(4):
+        assert get_app(unitd)['status'] == 200
+
+
+# It sleeps before it starts the response: until then the worker has sent no
+# segment of shared memory to the router.
+BUSY_APP = """
+import time
+
+def application(environ, start_response):
+    time.sleep(int(environ.get('HTTP_X_DELAY', 0)))
+    size = int(environ.get('CONTENT_LENGTH') or 0)
+    body = environ['wsgi.input'].read(size)
+    start_response('200', [('Content-Length', str(len(body)))])
+    return [body]
+"""
+
+# One thread: the long request holds the main thread of the worker.
+BUSY_ASGI_APP = """
+import asyncio
+
+async def application(scope, receive, send):
+    headers = dict(scope['headers'])
+    await asyncio.sleep(int(headers.get(b'x-delay', 0)))
+    body = b''
+    more = True
+    while more:
+        message = await receive()
+        body += message.get('body', b'')
+        more = message.get('more_body', False)
+    await send(
+        {
+            'type': 'http.response.start',
+            'status': 200,
+            'headers': [(b'content-length', str(len(body)).encode())],
+        }
+    )
+    await send({'type': 'http.response.body', 'body': body})
+"""
+
+
+@pytest.mark.parametrize('module', ['wsgi', 'asgi'])
+def test_port_truncated_busy_worker(unitd, module):
+    """The lost worker still runs a long request.  Its slot is given back, so
+    with "processes": 1 the replacement starts beside it."""
+
+    if 'python' not in option.available['modules']:
+        pytest.skip('requires the Python module')
+
+    router = start(unitd)
+    path = Path(f'{unitd.dir}/app')
+    path.mkdir()
+    path.chmod(0o755)
+    (path / 'wsgi.py').write_text(BUSY_APP, encoding='utf-8')
+    (path / 'asgi.py').write_text(BUSY_ASGI_APP, encoding='utf-8')
+
+    body = client.put(
+        url='/config',
+        sock_type='unix',
+        addr=unitd.control,
+        body=json.dumps(
+            {
+                "listeners": {
+                    f'unix:{unitd.listener}': {"pass": "applications/app"}
+                },
+                "applications": {
+                    "app": {
+                        "type": "python",
+                        "path": str(path),
+                        "module": module,
+                        "processes": 1,
+                        "threads": 2 if module == 'wsgi' else 1,
+                    }
+                },
+            }
+        ),
+    )['body']
+    assert 'success' in body, unitd.read_log()
+
+    unitd.wait_for(lambda: app_processes(unitd), 'a worker')
+    worker = app_processes(unitd)[0]
+
+    busy = http.get(
+        sock_type='unix',
+        addr=unitd.listener,
+        headers={'Host': 'x', 'X-Delay': '8', 'Connection': 'close'},
+        no_recv=True,
+    )
+
+    # The answer to this request takes the first segment of the worker.
+    echo = socket.socket(socket.AF_UNIX)
+    echo.connect(unitd.listener)
+    echo.sendall(
+        b'POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n'
+        b'Content-Length: 8000\r\n\r\n'
+    )
+    time.sleep(1)
+
+    with NoFreeDescriptor(router):
+        echo.sendall(b'x' * 8000)
+        unitd.wait_for(
+            lambda: 'is asked to exit' in unitd.read_log(), 'the worker is told'
+        )
+
+    begin = time.monotonic()
+    # The old worker has an idle thread.  It must not take any of these.
+    for _ in range(8):
+        assert get_app(unitd, read_timeout=10)['status'] == 200
+
+    assert time.monotonic() - begin < 4, 'not after the long request'
+    assert worker in app_processes(unitd), 'the long request still runs'
+
+    # It is answered, not cut.  The answer fails when it needs the segment that
+    # the router has not got.
+    assert http.recvall(busy, read_timeout=15).startswith(b'HTTP/1.1 ')
+
+    echo.close()
+    busy.close()

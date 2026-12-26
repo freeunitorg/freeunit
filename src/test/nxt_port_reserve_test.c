@@ -508,7 +508,10 @@ done:
 
     if (port != NULL) {
         nxt_port_reserve_test_drain(&engine);
+
+        /* No work queue runs any more, so close must not give it one. */
         port->engine = NULL;
+
         nxt_port_test_run_error_handler(task, port);
         nxt_port_close(task, port);
         nxt_port_use(task, port, -1);
