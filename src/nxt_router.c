@@ -2411,6 +2411,35 @@ nxt_router_app_old_port_handler(nxt_task_t *task, void *obj, void *data)
 }
 
 
+/*
+ * Tell a prototype to quit and to let its processes finish the requests they
+ * have.  A QUIT with no body is a normal quit, which ends those requests with
+ * an error.  Without memory for the body the normal quit is still sent.
+ */
+
+static nxt_int_t
+nxt_router_app_quit_restart(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_buf_t  *b;
+    nxt_int_t  rc;
+
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, 1, 0);
+
+    if (nxt_fast_path(b != NULL)) {
+        *b->mem.free++ = NXT_PORT_QUIT_RESTART;
+    }
+
+    rc = nxt_port_socket_write(task, port, NXT_PORT_MSG_QUIT, -1, 0, 0, b);
+
+    if (nxt_slow_path(rc != NXT_OK && b != NULL)) {
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           b->completion_handler, task, b, b->parent);
+    }
+
+    return rc;
+}
+
+
 static void
 nxt_router_app_restart_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
@@ -2513,9 +2542,7 @@ nxt_router_app_restart_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
              * The QUIT can wait on the port, and a close would drop it.  The
              * port is closed when REMOVE_PID of the prototype comes.
              */
-            if (nxt_slow_path(nxt_port_socket_write(task, proto_port,
-                                                    NXT_PORT_MSG_QUIT,
-                                                    -1, 0, 0, NULL)
+            if (nxt_slow_path(nxt_router_app_quit_restart(task, proto_port)
                               != NXT_OK))
             {
                 nxt_port_close(task, proto_port);
