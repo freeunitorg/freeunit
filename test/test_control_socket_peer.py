@@ -30,8 +30,8 @@ def _peer_ids():
     pytest.skip('requires the "nogroup" or "nobody" group')
 
 
-def _get(sock_path, uid=None, gid=None, groups=None):
-    """GET / on the control socket from a child with the given credentials.
+def _get(sock_path, uid=None, gid=None, groups=None, url='/'):
+    """GET url on the socket from a child with the given credentials.
 
     Returns the status line, '' when the server closed the connection
     without a response, or the connect() error name.
@@ -64,8 +64,8 @@ def _get(sock_path, uid=None, gid=None, groups=None):
                 # result as a close without a response.
                 try:
                     s.sendall(
-                        b'GET / HTTP/1.1\r\nHost: localhost\r\n'
-                        b'Connection: close\r\n\r\n'
+                        f'GET {url} HTTP/1.1\r\nHost: localhost\r\n'
+                        'Connection: close\r\n\r\n'.encode()
                     )
                 except OSError:
                     pass
