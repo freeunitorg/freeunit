@@ -7,6 +7,10 @@
 #include <nxt_main.h>
 #include "nxt_tests.h"
 
+#if (NXT_LINUX)
+#include <malloc.h>
+#endif
+
 
 /*
  * nxt_mp_get() and nxt_mp_zget() promise memory aligned suitably for
@@ -350,6 +354,196 @@ nxt_mp_cc_churn(size_t cluster_size, nxt_uint_t count, nxt_uint_t *allocs)
 }
 
 
+/*
+ * Returns the number of blocks that a pool with one large allocation of
+ * "size" bytes leaves in an empty cache, or -1 on failure.
+ */
+
+static nxt_int_t
+nxt_mp_cc_large_cached(size_t size)
+{
+    void        *p;
+    nxt_mp_t    *mp;
+
+    nxt_mp_cluster_cache_drain();
+
+    mp = nxt_mp_create(4096, 128, 512, 32);
+    if (mp == NULL) {
+        return -1;
+    }
+
+    p = nxt_mp_alloc(mp, size);
+    if (p != NULL) {
+        nxt_memset(p, 0xA5, size);
+    }
+
+    nxt_mp_destroy(mp);
+
+    return (p != NULL) ? (nxt_int_t) nxt_mp_test_cluster_cache_count() : -1;
+}
+
+
+/*
+ * The large allocations that the cache keeps: the limits of the size, every
+ * function that allocates, and the room that they take.
+ */
+
+static int
+nxt_mp_cluster_cache_large_test(nxt_thread_t *thr)
+{
+    void        *p, *p2;
+    size_t      hdr, size;
+    nxt_mp_t    *mp, *live[NXT_MP_CC_LIVE];
+    nxt_int_t   ret;
+    nxt_uint_t  i;
+
+    /* The descriptor size is taken from "size" when "less" is set. */
+
+    static const struct {
+        uint16_t   size;
+        uint8_t    less;
+        uint8_t    cached;
+    } limits[] = {
+        { 768,                        1, 0 },
+        { 768 + 1,                    1, 1 },
+        { 768 + sizeof(uintptr_t),    1, 1 },
+        { 1023,                       0, 1 },
+        { 1024,                       0, 0 },
+        { 1025,                       0, 1 },
+        { 2048 - sizeof(uintptr_t),   1, 1 },
+        { 2048,                       1, 1 },
+        { 2048 + 1,                   1, 0 },
+        { 2048,                       0, 0 },
+        { 4000,                       0, 0 },
+    };
+
+    hdr = nxt_mp_test_block_size();
+
+    /*
+     * The data is rounded up to the size of a pointer and the block
+     * descriptor follows it.  The cache keeps a total of more than 768 and
+     * at most 2048 bytes, but not a size that is a power of two.
+     */
+
+    for (i = 0; i < nxt_nitems(limits); i++) {
+        size = limits[i].size - (limits[i].less ? hdr : 0);
+
+        ret = nxt_mp_cc_large_cached(size);
+
+        NXT_TEST_CHECK(thr->log, ret == limits[i].cached,
+                       "mp cluster cache test: %uz bytes left %i blocks in "
+                       "the cache, not %i", size, ret,
+                       (nxt_int_t) limits[i].cached);
+    }
+
+    /*
+     * The memory of the smallest cached allocation is large enough for the
+     * largest one.
+     */
+
+    nxt_mp_cluster_cache_drain();
+
+    mp = nxt_mp_create(4096, 128, 512, 32);
+    NXT_TEST_CHECK(thr->log, mp != NULL, "mp cluster cache test: create");
+
+    size = 2048 - hdr;
+
+    p = nxt_mp_alloc(mp, 768 - hdr + 1);
+    NXT_TEST_CHECK(thr->log, p != NULL, "mp cluster cache test: alloc");
+
+#if (NXT_LINUX)
+    NXT_TEST_CHECK(thr->log, malloc_usable_size(p) >= 2048,
+                   "mp cluster cache test: a cached allocation has only %uz "
+                   "bytes", (size_t) malloc_usable_size(p));
+#endif
+
+    nxt_mp_free(mp, p);
+
+    p2 = nxt_mp_alloc(mp, size);
+    NXT_TEST_CHECK(thr->log, p2 == p,
+                   "mp cluster cache test: the largest allocation did not "
+                   "take the memory of the smallest one");
+
+    nxt_memset(p2, 0x5A, size);
+    nxt_mp_destroy(mp);
+
+    /* Every function that allocates takes and returns the memory. */
+
+    for (i = 0; i < 5; i++) {
+        mp = nxt_mp_create(4096, 128, 512, 32);
+        NXT_TEST_CHECK(thr->log, mp != NULL, "mp cluster cache test: create");
+
+        switch (i) {
+        case 0:
+            p2 = nxt_mp_zalloc(mp, 1600);
+            break;
+
+        case 1:
+            p2 = nxt_mp_nget(mp, 1600);
+            break;
+
+        case 2:
+            p2 = nxt_mp_zget(mp, 1600);
+            break;
+
+        case 3:
+            p2 = nxt_mp_align(mp, NXT_MAX_ALIGNMENT, 1600);
+            break;
+
+        default:
+            /* A smaller alignment takes the same memory. */
+            p2 = nxt_mp_align(mp, sizeof(uintptr_t), 1600);
+            break;
+        }
+
+        NXT_TEST_CHECK(thr->log,
+                       p2 == p && nxt_mp_test_cluster_cache_count() == 0,
+                       "mp cluster cache test: allocation function %ui did "
+                       "not take the cached memory", i);
+
+        if (i == 0 || i == 2) {
+            for (size = 0; size < 1600; size++) {
+                NXT_TEST_CHECK(thr->log, ((u_char *) p2)[size] == 0,
+                               "mp cluster cache test: reused memory is not "
+                               "zeroed at %uz", size);
+            }
+        }
+
+        nxt_memset(p2, 0xA5, 1600);
+        nxt_mp_destroy(mp);
+
+        NXT_TEST_CHECK(thr->log, nxt_mp_test_cluster_cache_count() == 1,
+                       "mp cluster cache test: allocation function %ui did "
+                       "not return the memory", i);
+    }
+
+    /* At most 16 large allocations are kept. */
+
+    nxt_mp_cluster_cache_drain();
+
+    for (i = 0; i < NXT_MP_CC_LIVE; i++) {
+        live[i] = nxt_mp_create(4096, 128, 512, 32);
+        NXT_TEST_CHECK(thr->log,
+                       live[i] != NULL && nxt_mp_alloc(live[i], 1600) != NULL,
+                       "mp cluster cache test: large pool %ui failed", i);
+    }
+
+    for (i = 0; i < NXT_MP_CC_LIVE; i++) {
+        nxt_mp_destroy(live[i]);
+    }
+
+    NXT_TEST_CHECK(thr->log,
+                   nxt_mp_test_cluster_cache_count() == NXT_MP_CC_SAME,
+                   "mp cluster cache test: %ui large allocations are cached, "
+                   "not %ui", nxt_mp_test_cluster_cache_count(),
+                   (nxt_uint_t) NXT_MP_CC_SAME);
+
+    nxt_mp_cluster_cache_drain();
+
+    return 0;
+}
+
+
 static nxt_atomic_t  nxt_mp_cc_thread_ready;
 
 /* The clusters in the cache of the thread when it starts. */
@@ -574,6 +768,10 @@ nxt_mp_cluster_cache_test_child(void *data)
                    "alignment took the cached memory");
 
     nxt_mp_destroy(mp);
+
+    if (nxt_mp_cluster_cache_large_test(thr) != 0) {
+        return 1;
+    }
 
     /* 7. nxt_mp_cluster_cache_drain() empties the cache. */
 
