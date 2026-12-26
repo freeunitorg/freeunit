@@ -199,6 +199,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_port_use_unless_zero_test.c \
     src/test/nxt_port_mmap_range_test.c \
     src/test/nxt_port_mmap_read_test.c \
+    src/test/nxt_port_mmap_reclaim_test.c \
     src/test/nxt_port_mmaps_max_test.c \
     src/test/nxt_port_mmap_size_test.c \
     src/test/nxt_port_ready_test.c \
