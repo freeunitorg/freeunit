@@ -129,6 +129,15 @@ typedef struct {
 } nxt_wasm_wc_app_conf_t;
 
 
+/*
+ * Default "limits": {"quit_timeout"}, in milliseconds: how long a process may
+ * take to exit after it was told to quit.  Then its prototype kills it.  A
+ * "limits": {"timeout"} that is longer raises the default, so that a request
+ * may still take the time that the configuration gives it.
+ */
+#define NXT_APP_QUIT_TIMEOUT  60000
+
+
 struct nxt_common_app_conf_s {
     nxt_str_t                  name;
     nxt_str_t                  type;
@@ -155,6 +164,12 @@ struct nxt_common_app_conf_s {
      * See nxt_proto_quit_children().
      */
     nxt_msec_t                 start_timeout;
+
+    /* "limits": {"timeout"}, only for the default of quit_timeout. */
+    nxt_msec_t                 request_timeout;
+
+    /* In milliseconds, 0 for unbounded; see nxt_proto_child_quit(). */
+    nxt_msec_t                 quit_timeout;
 
     nxt_fd_t                   shared_port_fd;
     nxt_fd_t                   shared_queue_fd;

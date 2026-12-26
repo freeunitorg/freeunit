@@ -36,6 +36,27 @@ bytes.
 </para>
 </change>
 
+<change type="change">
+<para>
+"processes": {"max"} is a hard limit: a process that was told to quit counts
+until it has exited.  Before, another process could start beside it.
+Requests that no other process can take wait until it is gone.
+/status shows such processes as "stopping".
+</para>
+</change>
+
+<change type="change">
+<para>
+an application process that has not exited 60 seconds after it was told to quit
+is killed: when it was idle, when the application is restarted or removed, or
+when Unit stops.  A request that it still runs is cut.  If "limits":
+{"timeout"} is longer than 60 seconds, that time applies.  Before, such a
+process could stay for ever.  The new "limits" option "quit_timeout" sets the
+time in seconds.  With 0 Unit does not kill the process, and it keeps its place
+in "processes": {"max"} until it exits.
+</para>
+</change>
+
 <change type="feature">
 <para>
 the source tarball and the Debian packages attached to a release have a build

@@ -481,8 +481,8 @@ async def application(scope, receive, send):
 
 @pytest.mark.parametrize('module', ['wsgi', 'asgi'])
 def test_port_truncated_busy_worker(unitd, module):
-    """The lost worker still runs a long request.  Its slot is given back, so
-    with "processes": 1 the replacement starts beside it."""
+    """The lost worker still runs a long request.  It counts against
+    "processes": 1 until it exits, so the replacement starts after it."""
 
     if 'python' not in option.available['modules']:
         pytest.skip('requires the Python module')
@@ -542,13 +542,10 @@ def test_port_truncated_busy_worker(unitd, module):
             lambda: 'is asked to exit' in unitd.read_log(), 'the worker is told'
         )
 
-    begin = time.monotonic()
     # The old worker has an idle thread.  It must not take any of these.
     for _ in range(8):
-        assert get_app(unitd, read_timeout=10)['status'] == 200
-
-    assert time.monotonic() - begin < 4, 'not after the long request'
-    assert worker in app_processes(unitd), 'the long request still runs'
+        assert get_app(unitd, read_timeout=15)['status'] == 200
+        assert worker not in app_processes(unitd), 'after the old worker'
 
     # It is answered, not cut.  The answer fails when it needs the segment that
     # the router has not got.

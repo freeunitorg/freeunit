@@ -31,9 +31,6 @@
 #define NXT_OTEL_SAMPLING_DEFAULT  1
 #endif
 
-/* How often a replaced worker gets its successor at once, in ms. */
-#define NXT_ROUTER_REPLACE_INTERVAL  10000
-
 
 typedef struct {
     nxt_str_t         type;
@@ -2631,6 +2628,8 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         app_stat->processes = (uint32_t) nxt_atomic_load(&app->processes);
         app_stat->unaccounted_processes =
             (uint32_t) nxt_atomic_load(&app->unaccounted_processes);
+        app_stat->stopping_processes =
+            (uint32_t) nxt_atomic_load(&app->lingering_processes);
         app_stat->idle_processes =
             (uint32_t) nxt_atomic_load(&app->idle_processes);
         app_stat->detached_processes =
@@ -5552,47 +5551,6 @@ nxt_router_test_http_request_error(nxt_task_t *task, void *obj, void *data)
 #endif
 
 
-/*
- * "processes": {"max"} is a soft limit for processes that do not exit after a
- * QUIT: say so when it is passed, once until the last of them has exited.
- * Called after a new process is counted.  The counters are atomic and the
- * caller need not hold app->mutex.
- */
-
-static void
-nxt_router_app_check_max(nxt_task_t *task, nxt_app_t *app)
-{
-    uint32_t  processes, lingering;
-
-    processes = nxt_atomic_load(&app->processes);
-    lingering = nxt_atomic_load(&app->lingering_processes);
-
-    if (nxt_slow_path(lingering != 0
-                      && processes + lingering > app->max_processes
-                      && nxt_atomic_cmp_set(&app->max_warned, 0, 1)))
-    {
-        nxt_log(task, NXT_LOG_WARN, "app '%V' runs %uD processes, more than "
-                "\"processes\": {\"max\": %uD}: %uD of them have not exited "
-                "after a QUIT. A later version will keep to the limit",
-                &app->name, processes + lingering, app->max_processes,
-                lingering);
-    }
-}
-
-
-#if (NXT_TESTS)
-
-/* For src/test/nxt_router_idle_quit_test.c. */
-
-void
-nxt_router_test_app_check_max(nxt_task_t *task, nxt_app_t *app)
-{
-    nxt_router_app_check_max(task, app);
-}
-
-#endif
-
-
 static void
 nxt_router_app_prefork_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
@@ -5638,8 +5596,6 @@ nxt_router_app_prefork_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_atomic_fetch_add(&app->pending_processes, -1);
     nxt_atomic_fetch_add(&app->processes, 1);
     nxt_atomic_fetch_add(&app->idle_processes, 1);
-
-    nxt_router_app_check_max(task, app);
 
     engine = task->thread->engine;
 
@@ -7979,6 +7935,19 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     if (nxt_slow_path(restarted)) {
         nxt_debug(task, "new port ready for restarted app, send QUIT");
 
+        /*
+         * The process takes no request, but it counts against "processes":
+         * {"max"} until it exits: nxt_router_app_port_close() uncounts it.
+         * Its prototype got a QUIT at the restart, so the deadline runs.
+         */
+
+        port->app = app;
+        port->main_app_port = port;
+        nxt_atomic_store(&port->quit_sent, NXT_PORT_QUIT_SLOT_FREE);
+
+        nxt_port_hash_add(&app->port_hash, port);
+        nxt_atomic_fetch_add(&app->lingering_processes, 1);
+
         start_process = !task->thread->engine->shutdown
                         && nxt_router_app_can_start(app)
                         && nxt_router_app_need_start(app);
@@ -8004,8 +7973,6 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_atomic_fetch_add(&app->processes, 1);
     nxt_port_hash_add(&app->port_hash, port);
     nxt_atomic_fetch_add(&app->port_hash_count, 1);
-
-    nxt_router_app_check_max(task, app);
 
     nxt_thread_mutex_unlock(&app->mutex);
 
@@ -9216,9 +9183,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
     }
 
     if (slot_free) {
-        if (nxt_atomic_fetch_add(&app->lingering_processes, -1) == 1) {
-            (void) nxt_atomic_cmp_set(&app->max_warned, 1, 0);
-        }
+        nxt_atomic_fetch_add(&app->lingering_processes, -1);
 
     } else {
         nxt_atomic_fetch_add(&app->processes, -1);
@@ -9286,6 +9251,15 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
 
     if (start_process) {
         nxt_atomic_fetch_add(&app->pending_processes, 1);
+
+        if (port->process != NULL && port->process->replaced) {
+            /*
+             * At "max" nxt_router_app_port_replace() could not start the
+             * successor, so the interval counts from here.
+             */
+            app->replace_time = task->thread->engine->timers.now;
+            app->replace_timed = 1;
+        }
     }
 
     /*
@@ -9848,15 +9822,72 @@ nxt_router_app_idle_quit(nxt_task_t *task, nxt_port_t *port)
 
 
 /*
- * Give back the slot of a process that the idle timer stopped and that has
- * not exited.  From now on the process counts in app->port_hash_count only
- * for the requests that it runs: the acknowledgement adds one and
- * nxt_router_app_port_release() takes it back.  These requests need no other
- * process, so they must not make nxt_router_app_need_start() true.
+ * Tell the prototype that the router told its process to quit: the prototype
+ * kills it if it does not exit within "limits": {"quit_timeout"}.  Without a
+ * prototype the application is being restarted or removed: then the old
+ * prototype got a QUIT itself, and it knows.
+ */
+
+static void
+nxt_router_app_child_quit(nxt_task_t *task, nxt_app_t *app, nxt_pid_t pid)
+{
+    nxt_buf_t   *b;
+    nxt_int_t   ret;
+    nxt_port_t  *proto_port;
+
+    nxt_thread_mutex_lock(&app->mutex);
+
+    proto_port = app->proto_port;
+
+    if (proto_port != NULL) {
+        nxt_port_inc_use(proto_port);
+    }
+
+    nxt_thread_mutex_unlock(&app->mutex);
+
+    if (proto_port == NULL) {
+        nxt_debug(task, "app '%V' has no prototype to watch the exit of "
+                  "process %PI", &app->name, pid);
+        return;
+    }
+
+    ret = NXT_ERROR;
+
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, sizeof(pid), 0);
+
+    if (nxt_fast_path(b != NULL)) {
+        b->mem.free = nxt_cpymem(b->mem.free, &pid, sizeof(pid));
+
+        ret = nxt_port_socket_write(task, proto_port, NXT_PORT_MSG_CHILD_QUIT,
+                                    -1, 0, 0, b);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                               b->completion_handler, task, b, b->parent);
+        }
+    }
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        nxt_alert(task, "app '%V': process %PI was told to quit, but its "
+                  "prototype was not; it is not killed if it does not exit",
+                  &app->name, pid);
+    }
+
+    nxt_port_use(task, proto_port, -1);
+}
+
+
+/*
+ * Take a process that the idle timer stopped, and that has not exited, out of
+ * app->processes.  It counts in app->lingering_processes until it exits, and
+ * so still against "processes": {"max"}.  From now on the process counts in
+ * app->port_hash_count only for the requests that it runs: the
+ * acknowledgement adds one and nxt_router_app_port_release() takes it back.
+ * These requests need no other process, so they must not make
+ * nxt_router_app_need_start() true.
  *
  * The ports stay registered, so a late message from the process still finds
  * them, and nxt_router_port_slot_free() tells every place that uncounts a
- * port not to count the slot a second time.  Called with app->mutex held.
+ * port not to count it a second time.  Called with app->mutex held.
  */
 
 static void
@@ -9887,9 +9918,9 @@ nxt_router_app_replace_quit(nxt_task_t *task, nxt_port_t *port)
 /*
  * Take a worker out of service because the router could not keep a descriptor
  * it sent.  The worker gets a graceful QUIT, so it finishes the requests it
- * has taken.  Its slot is given back at once, as the idle timer does for a
- * process that has not exited: otherwise a long request or a websocket holds
- * the slot, and with "max: 1" no other process can start.
+ * has taken, for at most "limits": {"quit_timeout"}.  It leaves app->processes
+ * at once, as with the idle timer: it takes no more requests, so they need
+ * another process, if "processes": {"max"} allows one.
  *
  * Runs on the router main thread.
  */
@@ -9980,6 +10011,8 @@ nxt_router_app_port_replace(nxt_task_t *task, nxt_port_t *port)
             nxt_router_app_replace_quit(task, thread_port);
 
         } nxt_process_port_loop;
+
+        nxt_router_app_child_quit(task, app, port->pid);
     }
 
     if (rearm) {
@@ -10060,8 +10093,8 @@ nxt_router_app_normal_quit(nxt_task_t *task, nxt_app_t *app,
 
 /*
  * A process that the idle timer stopped normally exits soon, and
- * nxt_router_app_port_close() gives its slot back at REMOVE_PID.  For one
- * that does not, the slot is given back here:
+ * nxt_router_app_port_close() uncounts it at REMOVE_PID.  One that does not
+ * is taken out of app->processes here, see nxt_router_app_quit_slot_free():
  *
  *   - NXT_ROUTER_IDLE_QUIT_WAIT ms after the QUIT, or after the end of its
  *     last work if that came later (nxt_router_app_port_idle() moves
@@ -10087,7 +10120,7 @@ nxt_router_app_normal_quit(nxt_task_t *task, nxt_app_t *app,
  * NXT_ROUTER_IDLE_QUIT_LOOK ms.
  *
  * Called with app->mutex held.  Answers in how many ms to look again
- * (0: never), whether a slot was given back, and the process to send the
+ * (0: never), whether a process was taken out, and the process to send the
  * QUIT to.
  */
 
@@ -10155,7 +10188,8 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
 
         if (expired || (requests_wait && waited >= wait)) {
             nxt_log(task, NXT_LOG_WARN, "app '%V' process %PI has not exited "
-                    "%d ms after an idle QUIT%s; its slot is given back",
+                    "%d ms after an idle QUIT%s; it counts against "
+                    "\"processes\": {\"max\"} until it exits",
                     &app->name, port->pid, wait,
                     expired ? " and its last work" : ", and requests wait");
 
@@ -10172,8 +10206,8 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
                    && nxt_router_app_quit_read(port))
         {
             nxt_log(task, NXT_LOG_INFO, "app '%V' process %PI has not exited "
-                    "yet after an idle QUIT, and requests wait; its slot is "
-                    "given back", &app->name, port->pid);
+                    "yet after an idle QUIT, and requests wait",
+                    &app->name, port->pid);
 
             nxt_router_app_quit_slot_free(app, port);
             *freed = 1;
@@ -10322,6 +10356,10 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
 
         ret = nxt_router_app_idle_quit(task, port);
 
+        if (nxt_fast_path(ret == NXT_OK)) {
+            nxt_router_app_child_quit(task, app, port->pid);
+        }
+
         nxt_thread_mutex_lock(&app->mutex);
 
         if (nxt_slow_path(ret != NXT_OK)) {
@@ -10354,7 +10392,8 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
              */
 
             nxt_log(task, NXT_LOG_WARN, "app '%V' idle process %PI does not "
-                    "take the requests that wait; its slot is given back",
+                    "take the requests that wait; it counts against "
+                    "\"processes\": {\"max\"} until it exits",
                     &app->name, port->pid);
 
             nxt_router_app_quit_slot_free(app, port);
@@ -10576,6 +10615,8 @@ nxt_router_test_free_app(nxt_task_t *task, nxt_app_joint_t *app_joint)
  * expired start left behind (nxt_router_app_start_expired()).  Only a start
  * can take a request back out of ack_waiting_req, so a request parked then
  * would stay there until it timed out; the caller answers it at once.
+ * A process that was told to quit is different: its exit starts another one,
+ * so the request waits for it.
  *
  * Reachable only through unaccounted_processes: with no process and none
  * pending, nxt_router_app_can_start() is otherwise false only for
@@ -10596,7 +10637,8 @@ nxt_router_app_start_reserve(nxt_app_t *app, nxt_bool_t *unanswerable)
 
     *unanswerable = (!start_process
                      && nxt_atomic_load(&app->processes) == 0
-                     && nxt_atomic_load(&app->pending_processes) == 0);
+                     && nxt_atomic_load(&app->pending_processes) == 0
+                     && nxt_atomic_load(&app->lingering_processes) == 0);
 
     return start_process;
 }

@@ -5899,6 +5899,39 @@ paths:
         "404":
           $ref: "#/components/responses/responseNotFound"
 
+  /status/applications/{appName}/processes/stopping:
+    summary: "Endpoint for the `stopping` processes number"
+    get:
+      operationId: getStatusApplicationsAppProcessesStopping
+      summary: "Retrieve the stopping processes app status number"
+      description: "Retrieves the `stopping` processes number that
+        represents Unit's per-app
+        [process statistics](https://docs.freeunit.org/statusapi/)."
+
+      tags:
+        - status
+
+      parameters:
+        - $ref: "#/components/parameters/appName"
+
+      responses:
+        "200":
+          description: "OK; the `stopping` number exists in the
+            configuration."
+
+          content:
+            application/json:
+              schema:
+                type: integer
+                format: int64
+
+              examples:
+                Stopping:
+                  value: 0
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
   /status/applications/{appName}/processes/idle:
     summary: "Endpoint for the `idle` processes number"
     get:
@@ -6785,6 +6818,7 @@ components:
               unaccounted: 0
               idle: 0
               detached: 0
+              stopping: 0
             requests:
               active: 15
 
@@ -6847,6 +6881,7 @@ components:
             unaccounted: 0
             idle: 0
             detached: 0
+            stopping: 0
           requests:
             active: 15
 
@@ -6860,6 +6895,7 @@ components:
           unaccounted: 0
           idle: 0
           detached: 0
+          stopping: 0
         requests:
           active: 15
 
@@ -6872,6 +6908,7 @@ components:
         unaccounted: 0
         idle: 0
         detached: 0
+        stopping: 0
 
     # /status/applications/{appName}/requests
     statusApplicationsAppRequests:
@@ -7430,6 +7467,16 @@ components:
                 announce itself before Unit fails the start request; 0, the
                 default, means no limit."
 
+            quit_timeout:
+              type: integer
+              description: "Time in seconds an application process may take to
+                exit after Unit told it to quit: when it is idle, when the
+                application is restarted or removed, or when Unit stops. Then
+                Unit kills it, also in the middle of a request. The default
+                is 60, or `timeout` if that is longer. With 0 the
+                process is not killed, and it keeps its place in
+                `processes/max` until it exits."
+
         processes:
           description: "Governs the behavior of app processes."
           anyOf:
@@ -7444,7 +7491,8 @@ components:
                 max:
                   type: integer
                   description: "Maximum number of application processes that
-                    Unit maintains (busy and idle)."
+                    Unit maintains (busy and idle). A process that was told
+                    to quit counts until it has exited."
 
                   default: 1
 
@@ -8576,6 +8624,14 @@ components:
             running, such as a PHP script after `fastcgi_finish_request()`.
             They are counted in `running`, never in `idle`, and hold their
             slot under `processes/max` until the work ends."
+
+        stopping:
+          type: integer
+          format: int64
+          description: "App processes that Unit told to quit, that take no more
+            requests and that have not exited. They are not counted in
+            `running`, but they count against `processes/max` until they exit
+            or Unit kills them, see `limits/quit_timeout`."
 
         idle:
           type: integer

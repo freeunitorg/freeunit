@@ -295,6 +295,18 @@ static nxt_conf_map_t  nxt_common_app_limits_conf[] = {
         offsetof(nxt_common_app_conf_t, start_timeout),
     },
 
+    {
+        nxt_string("timeout"),
+        NXT_CONF_MAP_MSEC,
+        offsetof(nxt_common_app_conf_t, request_timeout),
+    },
+
+    {
+        nxt_string("quit_timeout"),
+        NXT_CONF_MAP_MSEC,
+        offsetof(nxt_common_app_conf_t, quit_timeout),
+    },
+
 };
 
 
@@ -773,6 +785,8 @@ nxt_main_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto failed;
     }
 
+    app_conf->quit_timeout = NXT_INFINITE_MSEC;
+
     if (app_conf->limits != NULL) {
         ret = nxt_conf_map_object(process->mem_pool, app_conf->limits,
                                   nxt_common_app_limits_conf,
@@ -783,6 +797,13 @@ nxt_main_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             nxt_alert(task, "failed to map app limits received from router");
             goto failed;
         }
+    }
+
+    if (app_conf->quit_timeout == NXT_INFINITE_MSEC) {
+        /* Not set.  A stored "timeout" can be out of the range of a timer. */
+        app_conf->quit_timeout = nxt_max(NXT_APP_QUIT_TIMEOUT,
+                                         nxt_min(app_conf->request_timeout,
+                                                 NXT_INT32_T_MAX));
     }
 
     app_conf->shm_limit = nxt_app_shm_limit(app_conf->shm_limit);

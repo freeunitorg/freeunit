@@ -86,6 +86,9 @@ struct nxt_port_handlers_s {
 
     /* The router refuses a port that main or a prototype sent.  Appended. */
     nxt_port_handler_t  new_port_refused;
+
+    /* The router told a process of the prototype to quit.  Appended. */
+    nxt_port_handler_t  child_quit;
 };
 
 
@@ -152,6 +155,7 @@ typedef enum {
     _NXT_PORT_MSG_SCRIPT_STORE    = nxt_port_handler_idx(script_store),
     _NXT_PORT_MSG_NEW_PORT_REFUSED
                                   = nxt_port_handler_idx(new_port_refused),
+    _NXT_PORT_MSG_CHILD_QUIT      = nxt_port_handler_idx(child_quit),
 
     NXT_PORT_MSG_MAX              = sizeof(nxt_port_handlers_t)
                                     / sizeof(nxt_port_handler_t),
@@ -204,6 +208,7 @@ typedef enum {
     NXT_PORT_MSG_SCRIPT_STORE     = nxt_msg_last(_NXT_PORT_MSG_SCRIPT_STORE),
     NXT_PORT_MSG_NEW_PORT_REFUSED
                               = nxt_msg_last(_NXT_PORT_MSG_NEW_PORT_REFUSED),
+    NXT_PORT_MSG_CHILD_QUIT       = nxt_msg_last(_NXT_PORT_MSG_CHILD_QUIT),
 } nxt_port_msg_type_t;
 
 
@@ -213,7 +218,7 @@ typedef enum {
  * inserted before it fails the build.  Add new slots after it and move the
  * pin to the new last slot.
  */
-nxt_static_assert(_NXT_PORT_MSG_NEW_PORT_REFUSED == 38,
+nxt_static_assert(_NXT_PORT_MSG_CHILD_QUIT == 39,
                   "a port message slot was inserted, not appended");
 
 
@@ -551,8 +556,8 @@ struct nxt_port_s {
      * and clears it when that send fails: the only place that does.
      * While it is set, nxt_router_app_port_idle() does not put the port
      * in an idle queue.
-     * The idle timer sets it to NXT_PORT_QUIT_SLOT_FREE when it gave the
-     * slot of the process back before the process exited, counts it up
+     * The idle timer sets it to NXT_PORT_QUIT_SLOT_FREE when it took the
+     * process out of app->processes before it exited, counts it up
      * while the process has unread messages, and then sets it to
      * NXT_PORT_QUIT_NORMAL_SENT; see nxt_router_app_quit_expire().
      * A READ_QUEUE wake-up can be pending already when the QUIT goes into

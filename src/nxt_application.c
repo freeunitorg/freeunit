@@ -91,6 +91,10 @@ static void nxt_proto_quit_children(nxt_task_t *task);
 static void nxt_proto_report_child_pid(nxt_task_t *task,
     nxt_process_t *process, nxt_uint_t level);
 static void nxt_proto_kill_silent(nxt_task_t *task, void *obj, void *data);
+static void nxt_proto_child_quit_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
+static void nxt_proto_child_quit(nxt_task_t *task, nxt_process_t *process);
+static void nxt_proto_quit_expire(nxt_task_t *task, void *obj, void *data);
 static nxt_process_t *nxt_proto_process_find(nxt_task_t *task, nxt_pid_t pid);
 static void nxt_proto_process_add(nxt_task_t *task, nxt_process_t *process);
 static nxt_process_t *nxt_proto_process_remove(nxt_task_t *task, nxt_pid_t pid);
@@ -120,6 +124,9 @@ static nxt_bool_t             nxt_proto_exiting;
  * nxt_timer_disable() is never owed.
  */
 static nxt_timer_t            nxt_proto_kill_timer;
+
+/* The "quit_timeout" of the children; see nxt_proto_child_quit(). */
+static nxt_timer_t            nxt_proto_quit_timer;
 
 static nxt_app_module_t       *nxt_app;
 static nxt_common_app_conf_t  *nxt_app_conf;
@@ -246,6 +253,7 @@ static const nxt_port_handlers_t  nxt_proto_process_port_handlers = {
 #if (NXT_USE_CMSG_PID)
     .new_port_refused = nxt_port_new_port_refused_handler,
 #endif
+    .child_quit      = nxt_proto_child_quit_handler,
 };
 
 
@@ -1522,8 +1530,8 @@ nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
  * have announced itself within the bound the user asked for therefore gets
  * that whole bound over again before anything is signalled.
  *
- * With no "start_timeout" nothing is armed and this is exactly what it was,
- * unbounded -- as the wait for an application start is unbounded by default.
+ * With no "start_timeout" this deadline is not armed, and "quit_timeout" is
+ * the only bound; see nxt_proto_child_quit().
  */
 
 static void
@@ -1554,6 +1562,8 @@ nxt_proto_quit_children(nxt_task_t *task)
          * nxt_socketpair_send_ex() logs this failure at info for a QUIT.
          */
         nxt_runtime_port_send_quit(task, rt, port);
+
+        nxt_proto_child_quit(task, process);
     }
     nxt_queue_loop;
 
@@ -1627,6 +1637,140 @@ nxt_proto_kill_silent(nxt_task_t *task, void *obj, void *data)
         }
     }
     nxt_queue_loop;
+}
+
+
+/*
+ * The router tells an idle process, or one that it replaces, to quit without
+ * the prototype.  This message starts the deadline for it.  The process can
+ * have exited already, or belong to an older prototype, which has had a QUIT
+ * itself and so has started the deadline of all its children.
+ */
+
+static void
+nxt_proto_child_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_pid_t      pid;
+    nxt_process_t  *process;
+
+    nxt_port_recv_msg_close_fds(msg);
+
+#if (NXT_USE_CMSG_PID)
+    if (nxt_slow_path(!nxt_proto_start_process_sender_ok(task,
+                                                    task->thread->runtime,
+                                                    msg)))
+    {
+        nxt_alert(task, "process %PI cannot set a quit deadline",
+                  nxt_recv_msg_cmsg_pid(msg));
+        return;
+    }
+#endif
+
+    if (nxt_slow_path(nxt_buf_used_size(msg->buf) != sizeof(pid))) {
+        nxt_alert(task, "bad quit deadline message; ignored");
+        return;
+    }
+
+    nxt_memcpy(&pid, msg->buf->mem.pos, sizeof(pid));
+
+    nxt_queue_each(process, &nxt_proto_children, nxt_process_t, link) {
+
+        if (process->pid == pid) {
+            nxt_proto_child_quit(task, process);
+            return;
+        }
+    }
+    nxt_queue_loop;
+
+    nxt_debug(task, "app process %PI was told to quit and is not here", pid);
+}
+
+
+/*
+ * A process that was told to quit may finish its work, but it must exit
+ * within "limits": {"quit_timeout"}: until then it counts against
+ * "processes": {"max"}, and it can keep the prototype and unitd from exiting.
+ * The time counts from the first QUIT, whatever the process does.
+ *
+ * The prototype keeps the time, because it is the parent: until it has reaped
+ * the process, the pid cannot belong to another one.  And it still does so
+ * when the router has restarted or forgotten the application.
+ */
+
+static void
+nxt_proto_child_quit(nxt_task_t *task, nxt_process_t *process)
+{
+    if (process->quit_sent
+        || nxt_app_conf == NULL
+        || nxt_app_conf->quit_timeout == 0)
+    {
+        return;
+    }
+
+    process->quit_sent = 1;
+    process->quit_time = task->thread->engine->timers.now;
+
+    nxt_proto_quit_expire(task, NULL, NULL);
+}
+
+
+/* Kill the processes whose time is up, and wait for the next one. */
+
+static void
+nxt_proto_quit_expire(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_msec_t          timeout;
+    nxt_process_t       *process;
+    nxt_msec_int_t      left, next;
+    nxt_event_engine_t  *engine;
+
+    engine = task->thread->engine;
+    timeout = nxt_app_conf->quit_timeout;
+    next = 0;
+
+    nxt_queue_each(process, &nxt_proto_children, nxt_process_t, link) {
+
+        if (!process->quit_sent || process->quit_killed) {
+            continue;
+        }
+
+        left = nxt_msec_diff(process->quit_time + timeout,
+                             engine->timers.now);
+
+        if (left > 0) {
+            next = (next == 0) ? left : nxt_min(next, left);
+            continue;
+        }
+
+        process->quit_killed = 1;
+
+        nxt_log(task, NXT_LOG_WARN, "app \"%V\" process %PI has not exited "
+                "%M ms after it was told to quit (\"limits\": "
+                "{\"quit_timeout\"}); killing it",
+                &nxt_app_conf->name, process->pid, timeout);
+
+        /* ->isolated_pid, see nxt_proto_kill_silent(). */
+
+        if (nxt_fast_path(process->isolated_pid > 0)
+            && kill(process->isolated_pid, SIGKILL) == -1)
+        {
+            nxt_log(task, (nxt_errno == ESRCH) ? NXT_LOG_INFO : NXT_LOG_ALERT,
+                    "kill(%PI, SIGKILL) failed %E", process->isolated_pid,
+                    nxt_errno);
+        }
+    }
+    nxt_queue_loop;
+
+    if (next == 0) {
+        return;
+    }
+
+    nxt_proto_quit_timer.work_queue = &engine->fast_work_queue;
+    nxt_proto_quit_timer.handler = nxt_proto_quit_expire;
+    nxt_proto_quit_timer.task = &engine->task;
+    nxt_proto_quit_timer.log = engine->task.log;
+
+    nxt_timer_add(engine, &nxt_proto_quit_timer, next);
 }
 
 
