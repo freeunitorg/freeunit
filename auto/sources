@@ -194,6 +194,11 @@ NXT_TEST_SRCS=" \
     src/test/nxt_fd_event_change_test.c \
     src/test/nxt_signalfd_test.c \
     src/test/nxt_poll_engine_test.c \
+    src/test/nxt_event_oneshot_test.c \
+    src/test/nxt_select_engine_test.c \
+    src/test/nxt_file_test.c \
+    src/test/nxt_sockaddr_test.c \
+    src/test/nxt_time_formats_test.c \
     src/test/nxt_port_use_unless_zero_test.c \
     src/test/nxt_port_mmap_range_test.c \
     src/test/nxt_port_mmap_read_test.c \
