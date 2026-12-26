@@ -1936,6 +1936,9 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
              */
             (void) nxt_file_redirect(file, new_file[n].fd);
 
+            /* After the redirect a notice goes to the new main log. */
+            nxt_file_pipe_grow(task, file);
+
             n++;
 
         } nxt_list_loop;
@@ -3990,6 +3993,10 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
         ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
                             NXT_FILE_OWNER_ACCESS);
+
+        if (ret == NXT_OK) {
+            nxt_file_pipe_grow(task, &file);
+        }
 
     } else {
         nxt_alert(task, "incorrect message to open an access log");

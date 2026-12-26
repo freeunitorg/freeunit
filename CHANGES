@@ -83,6 +83,13 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        as, when that was not the default user. It accepted the default user
        instead. It now accepts both.
 
+    *) Bugfix: when the main log or the access log is a pipe, as
+       "/dev/stderr" is in a container, unitd gives it a buffer of 1 MB on
+       Linux in place of the usual 64 KB. A reader that is late for a moment
+       does not lose records so soon, and a write of an application to its
+       stderr does not fail so soon with EAGAIN. When the system refuses the
+       larger buffer, unitd logs a notice and the size stays.
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 

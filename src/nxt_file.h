@@ -237,6 +237,7 @@ NXT_EXPORT void nxt_file_fclose(nxt_task_t *task, FILE *fp);
 NXT_EXPORT nxt_int_t nxt_file_redirect(nxt_file_t *file, nxt_fd_t fd);
 NXT_EXPORT nxt_int_t nxt_file_stdout(nxt_file_t *file);
 NXT_EXPORT nxt_int_t nxt_file_stderr(nxt_file_t *file);
+NXT_EXPORT void nxt_file_pipe_grow(nxt_task_t *task, nxt_file_t *file);
 NXT_EXPORT nxt_int_t nxt_stderr_start(void);
 
 
