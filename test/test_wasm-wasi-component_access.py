@@ -38,22 +38,23 @@ def app(request, require):
     }
 
 
-def test_wasm_access_filesystem_invalid(app):
-    for value in INVALID:
-        app['access']['filesystem'] = ['/tmp', value]
-        resp = client.conf({'app': app}, 'applications')
-
-        assert '"filesystem" array must' in resp.get('detail', ''), value
-        assert resp['location']['path'].endswith('/filesystem/1'), value
-
-    app['access']['filesystem'] = ['/tmp']
+def test_wasm_access_filesystem_invalid(app, wait_for_record):
+    # 1.37.3 accepted these entries, so they only get a warning; 1.38 refuses
+    # them.
     assert 'success' in client.conf({'app': app}, 'applications')
+
+    for i, value in enumerate(INVALID, 1):
+        assert wait_for_record(
+            rf'\[warn\].+a deprecated value at ".+/filesystem/{i}": '
+            r'The "filesystem" array must'
+        ), value
 
 
 def test_wasm_access_filesystem_stored(
     app, monkeypatch, requires_restart, skip_alert, wait_for_record
 ):
-    # Earlier versions accepted these entries, so a stored one is only skipped.
+    # Earlier versions accepted these entries, so a stored one only gets a
+    # warning.
     conf = {
         'listeners': {'*:8080': {'pass': 'applications/app'}},
         'applications': {'app': app},
@@ -75,10 +76,13 @@ def test_wasm_access_filesystem_stored(
         assert client.get()['status'] == 503
 
         for i, value in enumerate(INVALID, 1):
-            for record in (
-                rf'a deprecated value at ".+/filesystem/{i}"',
-                rf'skipped "filesystem" entry {i}:',
-            ):
+            records = [rf'a deprecated value at ".+/filesystem/{i}"']
+
+            # The wasm module opens a path with a NUL up to the NUL.
+            if app['type'] != 'wasm' or not isinstance(value, str):
+                records.append(rf'skipped "filesystem" entry {i}:')
+
+            for record in records:
                 assert wait_for_record(rf'\[warn\].+{record}'), value
 
     finally:

@@ -149,6 +149,8 @@ static nxt_int_t nxt_conf_vldt_msec(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_requests(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_deprecated(nxt_conf_validation_t *vldt,
+    nxt_int_t ret);
 static nxt_int_t nxt_conf_vldt_restored_range(nxt_conf_validation_t *vldt,
     const char *name, int64_t min, int64_t max, const char *effect);
 static nxt_int_t nxt_conf_vldt_size(nxt_conf_validation_t *vldt,
@@ -2967,6 +2969,32 @@ nxt_conf_vldt_msec(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 
 
 /*
+ * A value that 1.37.3 accepted and 1.38 refuses.  Refusing it here would stop
+ * a container that applies its configuration at each start, and every update
+ * of a stored configuration that has one.  So the error is only logged.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_deprecated(nxt_conf_validation_t *vldt, nxt_int_t ret)
+{
+    if (nxt_fast_path(ret != NXT_DECLINED)) {
+        return ret;
+    }
+
+    nxt_thread_log_error(NXT_LOG_WARN, "the %sconfiguration has a deprecated "
+                         "value at \"%V\": %V  It is accepted, as before.  "
+                         "Correct it: Unit 1.38 will not accept this "
+                         "configuration.", vldt->restored ? "restored " : "",
+                         &vldt->pointer, &vldt->error);
+
+    nxt_memzero(&vldt->error, sizeof(nxt_str_t));
+    nxt_memzero(&vldt->pointer, sizeof(nxt_str_t));
+
+    return NXT_OK;
+}
+
+
+/*
  * A stored configuration from an earlier version can have a number that the
  * control API now refuses.  Refusing it at startup would leave unitd with no
  * configuration.  So it is kept, with a warning.
@@ -4849,42 +4877,14 @@ nxt_conf_vldt_c_string(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 }
 
 
-/*
- * The "module" and "callable" of a Python application.  Earlier versions
- * accepted an empty string and a null character here.  A stored configuration
- * with one is still loaded, with a warning, as nxt_conf_vldt_size() does.
- */
+/* The "module" and "callable" of a Python application. */
 
 static nxt_int_t
 nxt_conf_vldt_python_name(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
     void *data)
 {
-    nxt_str_t   str, pointer;
-    const char  *name;
-
-    if (!vldt->restored) {
-        return nxt_conf_vldt_c_string(vldt, value, data);
-    }
-
-    name = data;
-    nxt_conf_get_string(value, &str);
-
-    if (str.length != 0 && memchr(str.start, '\0', str.length) == NULL) {
-        return NXT_OK;
-    }
-
-    pointer = vldt->pointer;
-    nxt_conf_vldt_render_pointer(vldt);
-
-    nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has a "
-                         "\"%s\" value at \"%V\" that is empty or has a null "
-                         "character.  The control API now refuses it.  It is "
-                         "kept, and it works as before; correct it to be able "
-                         "to update the configuration.", name, &vldt->pointer);
-
-    vldt->pointer = pointer;
-
-    return NXT_OK;
+    return nxt_conf_vldt_deprecated(vldt,
+                                    nxt_conf_vldt_c_string(vldt, value, data));
 }
 
 
@@ -5255,6 +5255,7 @@ nxt_conf_vldt_clone_id(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
     void *data)
 {
     double      num;
+    nxt_int_t   ret;
     const char  *option = data;
 
     num = nxt_conf_get_number(value);
@@ -5263,13 +5264,10 @@ nxt_conf_vldt_clone_id(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
         return NXT_OK;
     }
 
-    if (!vldt->restored) {
-        return nxt_conf_vldt_error(vldt, "The \"%s\" number must be between 0 "
-                                   "and 4294967295.", option);
-    }
+    ret = nxt_conf_vldt_error(vldt, "The \"%s\" number must be between 0 "
+                              "and 4294967295.", option);
 
-    return nxt_conf_vldt_restored_range(vldt, option, 0, 4294967295,
-                                        "it works as before");
+    return nxt_conf_vldt_deprecated(vldt, ret);
 }
 
 
@@ -5340,25 +5338,10 @@ nxt_conf_vldt_argument(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
 }
 
 
-/* A stored entry is only deprecated: 1.38 is to refuse it like a new one. */
-
 static nxt_int_t
 nxt_conf_vldt_wasm_dir(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
 {
-    nxt_int_t  ret;
-
-    ret = nxt_conf_vldt_argument(vldt, value);
-
-    if (ret != NXT_DECLINED || !vldt->restored) {
-        return ret;
-    }
-
-    nxt_thread_log_error(NXT_LOG_WARN, "the restored configuration has a "
-                         "deprecated value at \"%V\": %V  Correct it: unitd "
-                         "1.38 will not load this configuration.",
-                         &vldt->pointer, &vldt->error);
-
-    return NXT_OK;
+    return nxt_conf_vldt_deprecated(vldt, nxt_conf_vldt_argument(vldt, value));
 }
 
 

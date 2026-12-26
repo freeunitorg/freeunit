@@ -56,12 +56,12 @@ def test_python_isolation_idmap_range_stored(
             ('container', 'gidmap/0/container'),
         ):
             assert wait_for_record(
-                rf'\[warn\].+the restored configuration has a "{name}" '
-                rf'number out of the range 0 to {2**32 - 1} at '
-                rf'"/applications/app/isolation/{path}"'
+                rf'\[warn\].+the restored configuration has a deprecated value '
+                rf'at "/applications/app/isolation/{path}": '
+                rf'The "{name}" number must be between 0 and {2**32 - 1}'
             ), f'{name} warning'
 
-        assert 'error' in client.conf({}, 'settings'), 'update refused'
+        assert 'success' in client.conf({}, 'settings'), 'update'
 
     finally:
         unit_stop()

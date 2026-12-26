@@ -480,14 +480,13 @@ nxt_wasm_setup(nxt_task_t *task, nxt_process_t *process,
         value = nxt_conf_get_array_element(dirs, i);
         nxt_conf_get_string(value, &str);
 
-        /* Only a stored configuration can have such an entry. */
-        if (nxt_conf_type(value) != NXT_CONF_STRING
-            || memchr(str.start, '\0', str.length) != NULL)
-        {
+        if (nxt_conf_type(value) != NXT_CONF_STRING) {
             nxt_log(task, NXT_LOG_WARN, "skipped \"filesystem\" entry %d: "
-                    "not a string, or has a null character", i);
+                    "not a string", i);
             continue;
         }
+
+        /* A path with a null character ends there, as in earlier versions. */
 
         nxt_wasm_ctx.dirs[j] = nxt_zalloc(str.length + 1);
         memcpy(nxt_wasm_ctx.dirs[j++], str.start, str.length);
