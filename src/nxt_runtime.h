@@ -45,6 +45,13 @@ struct nxt_runtime_s {
 
     nxt_list_t             *log_files;          /* of nxt_file_t */
 
+    /*
+     * The main log for the stderr of application processes, if the log is
+     * a pipe; else -1.  See nxt_runtime_app_log_open().  Main and the
+     * prototypes keep it, and they never write to it.
+     */
+    nxt_fd_t               app_log_fd;
+
     uint32_t               last_engine_id;
 
     nxt_process_type_t     type;
@@ -106,6 +113,9 @@ typedef nxt_int_t (*nxt_module_init_t)(nxt_thread_t *thr, nxt_runtime_t *rt);
 
 nxt_int_t nxt_runtime_create(nxt_task_t *task);
 void nxt_runtime_quit(nxt_task_t *task, nxt_uint_t status);
+
+nxt_fd_t nxt_runtime_app_log_open(nxt_task_t *task, nxt_file_t *log);
+void nxt_runtime_app_log_set(nxt_runtime_t *rt, nxt_fd_t fd);
 
 nxt_int_t nxt_runtime_thread_pool_create(nxt_thread_t *thr, nxt_runtime_t *rt,
     nxt_uint_t max_threads, nxt_nsec_t timeout);

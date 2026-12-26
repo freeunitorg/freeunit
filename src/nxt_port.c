@@ -1590,7 +1590,15 @@ void
 nxt_port_send_log_file(nxt_task_t *task, nxt_port_t *port, nxt_uint_t slot,
     nxt_fd_t fd)
 {
-    nxt_buf_t  *b;
+    nxt_buf_t      *b;
+    nxt_runtime_t  *rt;
+
+    rt = task->thread->runtime;
+
+    if (slot == 0 && port->type == NXT_PROCESS_APP && rt->app_log_fd != -1) {
+        /* See nxt_runtime_app_log_open(). */
+        fd = rt->app_log_fd;
+    }
 
     b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
                           sizeof(nxt_uint_t), 0);
@@ -1676,6 +1684,14 @@ nxt_port_change_log_file_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     }
 
     nxt_debug(task, "change log file %FD:%FD", msg->fd[0], log_file->fd);
+
+    if (slot == 0) {
+        /*
+         * A prototype must not give the old pipe to a new process.  Main
+         * sends the log to that process when it is ready.
+         */
+        nxt_runtime_app_log_set(rt, -1);
+    }
 
     /*
      * A second descriptor is never used on this path, but a message can
