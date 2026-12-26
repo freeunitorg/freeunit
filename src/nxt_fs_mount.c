@@ -233,41 +233,7 @@ nxt_fs_mount(nxt_task_t *task, nxt_fs_mount_t *mnt, int dst_fd)
 #endif
 
 
-#if (NXT_HAVE_LINUX_UMOUNT2)
-
-void
-nxt_fs_unmount(const u_char *path)
-{
-    if (nxt_slow_path(umount2((const char *) path, MNT_DETACH) < 0)) {
-        nxt_thread_log_error(NXT_LOG_WARN, "umount2(%s, MNT_DETACH) %E",
-                             path, nxt_errno);
-    }
-}
-
-
-/*
- * Unmounts the mount whose root fd is open on, by /proc/self/fd/<fd> as
- * nxt_fs_mount() mounts, rather than by a path that can be changed into a
- * symlink.  "path" is for the log only.
- */
-
-void
-nxt_fs_unmount_fd(const u_char *path, int fd)
-{
-    u_char  *p;
-    u_char  fdpath[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
-
-    p = nxt_sprintf(fdpath, fdpath + sizeof(fdpath) - 1, "/proc/self/fd/%d",
-                    fd);
-    *p = '\0';
-
-    if (nxt_slow_path(umount2((const char *) fdpath, MNT_DETACH) < 0)) {
-        nxt_thread_log_error(NXT_LOG_WARN, "umount2(%s, MNT_DETACH) %E",
-                             path, nxt_errno);
-    }
-}
-
-#elif (NXT_HAVE_UNMOUNT)
+#if (NXT_HAVE_UNMOUNT)
 
 void
 nxt_fs_unmount(const u_char *path)
@@ -275,15 +241,6 @@ nxt_fs_unmount(const u_char *path)
     if (nxt_slow_path(unmount((const char *) path, MNT_FORCE) < 0)) {
         nxt_thread_log_error(NXT_LOG_WARN, "unmount(%s) %E", path, nxt_errno);
     }
-}
-
-
-/* unmount(2) takes no fd: the caller has walked the path without symlinks. */
-
-void
-nxt_fs_unmount_fd(const u_char *path, int fd)
-{
-    nxt_fs_unmount(path);
 }
 
 #endif

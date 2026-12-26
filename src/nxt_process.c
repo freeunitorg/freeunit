@@ -9,6 +9,7 @@
 
 #include <nxt_application.h>
 #include <nxt_cgroup.h>
+#include <nxt_isolation.h>
 
 #if (NXT_HAVE_LINUX_NS)
 #include <nxt_clone.h>
@@ -620,6 +621,9 @@ nxt_process_unshare(nxt_task_t *task, nxt_process_t *process,
         if (nxt_slow_path(ret == -1)) {
             nxt_alert(task, "unshare() failed for %s %E", process->name,
                       nxt_errno);
+#if (NXT_HAVE_ISOLATION_ROOTFS) && (NXT_HAVE_CLONE_NEWNS)
+            nxt_isolation_mount_ns_refused(task, process);
+#endif
             goto fail;
         }
     }
