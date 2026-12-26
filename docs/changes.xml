@@ -136,6 +136,14 @@ stays.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+on systems with musl, such as Alpine Linux, some application processes could
+map and unmap the same memory many times in a request, because they inherited
+the pool memory of the prototype process; the bug had appeared in 1.37.1.
+</para>
+</change>
+
 </changes>
 
 
