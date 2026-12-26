@@ -622,7 +622,7 @@ nxt_main_whoami_forked(nxt_thread_t *thr, nxt_mp_t *mp, nxt_runtime_t *rt,
 
 static nxt_int_t
 nxt_main_whoami_no_listener(nxt_thread_t *thr, nxt_mp_t *mp,
-    nxt_port_t *router)
+    nxt_port_t *router, nxt_uint_t failures)
 {
     nxt_int_t            ret;
     nxt_buf_t            *buf;
@@ -668,9 +668,12 @@ nxt_main_whoami_no_listener(nxt_thread_t *thr, nxt_mp_t *mp,
     msg.cmsg_pid = router->pid;
 #endif
 
-    /* No memory for the message with the reason. */
+    /*
+     * The first failure drops the reason.  With a second failure the
+     * bufferless reply must use the port's message reserve.
+     */
 
-    nxt_port_test_msg_alloc_failures(1);
+    nxt_port_test_msg_alloc_failures(failures);
 
     nxt_main_test_run_port_handler(thr->task, &msg);
 
@@ -684,6 +687,7 @@ nxt_main_whoami_no_listener(nxt_thread_t *thr, nxt_mp_t *mp,
 
         if (m->port_msg.type == _NXT_PORT_MSG_RPC_ERROR
             && m->port_msg.stream == NXT_MAIN_WHOAMI_STREAM
+            && m->port_msg.last == 1
             && m->port_msg.reply_port == 1
             && m->buf == NULL)
         {
@@ -694,8 +698,8 @@ nxt_main_whoami_no_listener(nxt_thread_t *thr, nxt_mp_t *mp,
     }
 
     if (ret != NXT_OK) {
-        nxt_log_alert(thr->log, "main whoami test: no listener and no memory: "
-                      "a wrong answer to the router");
+        nxt_log_alert(thr->log, "main whoami test: no listener with %ui "
+                      "allocation failures: wrong router reply", failures);
     }
 
     return ret;
@@ -831,7 +835,14 @@ nxt_main_whoami_run(void *data)
         goto done;
     }
 
-    if (nxt_main_whoami_no_listener(thr, mp, router_port) != NXT_OK) {
+    router_port->pair[1] = dup(0);
+    if (router_port->pair[1] == -1) {
+        goto done;
+    }
+
+    if (nxt_main_whoami_no_listener(thr, mp, router_port, 1) != NXT_OK
+        || nxt_main_whoami_no_listener(thr, mp, router_port, 2) != NXT_OK)
+    {
         goto done;
     }
 
