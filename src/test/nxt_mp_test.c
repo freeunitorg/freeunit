@@ -213,10 +213,14 @@ nxt_mp_test(nxt_thread_t *thr, nxt_uint_t runs, nxt_uint_t nblocks,
 
 #define NXT_MP_CC_POOLS  1000
 #define NXT_MP_CC_GUARD  100
-#define NXT_MP_CC_LIVE   40
+#define NXT_MP_CC_LIVE   80
 
-/* NXT_MP_CLUSTER_CACHE_SAME in src/nxt_mp.c. */
-#define NXT_MP_CC_SAME   16
+/*
+ * The limits of a bin in src/nxt_mp.c: 64 blocks and 128 KiB, which is 32
+ * clusters of 4096 bytes.
+ */
+#define NXT_MP_CC_SAME   64
+#define NXT_MP_CC_4K     32
 
 
 static nxt_mp_t *
@@ -438,17 +442,25 @@ nxt_mp_cluster_cache_test_child(void *data)
                    "mp cluster cache test: 100 alloc and free pairs "
                    "allocated %ui clusters, not 0", n);
 
-    /* 3. The cache keeps at most 16 clusters of one size. */
+    /* 3. A bin keeps at most 64 clusters, and at most 128 KiB. */
 
-    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(4096, 40, &n) == NXT_OK,
-                   "mp cluster cache test: churn failed");
-    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(4096, 40, &n) == NXT_OK,
+    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(4096, 80, &n) == NXT_OK
+                   && nxt_mp_cc_churn(4096, 80, &n) == NXT_OK,
                    "mp cluster cache test: churn failed");
 
-    NXT_TEST_CHECK(thr->log, n == 40 - NXT_MP_CC_SAME,
-                   "mp cluster cache test: 40 pools after 40 destroyed "
-                   "allocated %ui clusters, not %ui", n,
-                   (nxt_uint_t) (40 - NXT_MP_CC_SAME));
+    NXT_TEST_CHECK(thr->log, n == 80 - NXT_MP_CC_4K,
+                   "mp cluster cache test: 80 pools after 80 destroyed "
+                   "allocated %ui 4096-byte clusters, not %ui", n,
+                   (nxt_uint_t) (80 - NXT_MP_CC_4K));
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(1024, 80, &n) == NXT_OK
+                   && nxt_mp_cc_churn(1024, 80, &n) == NXT_OK,
+                   "mp cluster cache test: churn failed");
+
+    NXT_TEST_CHECK(thr->log, n == 80 - NXT_MP_CC_SAME,
+                   "mp cluster cache test: 80 pools after 80 destroyed "
+                   "allocated %ui 1024-byte clusters, not %ui", n,
+                   (nxt_uint_t) (80 - NXT_MP_CC_SAME));
 
     /*
      * 4. Clusters of one size do not take all the room.  A burst of closed
@@ -458,7 +470,7 @@ nxt_mp_cluster_cache_test_child(void *data)
 
     nxt_mp_cluster_cache_drain();
 
-    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(1024, 40, &n) == NXT_OK,
+    NXT_TEST_CHECK(thr->log, nxt_mp_cc_churn(1024, 80, &n) == NXT_OK,
                    "mp cluster cache test: churn failed");
 
     start = nxt_mp_test_cluster_alloc_count();
@@ -473,31 +485,29 @@ nxt_mp_cluster_cache_test_child(void *data)
     n = nxt_mp_test_cluster_alloc_count() - start;
 
     NXT_TEST_CHECK(thr->log, n == 1,
-                   "mp cluster cache test: 100 pools after 40 1024-byte "
+                   "mp cluster cache test: 100 pools after 80 1024-byte "
                    "clusters allocated %ui clusters, not 1", n);
 
     /*
-     * 5. The cache keeps at most 48 clusters in all: 16 each of 512, 1024
-     *    and 2048 bytes fill it, and no 4096-byte cluster finds room.
+     * 5. The cache has five bins: the headers of the pools and clusters of
+     *    256, 512, 1024 and 2048 bytes take them, and no 4096-byte cluster
+     *    finds room.
      */
 
     nxt_mp_cluster_cache_drain();
 
     NXT_TEST_CHECK(thr->log,
-                   nxt_mp_cc_churn(512, NXT_MP_CC_SAME, &n) == NXT_OK
-                   && nxt_mp_cc_churn(1024, NXT_MP_CC_SAME, &n) == NXT_OK
-                   && nxt_mp_cc_churn(2048, NXT_MP_CC_SAME, &n) == NXT_OK
-                   && nxt_mp_test_cluster_cache_count() == 3 * NXT_MP_CC_SAME
-                   && nxt_mp_cc_churn(4096, NXT_MP_CC_SAME, &n) == NXT_OK
-                   && nxt_mp_cc_churn(4096, NXT_MP_CC_SAME, &n) == NXT_OK,
-                   "mp cluster cache test: churn failed, or three sizes "
-                   "did not fill the cache");
+                   nxt_mp_cc_churn(256, 2, &n) == NXT_OK
+                   && nxt_mp_cc_churn(512, 2, &n) == NXT_OK
+                   && nxt_mp_cc_churn(1024, 2, &n) == NXT_OK
+                   && nxt_mp_cc_churn(2048, 2, &n) == NXT_OK
+                   && nxt_mp_cc_churn(4096, 2, &n) == NXT_OK
+                   && nxt_mp_cc_churn(4096, 2, &n) == NXT_OK,
+                   "mp cluster cache test: churn failed");
 
-    NXT_TEST_CHECK(thr->log, n == NXT_MP_CC_SAME,
-                   "mp cluster cache test: %ui pools with a full cache "
-                   "allocated %ui clusters, not %ui",
-                   (nxt_uint_t) NXT_MP_CC_SAME, n,
-                   (nxt_uint_t) NXT_MP_CC_SAME);
+    NXT_TEST_CHECK(thr->log, n == 2,
+                   "mp cluster cache test: 2 pools without a free bin "
+                   "allocated %ui clusters, not 2", n);
 
     /* 6. A cluster over 4096 bytes is not kept, even with room left. */
 
@@ -565,6 +575,52 @@ nxt_mp_cluster_cache_test_child(void *data)
                    && nxt_mp_test_cluster_cache_count() == 1,
                    "mp cluster cache test: a 600-byte allocation took the "
                    "cached memory");
+
+    /*
+     * An allocation that does not fit in 2048 bytes takes 4096 bytes.  It
+     * leaves the 2048-byte block in the cache, and the other way round.  2800
+     * bytes are the header fields of a response with about 30 of them.
+     */
+
+    p = nxt_mp_alloc(mp, 2800);
+
+    NXT_TEST_CHECK(thr->log,
+                   p != NULL && nxt_mp_test_cluster_cache_count() == 1,
+                   "mp cluster cache test: a 2800-byte allocation took "
+                   "2048 bytes");
+
+    nxt_memset(p, 0xA5, 2800);
+    nxt_mp_free(mp, p);
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_test_cluster_cache_count() == 2,
+                   "mp cluster cache test: a 2800-byte allocation was not "
+                   "kept");
+
+    NXT_TEST_CHECK(thr->log,
+                   nxt_mp_alloc(mp, 3900) == p
+                   && nxt_mp_test_cluster_cache_count() == 1,
+                   "mp cluster cache test: a 3900-byte allocation did not "
+                   "take the cached memory");
+
+    nxt_mp_free(mp, p);
+
+    p = nxt_mp_alloc(mp, 5000);
+
+    NXT_TEST_CHECK(thr->log, p != NULL, "mp cluster cache test: alloc");
+
+    nxt_mp_free(mp, p);
+
+    NXT_TEST_CHECK(thr->log, nxt_mp_test_cluster_cache_count() == 2,
+                   "mp cluster cache test: a 5000-byte allocation used the "
+                   "cache");
+
+    nxt_mp_cluster_cache_drain();
+
+    p = nxt_mp_alloc(mp, 1600);
+
+    NXT_TEST_CHECK(thr->log, p != NULL, "mp cluster cache test: alloc");
+
+    nxt_mp_free(mp, p);
 
     /* The cached memory is not aligned enough for this allocation. */
 
