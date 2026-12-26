@@ -360,7 +360,6 @@ nxt_port_reserve_test(nxt_thread_t *thr)
      * closed.  The port must not be released before it has run.
      */
 
-    port->pair[1] = dup(0);
     port->engine = &engine;
     port->socket.write = NXT_EVENT_LEVEL;
 
@@ -490,6 +489,9 @@ nxt_port_reserve_test(nxt_thread_t *thr)
 done:
 
     if (port != NULL) {
+        /* No work queue runs any more, so close must not give it one. */
+        port->engine = NULL;
+
         nxt_port_test_run_error_handler(task, port);
         nxt_port_close(task, port);
         nxt_port_use(task, port, -1);
