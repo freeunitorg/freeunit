@@ -179,6 +179,14 @@ struct nxt_process_s {
     /* The router has asked it to exit, see nxt_port_replace_sender(). */
     nxt_bool_t               replaced;
 
+    /*
+     * Set by the prototype only: when the process was first told to quit,
+     * and whether it was killed for not exiting.  See nxt_proto_child_quit().
+     */
+    nxt_msec_t               quit_time;
+    uint8_t                  quit_sent;    /* 1 bit */
+    uint8_t                  quit_killed;  /* 1 bit */
+
     const char               *name;
     nxt_port_t               *parent_port;
 

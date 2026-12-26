@@ -1676,8 +1676,9 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
      * n == 2: a prototype of this generation, which would become
      *         app->proto_port;
      * n == 3: the worker of n == 0 while the application still has a
-     *         reference: the replacement starts, the process quits, and
-     *         the reference taken for the reply is released once;
+     *         reference and "max" allows two: the replacement starts, the
+     *         process quits and counts as lingering, and the reference
+     *         taken for the reply is released once;
      * n == 4: the worker of n == 1 with a reference: it is acknowledged
      *         and put in app->port_hash, and the reference taken for the
      *         reply is released once;
@@ -1717,7 +1718,9 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 
         app->use_count = (n == 6) ? 1 : (n >= 3) ? 2 : 0;
         app->processes = 0;
+        app->lingering_processes = 0;
         app->pending_processes = 1;
+        app->max_processes = (n == 3) ? 2 : 1;
         app->spare_processes = 1;
 
         if (n == 6) {
@@ -1761,7 +1764,9 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
         } else {
             settled = (settled
                        && reply == _NXT_PORT_MSG_QUIT
-                       && ready_port->app == NULL
+                       && ready_port->app == ((n == 3) ? app : NULL)
+                       && app->lingering_processes
+                          == (nxt_atomic_uint_t) (n == 3)
                        && app->proto_port == NULL
                        && app->port_hash_count == 0
                        && app->processes == 0);
@@ -1785,7 +1790,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
         }
 
         /*
-         * Undo an adoption: the one that cases 4 and 5 expect, or the one
+         * Undo an adoption: the one that cases 3 to 5 expect, or the one
          * that a router without the check makes.
          */
 
@@ -1814,6 +1819,8 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     app->pending_processes = 0;
     app->spare_processes = 0;
     app->processes = 0;
+    app->lingering_processes = 0;
+    app->max_processes = 1;
     app->generation = 0;
     app->joint = NULL;
 

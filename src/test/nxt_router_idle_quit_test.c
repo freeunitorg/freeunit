@@ -41,15 +41,16 @@
  *   5. A second process gets the QUIT and does not exit.  While it still
  *      runs a request, it keeps its slot past the wait, and the wait
  *      starts again when the request ends.  NXT_ROUTER_IDLE_QUIT_WAIT ms
- *      after that the timer must give its slot and both its readers back
- *      once, and start a process for a waiting request.  When the process
- *      exits at last, nothing is given back a second time.
+ *      after that the timer must take it and both its readers out of the
+ *      counts once.  It still counts against "max", which is 1, so a process
+ *      for a waiting request starts only when it exits at last.
  *   6. A request waits, and the idle process does not take it.  After
- *      NXT_ROUTER_IDLE_REQ_WAIT ms the timer must stop the process, give
- *      the slot back at once and start a process.
+ *      NXT_ROUTER_IDLE_REQ_WAIT ms the timer must stop the process and take
+ *      it out of the counts at once.  Its exit must start a process.
  *   7. A stopped process still runs a request, and another one waits.  After
- *      NXT_ROUTER_IDLE_REQ_WAIT ms the timer must give the slot back.  The
- *      process then counts as one reader, for its request only.  When it
+ *      NXT_ROUTER_IDLE_REQ_WAIT ms the timer must take it out of the counts
+ *      and, as "max" is 2 here, start a process at once.  The first one then
+ *      counts as one reader, for its request only.  When it
  *      has no work left, both its ports must get a QUIT with no parameter,
  *      but only NXT_ROUTER_IDLE_QUIT_WAIT ms after it read its messages.  A
  *      waiting request, or one that the router gave up on, must not stop
@@ -70,13 +71,6 @@
 #include <nxt_router.h>
 #include <nxt_event_engine.h>
 #include "nxt_tests.h"
-
-
-static nxt_uint_t  nxt_router_idle_quit_test_warnings;
-
-
-static void nxt_cdecl nxt_router_idle_quit_test_log_handler(nxt_uint_t level,
-    nxt_log_t *log, const char *fmt, ...);
 
 
 /* Drain the work queue of the engine. */
@@ -220,127 +214,6 @@ nxt_router_idle_quit_test_process(nxt_task_t *task, nxt_runtime_t *rt,
 }
 
 
-/*
- * Count the warning that a new process passes "processes": {"max"}.  Pass
- * every line on to the main log, so that the test output stays readable.
- */
-
-static void nxt_cdecl
-nxt_router_idle_quit_test_log_handler(nxt_uint_t level, nxt_log_t *log,
-    const char *fmt, ...)
-{
-    u_char   *p;
-    va_list  args;
-    u_char   msg[NXT_MAX_ERROR_STR];
-
-    va_start(args, fmt);
-    p = nxt_vsprintf(msg, msg + NXT_MAX_ERROR_STR - 1, fmt, args);
-    va_end(args);
-
-    *p = '\0';
-
-    if (level == NXT_LOG_WARN
-        && nxt_memstrn(msg, p, "have not exited after a QUIT",
-                       nxt_length("have not exited after a QUIT"))
-           != NULL)
-    {
-        nxt_router_idle_quit_test_warnings++;
-    }
-
-    nxt_log_error(level, &nxt_main_log, "%s", msg);
-}
-
-
-/*
- * The warning must be logged only when lingering processes make the
- * application pass "processes": {"max"}.  At the limit, or without lingering
- * processes, there is nothing to warn about.
- */
-
-static int
-nxt_router_idle_quit_test_max(nxt_task_t *task)
-{
-    int        failed;
-    nxt_app_t  app;
-    nxt_log_t  log = {
-        NXT_LOG_WARN,
-        0,
-        nxt_router_idle_quit_test_log_handler,
-        NULL,
-        NULL
-    };
-    nxt_log_t  *saved_log;
-
-    failed = 0;
-
-    nxt_memzero(&app, sizeof(nxt_app_t));
-    nxt_str_set(&app.name, "idle-quit-test");
-    app.max_processes = 2;
-
-    saved_log = task->log;
-    task->log = &log;
-
-    /* One running and one lingering process: at the limit, no warning. */
-
-    app.processes = 1;
-    app.lingering_processes = 1;
-    nxt_router_idle_quit_test_warnings = 0;
-    nxt_router_test_app_check_max(task, &app);
-
-    if (nxt_router_idle_quit_test_warnings != 0) {
-        nxt_log_alert(task->log, "router idle quit test: warning at the "
-                      "limit (%ui); expected 0",
-                      nxt_router_idle_quit_test_warnings);
-        failed = 1;
-    }
-
-    /* Three running processes and no lingering one: not this warning. */
-
-    app.processes = 3;
-    app.lingering_processes = 0;
-    nxt_router_idle_quit_test_warnings = 0;
-    nxt_router_test_app_check_max(task, &app);
-
-    if (nxt_router_idle_quit_test_warnings != 0) {
-        nxt_log_alert(task->log, "router idle quit test: warning without a "
-                      "lingering process (%ui); expected 0",
-                      nxt_router_idle_quit_test_warnings);
-        failed = 1;
-    }
-
-    /* Two running and one lingering: the limit is passed. */
-
-    app.processes = 2;
-    app.lingering_processes = 1;
-    nxt_router_idle_quit_test_warnings = 0;
-    nxt_router_test_app_check_max(task, &app);
-
-    if (nxt_router_idle_quit_test_warnings != 1) {
-        nxt_log_alert(task->log, "router idle quit test: warning when the "
-                      "limit is passed (%ui); expected 1",
-                      nxt_router_idle_quit_test_warnings);
-        failed = 1;
-    }
-
-    /* The next start says nothing new. */
-
-    app.processes = 3;
-    nxt_router_idle_quit_test_warnings = 0;
-    nxt_router_test_app_check_max(task, &app);
-
-    if (nxt_router_idle_quit_test_warnings != 0) {
-        nxt_log_alert(task->log, "router idle quit test: the warning was "
-                      "repeated (%ui); expected 0",
-                      nxt_router_idle_quit_test_warnings);
-        failed = 1;
-    }
-
-    task->log = saved_log;
-
-    return failed;
-}
-
-
 /* Check the counters of the application and the QUITs of the port, if any. */
 
 static int
@@ -412,7 +285,10 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
                                               "6, after the wait",
-                                              0, 1, 0, 1, 1);
+                                              0, 1, 0, 0, 1);
+
+    /* The sweep of nxt_router_app_port_close() needs a real request. */
+    nxt_queue_remove(&waiting);
 
     nxt_process_close_ports(task, process);
 
@@ -422,8 +298,8 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
 
     /* 7. */
 
-    nxt_queue_remove(&waiting);
     app->active_requests = 0;
+    app->max_processes = 2;
 
     process = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 4,
                                                 ports);
@@ -512,6 +388,8 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
                                               "7, after REMOVE_PID",
                                               0, 0, 0, 1, 0);
 
+    app->max_processes = 1;
+
     /* 8. */
 
     process = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 5,
@@ -574,6 +452,60 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
     ports[0]->queue = NULL;
 
     nxt_process_close_ports(task, process);
+
+    return failed;
+}
+
+
+/*
+ * 9. Replaced processes at "max": each one starts its successor at its exit,
+ * and with no request waiting not twice within NXT_ROUTER_REPLACE_INTERVAL.
+ */
+
+static int
+nxt_router_idle_quit_test_replace(nxt_task_t *task, nxt_runtime_t *rt,
+    nxt_app_t *app, nxt_timers_t *timers)
+{
+    int            failed;
+    nxt_uint_t     i;
+    nxt_port_t     *ports[2];
+    nxt_process_t  *process;
+
+    static const nxt_uint_t  starts[] = { 1, 0, 1 };
+
+    failed = 0;
+
+    app->active_requests = 0;
+    app->spare_processes = 1;
+    app->replace_timed = 0;
+
+    for (i = 0; i < nxt_nitems(starts); i++) {
+
+        if (i == 2) {
+            timers->now += NXT_ROUTER_REPLACE_INTERVAL;
+        }
+
+        process = nxt_router_idle_quit_test_process(task, rt, app,
+                                                    nxt_pid + 20 + i, ports);
+        if (nxt_slow_path(process == NULL)) {
+            return 1;
+        }
+
+        nxt_router_app_port_replace(task, ports[0]);
+
+        failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                                  "9, replaced",
+                                                  0, 1, 0, 0, 1);
+
+        nxt_process_close_ports(task, process);
+
+        failed |= nxt_router_idle_quit_test_check(task, app, NULL,
+                                                  "9, after REMOVE_PID",
+                                                  0, 0, 0, starts[i], 0);
+    }
+
+    app->spare_processes = 0;
+    app->replace_timed = 0;
 
     return failed;
 }
@@ -823,8 +755,6 @@ nxt_router_idle_quit_test_run(void *data)
 
     task = thr->task;
     task->thread = thr;
-
-    failed = nxt_router_idle_quit_test_max(task);
 
     mp = nxt_mp_create(1024, 128, 256, 32);
     if (nxt_slow_path(mp == NULL)) {
@@ -1291,13 +1221,13 @@ nxt_router_idle_quit_test_run(void *data)
         || app->port_hash_count != 0
         || main_port->quit_sent != NXT_PORT_QUIT_SLOT_FREE
         || nxt_port_hash_find(&app->port_hash, process->pid, 0) != main_port
-        || app->pending_processes != 1
-        || nxt_router_test_app_starts != 1)
+        || app->pending_processes != 0
+        || nxt_router_test_app_starts != 0)
     {
         nxt_log_alert(thr->log, "router idle quit test: step 5: after the "
                       "wait: processes %uA, lingering %uA, readers %uA, "
                       "quit_sent %uA, main port in hash %d, pending %uA, "
-                      "starts %ui; expected 0, 1, 0, 2, 1, 1, 1",
+                      "starts %ui; expected 0, 1, 0, 2, 1, 0, 0",
                       app->processes, app->lingering_processes,
                       app->port_hash_count,
                       main_port->quit_sent,
@@ -1331,6 +1261,8 @@ nxt_router_idle_quit_test_run(void *data)
     }
 
     failed |= nxt_router_idle_quit_test_slot(task, rt, app, &engine.timers);
+    failed |= nxt_router_idle_quit_test_replace(task, rt, app,
+                                                &engine.timers);
     failed |= nxt_router_idle_quit_test_wrap(task, rt, app, &engine);
 
     nxt_router_test_app_start_hold = 0;
