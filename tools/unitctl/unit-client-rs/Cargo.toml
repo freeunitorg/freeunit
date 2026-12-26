@@ -38,7 +38,6 @@ futures = "0.3"
 hex = "0.4"
 which = "8.0"
 
-unit-openapi = { path = "../unit-openapi" }
 # Not used in code.  It is here so that rustls gets its own default features,
 # which hyper-rustls does not turn on for us: "prefer-post-quantum" comes from
 # this line alone.

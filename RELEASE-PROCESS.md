@@ -17,9 +17,8 @@ You should create a new branch for doing this work. E.g.
 This is the one way to set the version.  The files that carry it are
 listed in `.github/scripts/version-sites`, and the script reads that list.
 It sets the version in the `version` file (`NXT_VERSION` and
-`NXT_VERNUM`), the title of `docs/unit-openapi.yaml`, the three unitctl
-crates and their `Cargo.lock` entries, `tools/unitctl/openapi-config.json`
-and `tools/unitctl/unit-openapi/README.md`.  It regenerates the
+`NXT_VERNUM`), the title of `docs/unit-openapi.yaml`, and the two unitctl
+crates and their `Cargo.lock` entries.  It regenerates the
 Dockerfiles in pkg/docker with `make -B dockerfiles`, and sets the default
 of `UNIT_VERSION` in the three hand-written files in pkg/docker/local/.
 

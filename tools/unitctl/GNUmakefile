@@ -22,7 +22,6 @@ CARGO              ?= cargo
 DOCKER             ?= docker
 DOCKER_BUILD_FLAGS ?= --load
 CHECKSUM           ?= sha256sum
-OPENAPI_GENERATOR_VERSION ?= 7.6.0
 
 # Define platform targets based off of the current host OS
 # If running MacOS, then build for MacOS platform targets installed in rustup
@@ -85,7 +84,7 @@ all: $(TARGETS) ## Build all available platform targets [see: list-targets]
 
 .PHONY: $(TARGETS)
 .ONESHELL: $(TARGETS)
-$(TARGETS): openapi-generate
+$(TARGETS):
 	$Q if [ ! -f "$(CURDIR)/target/$(@)/release/$(OUTPUT_BINARY)" ]; then
 		echo "$(M) building $(OUTPUT_BINARY) with flags [$(RELEASE_BUILD_FLAGS) $(call target_feature_flags,$@) --target $(@)]"
 		$(RUST_REMAP) $(CARGO) build $(RELEASE_BUILD_FLAGS) $(call target_feature_flags,$@) --target $@
@@ -97,19 +96,19 @@ target target/debug:
 .PHONY: debug
 debug: target/debug/$(OUTPUT_BINARY)
 
-target/debug/$(OUTPUT_BINARY): openapi-generate
+target/debug/$(OUTPUT_BINARY):
 	$Q echo "$(M) building $(OUTPUT_BINARY) in debug mode for the current platform"
 	$Q $(CARGO) build --bin $(OUTPUT_BINARY) $(HOST_FEATURE_FLAGS)
 
 .PHONY: release
 release: target/release/$(OUTPUT_BINARY)
 
-target/release/$(OUTPUT_BINARY): openapi-generate
+target/release/$(OUTPUT_BINARY):
 	$Q echo "$(M) building $(OUTPUT_BINARY) in release mode for the current platform"
 	$Q $(RUST_REMAP) $(CARGO) build $(RELEASE_BUILD_FLAGS) $(HOST_FEATURE_FLAGS)
 
 .PHONY: test
-test: openapi-generate ## Run tests
+test: ## Run tests
 	$Q $(CARGO) test $(HOST_FEATURE_FLAGS)
 
 .ONESHELL: target/man/$(OUTPUT_BINARY).1.gz
@@ -125,50 +124,6 @@ target/gz:
 
 .PHONY: manpage
 manpage: target/man/$(OUTPUT_BINARY).1.gz ## Builds man page
-
-.openapi_cache:
-	$Q mkdir -p $@
-
-## Generate (or regenerate) Unit API access code via a OpenAPI spec
-.PHONY: openapi-generate
-openapi-generate: .openapi_cache
-	$Q if [ ! -f "$(CURDIR)/unit-openapi/src/models/mod.rs" ]; then
-		set -e
-		echo "$(M) generating Unit API access code via a OpenAPI spec"
-		OPENAPI_GENERATOR_VERSION="$(OPENAPI_GENERATOR_VERSION)" \
-		OPENAPI_GENERATOR_DOWNLOAD_CACHE_DIR="$(CURDIR)/.openapi_cache" \
-		$(CURDIR)/build/openapi-generator-cli.sh \
-			generate \
-			--input-spec "$(CURDIR)/../../docs/unit-openapi.yaml" \
-			--config "$(CURDIR)/openapi-config.json" \
-			--template-dir "$(CURDIR)/unit-openapi/openapi-templates" \
-			--output "$(CURDIR)/unit-openapi" \
-			--generator-name rust
-		tmp="$$(mktemp)"
-		{ printf '%s\n' '#![allow(clippy::all)]'; cat "$(CURDIR)/unit-openapi/src/lib.rs"; } > "$$tmp"
-		mv "$$tmp" "$(CURDIR)/unit-openapi/src/lib.rs"
-		# Replace any remaining hyper 0.14 client paths produced by built-in templates
-		# with the hyper 1.x equivalents from hyper-util.
-		find "$(CURDIR)/unit-openapi/src" -name "*.rs" -exec \
-			$(SED) -i.bak \
-				-e 's|hyper::client::connect::Connect|hyper_util::client::legacy::connect::Connect|g' \
-				-e 's|hyper::client::Client<C>|hyper_util::client::legacy::Client<C, http_body_util::Full<bytes::Bytes>>|g' \
-				-e "s|C: Clone + std::marker::Send + Sync {|C: Clone + std::marker::Send + Sync + 'static {|g" \
-				-e 's|hyper::Body::from|bytes::Bytes::from|g' \
-			{} +
-		find "$(CURDIR)/unit-openapi/src" -name "*.rs.bak" -delete
-		$(CARGO) fmt
-	fi
-
-.PHONY: openapi-clean
-openapi-clean: ## Clean up generated OpenAPI files
-	$Q $(info $(M) cleaning up generated OpenAPI documentation)
-	$Q rm -rf "$(CURDIR)/unit-openapi/docs/*"
-	$Q $(info $(M) cleaning up generated OpenAPI api code)
-	$Q find "$(CURDIR)/unit-openapi/src/apis" \
-		! -name 'error.rs' -type f -exec rm -f {} +
-	$Q $(info $(M) cleaning up generated OpenAPI models code)
-	$Q rm -rf "$(CURDIR)/unit-openapi/src/models"
 
 include $(CURDIR)/build/package.mk
 include $(CURDIR)/build/container.mk
