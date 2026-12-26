@@ -6987,6 +6987,7 @@ nxt_unit_process_get(nxt_unit_ctx_t *ctx, pid_t pid)
 
     lhq.replace = 0;
     lhq.value = process;
+    lhq.pool = NULL;
 
     switch (nxt_lvlhsh_insert(&lib->processes, &lhq)) {
 
