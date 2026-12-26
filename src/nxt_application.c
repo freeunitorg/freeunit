@@ -1459,16 +1459,17 @@ nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * unchanged so a graceful quit reaches every libunit context, not
      * only the ports main contacts directly.  An empty body (legacy
      * senders, or an allocation failure on the sender side) and any
-     * value other than the two defined ones normalise to
+     * value other than the three defined ones normalise to
      * NXT_PORT_QUIT_NORMAL, so a malformed sender cannot propagate a
      * bogus byte through the whole worker pool.
      */
     quit_mode = NXT_PORT_QUIT_NORMAL;
 
     if (msg->buf != NULL && nxt_buf_mem_used_size(&msg->buf->mem) >= 1
-        && msg->buf->mem.pos[0] == NXT_PORT_QUIT_GRACEFUL)
+        && (msg->buf->mem.pos[0] == NXT_PORT_QUIT_GRACEFUL
+            || msg->buf->mem.pos[0] == NXT_PORT_QUIT_RESTART))
     {
-        quit_mode = NXT_PORT_QUIT_GRACEFUL;
+        quit_mode = msg->buf->mem.pos[0];
     }
 
     nxt_debug(task, "prototype quit handler (quit_mode=%d)", quit_mode);

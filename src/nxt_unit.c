@@ -69,6 +69,7 @@
  */
 #define NXT_QUIT_NORMAL    NXT_PORT_QUIT_NORMAL
 #define NXT_QUIT_GRACEFUL  NXT_PORT_QUIT_GRACEFUL
+#define NXT_QUIT_RESTART   NXT_PORT_QUIT_RESTART
 
 typedef struct nxt_unit_impl_s                  nxt_unit_impl_t;
 typedef struct nxt_unit_mmap_s                  nxt_unit_mmap_t;
@@ -523,6 +524,7 @@ struct nxt_unit_ctx_impl_s {
 
     uint8_t                       online;       /* 1 bit */
     uint8_t                       ready;        /* 1 bit */
+    /* NXT_QUIT_RESTART after a restart QUIT; see NXT_PORT_QUIT_RESTART. */
     uint8_t                       quit_param;
 
     /* nxt_unit_run_shared() runs, and another thread reads the port. */
@@ -3450,6 +3452,7 @@ int
 nxt_unit_response_send(nxt_unit_request_info_t *req)
 {
     int                           rc;
+    nxt_unit_ctx_impl_t           *ctx_impl;
     nxt_unit_mmap_buf_t           *mmap_buf;
     nxt_unit_request_info_impl_t  *req_impl;
 
@@ -3497,6 +3500,22 @@ nxt_unit_response_send(nxt_unit_request_info_t *req)
     req_impl->state = NXT_UNIT_RS_RESPONSE_SENT;
 
     nxt_unit_mmap_buf_free(mmap_buf);
+
+    /*
+     * A restart that arrived during the handshake waits for this request.
+     * A WebSocket connection is not waited for, so try the quit again: from
+     * the event loop, as it calls close_handler() for this request.
+     */
+    if (nxt_slow_path(req_impl->websocket
+                      && rc == NXT_UNIT_OK
+                      && !nxt_unit_chk_ready(req->ctx)))
+    {
+        ctx_impl = nxt_container_of(req->ctx, nxt_unit_ctx_impl_t, ctx);
+
+        if (ctx_impl->quit_param == NXT_QUIT_RESTART) {
+            nxt_unit_send_quit(req->ctx, ctx_impl, NXT_QUIT_RESTART);
+        }
+    }
 
     return rc;
 }
@@ -8949,10 +8968,30 @@ nxt_unit_remove_process(nxt_unit_impl_t *lib, nxt_unit_process_t *process)
 }
 
 
+/* Whether no request but WebSocket connections is left; ctx mutex held. */
+
+static int
+nxt_unit_only_websockets(nxt_unit_ctx_impl_t *ctx_impl)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    nxt_queue_each(req_impl, &ctx_impl->active_req,
+                   nxt_unit_request_info_impl_t, link)
+    {
+        if (!req_impl->websocket) {
+            return 0;
+        }
+
+    } nxt_queue_loop;
+
+    return 1;
+}
+
+
 static void
 nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
 {
-    nxt_bool_t                    skip_graceful_broadcast, quit;
+    nxt_bool_t                    skip_graceful_broadcast, quit, restart;
     nxt_unit_impl_t               *lib;
     nxt_unit_ctx_impl_t           *ctx_impl;
     nxt_unit_callbacks_t          *cb;
@@ -8970,8 +9009,23 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
         return;
     }
 
+    /* Set on the first restart QUIT only. */
+    restart = 0;
+
+    if (quit_param == NXT_QUIT_RESTART) {
+        restart = ctx_impl->quit_param != NXT_QUIT_RESTART;
+
+        /* Kept: a later quit of this context is for the same restart. */
+        ctx_impl->quit_param = NXT_QUIT_RESTART;
+        quit_param = NXT_QUIT_GRACEFUL;
+    }
+
+    /*
+     * The other contexts learn of a restart even if an earlier graceful
+     * quit has already cleared ->ready.
+     */
     skip_graceful_broadcast = quit_param == NXT_QUIT_GRACEFUL
-                              && !ctx_impl->ready;
+                              && !ctx_impl->ready && !restart;
 
     cb = &lib->callbacks;
 
@@ -8986,7 +9040,9 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
     if (quit_param == NXT_QUIT_GRACEFUL) {
         pthread_mutex_lock(&ctx_impl->mutex);
 
-        quit = nxt_queue_is_empty(&ctx_impl->active_req)
+        quit = (ctx_impl->quit_param == NXT_QUIT_RESTART
+                ? nxt_unit_only_websockets(ctx_impl)
+                : nxt_queue_is_empty(&ctx_impl->active_req))
                && nxt_queue_is_empty(&ctx_impl->pending_rbuf)
                && nxt_atomic_load(&ctx_impl->wait_items) == 0
                && nxt_atomic_load(&ctx_impl->claimed) == 0
@@ -9033,6 +9089,12 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
 
     if (ctx != &lib->main_ctx.ctx || skip_graceful_broadcast) {
         return;
+    }
+
+    if (ctx_impl->quit_param == NXT_QUIT_RESTART
+        && quit_param == NXT_QUIT_GRACEFUL)
+    {
+        quit_param = NXT_QUIT_RESTART;
     }
 
     pthread_mutex_lock(&lib->mutex);
@@ -9604,7 +9666,8 @@ retry:
          * Note: ctx_impl->quit_param is NOT a "shutdown in progress"
          * flag.  It is initialised to NXT_QUIT_GRACEFUL in
          * nxt_unit_ctx_init() as the default
-         * "intended quit semantics" for the context, and is
+         * "intended quit semantics" for the context (RESTART after a
+         * restart QUIT), and is
          * re-asserted to GRACEFUL inside nxt_unit_quit's NORMAL branch
          * for broadcast purposes -- so it is GRACEFUL at steady state
          * too and cannot be used to distinguish steady state from

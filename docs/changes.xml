@@ -71,6 +71,16 @@ than 8.1.
 
 <change type="bugfix">
 <para>
+an application restart ended the requests that the old processes were running,
+with a 503 response or a closed connection.  The old processes now finish them
+and exit; a WebSocket connection is closed once no other request is left, as
+before.  With "processes": {"max"} reached, a new process starts only when an
+old one has exited.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 unitd did not exit when it could not create the pid file.  The reason was not
 logged, and the main process stayed, with the control socket bound and no
 other process started.  A container with a read-only root file system, or a

@@ -47,6 +47,13 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: an application restart ended the requests that the old
+       processes were running, with a 503 response or a closed connection.
+       The old processes now finish them and exit; a WebSocket connection is
+       closed once no other request is left, as before. With "processes":
+       {"max"} reached, a new process starts only when an old one has
+       exited.
+
     *) Bugfix: unitd did not exit when it could not create the pid file. The
        reason was not logged, and the main process stayed, with the control
        socket bound and no other process started. A container with a
