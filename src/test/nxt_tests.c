@@ -842,6 +842,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_main_sender_gate_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_app_gate_test(thr) != NXT_OK) {
         return 1;
     }
