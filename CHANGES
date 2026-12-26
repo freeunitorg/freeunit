@@ -31,6 +31,16 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        attestation verify FILE --repo freeunitorg/freeunit" checks it. The
        source tarball also has a .sha256 checksum file next to its .sha512.
 
+    *) Feature: the "wasm" object of a "wasm-wasi-component" application
+       limits the guest: "max_memory" is the largest total size in bytes of
+       all linear memories of one instance, and "max_stack" is the largest
+       WebAssembly stack in bytes. At the memory limit a memory.grow returns
+       -1 to the guest, and the worker logs one line for the request. A
+       guest that handles the failed allocation goes on. Most guests abort
+       on it: the request then gets a 500 response, and the worker goes on
+       serving. An instance that needs more memory to start gets a 500
+       response. Without the object nothing changes.
+
     *) Feature: PHP exposes the decoded, normalized request path, without
        the query, in $_SERVER['UNIT_REWRITTEN_PATH'] when it differs from
        the target's path in REQUEST_URI, or after a route "rewrite" action.

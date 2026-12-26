@@ -20,6 +20,7 @@ updates:
       - "/test/fake_otlp"
       - "/test/fake_upstream"
       - "/test/wasm_component/hello_world"
+      - "/test/wasm_component/limits"
       - "/test/wasm_component/spin_loop"
     schedule:
       interval: weekly
