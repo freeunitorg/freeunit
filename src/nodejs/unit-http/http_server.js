@@ -35,6 +35,7 @@ ServerResponse.prototype.headers_count = 0;
 ServerResponse.prototype.headersSent = false;
 ServerResponse.prototype.destroyed = false;
 ServerResponse.prototype.finished = false;
+ServerResponse.prototype._headWritten = false;
 
 ServerResponse.prototype.destroy = function destroy(error) {
     if (!this.destroyed) {
@@ -63,7 +64,34 @@ ServerResponse.prototype.writeContinue = function writeContinue(cb) {
 ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
 };
 
+/*
+ * Node.js throws ERR_HTTP_HEADERS_SENT here.  The change is lost anyway, so
+ * for now only say so, once.  Node.js throws it already after writeHead(),
+ * where the change still takes effect here; that gets its own warning.
+ */
+let lateHeaderWarned = false;
+let headWrittenWarned = false;
+
+function warnLateHeader(res, method) {
+    if (res.headersSent && !lateHeaderWarned) {
+        lateHeaderWarned = true;
+
+        console.warn('response.' + method + '() after the headers were sent'
+                     + ' does not change the response; this is deprecated and'
+                     + ' will throw ERR_HTTP_HEADERS_SENT in 1.38');
+
+    } else if (!res.headersSent && res._headWritten && !headWrittenWarned) {
+        headWrittenWarned = true;
+
+        console.warn('response.' + method + '() after response.writeHead()'
+                     + ' is deprecated and will throw ERR_HTTP_HEADERS_SENT'
+                     + ' in 1.38');
+    }
+}
+
 ServerResponse.prototype.setHeader = function setHeader(name, value) {
+    warnLateHeader(this, 'setHeader');
+
     if (typeof name !== 'string') {
         throw new TypeError('Name argument must be a string');
     }
@@ -112,6 +140,8 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
 
 /* As in Node.js: a value is added to the values that the header has already. */
 ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
+    warnLateHeader(this, 'appendHeader');
+
     const entry = typeof name === 'string'
                   && this.headers[name.toLowerCase()];
 
@@ -157,6 +187,8 @@ ServerResponse.prototype.hasHeader = function hasHeader(name) {
 };
 
 ServerResponse.prototype.removeHeader = function removeHeader(name) {
+    warnLateHeader(this, 'removeHeader');
+
     if (typeof name !== 'string') {
         throw new TypeError('Name argument must be a string');
     }
@@ -212,6 +244,8 @@ ServerResponse.prototype.writeHead = writeHead;
 ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
 
 function writeHead(statusCode, reason, obj) {
+    warnLateHeader(this, 'writeHead');
+
     var originalStatusCode = statusCode;
 
     statusCode |= 0;
@@ -246,6 +280,8 @@ function writeHead(statusCode, reason, obj) {
         }
     }
 
+    this._headWritten = true;
+
     return this;
 };
 
@@ -254,7 +290,10 @@ function writeHead(statusCode, reason, obj) {
  * notably "compression" middleware.
  */
 ServerResponse.prototype._implicitHeader = function _implicitHeader() {
-    this.writeHead(this.statusCode);
+    /* A caller that looks for "_header" asks again after they were sent. */
+    if (!this.headersSent && !this._headWritten) {
+        this.writeHead(this.statusCode);
+    }
 };
 
 ServerResponse.prototype._send_headers = unit_lib.response_send_headers;
