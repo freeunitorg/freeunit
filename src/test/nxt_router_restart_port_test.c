@@ -134,6 +134,7 @@ nxt_router_restart_port_test_child(void *arg)
 
     nxt_memzero(&app, sizeof(nxt_app_t));
     nxt_str_set(&app.name, "app");
+    nxt_queue_init(&app.ports);
     nxt_queue_init(&app.ack_waiting_req);
     nxt_queue_init(&app.requeue_req);
     app.shared_port = port;

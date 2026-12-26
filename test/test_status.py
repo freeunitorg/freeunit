@@ -225,6 +225,7 @@ def test_status_applications():
                 'unaccounted': 0,
                 'idle': idle,
                 'detached': 0,
+                'stopping': 0,
             },
             'requests': {'active': active},
         }

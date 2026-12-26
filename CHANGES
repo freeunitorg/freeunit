@@ -25,6 +25,26 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        mode does not accept matches bytes, and a notice is logged. PCRE 1
        and PCRE2 without Unicode support still match bytes.
 
+    *) Change: "processes": {"max"} is a hard limit: a process that was told
+       to quit counts until it has exited. Before, another process could
+       start beside it. Requests that no other process can take wait until
+       it is gone. After a restart a request no longer waits for a process
+       of before the restart if "max" allows another one. In /status a
+       process that was told to quit can be in "starting", "running" or the
+       new "stopping".
+
+    *) Change: an application process that has not exited 60 seconds after
+       it was told to quit is killed: when it was idle, when the application
+       is restarted or removed, or when Unit stops. A request that it still
+       runs is cut. If "limits": {"timeout"} or {"start_timeout"} is longer
+       than 60 seconds, that time applies. Before, such a process could stay
+       for ever. The new "limits" option "quit_timeout" sets the time in
+       seconds. With 0 Unit does not kill the process, and it keeps its
+       place in "processes": {"max"} until it exits. The processes of a
+       removed application are told to quit once its last request and all
+       work after a response have ended. As before, "start_timeout" alone
+       ends a process that has not announced itself.
+
     *) Feature: the source tarball and the Debian packages attached to a
        release have a build provenance attestation, which names the
        workflow, the tag and the commit that built each file; "gh

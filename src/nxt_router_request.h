@@ -57,6 +57,12 @@ typedef struct {
     nxt_port_t              *app_port;
     nxt_apr_action_t        apr_action;
 
+    /*
+     * The shared queue that the request was sent to: nxt_app_t.generation
+     * + 1.  A restart makes a new queue, maybe at the same address.
+     */
+    uint32_t                queue_number;
+
     nxt_http_request_t      *request;
     nxt_msg_info_t          msg_info;
 

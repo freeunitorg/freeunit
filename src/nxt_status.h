@@ -15,6 +15,7 @@ typedef struct {
     uint32_t          unaccounted_processes;
     uint32_t          idle_processes;
     uint32_t          detached_processes;
+    uint32_t          stopping_processes;
 } nxt_status_app_t;
 
 
