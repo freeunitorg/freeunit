@@ -667,6 +667,8 @@ void nxt_router_test_listen_socket_create(nxt_task_t *task,
     nxt_joint_job_t *job, nxt_socket_conf_joint_t *joint);
 void nxt_router_test_listen_socket_lost(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, nxt_sockaddr_t *sa);
+void nxt_router_test_listen_socket_rpc_create(nxt_task_t *task,
+    nxt_router_temp_conf_t *tmcf, nxt_socket_conf_t *skcf);
 void nxt_router_test_listen_socket_update(nxt_task_t *task,
     nxt_joint_job_t *job, nxt_socket_conf_joint_t *joint);
 

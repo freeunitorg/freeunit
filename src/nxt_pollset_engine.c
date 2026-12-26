@@ -527,6 +527,7 @@ nxt_pollset_change_error(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
     ev->read = NXT_EVENT_INACTIVE;
     ev->write = NXT_EVENT_INACTIVE;
 
+    ev->handler_queued++;
     nxt_work_queue_add(&engine->fast_work_queue, ev->error_handler,
                        ev->task, ev, ev->data);
 
@@ -666,6 +667,7 @@ nxt_pollset_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
                       "pollset_poll(%d) error fd:%d ev:%04Xd rev:%04uXi",
                       engine->u.pollset.ps, fd, pfd->events, events);
 
+            ev->handler_queued++;
             nxt_work_queue_add(&engine->fast_work_queue, ev->error_handler,
                                ev->task, ev, ev->data);
             continue;
@@ -690,6 +692,7 @@ nxt_pollset_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
             ev->write_ready = 1;
 
             if (ev->write != NXT_EVENT_BLOCKED) {
+                ev->handler_queued++;
                 nxt_work_queue_add(ev->write_work_queue, ev->write_handler,
                                    ev->task, ev, ev->data);
             }

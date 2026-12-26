@@ -389,6 +389,7 @@ nxt_eventport_commit_changes(nxt_event_engine_t *engine)
                       port, PORT_SOURCE_FD, ev->fd, nxt_errno);
         }
 
+        ev->handler_queued++;
         nxt_work_queue_add(&engine->fast_work_queue,
                            nxt_eventport_error_handler,
                            ev->task, ev, ev->data);
@@ -591,6 +592,7 @@ nxt_eventport_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
                 nxt_alert(ev->task, "port_getn(%d) error fd:%d events:%04Xud",
                           engine->u.eventport.fd, ev->fd, events);
 
+                ev->handler_queued++;
                 nxt_work_queue_add(&engine->fast_work_queue,
                                    nxt_eventport_error_handler,
                                    ev->task, ev, ev->data);
@@ -615,6 +617,7 @@ nxt_eventport_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
                 ev->write_ready = 1;
 
                 if (ev->write != NXT_EVENT_BLOCKED) {
+                    ev->handler_queued++;
                     nxt_work_queue_add(ev->write_work_queue, ev->write_handler,
                                        ev->task, ev, ev->data);
                 }

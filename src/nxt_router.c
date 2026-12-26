@@ -5124,6 +5124,12 @@ nxt_router_listen_socket_rpc_create(nxt_task_t *task,
 
     rt = task->thread->runtime;
     main_port = rt->port_by_type[NXT_PROCESS_MAIN];
+
+    if (nxt_slow_path(main_port == NULL)) {
+        /* Main is gone: nobody can make the socket. */
+        goto fail;
+    }
+
     router_port = rt->port_by_type[NXT_PROCESS_ROUTER];
 
     stream = nxt_port_rpc_register_handler(task, router_port,
@@ -5250,7 +5256,8 @@ nxt_router_listen_socket_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_debug(task, "%*s", out->mem.free - out->mem.pos, out->mem.pos);
 #endif
 
-    nxt_router_listen_socket_lost(task, msg, rpc->socket_conf->listen->sockaddr);
+    nxt_router_listen_socket_lost(task, msg,
+                                  rpc->socket_conf->listen->sockaddr);
 
     nxt_router_conf_error(task, tmcf);
 }
@@ -6588,6 +6595,16 @@ nxt_router_test_listen_socket_lost(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 }
 
 
+/* For src/test/nxt_router_conf_overlap_test.c. */
+
+void
+nxt_router_test_listen_socket_rpc_create(nxt_task_t *task,
+    nxt_router_temp_conf_t *tmcf, nxt_socket_conf_t *skcf)
+{
+    nxt_router_listen_socket_rpc_create(task, tmcf, skcf);
+}
+
+
 void
 nxt_router_test_listen_socket_update(nxt_task_t *task, nxt_joint_job_t *job,
     nxt_socket_conf_joint_t *joint)
@@ -6862,7 +6879,10 @@ static void
 nxt_router_listen_socket_lost(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_sockaddr_t *sa)
 {
-    if (msg->size == 0 && msg->port_msg.reply_port == 0) {
+    if (msg->size == 0 && msg->port_msg.reply_port == 0
+        && msg->port_msg.type == _NXT_PORT_MSG_RPC_ERROR
+        && msg->port_msg.pid != nxt_pid)
+    {
         nxt_router_listen_socket_unlink(task, sa);
     }
 }
@@ -6885,6 +6905,14 @@ nxt_router_listen_socket_unlink(nxt_task_t *task, nxt_sockaddr_t *sa)
         return;
     }
 
+    rt = task->thread->runtime;
+    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
+
+    if (nxt_slow_path(main_port == NULL)) {
+        /* Main is gone: nobody is left to remove the file. */
+        return;
+    }
+
     size = nxt_sockaddr_size(sa);
 
     b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, size, 0);
@@ -6893,9 +6921,6 @@ nxt_router_listen_socket_unlink(nxt_task_t *task, nxt_sockaddr_t *sa)
     }
 
     b->mem.free = nxt_cpymem(b->mem.free, sa, size);
-
-    rt = task->thread->runtime;
-    main_port = rt->port_by_type[NXT_PROCESS_MAIN];
 
     if (nxt_slow_path(nxt_port_socket_write(task, main_port,
                                             NXT_PORT_MSG_SOCKET_UNLINK,

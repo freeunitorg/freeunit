@@ -797,6 +797,8 @@ NXT_EXPORT extern nxt_uint_t  nxt_port_test_broadcasts;
  * observable from the port's state afterwards.
  */
 NXT_EXPORT extern nxt_uint_t  nxt_port_test_write_dispatches;
+
+NXT_EXPORT extern nxt_uint_t  nxt_port_test_post_failures;
 #endif
 
 nxt_inline nxt_int_t
