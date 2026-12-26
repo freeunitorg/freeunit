@@ -285,6 +285,21 @@ static void nxt_router_reply_later(nxt_task_t *task,
 static void nxt_router_reply_retry(nxt_task_t *task, void *obj, void *data);
 static void nxt_router_gate_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static void nxt_router_quit_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
+static void nxt_router_quit_drain_engine(nxt_task_t *task, void *obj,
+    void *data);
+static void nxt_router_quit_drain_listener(nxt_event_engine_t *engine,
+    nxt_listen_event_t *lev);
+static void nxt_router_quit_shutdown_listener(nxt_task_t *task,
+    nxt_listen_socket_t *ls);
+static void nxt_router_quit_close_listeners(nxt_task_t *task, void *obj,
+    void *data);
+static void nxt_router_quit_shutdown_sockets(nxt_task_t *task,
+    nxt_queue_t *sockets);
+static void nxt_router_quit_drain_timer(nxt_task_t *task, void *obj,
+    void *data);
+static void nxt_router_quit_websockets(nxt_task_t *task);
 static void nxt_router_conf_data_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_router_app_old_port_handler(nxt_task_t *task, void *obj,
@@ -542,6 +557,22 @@ extern const nxt_http_request_state_t  nxt_http_websocket;
 
 nxt_router_t  *nxt_router;
 
+
+/*
+ * How long a graceful QUIT waits for busy client connections, and how often
+ * it checks.  The bound is below the 10 s that "docker stop" waits.
+ */
+#define NXT_ROUTER_DRAIN_TIMEOUT  (8 * 1000)
+#define NXT_ROUTER_DRAIN_POLL     100
+
+static nxt_timer_t         nxt_router_drain_timer;
+static nxt_msec_t          nxt_router_drain_deadline;
+static nxt_uint_t          nxt_router_drain_quiet;
+static nxt_atomic_t        nxt_router_drain_engines;
+static nxt_work_t          nxt_router_drain_close_work;
+static nxt_work_t          *nxt_router_drain_works;
+static nxt_event_engine_t  *nxt_router_drain_main;
+
 /* The answers that wait, see nxt_router_reply_later(). */
 static nxt_router_reply_t  *nxt_router_replies;
 static nxt_timer_t         nxt_router_reply_timer;
@@ -614,7 +645,7 @@ typedef struct {
 
 static const nxt_router_gate_t  nxt_router_gates[NXT_PORT_MSG_MAX] = {
     [_NXT_PORT_MSG_QUIT] =
-        { NXT_ROUTER_SENDER_MAIN, NULL, nxt_signal_quit_handler },
+        { NXT_ROUTER_SENDER_MAIN, NULL, nxt_router_quit_handler },
     [_NXT_PORT_MSG_CHANGE_FILE] =
         { NXT_ROUTER_SENDER_MAIN, NULL, nxt_port_change_log_file_handler },
     [_NXT_PORT_MSG_ACCESS_LOG] =
@@ -1461,6 +1492,17 @@ nxt_router_start_app_process(nxt_task_t *task, nxt_app_t *app)
     }
 #endif
 
+    /*
+     * No process starts while a graceful quit drains: the prototypes are
+     * exiting.  As for a stopping engine, the start is given back, and with
+     * no process left the waiting requests are answered with 503.
+     */
+    if (nxt_slow_path(nxt_router_draining())) {
+        nxt_router_app_start_failed(task, app, 1, 0);
+
+        return NXT_ERROR;
+    }
+
     rt = task->thread->runtime;
     router_port = rt->port_by_type[NXT_PROCESS_ROUTER];
 
@@ -2133,6 +2175,317 @@ nxt_router_gate_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_fast_path(nxt_router_msg_sender_ok(task, msg))) {
         nxt_router_gates[msg->port_msg.type].handler(task, msg);
     }
+}
+
+
+/*
+ * QUIT from main.  A NORMAL quit (SIGTERM) exits at once, and also ends a
+ * drain.  A GRACEFUL quit (SIGQUIT) first drains the client connections, so
+ * that the responses of the workers, which complete their requests, still
+ * reach the clients (#968).
+ */
+
+static void
+nxt_router_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_uint_t          n;
+    nxt_work_t          *work;
+    nxt_event_engine_t  *engine;
+
+    if (msg->buf == NULL || nxt_buf_mem_used_size(&msg->buf->mem) < 1
+        || msg->buf->mem.pos[0] != NXT_PORT_QUIT_GRACEFUL)
+    {
+        nxt_signal_quit_handler(task, msg);
+        return;
+    }
+
+    if (nxt_router_draining()) {
+        return;
+    }
+
+    nxt_atomic_store(&nxt_router->draining, 1);
+
+    nxt_log(task, NXT_LOG_NOTICE, "graceful quit: draining connections");
+
+    engine = task->thread->engine;
+
+    nxt_router_drain_main = engine;
+
+    nxt_router_drain_close_work.handler = nxt_router_quit_close_listeners;
+    nxt_router_drain_close_work.task = &engine->task;
+
+    n = 0;
+
+    nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t, link0) {
+        n++;
+    } nxt_queue_loop;
+
+    /*
+     * One allocation for the jobs of all engines: either each engine gets
+     * its job and the last one shuts the listening sockets down, or no
+     * engine gets one.  Then the engines keep accepting until the router
+     * exits, and the flag still closes each connection after its response.
+     */
+    work = (n != 0) ? nxt_zalloc(n * sizeof(nxt_work_t)) : NULL;
+
+    if (nxt_slow_path(work == NULL)) {
+        n = 0;
+    }
+
+    nxt_router_drain_works = work;
+
+    nxt_atomic_store(&nxt_router_drain_engines, n);
+
+    if (n != 0) {
+        nxt_queue_each(engine, &nxt_router->engines, nxt_event_engine_t,
+                       link0)
+        {
+            work->handler = nxt_router_quit_drain_engine;
+            work->task = &engine->task;
+
+            nxt_event_engine_post(engine, work);
+
+            work++;
+
+        } nxt_queue_loop;
+    }
+
+    engine = task->thread->engine;
+
+    nxt_router_drain_deadline = engine->timers.now + NXT_ROUTER_DRAIN_TIMEOUT;
+
+    nxt_router_drain_timer.bias = NXT_TIMER_DEFAULT_BIAS;
+    nxt_router_drain_timer.work_queue = &engine->fast_work_queue;
+    nxt_router_drain_timer.handler = nxt_router_quit_drain_timer;
+    nxt_router_drain_timer.task = &engine->task;
+    nxt_router_drain_timer.log = engine->task.log;
+
+    nxt_timer_add(engine, &nxt_router_drain_timer, NXT_ROUTER_DRAIN_POLL);
+}
+
+
+/*
+ * On each engine: stop accepting, also from the retry timer of a listener
+ * that ran out of connections, and close the idle connections.  The last
+ * engine hands over to nxt_router_quit_close_listeners(): no engine reads a
+ * listening socket any more when it is shut down.  An accept that was queued
+ * before this job fails then with EINVAL, which nxt_conn_accept_error()
+ * expects on a disabled listener.
+ */
+
+static void
+nxt_router_quit_drain_engine(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_listen_event_t  *lev;
+    nxt_event_engine_t  *engine;
+
+    engine = task->thread->engine;
+
+    nxt_queue_each(lev, &engine->listen_connections, nxt_listen_event_t,
+                   link)
+    {
+        nxt_router_quit_drain_listener(engine, lev);
+
+    } nxt_queue_loop;
+
+    nxt_runtime_close_idle_connections(engine);
+
+    if (nxt_atomic_fetch_add(&nxt_router_drain_engines, -1) == 1) {
+        nxt_event_engine_post(nxt_router_drain_main,
+                              &nxt_router_drain_close_work);
+    }
+}
+
+
+/*
+ * The router owns the listening sockets: main passed them on and closed its
+ * copies.  Shutting them down refuses new connections and resets those that
+ * wait in the backlog, as an exit would, instead of letting them wait for the
+ * drain.  The descriptors stay open until the exit, so their numbers are not
+ * reused meanwhile.
+ */
+
+static void
+nxt_router_quit_close_listeners(nxt_task_t *task, void *obj, void *data)
+{
+    /* Each engine has run its job, so the jobs are free. */
+    nxt_free(nxt_router_drain_works);
+    nxt_router_drain_works = NULL;
+
+    nxt_router_quit_shutdown_sockets(task, &nxt_router->sockets);
+
+    if (nxt_router_conf_applying) {
+        /* An apply that waits, for example for an application to start. */
+
+        nxt_router_quit_shutdown_sockets(task, &keeping_sockets);
+        nxt_router_quit_shutdown_sockets(task, &deleting_sockets);
+        nxt_router_quit_shutdown_sockets(task, &creating_sockets);
+    }
+}
+
+
+static void
+nxt_router_quit_shutdown_sockets(nxt_task_t *task, nxt_queue_t *sockets)
+{
+    nxt_socket_conf_t  *skcf;
+
+    nxt_queue_each(skcf, sockets, nxt_socket_conf_t, link) {
+
+        if (skcf->listen != NULL) {
+            nxt_router_quit_shutdown_listener(task, skcf->listen);
+        }
+
+    } nxt_queue_loop;
+}
+
+
+/* Stop accepting on a listener of this engine, also from its retry timer. */
+
+static void
+nxt_router_quit_drain_listener(nxt_event_engine_t *engine,
+    nxt_listen_event_t *lev)
+{
+    if (nxt_fd_event_is_active(lev->socket.read)) {
+        nxt_fd_event_disable_read(engine, &lev->socket);
+    }
+
+    /* No further accept of the current batch is queued. */
+    lev->socket.read_ready = 0;
+
+    nxt_timer_delete(engine, &lev->timer);
+}
+
+
+/*
+ * shutdown(SHUT_RD) refuses new connections.  On a TCP socket it also resets
+ * the connections in the backlog.  On a Unix domain socket the backlog stays
+ * until the descriptor is closed, so its connections are accepted and closed
+ * here: their clients get an end of file now and do not wait for the drain.
+ */
+
+static void
+nxt_router_quit_shutdown_listener(nxt_task_t *task, nxt_listen_socket_t *ls)
+{
+#if (NXT_HAVE_UNIX_DOMAIN)
+    nxt_socket_t  s;
+#endif
+
+    if (ls->socket == -1) {
+        return;
+    }
+
+    nxt_socket_shutdown(task, ls->socket, SHUT_RD);
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    if (ls->sockaddr == NULL || ls->sockaddr->u.sockaddr.sa_family != AF_UNIX)
+    {
+        return;
+    }
+
+    for ( ;; ) {
+        s = accept(ls->socket, NULL, NULL);
+
+        if (s == -1) {
+            break;
+        }
+
+        nxt_socket_close(task, s);
+    }
+#endif
+}
+
+
+/*
+ * The router exits when no client connection has been busy for two checks in
+ * a row, or at the deadline.  Busy is accepted - idle - closed, from the
+ * counters of /status, over all engines of the process: an engine that a
+ * reconfiguration retires is no longer in nxt_router->engines but can still
+ * serve requests.  The counters are written by the engine threads one at a
+ * time, so a single reading can catch a close between its two updates and
+ * count one connection short; a second reading does not.
+ */
+
+static void
+nxt_router_quit_drain_timer(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_atomic_int_t    busy;
+    nxt_event_engine_t  *engine;
+
+    busy = 0;
+
+    nxt_queue_each(engine, &task->thread->runtime->engines,
+                   nxt_event_engine_t, link)
+    {
+        busy -= (nxt_atomic_int_t) nxt_atomic_load(&engine->closed_conns_cnt);
+        busy -= (nxt_atomic_int_t) nxt_atomic_load(&engine->idle_conns_cnt);
+        busy += (nxt_atomic_int_t) nxt_atomic_load(&engine->accepted_conns_cnt);
+
+    } nxt_queue_loop;
+
+    engine = task->thread->engine;
+
+    nxt_router_drain_quiet = (busy > 0) ? 0 : nxt_router_drain_quiet + 1;
+
+    if (nxt_router_drain_quiet < 2
+        && nxt_msec_diff(nxt_router_drain_deadline, engine->timers.now) > 0)
+    {
+        nxt_timer_add(engine, &nxt_router_drain_timer, NXT_ROUTER_DRAIN_POLL);
+        return;
+    }
+
+    if (busy <= 0) {
+        nxt_log(task, NXT_LOG_NOTICE, "graceful quit: connections drained");
+
+    } else {
+        nxt_log(task, NXT_LOG_WARN, "graceful quit: %A connection(s) "
+                "still busy after %d ms, closing", busy,
+                NXT_ROUTER_DRAIN_TIMEOUT);
+
+        nxt_router_quit_websockets(task);
+    }
+
+    nxt_process_quit(task, 0);
+}
+
+
+/*
+ * The router closes the client connections at the deadline.  An application
+ * process gets no message about that, and its graceful quit waits for an open
+ * WebSocket: it kept the process, and unitd, for ever.  So tell a process
+ * with an open WebSocket not to wait.
+ *
+ * All processes that the router knows, not only app->ports: a restart or a
+ * new configuration takes a process out of there, and its WebSockets stay
+ * open.  The counter is only read, so app->mutex is not needed.
+ *
+ * A process with only HTTP requests gets nothing.  It can still do work after
+ * its response, and the router cannot tell that from an unfinished response.
+ */
+
+static void
+nxt_router_quit_websockets(nxt_task_t *task)
+{
+    nxt_port_t     *port;
+    nxt_process_t  *process;
+    nxt_runtime_t  *rt;
+
+    rt = task->thread->runtime;
+    rt->quit_mode = NXT_PORT_QUIT_NORMAL;
+
+    nxt_runtime_process_each(rt, process) {
+
+        nxt_process_port_each(process, port) {
+
+            if (port->type == NXT_PROCESS_APP
+                && nxt_atomic_load(&port->active_websockets) != 0)
+            {
+                nxt_runtime_port_send_quit(task, rt, port);
+                break;
+            }
+
+        } nxt_process_port_loop;
+
+    } nxt_runtime_process_loop;
 }
 
 
@@ -3077,6 +3430,19 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     tmcf = obj;
 
+    if (nxt_slow_path(nxt_router_draining())) {
+        /*
+         * A graceful quit came while this apply waited.  The controller has
+         * exited, and the router exits after the drain, so leave the apply
+         * as it is: no new listener, application or answer.  A socket that
+         * main has opened since nxt_router_quit_close_listeners() is shut
+         * down here.
+         */
+        nxt_router_quit_shutdown_sockets(task, &creating_sockets);
+
+        return;
+    }
+
     qlk = nxt_queue_first(&pending_sockets);
 
     if (qlk != nxt_queue_tail(&pending_sockets)) {
@@ -3170,6 +3536,9 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     nxt_queue_add(&router->sockets, &updating_sockets);
     nxt_queue_add(&router->sockets, &creating_sockets);
+
+    /* The apply goes on; see nxt_router_quit_close_listeners(). */
+    nxt_queue_init(&creating_sockets);
 
     if (router->access_log != rtcf->access_log) {
         nxt_router_access_log_use(&router->lock, rtcf->access_log);
@@ -3310,6 +3679,14 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
     nxt_queue_link_t   *qlk;
     nxt_socket_conf_t  *skcf;
     nxt_router_conf_t  *rtcf;
+
+    if (nxt_slow_path(nxt_router_draining())) {
+        /*
+         * The process that the apply waited for has quit.  See
+         * nxt_router_conf_apply().
+         */
+        return;
+    }
 
     nxt_alert(task, "failed to apply new conf");
 
@@ -6332,6 +6709,17 @@ nxt_router_listen_socket_create(nxt_task_t *task, void *obj, void *data)
 
     lev->socket.data = joint;
 
+    if (nxt_slow_path(nxt_router_draining())) {
+        /*
+         * A configuration that was being applied when the graceful quit
+         * came adds this listener after nxt_router_quit_drain_engine() ran
+         * on the engine, or after nxt_router_quit_close_listeners() walked
+         * the sockets.  It must not accept during the drain either.
+         */
+        nxt_router_quit_drain_listener(task->thread->engine, lev);
+        nxt_router_quit_shutdown_listener(task, ls);
+    }
+
     nxt_router_conf_wait_post(job);
 }
 
@@ -8116,7 +8504,9 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
      * there is something to go and look for.
      */
 
-    if (nxt_slow_path(restarted || task->thread->engine->shutdown)) {
+    if (nxt_slow_path(restarted || task->thread->engine->shutdown
+                      || nxt_router_draining()))
+    {
         nxt_debug(task, "app '%V' start attempt cancelled", &app->name);
 
     } else if (expired) {
