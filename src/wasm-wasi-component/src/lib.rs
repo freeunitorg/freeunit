@@ -93,7 +93,8 @@ unsafe extern "C" fn setup(
                     bindings::nxt_conf_get_string(value, &mut s);
                     // Only a stored configuration can have such an entry.
                     if bindings::nxt_conf_type(value)
-                        != bindings::nxt_conf_type_t_NXT_CONF_STRING as _
+                        != bindings::nxt_conf_type_t_NXT_CONF_STRING
+                            as bindings::nxt_uint_t
                         || std::slice::from_raw_parts(s.start, s.length)
                             .contains(&0)
                     {
