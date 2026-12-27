@@ -71,6 +71,15 @@ than 8.1.
 
 <change type="bugfix">
 <para>
+a request with a body in a temporary file could get a 503 response when the
+process that took it ended in another request before the body came.  The
+application had not seen such a request, and on Linux the router now sends it
+to another process.  Python ASGI applications are not changed.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 unitd did not exit when it could not create the pid file.  The reason was not
 logged, and the main process stayed, with the control socket bound and no
 other process started.  A container with a read-only root file system, or a
