@@ -17,7 +17,7 @@
 
 
 static uint32_t  compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 static nxt_wasm_ctx_t               nxt_wasm_ctx;

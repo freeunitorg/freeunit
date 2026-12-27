@@ -1379,6 +1379,16 @@ nxt_process_created_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
         goto fail;
     }
 
+    /* Before READY, so that a failure is reported as a failed start. */
+
+    if (init->prepare != NULL) {
+        ret = init->prepare(task, process);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            nxt_alert(task, "%s failed to prepare", process->name);
+            goto fail;
+        }
+    }
+
     nxt_log(task, NXT_LOG_INFO, "%s started", process->name);
 
     ret = nxt_process_send_ready(task, process);

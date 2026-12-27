@@ -105,7 +105,7 @@ static pthread_attr_t       *nxt_perl_psgi_thread_attr;
 static nxt_perl_psgi_ctx_t  *nxt_perl_psgi_ctxs;
 
 static uint32_t  nxt_perl_psgi_compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 NXT_EXPORT nxt_app_module_t  nxt_app_module = {
@@ -117,6 +117,7 @@ NXT_EXPORT nxt_app_module_t  nxt_app_module = {
     0,
     NULL,
     nxt_perl_psgi_start,
+    NULL,
 };
 
 const nxt_perl_psgi_io_tab_t nxt_perl_psgi_io_tab_input = {

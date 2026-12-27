@@ -1,9 +1,12 @@
+import os
+import pwd
 import subprocess
 import time
 
 import pytest
 from unit.applications.lang.wasm_component import ApplicationWasmComponent
 from unit.log import Log
+from unit.option import option
 
 prerequisites = {
     'modules': {'wasm-wasi-component': 'any'},
@@ -260,3 +263,85 @@ def test_wasm_component_execution_timeout_unreached():
 
     # And again on a warm worker, where the store is armed per request.
     assert client.get()['status'] == 200, 'warm'
+
+
+def test_wasm_component_compile_once(findall):
+    # The prototype compiles; its workers share the code.
+    client.load('hello_world', processes=2)
+
+    for _ in range(4):
+        assert client.get()['body'] == 'Hello'
+
+    pids = findall(r'(\d+)#\d+ wasm component compiled')
+    assert len(pids) == 1, 'one compile'
+
+    if os.path.isdir(f'/proc/{pids[0]}/task'):
+        assert len(os.listdir(f'/proc/{pids[0]}/task')) == 1, 'no threads left'
+
+    assert 'success' in client.conf_get(
+        '/control/applications/hello_world/restart'
+    ), 'restart'
+
+    for _ in range(4):
+        assert client.get()['body'] == 'Hello'
+
+    assert len(findall(r'wasm component compiled')) == 2, 'new prototype'
+    assert findall(r'exited on signal') == [], 'no crash'
+
+
+def component_conf(**kwargs):
+    client.prepare_env('hello_world')
+
+    release = (
+        f'{option.temp_dir}/wasm_component/hello_world/target/'
+        'wasm32-wasip1/release'
+    )
+
+    return release, {
+        "listeners": {"*:8080": {"pass": "applications/hello_world"}},
+        "applications": {
+            "hello_world": {
+                "type": "wasm-wasi-component",
+                "processes": 2,
+                "component": f'{release}/test_wasi_component.wasm',
+                **kwargs,
+            }
+        },
+    }
+
+
+def test_wasm_component_compile_as_user(require, findall, skip_alert):
+    # The prototype compiles after it switches to the user of the application.
+    require({'privileged_user': True})
+
+    try:
+        pwd.getpwnam('nobody')
+    except KeyError:
+        pytest.skip('no user "nobody"')
+
+    skip_alert(r'.*')
+
+    release, conf = component_conf(user='nobody')
+    component = f'{release}/test_wasi_component.wasm'
+
+    os.chown(component, 0, 0)
+    os.chmod(component, 0o600)
+
+    assert 'error' in client.conf(conf), 'not readable by the user'
+    assert findall(r'Permission denied') != [], 'refused by file mode'
+    assert findall(r'wasm component compiled') == [], 'not compiled as root'
+
+
+def test_wasm_component_compile_relative(findall):
+    # The path is relative to "working_directory" also in the prototype.
+    release, conf = component_conf()
+    app = conf['applications']['hello_world']
+    app['working_directory'] = release
+    app['component'] = 'test_wasi_component.wasm'
+
+    assert 'success' in client.conf(conf)
+
+    for _ in range(4):
+        assert client.get()['body'] == 'Hello'
+
+    assert len(findall(r'wasm component compiled')) == 1, 'one compile'

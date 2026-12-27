@@ -231,6 +231,8 @@ typedef struct {
     nxt_process_prefork_t      prefork;
 
     nxt_process_setup_t        setup;
+    /* Optional, prototype only: after the credentials are applied. */
+    nxt_process_setup_t        prepare;
     nxt_process_start_t        start;
 
     uint8_t                    restart; /* 1-bit */

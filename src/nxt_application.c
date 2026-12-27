@@ -79,6 +79,7 @@ static void nxt_discovery_quit(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 static nxt_app_module_t *nxt_app_module_load(nxt_task_t *task,
     const char *name);
 static nxt_int_t nxt_proto_setup(nxt_task_t *task, nxt_process_t *process);
+static nxt_int_t nxt_proto_prepare(nxt_task_t *task, nxt_process_t *process);
 static nxt_int_t nxt_proto_start(nxt_task_t *task, nxt_process_data_t *data);
 static nxt_int_t nxt_app_setup(nxt_task_t *task, nxt_process_t *process);
 static nxt_int_t nxt_app_set_environment(nxt_conf_value_t *environment);
@@ -106,7 +107,7 @@ nxt_str_t  nxt_server = nxt_string(NXT_SERVER);
 
 
 static uint32_t  compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 
@@ -273,6 +274,7 @@ const nxt_process_init_t  nxt_proto_process = {
     .prefork        = nxt_isolation_main_prefork,
     .restart        = 0,
     .setup          = nxt_proto_setup,
+    .prepare        = nxt_proto_prepare,
     .start          = nxt_proto_start,
     .port_handlers  = &nxt_proto_process_port_handlers,
     .signals        = nxt_prototype_signals,
@@ -1207,6 +1209,17 @@ nxt_proto_setup(nxt_task_t *task, nxt_process_t *process)
     process->state = NXT_PROCESS_STATE_CREATED;
 
     return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_proto_prepare(nxt_task_t *task, nxt_process_t *process)
+{
+    if (nxt_app->prepare == NULL) {
+        return NXT_OK;
+    }
+
+    return nxt_app->prepare(task, process, nxt_app_conf);
 }
 
 

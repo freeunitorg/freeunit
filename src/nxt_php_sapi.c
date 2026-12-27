@@ -390,7 +390,7 @@ static sapi_module_struct  nxt_php_sapi_module =
 
 
 static uint32_t  compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 
@@ -403,6 +403,7 @@ NXT_EXPORT nxt_app_module_t  nxt_app_module = {
     NXT_PHP_NMOUNTS,
     nxt_php_setup,
     nxt_php_start,
+    NULL,
 };
 
 

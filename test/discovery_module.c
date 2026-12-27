@@ -47,7 +47,7 @@ nxt_test_start(nxt_task_t *task, nxt_process_data_t *data)
 
 
 static uint32_t  nxt_test_compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 
