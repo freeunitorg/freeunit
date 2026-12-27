@@ -174,6 +174,14 @@ struct nxt_common_app_conf_s {
 };
 
 
+/*
+ * The third element of "compat".  Increase it when nxt_app_module_t changes,
+ * so that a module of an older build is refused even if its version number
+ * is the same.
+ */
+#define NXT_APP_MODULE_INTERFACE  1
+
+
 struct nxt_app_module_s {
     size_t                     compat_length;
     uint32_t                   *compat;
@@ -186,6 +194,14 @@ struct nxt_app_module_s {
 
     nxt_application_setup_t    setup;
     nxt_process_start_t        start;
+
+    /*
+     * Optional.  Runs once in the prototype, after the user is switched, the
+     * capabilities are dropped and the root and working directories are
+     * changed, and before any worker is forked.  Threads that it leaves do
+     * not exist in the workers.
+     */
+    nxt_application_setup_t    prepare;
 };
 
 

@@ -43,7 +43,7 @@ static void nxt_java_join_threads(nxt_unit_ctx_t *ctx,
     nxt_java_app_conf_t *c);
 
 static uint32_t  compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 char  *nxt_java_modules;
@@ -64,6 +64,7 @@ NXT_EXPORT nxt_app_module_t  nxt_app_module = {
     nxt_nitems(nxt_java_mounts),
     nxt_java_setup,
     nxt_java_start,
+    NULL,
 };
 
 typedef struct {

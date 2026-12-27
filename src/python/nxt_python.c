@@ -42,7 +42,7 @@ static void nxt_python_join_daemon_threads(void);
 static void nxt_python_atexit(void);
 
 static uint32_t  compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 
@@ -55,6 +55,7 @@ NXT_EXPORT nxt_app_module_t  nxt_app_module = {
     nxt_nitems(nxt_python_mounts),
     NULL,
     nxt_python_start,
+    NULL,
 };
 
 static PyObject           *nxt_py_stderr_flush;

@@ -80,7 +80,7 @@ static void nxt_ruby_atexit(void);
 
 
 static uint32_t  compat[] = {
-    NXT_VERNUM, NXT_DEBUG,
+    NXT_VERNUM, NXT_DEBUG, NXT_APP_MODULE_INTERFACE,
 };
 
 static VALUE  nxt_ruby_hook_procs;
@@ -99,6 +99,7 @@ NXT_EXPORT nxt_app_module_t  nxt_app_module = {
     nxt_nitems(nxt_ruby_mounts),
     NULL,
     nxt_ruby_start,
+    NULL,
 };
 
 typedef struct {
