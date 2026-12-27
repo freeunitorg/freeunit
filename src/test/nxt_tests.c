@@ -682,6 +682,14 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_port_reserve_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_port_rpc_unshare_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_fd_event_change_test(thr) != NXT_OK) {
         return 1;
     }
@@ -703,6 +711,10 @@ main(int argc, char **argv)
     }
 
     if (nxt_port_mmaps_max_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_port_mmap_reclaim_test(thr) != NXT_OK) {
         return 1;
     }
 

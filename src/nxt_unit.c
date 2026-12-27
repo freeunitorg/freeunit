@@ -125,6 +125,8 @@ static int nxt_unit_process_req_body(nxt_unit_ctx_t *ctx,
 static int nxt_unit_request_check_response_port(nxt_unit_request_info_t *req,
     nxt_unit_port_id_t *port_id);
 static int nxt_unit_send_req_headers_ack(nxt_unit_request_info_t *req);
+static void nxt_unit_request_hold(nxt_unit_request_info_t *req);
+static void nxt_unit_request_unhold(nxt_unit_request_info_t *req);
 static void nxt_unit_req_headers_fail(nxt_unit_ctx_t *ctx,
     nxt_unit_recv_msg_t *recv_msg);
 static int nxt_unit_process_websocket(nxt_unit_ctx_t *ctx,
@@ -418,6 +420,9 @@ struct nxt_unit_request_info_impl_s {
     uint8_t                  websocket;
     uint8_t                  in_hash;
 
+    /* The mark in the request is set, see nxt_unit_request_hold(). */
+    uint8_t                  held;
+
     /* In the awaiting_req list of a port.  lib->mutex protects it. */
     uint8_t                  port_wait;
 
@@ -605,6 +610,7 @@ struct nxt_unit_impl_s {
     nxt_atomic_t             request_count;
 
     uint32_t                 request_data_size;
+    uint8_t                  pid_mark;  /* See NXT_UNIT_PID_MARK_ENV. */
     uint32_t                 shm_mmap_limit;
     uint32_t                 request_limit;
 
@@ -758,6 +764,7 @@ nxt_unit_init(nxt_unit_init_t *init)
 
     lib->pid = read_port.id.pid;
     nxt_unit_pid = lib->pid;
+    lib->pid_mark = (getenv(NXT_UNIT_PID_MARK_ENV) != NULL);
 
     ctx = &lib->main_ctx.ctx;
 
@@ -2087,6 +2094,7 @@ nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
     req_impl->state = NXT_UNIT_RS_START;
     req_impl->websocket = 0;
     req_impl->in_hash = 0;
+    req_impl->held = 0;
     /*
      * The frames of a websocket can wait in the router for a slow client.
      * In plain memory they wait in the router's heap; in shared memory each
@@ -2137,6 +2145,10 @@ nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
                 nxt_unit_request_done(req, NXT_UNIT_ERROR);
 
                 return NXT_UNIT_ERROR;
+            }
+
+            if (lib->callbacks.data_handler == NULL) {
+                nxt_unit_request_hold(req);
             }
         }
 
@@ -2266,6 +2278,8 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
     }
 
     if (req->content_fd != -1 || l == req->content_length) {
+        nxt_unit_request_unhold(req);
+
         lib->callbacks.request_handler(req);
 
         nxt_unit_ctx_detached_done(ctx);
@@ -2469,6 +2483,56 @@ nxt_unit_send_req_headers_ack(nxt_unit_request_info_t *req)
     }
 
     return NXT_UNIT_OK;
+}
+
+
+/*
+ * An application without a data handler gets a request when its body is
+ * complete.  Until then libunit holds the request, and meanwhile the context
+ * can take another one from the shared queue and run it.  If the process
+ * dies there, no application code has seen the held request.  The mark in
+ * the shared memory of the request tells this to the router, which sends
+ * the request to another process instead of answering 503.
+ *
+ * Call it before the acknowledgement is sent: another thread can read the
+ * body at once (nxt_unit_process_req_headers()).
+ */
+
+static void
+nxt_unit_request_hold(nxt_unit_request_info_t *req)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
+
+    req_impl->held = 1;
+
+    /* A release store: see nxt_port_mmap_buf_held() in the router. */
+    nxt_atomic_store_release(&req->request->tls,
+                             req->request->tls | NXT_UNIT_REQUEST_HELD);
+}
+
+
+/*
+ * Application code can see the request from here on, or its memory is
+ * released: the router must not send it again.  The store comes before the
+ * call of the request handler in program order, and the router reads the
+ * mark only after the kernel has reported the death of the process.
+ */
+
+static void
+nxt_unit_request_unhold(nxt_unit_request_info_t *req)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
+
+    if (req_impl->held) {
+        req_impl->held = 0;
+
+        nxt_atomic_store(&req->request->tls,
+                         req->request->tls & ~NXT_UNIT_REQUEST_HELD);
+    }
 }
 
 
@@ -2812,6 +2876,8 @@ nxt_unit_request_info_release(nxt_unit_request_info_t *req)
 
     req->response = NULL;
     req->response_buf = NULL;
+
+    nxt_unit_request_unhold(req);
 
     if (req_impl->in_hash) {
         nxt_unit_request_hash_find(req->ctx, req_impl->stream, 1);
@@ -7465,6 +7531,10 @@ nxt_unit_process_ready_req(nxt_unit_ctx_t *ctx)
 
                 continue;
             }
+
+            if (lib->callbacks.data_handler == NULL) {
+                nxt_unit_request_hold(req);
+            }
         }
 
         res = nxt_unit_send_req_headers_ack(req);
@@ -9018,6 +9088,9 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
             if (cb->close_handler) {
                 nxt_unit_req_debug(req, "close_handler");
 
+                /* The application sees the request from here on. */
+                nxt_unit_request_unhold(req);
+
                 cb->close_handler(req);
 
             } else {
@@ -9439,6 +9512,7 @@ nxt_unit_port_send_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_nncq_atomic_t *pos, int flags)
 {
     int                   notify;
+    uint8_t               mark[1 + sizeof(pid_t)];
     ssize_t               ret;
     nxt_int_t             rc;
     nxt_port_msg_t        msg;
@@ -9500,9 +9574,17 @@ nxt_unit_port_send_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     }
 
     if (port_impl->queue != NULL) {
-        msg.type = _NXT_PORT_MSG_READ_SOCKET;
+        /*
+         * The mark for another process carries the pid of the sender, so the
+         * router can tell the marks of a process that has exited.
+         */
+        mark[0] = _NXT_PORT_MSG_READ_SOCKET;
+        memcpy(mark + 1, &lib->pid, sizeof(pid_t));
 
-        rc = nxt_port_queue_send(port_impl->queue, &msg.type, 1, &notify);
+        rc = nxt_port_queue_send(port_impl->queue, mark,
+                                 (lib->pid_mark && port->id.pid != lib->pid)
+                                     ? sizeof(mark) : 1,
+                                 &notify);
         if (nxt_slow_path(rc != NXT_OK)) {
             nxt_unit_alert(ctx, "port_send: port %d,%d queue overflow",
                            (int) port->id.pid, (int) port->id.id);

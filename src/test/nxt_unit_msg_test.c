@@ -192,7 +192,9 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
         nxt_unit_msg_test_handler_ok =
             n == 4
             && memcmp(buf, "abcd", 4) == 0
-            && (u_char) buf[4] == 0x5A;
+            && (u_char) buf[4] == 0x5A
+            /* The router must not send a request again that runs. */
+            && (r->tls & NXT_UNIT_REQUEST_HELD) == 0;
 
         break;
 
@@ -1689,15 +1691,27 @@ nxt_unit_msg_test_split_body_fd_case(void *data)
 static int
 nxt_unit_msg_test_plain_body_case(void *data)
 {
-    int             rc;
-    u_char          buf[sizeof(nxt_port_msg_t) + 2];
-    nxt_port_msg_t  msg;
+    int                 rc;
+    u_char              buf[sizeof(nxt_port_msg_t) + 2];
+    nxt_port_msg_t      msg;
+    nxt_unit_request_t  *r;
 
     nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_SPLIT_BODY;
 
     rc = nxt_unit_msg_test_send_request(2, nxt_unit_msg_test_edit_more_body);
     if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0) {
         return 2;
+    }
+
+    /* Held until the body comes: the router can send it again. */
+    r = (nxt_unit_request_t *)
+            nxt_port_mmap_chunk_start(nxt_unit_msg_test_seg0, 2);
+
+    if ((r->tls & NXT_UNIT_REQUEST_HELD) == 0) {
+        printf("unit msg test: plain body, the request is not held\n");
+        fflush(stdout);
+
+        return 4;
     }
 
     memset(&msg, 0, sizeof(msg));

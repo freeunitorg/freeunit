@@ -97,6 +97,15 @@ an exporter.
 
 <change type="bugfix">
 <para>
+a request with a body in a temporary file could get a 503 response when the
+process that took it ended in another request before the body came.  The
+application had not seen such a request, and on Linux the router now sends it
+to another process.  Python ASGI applications are not changed.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 unitd did not exit when it could not create the pid file.  The reason was not
 logged, and the main process stayed, with the control socket bound and no
 other process started.  A container with a read-only root file system, or a
@@ -137,6 +146,67 @@ application accepted entries that are not strings or have a NUL.  The control
 API now rejects them.  A stored configuration with one still loads, with a
 warning, and the entry is skipped; this is deprecated, and 1.38 will not load
 it.  Thanks to theraw.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+unitd stayed running and served nothing when the discovery process failed
+before it reported the language modules, for example as root without the
+SETGID capability.  A request to the control API hung.  The failure is now
+logged, and unitd exits with status 1.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+an unitd that runs without the capability to switch users refused an
+application whose "user" or "group" was the one unitd runs as, when that was
+not the default user.  It accepted the default user instead.  It now accepts
+both.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+when the main log or the access log is a pipe, as "/dev/stderr" is in a
+container, unitd gives it a buffer of 1 MB on Linux in place of the usual
+64 KB.  A reader that is late for a moment does not lose records so soon, and
+a write of an application to its stderr does not fail so soon with EAGAIN.
+When the system refuses the larger buffer, unitd logs a notice and the size
+stays.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+on systems with musl, such as Alpine Linux, some application processes could
+map and unmap the same memory many times in a request, because they inherited
+the pool memory of the prototype process; the bug had appeared in 1.37.1.
+</para>
+</change>
+
+<change type="change">
+<para>
+the router keeps more freed request memory for the next requests, up to
+590 KiB in each thread with the sizes that it uses; this can save CPU on
+systems with musl, such as Alpine Linux.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry, spans for a collector on "localhost", 127.0.0.0/8 or [::1]
+were sent to the proxy of the "http_proxy" environment variable, which cannot
+reach it.  They now go directly.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry, the span of an application response that came in one
+message, such as a redirect without a body, had no "unit.application.name" and
+"unit.application.type".
 </para>
 </change>
 

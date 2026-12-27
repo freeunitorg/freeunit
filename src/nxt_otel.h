@@ -223,6 +223,7 @@ void nxt_otel_log_callback(nxt_uint_t log_level, const char *arg);
 
 void nxt_otel_test_and_call_state(nxt_task_t *task, nxt_http_request_t *r);
 void nxt_otel_request_error_path(nxt_task_t *task, nxt_http_request_t *r);
+void nxt_otel_request_app(nxt_http_request_t *r, nxt_app_t *app);
 void nxt_otel_shutdown(nxt_task_t *task);
 
 

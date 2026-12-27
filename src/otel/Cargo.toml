@@ -34,5 +34,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "grpc-tonic",
 ] }
 opentelemetry-semantic-conventions = "0.33"
+# The version that opentelemetry-otlp uses: the client is passed to it.
+reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
 tonic = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread"] }
