@@ -1,6 +1,13 @@
 
 Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
+    *) Change: unitd changes the mode and the owner of a Unix socket file
+       only where no other user can replace the file. When there is
+       something to change, as with --control-user, --control-group or a
+       default ACL, the socket is made in a "NAME.unit-bind" directory next
+       to its path and then moved to the path. Before, a user who could
+       write to the directory could make unitd change another file.
+
     *) Change: with a PCRE2 library built with Unicode support, route
        regexes match in UTF-8 mode: "." and a character class match one
        whole UTF-8 character, not one byte, and "\xHH" is a code point, so

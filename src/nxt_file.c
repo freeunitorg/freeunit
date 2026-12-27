@@ -422,108 +422,273 @@ nxt_file_owner_ids(const char *owner, const char *group, uid_t *uid,
 }
 
 
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+#if defined(O_PATH)
+#define NXT_FILE_DIR_FLAGS  (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define NXT_FILE_DIR_FLAGS  (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+#else
+#define NXT_FILE_DIR_FLAGS  (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#endif
+
+#define NXT_FILE_BIND_SUFFIX  ".unit-bind"
+
+
+static nxt_int_t nxt_file_socket_bind_staged(nxt_fd_t s, const char *path,
+    nxt_file_access_t access, uid_t uid, gid_t gid);
+
+
 /*
- * Sets the mode and the owner of a socket file that bind() has just made.
- * An id of -1 stays unchanged.
+ * Binds a Unix socket to the path in "sa" and gives the file the mode "access"
+ * and the owner "uid" and "gid".  An id of -1 stays unchanged.
  *
- * The caller gives the mode to bind() with umask(), so usually only the owner
- * is set here.  But a default ACL of the directory can take permissions away
- * from the mode.
+ * A user who can write to the directory of the path can replace the file at
+ * any time, so the mode and the owner of a file in it are never changed.  If
+ * there is something to change, the socket is made in a new directory that
+ * only this process can write to, and the file is moved to the path when it
+ * is ready.
  *
- * Nothing here follows a symbolic link, and only a socket that this process
- * owns and that has no other name is changed.  The descriptor names one file
- * from the check to the change.
+ * Without an owner to set, the socket is first bound to the path: umask() is
+ * usually enough to give the mode.  A default ACL of the directory can take
+ * permissions away from it.  Then the file is removed and NXT_DECLINED is
+ * returned; the caller has to call again with a new socket and "staged" set.
+ *
+ * On NXT_ERROR, errno tells why the socket has no file.
  */
 
 nxt_int_t
-nxt_file_socket_access(nxt_file_name_t *name, nxt_file_access_t access,
-    uid_t uid, gid_t gid)
+nxt_file_socket_bind(nxt_fd_t s, const struct sockaddr *sa, socklen_t socklen,
+    nxt_file_access_t access, uid_t uid, gid_t gid, nxt_bool_t staged)
 {
-    nxt_bool_t   chown_file;
-
-#if defined(O_PATH) && defined(AT_EMPTY_PATH)
-    int          fd;
-    char         path[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
-    nxt_int_t    ret;
-    nxt_bool_t   chmod_file;
+    int          ret;
+    mode_t       mask;
+    nxt_err_t    err;
+    const char   *path;
     struct stat  st;
 
-    fd = open((char *) name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-    if (nxt_slow_path(fd == -1)) {
-        nxt_thread_log_alert("open(\"%FN\") failed %E", name, nxt_errno);
+    path = ((const struct sockaddr_un *) sa)->sun_path;
+
+    if (staged || uid != (uid_t) -1 || gid != (gid_t) -1) {
+        return nxt_file_socket_bind_staged(s, path, access, uid, gid);
+    }
+
+    mask = umask(~access & 0777);
+
+    ret = bind(s, sa, socklen);
+    err = nxt_errno;
+
+    (void) umask(mask);
+
+    if (ret != 0) {
+        nxt_set_errno(err);
         return NXT_ERROR;
     }
 
-    ret = NXT_ERROR;
-
-    if (nxt_slow_path(fstat(fd, &st) != 0)) {
-        nxt_thread_log_alert("fstat(\"%FN\") failed %E", name, nxt_errno);
-        goto done;
-    }
-
-    chmod_file = ((st.st_mode & 0777) != access);
-
-    /* A file system can map the owner, so the file may have it already. */
-    chown_file = ((uid != (uid_t) -1 && uid != st.st_uid)
-                  || (gid != (gid_t) -1 && gid != st.st_gid));
-
-    if (nxt_slow_path(!S_ISSOCK(st.st_mode)
-                      || ((chmod_file || chown_file)
-                          && (st.st_uid != geteuid() || st.st_nlink != 1))))
-    {
-        nxt_thread_log_alert("\"%FN\" is not the socket that was created",
-                             name);
-        goto done;
-    }
-
-    if (chmod_file) {
-        (void) nxt_sprintf((u_char *) path, (u_char *) path + sizeof(path),
-                           "/proc/self/fd/%d%Z", fd);
-
-        /*
-         * fchmodat() with AT_EMPTY_PATH needs Linux 6.6, and chmod() needs
-         * a mounted /proc.  Without both the mode stays as bind() made it,
-         * and it never has more permissions than "access".
-         */
-        if (fchmodat(fd, "", access, AT_EMPTY_PATH) != 0
-            && nxt_slow_path(chmod(path, access) != 0))
-        {
-            nxt_thread_log_alert("chmod(\"%FN\") failed %E", name, nxt_errno);
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+        if ((st.st_mode & 0777) == access) {
+            return NXT_OK;
         }
+
+        (void) unlink(path);
     }
 
-    if (chown_file
-        && nxt_slow_path(fchownat(fd, "", uid, gid, AT_EMPTY_PATH) != 0))
+    return NXT_DECLINED;
+}
+
+
+static nxt_int_t
+nxt_file_socket_bind_staged(nxt_fd_t s, const char *path,
+    nxt_file_access_t access, uid_t uid, gid_t gid)
+{
+    int                 parent, dir, cwd, ret;
+    char                dirname[sizeof(((struct sockaddr_un *) 0)->sun_path)];
+    char                tmp[sizeof(dirname) + sizeof(NXT_FILE_BIND_SUFFIX)];
+    mode_t              mask;
+    nxt_int_t           rc;
+    nxt_err_t           err;
+    nxt_bool_t          chown_file;
+    const char          *base, *slash;
+    struct stat         st;
+    struct sockaddr_un  un;
+
+    slash = strrchr(path, '/');
+
+    if (slash == NULL) {
+        base = path;
+        (void) strcpy(dirname, ".");
+
+    } else {
+        base = slash + 1;
+        (void) nxt_sprintf((u_char *) dirname,
+                           (u_char *) dirname + sizeof(dirname), "%*s%Z",
+                           (size_t) (slash == path ? 1 : slash - path), path);
+    }
+
+    (void) nxt_sprintf((u_char *) tmp, (u_char *) tmp + sizeof(tmp),
+                       "%s" NXT_FILE_BIND_SUFFIX "%Z", base);
+
+    rc = NXT_ERROR;
+    dir = -1;
+    cwd = -1;
+
+    parent = open(dirname, NXT_FILE_DIR_FLAGS);
+    if (parent == -1) {
+        return NXT_ERROR;
+    }
+
+    /* A directory that an earlier start left is used again. */
+
+    if (mkdirat(parent, tmp, 0700) != 0 && nxt_errno != NXT_EEXIST) {
+        err = nxt_errno;
+        nxt_thread_log_alert("mkdir(\"%s/%s\") failed %E", dirname, tmp, err);
+        goto close_parent;
+    }
+
+    dir = openat(parent, tmp, NXT_FILE_DIR_FLAGS | O_NOFOLLOW);
+    if (dir == -1) {
+        err = nxt_errno;
+        nxt_thread_log_alert("open(\"%s/%s\") failed %E", dirname, tmp, err);
+        goto remove;
+    }
+
+    /* The user who can write to "parent" can put another directory here. */
+
+    if (fstat(dir, &st) != 0 || st.st_uid != geteuid()
+        || (st.st_mode & 077) != 0)
     {
-        nxt_thread_log_alert("chown(\"%FN\", %l, %l) failed %E", name,
-                             uid != (uid_t) -1 ? (long) uid : -1,
-                             gid != (gid_t) -1 ? (long) gid : -1, nxt_errno);
-        goto done;
+        err = NXT_EACCES;
+        nxt_thread_log_alert("\"%s/%s\" is not a private directory of this "
+                             "process", dirname, tmp);
+        goto remove;
     }
-
-    ret = NXT_OK;
-
-done:
-
-    (void) close(fd);
-
-    return ret;
-
-#else
 
     chown_file = (uid != (uid_t) -1 || gid != (gid_t) -1);
 
-    if (chown_file && nxt_slow_path(lchown((char *) name, uid, gid) != 0)) {
-        nxt_thread_log_alert("lchown(\"%FN\", %l, %l) failed %E", name,
-                             uid != (uid_t) -1 ? (long) uid : -1,
-                             gid != (gid_t) -1 ? (long) gid : -1, nxt_errno);
-        return NXT_ERROR;
+    /* Without an owner to set, an existing file is not replaced. */
+
+    if (!chown_file && fstatat(parent, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        err = NXT_EADDRINUSE;
+        goto remove;
     }
 
-    return NXT_OK;
+    (void) unlinkat(dir, base, 0);
+
+    /*
+     * The path of the directory is not safe to use, and a descriptor of it
+     * can be named in bind() only through /proc on Linux.  So the socket is
+     * bound with a relative name.
+     */
+
+    cwd = open(".", NXT_FILE_DIR_FLAGS);
+    if (cwd == -1 || fchdir(dir) != 0) {
+        err = nxt_errno;
+        nxt_thread_log_alert("fchdir(\"%s/%s\") failed %E", dirname, tmp, err);
+        goto remove;
+    }
+
+    nxt_memzero(&un, sizeof(struct sockaddr_un));
+    un.sun_family = AF_UNIX;
+    (void) strcpy(un.sun_path, base);
+
+    mask = umask(~access & 0777);
+
+    ret = bind(s, (struct sockaddr *) &un,
+               offsetof(struct sockaddr_un, sun_path) + strlen(base) + 1);
+    err = nxt_errno;
+
+    (void) umask(mask);
+
+    if (fchdir(cwd) != 0) {
+        nxt_thread_log_alert("fchdir() back failed %E", nxt_errno);
+    }
+
+    if (ret != 0) {
+        goto remove;
+    }
+
+    /*
+     * The mode goes first: root without CAP_FOWNER cannot change the mode
+     * of a file that it has given away.  As before, a mode that cannot be
+     * set is not fatal.
+     */
+
+    if (fstatat(dir, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        err = nxt_errno;
+        nxt_thread_log_alert("stat(\"%s\") failed %E", path, err);
+        goto remove;
+    }
+
+    if ((st.st_mode & 0777) != access && fchmodat(dir, base, access, 0) != 0) {
+        nxt_thread_log_alert("chmod(\"%s\") failed %E", path, nxt_errno);
+    }
+
+    if (chown_file
+        && fchownat(dir, base, uid, gid, AT_SYMLINK_NOFOLLOW) != 0)
+    {
+        err = nxt_errno;
+        nxt_thread_log_alert("chown(\"%s\", %l, %l) failed %E", path,
+                             uid != (uid_t) -1 ? (long) uid : -1,
+                             gid != (gid_t) -1 ? (long) gid : -1, err);
+        goto remove;
+    }
+
+    /*
+     * linkat() does not replace a file, but Linux can refuse a link to a file
+     * of another user, so rename() is used after chown().  It is also used
+     * where a socket cannot have a second name.
+     */
+
+    if (!chown_file) {
+        if (linkat(dir, base, parent, base, 0) == 0) {
+            rc = NXT_OK;
+            goto remove;
+        }
+
+        err = nxt_errno;
+
+        if (err == NXT_EEXIST
+            || fstatat(parent, base, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        {
+            err = NXT_EADDRINUSE;
+            goto remove;
+        }
+    }
+
+    if (renameat(dir, base, parent, base) == 0) {
+        rc = NXT_OK;
+
+    } else {
+        err = nxt_errno;
+        nxt_thread_log_alert("rename(\"%s/%s/%s\", \"%s\") failed %E",
+                             dirname, tmp, base, path, err);
+    }
+
+remove:
+
+    if (dir != -1) {
+        (void) unlinkat(dir, base, 0);
+        (void) close(dir);
+    }
+
+    (void) unlinkat(parent, tmp, AT_REMOVEDIR);
+
+    if (cwd != -1) {
+        (void) close(cwd);
+    }
+
+close_parent:
+
+    (void) close(parent);
+
+    if (rc != NXT_OK) {
+        nxt_set_errno(err);
+    }
+
+    return rc;
+}
 
 #endif
-}
 
 
 nxt_int_t

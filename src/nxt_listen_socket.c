@@ -31,7 +31,6 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     nxt_listen_socket_t *ls)
 {
     int                ret;
-    mode_t             mask;
     nxt_log_t          log, *old;
     nxt_uint_t         family;
     nxt_socket_t       s;
@@ -41,12 +40,14 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     nxt_file_access_t  access;
 #if (NXT_HAVE_UNIX_DOMAIN)
     u_char             *p;
+    nxt_bool_t         staged;
     nxt_err_t          err;
     nxt_socket_t       ts;
     nxt_sockaddr_t     *orig_sa;
     nxt_file_name_t    *name, *tmp;
 #endif
 
+    s = -1;
     sa = ls->sockaddr;
 
     thr = nxt_thread();
@@ -57,6 +58,45 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     thr->log = &log;
 
     family = sa->u.sockaddr.sa_family;
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+    if (family == AF_UNIX
+        && sa->type == SOCK_STREAM
+        && sa->u.sockaddr_un.sun_path[0] != '\0')
+    {
+        orig_sa = sa;
+
+        sa = nxt_sockaddr_alloc(mp, sa->socklen + 4, sa->length + 4);
+        if (sa == NULL) {
+            goto fail;
+        }
+
+        sa->type = SOCK_STREAM;
+        sa->u.sockaddr_un.sun_family = AF_UNIX;
+
+        p = nxt_cpystr((u_char *) sa->u.sockaddr_un.sun_path,
+                       (u_char *) orig_sa->u.sockaddr_un.sun_path);
+        nxt_memcpy(p, ".tmp", 4);
+
+        nxt_sockaddr_text(sa);
+
+        (void) unlink(sa->u.sockaddr_un.sun_path);
+
+    } else {
+        orig_sa = NULL;
+    }
+
+#endif
+
+    rt = thr->runtime;
+    access = (rt->control_mode > 0 ? rt->control_mode : 0600) & 0777;
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    staged = 0;
+
+again:
+#endif
 
     s = nxt_socket_create(task, family, sa->type, 0, ls->flags);
     if (s == -1) {
@@ -94,53 +134,6 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
-    if (family == AF_UNIX
-        && sa->type == SOCK_STREAM
-        && sa->u.sockaddr_un.sun_path[0] != '\0')
-    {
-        orig_sa = sa;
-
-        sa = nxt_sockaddr_alloc(mp, sa->socklen + 4, sa->length + 4);
-        if (sa == NULL) {
-            goto fail;
-        }
-
-        sa->type = SOCK_STREAM;
-        sa->u.sockaddr_un.sun_family = AF_UNIX;
-
-        p = nxt_cpystr((u_char *) sa->u.sockaddr_un.sun_path,
-                       (u_char *) orig_sa->u.sockaddr_un.sun_path);
-        nxt_memcpy(p, ".tmp", 4);
-
-        nxt_sockaddr_text(sa);
-
-        (void) unlink(sa->u.sockaddr_un.sun_path);
-
-    } else {
-        orig_sa = NULL;
-    }
-
-#endif
-
-    rt = thr->runtime;
-    access = (rt->control_mode > 0 ? rt->control_mode : 0600) & 0777;
-
-    /*
-     * bind() creates the file of a Unix socket with this mode.  The mask
-     * has no effect on a socket of another family.
-     */
-    mask = umask(~access & 0777);
-
-    ret = nxt_socket_bind(task, s, sa);
-
-    (void) umask(mask);
-
-    if (ret != NXT_OK) {
-        goto fail;
-    }
-
-#if (NXT_HAVE_UNIX_DOMAIN)
-
     /*
      * An abstract socket has no file: there is nothing to chown or to
      * unlink, and it has no mode.  The peer credential check in the
@@ -148,18 +141,29 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
      */
 
     if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
-        name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-
         /* The ids were resolved once, in nxt_runtime_controller_socket(). */
-        if (nxt_file_socket_access(name, access, rt->control_uid,
-                                   rt->control_gid)
-            != NXT_OK)
-        {
-            goto listen_fail;
+        ret = nxt_file_socket_bind(s, &sa->u.sockaddr, sa->socklen, access,
+                                   rt->control_uid, rt->control_gid, staged);
+
+        if (ret == NXT_DECLINED) {
+            nxt_socket_close(task, s);
+            staged = 1;
+            goto again;
+        }
+
+        if (ret != NXT_OK) {
+            nxt_alert(task, "bind(%d, %*s) failed %E", s,
+                      (size_t) sa->length, nxt_sockaddr_start(sa), nxt_errno);
+            goto fail;
+        }
+
+    } else
+#endif
+    {
+        if (nxt_socket_bind(task, s, sa) != NXT_OK) {
+            goto fail;
         }
     }
-
-#endif
 
     nxt_debug(task, "listen(%d, %d)", s, ls->backlog);
 
