@@ -31,6 +31,7 @@ use opentelemetry_sdk::trace::{
 };
 use opentelemetry_sdk::Resource;
 use std::ffi::{c_char, CStr, CString};
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -269,6 +270,40 @@ impl<E: SdkSpanExporter> SdkSpanExporter for FailureTrackingExporter<E> {
     }
 }
 
+/// Whether the endpoint names this host: "localhost", 127.0.0.0/8 or [::1].
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+
+    host == "localhost"
+        || ip.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())
+}
+
+/// Build the HTTP client of the exporter.
+///
+/// reqwest takes a proxy from the environment, such as `http_proxy`. A proxy
+/// on another host cannot reach a collector on the loopback interface of this
+/// one, so such a collector is always reached directly. `no_proxy` still
+/// controls the other collectors.
+fn build_http_client(endpoint: &str) -> Result<reqwest::blocking::Client, String> {
+    let mut client = reqwest::blocking::Client::builder().timeout(EXPORT_TIMEOUT);
+
+    if is_loopback_endpoint(endpoint) {
+        client = client.no_proxy();
+    }
+
+    client
+        .build()
+        .map_err(|e| format!("couldn't build otel http client: {e}"))
+}
+
 /// Build the OTLP/HTTP exporter: the blocking reqwest client, no async runtime.
 ///
 /// opentelemetry-otlp 0.33 retries a failed export up to 3 times by default.
@@ -276,8 +311,11 @@ impl<E: SdkSpanExporter> SdkSpanExporter for FailureTrackingExporter<E> {
 /// retries would hold the queue while the collector fails. A failed batch is
 /// counted as failed in /status and dropped.
 fn build_http_exporter(endpoint: String) -> Result<SpanExporter, String> {
+    let client = build_http_client(&endpoint)?;
+
     SpanExporter::builder()
         .with_http()
+        .with_http_client(client)
         .with_endpoint(endpoint)
         .with_protocol(Protocol::HttpBinary)
         .with_timeout(EXPORT_TIMEOUT)
@@ -894,8 +932,33 @@ mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::sync::MutexGuard;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, MutexGuard};
     use std::time::Instant;
+
+    #[test]
+    fn loopback_endpoints() {
+        for url in [
+            "http://127.0.0.1:4318/v1/traces",
+            "http://127.1.2.3/v1/traces",
+            "http://localhost:4318/v1/traces",
+            "http://LOCALHOST:4318/v1/traces",
+            "http://[::1]:4318/v1/traces",
+        ] {
+            assert!(is_loopback_endpoint(url), "{url}");
+        }
+
+        for url in [
+            "http://collector:4318/v1/traces",
+            "http://localhost.example/v1/traces",
+            "http://10.0.0.1:4318/v1/traces",
+            "http://[2001:db8::1]:4318/v1/traces",
+            "not a url",
+        ] {
+            assert!(!is_loopback_endpoint(url), "{url}");
+        }
+    }
 
     /*
      * Count the allocations of one request-path call.
@@ -1274,6 +1337,66 @@ mod tests {
             "is_init() took {elapsed:?} while the provider lock was held"
         );
         assert_eq!(v, 0);
+    }
+
+    /// Answer each connection with an empty 200 and count them.
+    fn count_requests() -> (u16, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU64::new(0));
+        let counter = count.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+
+                counter.fetch_add(1, Ordering::SeqCst);
+
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
+                      Connection: close\r\n\r\n",
+                );
+            }
+        });
+
+        (port, count)
+    }
+
+    #[test]
+    fn loopback_collector_is_reached_without_the_proxy() {
+        const VARS: [&str; 4] = ["http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"];
+
+        // The other tests that build a client hold this lock too.
+        let _serial = serial();
+
+        let (collector_port, collector) = count_requests();
+        let (proxy_port, proxy) = count_requests();
+
+        let saved = VARS.map(std::env::var_os);
+        for var in VARS {
+            std::env::remove_var(var);
+        }
+        std::env::set_var("http_proxy", format!("http://127.0.0.1:{proxy_port}"));
+
+        let local = format!("http://127.0.0.1:{collector_port}/v1/traces");
+        let remote = "http://collector.invalid/v1/traces";
+        let clients = (build_http_client(&local), build_http_client(remote));
+
+        for (var, value) in VARS.iter().zip(saved) {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+        }
+
+        clients.0.unwrap().post(&local).send().unwrap();
+        assert_eq!(collector.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.load(Ordering::SeqCst), 0);
+
+        // The variable was in effect: another collector goes to the proxy.
+        clients.1.unwrap().post(remote).send().unwrap();
+        assert_eq!(proxy.load(Ordering::SeqCst), 1);
     }
 
     #[test]

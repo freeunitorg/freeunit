@@ -147,8 +147,24 @@ the pool memory of the prototype process; the bug had appeared in 1.37.1.
 <change type="change">
 <para>
 the router keeps more freed request memory for the next requests, up to
-464 KiB in each thread with the sizes that it uses; this can save CPU on
+590 KiB in each thread with the sizes that it uses; this can save CPU on
 systems with musl, such as Alpine Linux.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry, spans for a collector on "localhost", 127.0.0.0/8 or [::1]
+were sent to the proxy of the "http_proxy" environment variable, which cannot
+reach it.  They now go directly.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry, the span of an application response that came in one
+message, such as a redirect without a body, had no "unit.application.name" and
+"unit.application.type".
 </para>
 </change>
 
