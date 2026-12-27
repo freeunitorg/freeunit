@@ -1161,6 +1161,12 @@ nxt_proto_setup(nxt_task_t *task, nxt_process_t *process)
         }
     }
 
+    if (nxt_slow_path(setenv(NXT_UNIT_PID_MARK_ENV, "1", 1) != 0)) {
+        nxt_alert(task, "setenv("NXT_UNIT_PID_MARK_ENV") failed %E",
+                  nxt_errno);
+        return NXT_ERROR;
+    }
+
     if (nxt_slow_path(nxt_app_set_environment(app_conf->environment)
                       != NXT_OK))
     {
