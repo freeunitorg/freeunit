@@ -90,6 +90,11 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        stderr does not fail so soon with EAGAIN. When the system refuses the
        larger buffer, unitd logs a notice and the size stays.
 
+    *) Bugfix: on systems with musl, such as Alpine Linux, some application
+       processes could map and unmap the same memory many times in a
+       request, because they inherited the pool memory of the prototype
+       process; the bug had appeared in 1.37.1.
+
     *) Bugfix: on SIGQUIT the router exited at once, so the responses of the
        requests that application processes completed during a graceful stop
        did not reach the clients. Now the router refuses new connections,

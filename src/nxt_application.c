@@ -2211,6 +2211,14 @@ nxt_app_setup(nxt_task_t *task, nxt_process_t *process)
 
     init = nxt_process_init(process);
 
+    /*
+     * The process inherits the pool memory that the prototype keeps for
+     * reuse, more with each process that it forked before.  The application
+     * does not need these blocks, but they take slots in its heap, and with
+     * musl it may then map and unmap memory again and again.
+     */
+    nxt_mp_cluster_cache_drain();
+
     return init->start(task, &process->data);
 }
 
