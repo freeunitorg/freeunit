@@ -35,6 +35,13 @@ enum {
 
 #define NXT_UNIT_INIT_ENV  "NXT_UNIT_INIT"
 
+/*
+ * Set by a unitd whose router reads the sender's pid in a queue mark.  A
+ * language module can be newer than the unitd that loads it, and then the
+ * mark must stay the one byte that this unitd knows.
+ */
+#define NXT_UNIT_PID_MARK_ENV  "NXT_UNIT_PID_MARK"
+
 #define NXT_UNIT_SHARED_PORT_ID  ((uint16_t) 0xFFFFu)
 
 /*
