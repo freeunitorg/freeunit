@@ -770,6 +770,22 @@ application process exited.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+with OpenTelemetry, spans for a collector on "localhost", 127.0.0.0/8 or [::1]
+were sent to the proxy of the "http_proxy" environment variable, which cannot
+reach it.  They now go directly.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry, the span of an application response that came in one
+message, such as a redirect without a body, had no "unit.application.name" and
+"unit.application.type".
+</para>
+</change>
+
 <change type="change">
 <para>
 on Linux, unitd now logs a warning when it changes the mode or the owner of a
