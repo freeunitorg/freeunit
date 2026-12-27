@@ -4,6 +4,8 @@ set -e
 
 WAITLOOPS=5
 SLEEPSEC=1
+# Exists from the start of the initial configuration until all of it is done.
+UNFINISHED=/var/lib/unit/.initial-configuration-unfinished
 
 # The loops below split the file lists on newlines only, with globbing off,
 # so a name with a space or a glob character works.  A newline in a name
@@ -36,9 +38,18 @@ curl_put()
 }
 
 if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
-    if /usr/bin/find "/var/lib/unit/" -mindepth 1 -print -quit 2>/dev/null | /bin/grep -q .; then
+    if /usr/bin/find "/var/lib/unit/" -mindepth 1 ! -path "$UNFINISHED" -print -quit 2>/dev/null | /bin/grep -q .; then
         echo "$0: /var/lib/unit/ is not empty, skipping initial configuration..."
+        if [ -e "$UNFINISHED" ]; then
+            echo "$0: Warning: the initial configuration did not finish; Unit starts with only what was stored before it stopped"
+            echo "$0: Warning: check the configuration, then remove $UNFINISHED (docker exec CONTAINER rm $UNFINISHED); Unit 1.39 will not start while this file exists"
+        fi
     else
+        if [ -e "$UNFINISHED" ]; then
+            echo "$0: Warning: the previous initial configuration did not finish and /var/lib/unit/ holds nothing from it, running it again"
+        fi
+        echo > "$UNFINISHED" || echo "$0: Warning: cannot write $UNFINISHED; a failure of the initial configuration will not be reported at the next start"
+
         echo "$0: Launching Unit daemon to perform initial configuration..."
         /usr/sbin/$1 --control unix:/var/run/control.unit.sock
 
@@ -107,6 +118,8 @@ if [ "$1" = "unitd" ] || [ "$1" = "unitd-debug" ]; then
             echo "$0: /docker-entrypoint.d/ is empty, creating 'welcome' configuration..."
             curl_put /usr/share/unit/welcome/welcome.json "config"
         fi
+
+        rm -f "$UNFINISHED" || echo "$0: Warning: cannot remove $UNFINISHED"
 
         echo "$0: Stopping Unit daemon after initial configuration..."
         kill -TERM "$(/bin/cat /var/run/unit.pid)"
