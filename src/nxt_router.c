@@ -10758,6 +10758,10 @@ nxt_router_process_http_request(nxt_task_t *task, nxt_http_request_t *r,
     req_rpc_data->request = r;
     r->req_rpc_data = req_rpc_data;
 
+#if (NXT_HAVE_OTEL)
+    nxt_otel_request_app(r, conf->app);
+#endif
+
     if (r->last != NULL) {
         r->last->completion_handler = nxt_router_http_request_done;
     }
