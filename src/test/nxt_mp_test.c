@@ -489,9 +489,9 @@ nxt_mp_cluster_cache_test_child(void *data)
                    "clusters allocated %ui clusters, not 1", n);
 
     /*
-     * 5. The cache has five bins: the headers of the pools and clusters of
-     *    256, 512, 1024 and 2048 bytes take them, and no 4096-byte cluster
-     *    finds room.
+     * 5. The cache has six bins: the headers of the pools and clusters of
+     *    256, 512, 1024, 2048 and 3072 bytes take them, and no 4096-byte
+     *    cluster finds room.
      */
 
     nxt_mp_cluster_cache_drain();
@@ -501,6 +501,7 @@ nxt_mp_cluster_cache_test_child(void *data)
                    && nxt_mp_cc_churn(512, 2, &n) == NXT_OK
                    && nxt_mp_cc_churn(1024, 2, &n) == NXT_OK
                    && nxt_mp_cc_churn(2048, 2, &n) == NXT_OK
+                   && nxt_mp_cc_churn(3072, 2, &n) == NXT_OK
                    && nxt_mp_cc_churn(4096, 2, &n) == NXT_OK
                    && nxt_mp_cc_churn(4096, 2, &n) == NXT_OK,
                    "mp cluster cache test: churn failed");
@@ -577,7 +578,7 @@ nxt_mp_cluster_cache_test_child(void *data)
                    "cached memory");
 
     /*
-     * An allocation that does not fit in 2048 bytes takes 4096 bytes.  It
+     * An allocation that does not fit in 2304 bytes takes 4096 bytes.  It
      * leaves the 2048-byte block in the cache, and the other way round.  2800
      * bytes are the header fields of a response with about 30 of them.
      */
@@ -604,13 +605,35 @@ nxt_mp_cluster_cache_test_child(void *data)
 
     nxt_mp_free(mp, p);
 
+    /*
+     * The read buffer of an HTTP/1 connection takes 2304 bytes, not one of
+     * the cached blocks of 2048 or of 4096 bytes.
+     */
+
+    p = nxt_mp_alloc(mp, 2120);
+
+    NXT_TEST_CHECK(thr->log,
+                   p != NULL && nxt_mp_test_cluster_cache_count() == 2,
+                   "mp cluster cache test: a 2120-byte allocation took a "
+                   "block of another size");
+
+    nxt_mp_free(mp, p);
+
+    NXT_TEST_CHECK(thr->log,
+                   nxt_mp_test_cluster_cache_count() == 3
+                   && nxt_mp_alloc(mp, 2250) == p,
+                   "mp cluster cache test: a 2250-byte allocation did not "
+                   "take the 2304-byte block");
+
+    nxt_mp_free(mp, p);
+
     p = nxt_mp_alloc(mp, 5000);
 
     NXT_TEST_CHECK(thr->log, p != NULL, "mp cluster cache test: alloc");
 
     nxt_mp_free(mp, p);
 
-    NXT_TEST_CHECK(thr->log, nxt_mp_test_cluster_cache_count() == 2,
+    NXT_TEST_CHECK(thr->log, nxt_mp_test_cluster_cache_count() == 3,
                    "mp cluster cache test: a 5000-byte allocation used the "
                    "cache");
 
