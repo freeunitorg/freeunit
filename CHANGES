@@ -99,6 +99,14 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        requests, up to 464 KiB in each thread with the sizes that it uses;
        this can save CPU on systems with musl, such as Alpine Linux.
 
+    *) Bugfix: with OpenTelemetry, spans for a collector on "localhost",
+       127.0.0.0/8 or [::1] were sent to the proxy of the "http_proxy"
+       environment variable, which cannot reach it. They now go directly.
+
+    *) Bugfix: with OpenTelemetry, the span of an application response that
+       came in one message, such as a redirect without a body, had no
+       "unit.application.name" and "unit.application.type".
+
 
 Changes with FreeUnit 1.37.3                                     27 Nov 2026
 
