@@ -450,6 +450,8 @@ static void nxt_router_req_headers_ack_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, nxt_request_rpc_data_t *req_rpc_data);
 static void nxt_router_listen_socket_release(nxt_task_t *task,
     nxt_socket_conf_t *skcf);
+static void nxt_router_listen_socket_lost(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg, nxt_sockaddr_t *sa);
 static void nxt_router_listen_socket_unlink(nxt_task_t *task,
     nxt_sockaddr_t *sa);
 
@@ -3008,6 +3010,9 @@ fail:
 
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                            b->completion_handler, task, b, b->parent);
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, 0, NULL);
     }
 }
 
@@ -5622,14 +5627,7 @@ nxt_router_listen_socket_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_debug(task, "%*s", out->mem.free - out->mem.pos, out->mem.pos);
 #endif
 
-    /*
-     * An error of main has a message.  Without one, the socket was made but
-     * its descriptor did not arrive: remove its file.
-     */
-    if (msg->size == 0) {
-        nxt_router_listen_socket_unlink(task,
-                                        rpc->socket_conf->listen->sockaddr);
-    }
+    nxt_router_listen_socket_lost(task, msg, rpc->socket_conf->listen->sockaddr);
 
     nxt_router_conf_error(task, tmcf);
 }
@@ -5931,6 +5929,47 @@ nxt_router_test_http_request_error(nxt_task_t *task, void *obj, void *data)
 #endif
 
 
+/*
+ * "processes": {"max"} is a soft limit for processes that do not exit after a
+ * QUIT: say so when it is passed, once until the last of them has exited.
+ * Called after a new process is counted.  The counters are atomic and the
+ * caller need not hold app->mutex.
+ */
+
+static void
+nxt_router_app_check_max(nxt_task_t *task, nxt_app_t *app)
+{
+    uint32_t  processes, lingering;
+
+    processes = nxt_atomic_load(&app->processes);
+    lingering = nxt_atomic_load(&app->lingering_processes);
+
+    if (nxt_slow_path(lingering != 0
+                      && processes + lingering > app->max_processes
+                      && nxt_atomic_cmp_set(&app->max_warned, 0, 1)))
+    {
+        nxt_log(task, NXT_LOG_WARN, "app '%V' runs %uD processes, more than "
+                "\"processes\": {\"max\": %uD}: %uD of them have not exited "
+                "after a QUIT. A later version will keep to the limit",
+                &app->name, processes + lingering, app->max_processes,
+                lingering);
+    }
+}
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_router_idle_quit_test.c. */
+
+void
+nxt_router_test_app_check_max(nxt_task_t *task, nxt_app_t *app)
+{
+    nxt_router_app_check_max(task, app);
+}
+
+#endif
+
+
 static void
 nxt_router_app_prefork_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data)
@@ -5976,6 +6015,8 @@ nxt_router_app_prefork_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_atomic_fetch_add(&app->pending_processes, -1);
     nxt_atomic_fetch_add(&app->processes, 1);
     nxt_atomic_fetch_add(&app->idle_processes, 1);
+
+    nxt_router_app_check_max(task, app);
 
     engine = task->thread->engine;
 
@@ -6928,6 +6969,14 @@ nxt_router_test_listen_socket_create(nxt_task_t *task, nxt_joint_job_t *job,
 
 
 void
+nxt_router_test_listen_socket_lost(nxt_task_t *task, nxt_port_recv_msg_t *msg,
+    nxt_sockaddr_t *sa)
+{
+    nxt_router_listen_socket_lost(task, msg, sa);
+}
+
+
+void
 nxt_router_test_listen_socket_update(nxt_task_t *task, nxt_joint_job_t *job,
     nxt_socket_conf_joint_t *joint)
 {
@@ -7188,6 +7237,22 @@ nxt_router_listen_socket_release(nxt_task_t *task, nxt_socket_conf_t *skcf)
     nxt_router_listen_socket_unlink(task, ls->sockaddr);
 
     nxt_free(ls);
+}
+
+
+/*
+ * An error without a message: the socket was made, but its descriptor did not
+ * arrive, so its file is removed.  The reply port is 1 if main could not make
+ * the socket and had no memory for the message.
+ */
+
+static void
+nxt_router_listen_socket_lost(nxt_task_t *task, nxt_port_recv_msg_t *msg,
+    nxt_sockaddr_t *sa)
+{
+    if (msg->size == 0 && msg->port_msg.reply_port == 0) {
+        nxt_router_listen_socket_unlink(task, sa);
+    }
 }
 
 
@@ -8327,6 +8392,8 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     nxt_atomic_fetch_add(&app->processes, 1);
     nxt_port_hash_add(&app->port_hash, port);
     nxt_atomic_fetch_add(&app->port_hash_count, 1);
+
+    nxt_router_app_check_max(task, app);
 
     nxt_thread_mutex_unlock(&app->mutex);
 
@@ -9538,7 +9605,12 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
         nxt_router_app_spare_rebalance(task, app, port);
     }
 
-    if (!slot_free) {
+    if (slot_free) {
+        if (nxt_atomic_fetch_add(&app->lingering_processes, -1) == 1) {
+            (void) nxt_atomic_cmp_set(&app->max_warned, 1, 0);
+        }
+
+    } else {
         nxt_atomic_fetch_add(&app->processes, -1);
     }
 
@@ -10187,6 +10259,7 @@ nxt_router_app_quit_slot_free(nxt_app_t *app, nxt_port_t *port)
     nxt_atomic_xchg(&port->quit_sent, NXT_PORT_QUIT_SLOT_FREE);
 
     nxt_atomic_fetch_add(&app->processes, -1);
+    nxt_atomic_fetch_add(&app->lingering_processes, 1);
     nxt_atomic_fetch_add(&app->port_hash_count,
                          (nxt_atomic_int_t) port->active_requests - readers);
 }

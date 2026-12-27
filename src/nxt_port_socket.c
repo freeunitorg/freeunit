@@ -48,6 +48,7 @@ static nxt_int_t nxt_port_socket_send(nxt_task_t *task, nxt_port_t *port,
 static nxt_int_t nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     nxt_port_send_msg_t *msg, nxt_bool_t skip_backlogged);
 static nxt_port_send_msg_t *nxt_port_msg_alloc(const nxt_port_send_msg_t *m);
+static nxt_port_send_msg_t *nxt_port_msg_reserve(const nxt_port_send_msg_t *m);
 static nxt_int_t nxt_port_msg_dup_fds(nxt_port_send_msg_t *msg);
 static void nxt_port_drop_ahead(nxt_port_t *port);
 static nxt_int_t nxt_port_write_msgs(nxt_task_t *task, void *obj,
@@ -87,6 +88,13 @@ static void nxt_port_retry_handler(nxt_task_t *task, void *obj, void *data);
 static void nxt_port_rearm_work_handler(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_port_error_handler(nxt_task_t *task, void *obj, void *data);
+
+
+#define NXT_PORT_RESERVED_MSGS  16
+
+/* See nxt_port_msg_reserve(). */
+static nxt_port_send_msg_t  nxt_port_reserved_msgs[NXT_PORT_RESERVED_MSGS];
+static nxt_atomic_t         nxt_port_reserved_busy[NXT_PORT_RESERVED_MSGS];
 
 #if (NXT_TESTS)
 static nxt_uint_t  nxt_port_test_msg_alloc_failure_count;
@@ -244,10 +252,26 @@ nxt_port_write_close(nxt_port_t *port)
 }
 
 
+nxt_inline nxt_bool_t
+nxt_port_msg_is_reserved(const nxt_port_send_msg_t *msg)
+{
+    /* Addresses as integers: a message from the heap is another object. */
+    return (uintptr_t) msg - (uintptr_t) nxt_port_reserved_msgs
+           < sizeof(nxt_port_reserved_msgs);
+}
+
+
 static void
 nxt_port_release_send_msg(nxt_port_send_msg_t *msg)
 {
     if (msg->allocated) {
+
+        if (nxt_slow_path(nxt_port_msg_is_reserved(msg))) {
+            nxt_atomic_store_release(&nxt_port_reserved_busy[
+                                          msg - nxt_port_reserved_msgs], 0);
+            return;
+        }
+
         nxt_free(msg);
     }
 }
@@ -638,6 +662,17 @@ nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     } else {
         msg = nxt_port_msg_alloc(msg);
 
+        /*
+         * A port without a descriptor is closed.  It would keep a static
+         * message, because nxt_port_close() has given them back already.
+         */
+        if (nxt_slow_path(msg != NULL && port->pair[1] == -1
+                          && nxt_port_msg_is_reserved(msg)))
+        {
+            nxt_port_release_send_msg(msg);
+            msg = NULL;
+        }
+
         if (nxt_fast_path(msg != NULL)) {
             nxt_queue_insert_tail(&port->messages, &msg->link);
 
@@ -675,13 +710,13 @@ nxt_port_msg_alloc(const nxt_port_send_msg_t *m)
 #if (NXT_TESTS)
     if (nxt_slow_path(nxt_port_test_msg_alloc_failure_count != 0)) {
         nxt_port_test_msg_alloc_failure_count--;
-        return NULL;
+        return nxt_port_msg_reserve(m);
     }
 #endif
 
     msg = nxt_malloc(sizeof(nxt_port_send_msg_t));
     if (nxt_slow_path(msg == NULL)) {
-        return NULL;
+        return nxt_port_msg_reserve(m);
     }
 
     *msg = *m;
@@ -718,6 +753,81 @@ nxt_port_msg_alloc(const nxt_port_send_msg_t *m)
     }
 
     return msg;
+}
+
+
+/*
+ * An answer that ends an RPC must not depend on free memory: if it is lost,
+ * the peer waits for ever.  An answer without a buffer and a descriptor fits
+ * in one of a few static messages.  Any thread can take or release one.
+ */
+
+static nxt_port_send_msg_t *
+nxt_port_msg_reserve(const nxt_port_send_msg_t *m)
+{
+    nxt_uint_t           i;
+    nxt_port_send_msg_t  *msg;
+
+    if ((m->port_msg.type != _NXT_PORT_MSG_RPC_ERROR
+         && m->port_msg.type != _NXT_PORT_MSG_RPC_READY)
+        || m->buf != NULL || nxt_port_msg_has_fd(m))
+    {
+        return NULL;
+    }
+
+    for (i = 0; i < NXT_PORT_RESERVED_MSGS; i++) {
+
+        if (nxt_atomic_cmp_set(&nxt_port_reserved_busy[i], 0, 1)) {
+            msg = &nxt_port_reserved_msgs[i];
+
+            *msg = *m;
+            msg->allocated = 1;
+
+            return msg;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Nothing sends the messages of a closed port any more.  The static ones are
+ * given back.  A process also inherits them with the port at fork(): it gives
+ * them back if it closes that port, and else they stay taken there.
+ *
+ * An application port in the router is not closed here, because another engine
+ * can be writing to it.  It has a queue, so it does not take a static message.
+ * The port of the controller, the other one that the router answers, is closed
+ * on the engine that sends its messages, so none of them is being sent now.
+ */
+
+void
+nxt_port_release_reserved_msgs(nxt_task_t *task, nxt_port_t *port)
+{
+    int                  use_delta;
+    nxt_port_send_msg_t  *msg;
+
+    use_delta = 0;
+
+    nxt_thread_mutex_lock(&port->write_mutex);
+
+    nxt_queue_each(msg, &port->messages, nxt_port_send_msg_t, link) {
+
+        if (nxt_port_msg_is_reserved(msg)) {
+            nxt_queue_remove(&msg->link);
+            use_delta--;
+
+            nxt_port_release_send_msg(msg);
+        }
+
+    } nxt_queue_loop;
+
+    nxt_thread_mutex_unlock(&port->write_mutex);
+
+    if (use_delta != 0) {
+        nxt_port_use(task, port, use_delta);
+    }
 }
 
 

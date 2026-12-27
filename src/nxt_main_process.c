@@ -1532,8 +1532,14 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * The worker waits for a reply on the port that main took.  If no
      * RPC_READY went out, send it RPC_ERROR there, as for a refusal.
      */
-    if (nxt_slow_path(!replied && taken)) {
-        nxt_main_process_whoami_refuse(task, port->pair[1], msg, pprocess);
+    if (nxt_slow_path(!replied)) {
+        if (taken) {
+            nxt_main_process_whoami_refuse(task, port->pair[1], msg,
+                                           pprocess);
+        } else {
+            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                         -1, msg->port_msg.stream, 0, NULL);
+        }
     }
 
 fail:
@@ -1585,8 +1591,9 @@ nxt_main_process_whoami_ready(nxt_task_t *task, nxt_port_t *port,
  * was created by the prototype that the message names, as a worker's port
  * is (nxt_process_start()).  Elsewhere the sender is not told.
  *
- * The message is one header with no payload, sent once and not queued: the
- * descriptor is not a port of main, and it is closed right after this call.
+ * The message is one header with no payload, sent once and not queued.  A
+ * socket that came with the WHOAMI is not a port of main, and it is closed
+ * right after this call.  A port that main has just taken is still empty.
  * The send does not block, so that a sender cannot stall main.  If the send
  * fails, the sender is not told; main logs that.
  */
@@ -1940,6 +1947,9 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
              */
             (void) nxt_file_redirect(file, new_file[n].fd);
 
+            /* After the redirect a notice goes to the new main log. */
+            nxt_file_pipe_grow(task, file);
+
             n++;
 
         } nxt_list_loop;
@@ -2224,6 +2234,7 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_buf_t               *b, *out;
     nxt_port_t              *port;
     nxt_sockaddr_t          *sa;
+    nxt_port_id_t           no_socket;
     nxt_port_msg_type_t     type;
     nxt_listening_socket_t  ls;
     u_char                  message[2048];
@@ -2289,8 +2300,15 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         type = NXT_PORT_MSG_RPC_ERROR;
     }
 
+    /*
+     * An error may have to go without a message.  No reply is expected to it,
+     * so its reply port tells the router if there is no socket: 1.  With 0 the
+     * router asks to remove the file of the socket.
+     */
+    no_socket = (ls.socket == -1);
+
     if (nxt_port_socket_write(task, port, type, ls.socket, msg->port_msg.stream,
-                              0, out)
+                              no_socket, out)
         != NXT_OK)
     {
         /*
@@ -2312,6 +2330,9 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
                                out->completion_handler, task, out,
                                out->parent);
         }
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, no_socket, NULL);
     }
 }
 
@@ -3984,6 +4005,10 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
                             NXT_FILE_OWNER_ACCESS);
 
+        if (ret == NXT_OK) {
+            nxt_file_pipe_grow(task, &file);
+        }
+
     } else {
         nxt_alert(task, "incorrect message to open an access log");
         ret = NXT_ERROR;
@@ -3999,15 +4024,19 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_fast_path(port != NULL)) {
         if (nxt_port_socket_write(task, port, type, file.fd,
                                   msg->port_msg.stream, 0, NULL)
-            != NXT_OK
-            && file.fd != -1)
+            != NXT_OK)
         {
             /*
              * Port layer never took ownership of the fd (e.g. malloc
              * failure inside nxt_port_msg_alloc); close it explicitly to
              * avoid leaking the open file in the main process.
              */
-            nxt_file_close(task, &file);
+            if (file.fd != -1) {
+                nxt_file_close(task, &file);
+            }
+
+            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                         -1, msg->port_msg.stream, 0, NULL);
         }
 
     } else if (file.fd != -1) {
