@@ -488,6 +488,11 @@ static void nxt_router_http_request_error(nxt_task_t *task, void *obj,
 static void nxt_router_http_request_done(nxt_task_t *task, void *obj,
     void *data);
 
+static void nxt_router_request_sent(nxt_request_rpc_data_t *req_rpc_data);
+static nxt_bool_t nxt_router_request_held(
+    nxt_request_rpc_data_t *req_rpc_data);
+static nxt_bool_t nxt_router_app_redispatch(nxt_task_t *task,
+    nxt_request_rpc_data_t *req_rpc_data);
 static void nxt_router_app_requeue_handler(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_app_resend_post(nxt_task_t *task, nxt_app_t *app);
@@ -1584,7 +1589,8 @@ nxt_inline nxt_bool_t
 nxt_router_msg_cancel(nxt_task_t *task, nxt_request_rpc_data_t *req_rpc_data)
 {
     nxt_buf_t       *b, *next;
-    nxt_bool_t      cancelled;
+    nxt_bool_t      cancelled, orphan;
+    nxt_port_t      *app_port;
     nxt_msg_info_t  *msg_info;
 
     msg_info = &req_rpc_data->msg_info;
@@ -1594,6 +1600,23 @@ nxt_router_msg_cancel(nxt_task_t *task, nxt_request_rpc_data_t *req_rpc_data)
     }
 
     cancelled = nxt_router_msg_retract(task, req_rpc_data);
+
+    /*
+     * nxt_router_app_port_close() leaves the headers of a request with a body
+     * in a file to the router.  If their process is gone, nobody else releases
+     * them after they are passed on below.
+     */
+    app_port = req_rpc_data->app_port;
+
+    orphan = msg_info->body_fd != -1
+             && req_rpc_data->app != NULL
+             && app_port != NULL
+             && app_port->id != NXT_SHARED_PORT_ID
+             && nxt_buf_is_port_mmap(msg_info->buf)
+             && nxt_port_mmap_holder_gone(msg_info->buf->parent,
+                                          app_port->pid);
+
+    nxt_router_request_sent(req_rpc_data);
 
     for (b = msg_info->buf; b != NULL; b = next) {
         next = b->next;
@@ -1607,6 +1630,10 @@ nxt_router_msg_cancel(nxt_task_t *task, nxt_request_rpc_data_t *req_rpc_data)
     }
 
     msg_info->buf = NULL;
+
+    if (orphan) {
+        nxt_port_mmaps_reclaim(task, &req_rpc_data->app->outgoing);
+    }
 
     return cancelled;
 }
@@ -7634,9 +7661,11 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
     int                 res;
     nxt_app_t           *app;
     nxt_buf_t           *b, *next;
-    nxt_bool_t          start_process, unlinked;
+    nxt_bool_t          start_process, unlinked, held;
     nxt_port_t          *app_port, *main_app_port;
     nxt_http_request_t  *r;
+
+    held = 0;
 
     nxt_debug(task, "stream #%uD: got ack from %PI:%d",
               req_rpc_data->stream,
@@ -7696,8 +7725,16 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
     b = req_rpc_data->msg_info.buf;
 
     if (b != NULL) {
-        /* Only now it is known which process took it from the shared queue. */
-        nxt_port_mmap_buf_sent(app_port, b);
+        /*
+         * Only now it is known which process took it from the shared queue.
+         * With the body in a file, the request can still go to another
+         * process, see nxt_router_app_redispatch(): then the router keeps
+         * the memory for itself, and passes it on in
+         * nxt_router_request_sent().
+         */
+        if (req_rpc_data->msg_info.body_fd == -1) {
+            nxt_port_mmap_buf_sent(app_port, b);
+        }
 
         /* First buffer is already sent.  Start from second. */
         b = b->next;
@@ -7738,14 +7775,30 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
                 b = next;
             }
 
-            nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
+            /*
+             * The process died right after it had sent the acknowledgement:
+             * its end of the port is closed.  A request that it only held
+             * waits here for the REMOVE_PID of the process, which comes
+             * after every engine has read its port, and
+             * nxt_router_app_redispatch() then sends it again.  The timer
+             * below is the bound if no REMOVE_PID comes.
+             */
+            held = (nxt_socket_error_level(app_port->socket.error)
+                    == NXT_LOG_INFO)
+                   && nxt_router_request_held(req_rpc_data);
+
+            if (!held) {
+                nxt_http_request_error(task, r,
+                                       NXT_HTTP_INTERNAL_SERVER_ERROR);
+            }
         }
     }
 
-    if (app->timeout != 0) {
+    if (app->timeout != 0 || held) {
         r->timer.handler = nxt_router_app_timeout;
         r->timer_data = req_rpc_data;
-        nxt_timer_add(task->thread->engine, &r->timer, app->timeout);
+        nxt_timer_add(task->thread->engine, &r->timer,
+                      nxt_router_app_ack_deadline(app));
 
     } else {
         /* The acknowledgement deadline is met; nothing bounds the rest. */
@@ -7794,6 +7847,15 @@ nxt_router_response_error_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
      */
     nxt_router_app_abandoned_settle(task, req_rpc_data);
 
+    if (msg->port_msg.type == _NXT_PORT_MSG_REMOVE_PID
+        && nxt_router_app_redispatch(task, req_rpc_data))
+    {
+        /* The registration stays: nxt_port_rpc_remove_peer(). */
+        msg->port_msg.last = 0;
+
+        return;
+    }
+
     /*
      * nxt_router_app_port_close() has done this already.  But this engine
      * could send more to the process until now, so do it again if it did.
@@ -7801,6 +7863,8 @@ nxt_router_response_error_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     if (msg->port_msg.type == _NXT_PORT_MSG_REMOVE_PID
         && req_rpc_data->app != NULL)
     {
+        nxt_router_request_sent(req_rpc_data);
+
         nxt_port_mmaps_reclaim(task, &req_rpc_data->app->outgoing);
     }
 
@@ -9542,6 +9606,177 @@ nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data)
     if (!parked) {
         nxt_mp_release(r->mem_pool);
     }
+}
+
+
+/* libunit has marked the request, see nxt_unit_request_hold(). */
+
+static nxt_bool_t
+nxt_router_request_held(nxt_request_rpc_data_t *req_rpc_data)
+{
+    nxt_buf_t           *buf;
+    nxt_unit_request_t  *req;
+    nxt_http_request_t  *r;
+
+    buf = req_rpc_data->msg_info.buf;
+    r = req_rpc_data->request;
+
+    /*
+     * Only a body in a file.  The rest of a body in memory, longer than one
+     * segment, goes to the worker with the shared memory that it takes, and
+     * cannot be sent again.
+     */
+    if (buf == NULL
+        || r == NULL
+        || req_rpc_data->msg_info.body_fd == -1
+        || req_rpc_data->app == NULL
+        || req_rpc_data->app_port == NULL
+        || req_rpc_data->app_port->id == NXT_SHARED_PORT_ID)
+    {
+        return 0;
+    }
+
+    req = (nxt_unit_request_t *) buf->mem.start;
+
+    /*
+     * The process can have released the memory, and another request can use
+     * it now.  The mark is read first: see the order in
+     * nxt_port_mmap_buf_held().  The whole byte is compared, because a debug
+     * build fills released memory with 0xA5, which has the bit of the mark.
+     */
+    return nxt_atomic_load_acquire(&req->tls)
+           == (r->tls | NXT_UNIT_REQUEST_HELD)
+           && nxt_port_mmap_buf_held(buf);
+}
+
+
+/*
+ * The request cannot go to another process any more: the memory of the
+ * headers belongs to the process that acknowledged it.
+ */
+
+static void
+nxt_router_request_sent(nxt_request_rpc_data_t *req_rpc_data)
+{
+    nxt_buf_t   *buf;
+    nxt_port_t  *app_port;
+
+    buf = req_rpc_data->msg_info.buf;
+    app_port = req_rpc_data->app_port;
+
+    if (buf != NULL && app_port != NULL && app_port->id != NXT_SHARED_PORT_ID) {
+        nxt_port_mmap_buf_sent(app_port, buf);
+    }
+}
+
+
+/*
+ * The process that acknowledged the request died.  libunit marks a request
+ * that it holds until the body comes (nxt_unit_request_hold()): no
+ * application code has seen it, so it goes to another process, whatever its
+ * method.  Without the mark the application may have run the request, and
+ * the caller answers 503.
+ *
+ * REMOVE_PID comes also for the live processes of a prototype that died, and
+ * a child that the process forked can go on in its place.  Either can still
+ * run the request, so then it stays with them.  Only the locks of Linux show
+ * that no child lives, so on the other systems every request stays.
+ *
+ * nxt_port_mmaps_reclaim() leaves the headers chunk alone, because the
+ * router has not passed it on, see nxt_router_request_sent().  So with the
+ * mark, in memory that is still of this request, the chunk is intact.  The
+ * body file is still open here: a worker gets a duplicate of the descriptor,
+ * and one that only held the request has not read from it.
+ *
+ * From here on the request is like one that was retracted from the shared
+ * queue, and nxt_router_app_resend() does the rest: it starts a process if
+ * none is left, and tries again when the queue is full.
+ *
+ * An application whose processes all die at once, whatever they run, must not
+ * keep the router busy with starts for one request.  Hence the limit.
+ */
+
+#define NXT_ROUTER_REDISPATCH_MAX    8
+
+
+static nxt_bool_t
+nxt_router_app_redispatch(nxt_task_t *task,
+    nxt_request_rpc_data_t *req_rpc_data)
+{
+    nxt_app_t           *app;
+    nxt_buf_t           *buf;
+    nxt_port_t          *port;
+    nxt_unit_request_t  *req;
+    nxt_http_request_t  *r;
+
+    r = req_rpc_data->request;
+
+    if (r == NULL || r->error || r->header_sent
+        || task->thread->engine->shutdown
+        || req_rpc_data->redispatched == NXT_ROUTER_REDISPATCH_MAX
+        || !nxt_router_request_held(req_rpc_data))
+    {
+        return 0;
+    }
+
+    app = req_rpc_data->app;
+    port = req_rpc_data->app_port;
+    buf = req_rpc_data->msg_info.buf;
+
+    if (!nxt_port_mmap_holder_gone(buf->parent, port->pid)) {
+        return 0;
+    }
+
+    /*
+     * The mark again, now that nobody can write it: a process that was alive
+     * at the first look can have started the request and died since.
+     */
+    if (!nxt_router_request_held(req_rpc_data)) {
+        return 0;
+    }
+
+    req_rpc_data->redispatched++;
+
+    req = (nxt_unit_request_t *) buf->mem.start;
+    nxt_atomic_store(&req->tls, req->tls & ~NXT_UNIT_REQUEST_HELD);
+
+    nxt_log(task, NXT_LOG_NOTICE, "app '%V': process %PI died before it "
+            "started stream #%uD, the request goes to another process",
+            &app->name, port->pid, req_rpc_data->stream);
+
+    /* As nxt_request_rpc_data_unlink() does; the request keeps the app. */
+    nxt_router_app_port_release(task, app, port, req_rpc_data->apr_action);
+
+    nxt_thread_mutex_lock(&app->mutex);
+
+    port = app->shared_port;
+    nxt_port_inc_use(port);
+
+    nxt_atomic_fetch_add(&app->active_requests, 1);
+
+    nxt_thread_mutex_unlock(&app->mutex);
+
+    req_rpc_data->app_port = port;
+    req_rpc_data->apr_action = NXT_APR_REQUEST_FAILED;
+    req_rpc_data->rpc_cancel = 1;
+    req_rpc_data->msg_info.cancel = NXT_MSG_RETRACTED;
+    req_rpc_data->claimed_expired = 0;
+    req_rpc_data->resend_retries = 0;
+
+    if (app->timeout == 0) {
+        /* The acknowledgement disarmed it, see nxt_router_app_port_get(). */
+        r->timer.handler = nxt_router_app_timeout;
+        r->timer_data = req_rpc_data;
+
+        nxt_timer_add(task->thread->engine, &r->timer, NXT_APP_ACK_TIMEOUT);
+    }
+
+    /* The reference of the link, see nxt_router_app_port_get(). */
+    nxt_mp_retain(r->mem_pool);
+
+    nxt_router_app_resend(task, r);
+
+    return 1;
 }
 
 

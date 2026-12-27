@@ -898,6 +898,34 @@ nxt_port_mmap_buf_sent(nxt_port_t *port, nxt_buf_t *b)
 }
 
 
+/*
+ * The first chunk of "b", not yet passed on, is still of "b": the receiver can
+ * release a chunk, and then it can be taken again.  A released chunk is free,
+ * and a chunk that was taken again has another holder.  The holder is written
+ * before the chunk is filled and sent, so a reader that has seen what a
+ * receiver wrote there, with an acquire load, sees the new holder too.
+ */
+
+nxt_bool_t
+nxt_port_mmap_buf_held(nxt_buf_t *b)
+{
+    nxt_chunk_id_t           c;
+    nxt_port_mmap_handler_t  *mmap_handler;
+
+    mmap_handler = b->parent;
+
+    if (nxt_slow_path(mmap_handler->holders == NULL)) {
+        return 0;
+    }
+
+    c = nxt_port_mmap_chunk_id(mmap_handler->hdr, b->mem.start);
+
+    return nxt_port_mmap_get_chunk_busy(mmap_handler->hdr->free_map, c)
+           && nxt_atomic_load(&mmap_handler->holders[c])
+              == (nxt_atomic_uint_t) b;
+}
+
+
 #if (NXT_LINUX && defined F_OFD_SETLK)
 #define NXT_PORT_MMAP_LOCK  1
 #endif
@@ -921,6 +949,8 @@ nxt_port_mmap_lock(nxt_fd_t fd, int cmd, struct flock *fl, short type,
     return fcntl(fd, cmd, fl);
 }
 
+#endif
+
 
 /*
  * The pid is checked, because REMOVE_PID comes also for the live workers of a
@@ -928,21 +958,35 @@ nxt_port_mmap_lock(nxt_fd_t fd, int cmd, struct flock *fl, short type,
  * same pid can have chunks of a segment that it did not map yet.
  */
 
-static nxt_bool_t
+nxt_bool_t
 nxt_port_mmap_holder_gone(nxt_port_mmap_handler_t *mmap_handler, nxt_pid_t pid)
 {
+#if (NXT_PORT_MMAP_LOCK)
     struct flock  fl;
+#endif
 
     if (kill(pid, 0) == 0 || nxt_errno != ESRCH) {
         return 0;
     }
 
-    return nxt_port_mmap_lock(mmap_handler->fd, F_OFD_GETLK, &fl, F_WRLCK, pid)
-           == 0
+#if (NXT_PORT_MMAP_LOCK)
+
+    /* Without the lock of some process, a live child of it is not seen. */
+
+    return !mmap_handler->unlocked
+           && nxt_port_mmap_lock(mmap_handler->fd, F_OFD_GETLK, &fl, F_WRLCK,
+                                 pid)
+              == 0
            && fl.l_type == F_UNLCK;
-}
+
+#else
+
+    /* Without the locks nothing shows that no child lives. */
+
+    return 0;
 
 #endif
+}
 
 
 /*

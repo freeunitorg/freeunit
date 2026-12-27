@@ -32,6 +32,9 @@ nxt_int_t nxt_port_mmap_increase_buf(nxt_task_t *task, nxt_port_mmaps_t *mmaps,
  */
 void nxt_port_mmap_buf_sent(nxt_port_t *port, nxt_buf_t *b);
 
+/* The first chunk of "b" was not released, nor taken for another buffer. */
+nxt_bool_t nxt_port_mmap_buf_held(nxt_buf_t *b);
+
 /*
  * A descriptor of the outgoing segment for process "pid", which the caller
  * closes, or -1.  After -1 the descriptor of the segment itself can be sent,
@@ -40,6 +43,14 @@ void nxt_port_mmap_buf_sent(nxt_port_t *port, nxt_buf_t *b);
  */
 nxt_fd_t nxt_port_mmap_fd_dup(nxt_task_t *task,
     nxt_port_mmap_handler_t *mmap_handler, nxt_pid_t pid);
+
+/*
+ * Process "pid" does not exist, and no child of it has the segment mapped.
+ * Where the second part cannot be known, the result is 0, see
+ * nxt_port_mmap_fd_dup().
+ */
+nxt_bool_t nxt_port_mmap_holder_gone(nxt_port_mmap_handler_t *mmap_handler,
+    nxt_pid_t pid);
 
 /* Releases the chunks that processes which died still have. */
 void nxt_port_mmaps_reclaim(nxt_task_t *task, nxt_port_mmaps_t *mmaps);
