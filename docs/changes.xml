@@ -177,6 +177,20 @@ message, such as a redirect without a body, had no "unit.application.name" and
 </para>
 </change>
 
+<change type="change">
+<para>
+a "wasm-wasi-component" application compiles its component once, in its
+prototype process, and the application processes share the compiled code.
+Before, each process compiled it again.  An application with several processes
+starts faster and uses less memory in total.  But the prototype process, which
+stays after the first start of the application, now keeps the compiled code,
+also while no other process of the application runs: about 15 MB more for a
+small component, and 30 to 45 MB more for one of 5 MB.  A new process still
+compiles a component file that was replaced on disk.  With "limits":
+{"start_timeout"} each process compiles the component, as before.
+</para>
+</change>
+
 </changes>
 
 

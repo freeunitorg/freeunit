@@ -1,9 +1,15 @@
+import errno
+import os
+import pwd
+import re
+import shutil
 import subprocess
 import time
 
 import pytest
 from unit.applications.lang.wasm_component import ApplicationWasmComponent
 from unit.log import Log
+from unit.option import option
 
 prerequisites = {
     'modules': {'wasm-wasi-component': 'any'},
@@ -289,3 +295,247 @@ def test_wasm_component_large_response():
         # Not compared in the assert: a diff of 32 MiB takes too long.
         complete = resp['body'] == 'x' * size
         assert complete, 'body'
+
+
+COMPILED = r'(\d+)#\d+ wasm component compiled'
+
+
+def component_conf(script='hello_world', **kwargs):
+    """Build the component; return its file and an application that runs it."""
+
+    client.prepare_env(script)
+
+    component = (
+        f'{option.temp_dir}/wasm_component/{script}/target/'
+        'wasm32-wasip1/release/test_wasi_component.wasm'
+    )
+
+    return component, {
+        "type": "wasm-wasi-component",
+        "processes": 2,
+        "component": component,
+        **kwargs,
+    }
+
+
+def load_app(app, **others):
+    return client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "applications/app"}},
+            "applications": {"app": app, **others},
+        }
+    )
+
+
+def replace_file(path, data):
+    with open(f'{path}.new', 'wb') as f:
+        f.write(data)
+
+    os.chmod(f'{path}.new', 0o644)
+    os.rename(f'{path}.new', path)
+
+
+def app_workers():
+    out = subprocess.run(
+        ['ps', '-eo', 'pid,args'], capture_output=True, text=True, check=True
+    ).stdout
+
+    return [
+        int(line.split()[0])
+        for line in out.splitlines()
+        if 'unit: "app" application' in line
+    ]
+
+
+def test_wasm_component_compile_once(findall):
+    # The prototype compiles; its workers share the code.
+    _, app = component_conf()
+    assert 'success' in load_app(app)
+
+    for _ in range(4):
+        assert client.get()['body'] == 'Hello'
+
+    pids = findall(COMPILED)
+    assert len(pids) == 1, 'one compile'
+
+    if os.path.isdir(f'/proc/{pids[0]}/task'):
+        assert len(os.listdir(f'/proc/{pids[0]}/task')) == 1, 'no threads left'
+
+    assert 'success' in client.conf_get(
+        '/control/applications/app/restart'
+    ), 'restart'
+
+    for _ in range(4):
+        assert client.get()['body'] == 'Hello'
+
+    assert len(findall(COMPILED)) == 2, 'new prototype'
+
+
+def test_wasm_component_worker_killed(findall, skip_alert):
+    # A worker that replaces a dead one gets the compiled code too.
+    skip_alert(r'exited on signal 9')
+
+    _, app = component_conf(processes=1)
+    assert 'success' in load_app(app)
+
+    (pid,) = app_workers()
+    os.kill(pid, 9)
+
+    for _ in range(50):
+        if app_workers() not in ([], [pid]):
+            break
+        time.sleep(0.1)
+
+    assert client.get()['body'] == 'Hello'
+    assert len(findall(COMPILED)) == 1, 'one compile'
+
+
+def test_wasm_component_file_replaced(findall, skip_alert):
+    # A new worker runs the file that is on the disk now, without a restart
+    # of the application.
+    skip_alert(r'failed to create initial state', r'failed to start')
+
+    component, app = component_conf(
+        processes={"max": 1, "spare": 0, "idle_timeout": 1}
+    )
+    with open(component, 'rb') as f:
+        good = f.read()
+
+    assert 'success' in load_app(app)
+    assert client.get()['body'] == 'Hello'
+
+    def wait_idle():
+        for _ in range(100):
+            if app_workers() == []:
+                return
+            time.sleep(0.1)
+        pytest.fail('the worker did not exit')
+
+    wait_idle()
+    replace_file(component, b'not a component')
+    assert client.get()['status'] == 503, 'broken file is used'
+
+    replace_file(component, good)
+    assert client.get()['body'] == 'Hello', 'good file is used'
+    assert len(set(findall(COMPILED))) == 2, 'prototype and new worker'
+
+
+def test_wasm_component_broken_lazy(findall, skip_alert):
+    # A broken component without spare processes fails its own requests only.
+    skip_alert(r'failed to create initial state', r'failed to start')
+
+    component, app = component_conf()
+    broken = f'{os.path.dirname(component)}/broken.wasm'
+    replace_file(broken, b'not a component')
+
+    assert 'success' in load_app(
+        app,
+        broken={**app, "component": broken, "processes": {"spare": 0}},
+    )
+    assert 'success' in client.conf(
+        {"pass": "applications/broken"}, 'listeners/*:8081'
+    )
+
+    assert client.get(port=8081)['status'] == 503, 'broken'
+    assert client.get()['body'] == 'Hello', 'other application'
+    assert findall(r'each worker compiles') != [], 'the reason is logged'
+
+
+def test_wasm_component_compile_as_user(require, findall, skip_alert):
+    # The prototype compiles after it switches to the user of the application.
+    require({'privileged_user': True})
+
+    try:
+        pwd.getpwnam('nobody')
+    except KeyError:
+        pytest.skip('no user "nobody"')
+
+    skip_alert(r'failed to create initial state', r'failed to apply new conf')
+
+    component, app = component_conf(user='nobody')
+
+    os.chown(component, 0, 0)
+    os.chmod(component, 0o600)
+
+    assert 'error' in load_app(app), 'not readable by the user'
+    assert (
+        findall(r'each worker compiles.*Permission denied') != []
+    ), 'refused by file mode in the prototype'
+    assert findall(COMPILED) == [], 'not compiled as root'
+
+
+def test_wasm_component_compile_relative(findall):
+    # The path is relative to "working_directory" also in the prototype.
+    component, app = component_conf()
+    app['working_directory'] = os.path.dirname(component)
+    app['component'] = os.path.basename(component)
+
+    assert 'success' in load_app(app)
+    assert client.get()['body'] == 'Hello'
+    assert len(findall(COMPILED)) == 1, 'one compile'
+
+
+def test_wasm_component_compile_rootfs(require, findall, temp_dir):
+    # The path is inside "rootfs" also in the prototype.
+    require({'privileged_user': True})
+
+    component, app = component_conf()
+    shutil.copy(component, f'{temp_dir}/app.wasm')
+    os.chmod(f'{temp_dir}/app.wasm', 0o644)
+    app['component'] = '/app.wasm'
+    app['isolation'] = {'rootfs': temp_dir}
+
+    assert 'success' in load_app(app)
+    assert client.get()['body'] == 'Hello'
+    assert len(findall(COMPILED)) == 1, 'one compile'
+
+
+def test_wasm_component_fifo(findall, skip_alert):
+    # The prototype must not wait for the file: it could do nothing else then.
+    skip_alert(r'failed to')
+
+    component, app = component_conf(processes={"spare": 0})
+    app['component'] = f'{os.path.dirname(component)}/fifo.wasm'
+    os.mkfifo(app['component'])
+    os.chmod(app['component'], 0o644)
+
+    assert 'success' in load_app(app)
+    client.get(no_recv=True)
+
+    def workers():
+        ps = subprocess.check_output(['ps', '-eo', 'args'], text=True)
+        return len(re.findall(r'^unit: "app" application', ps, re.M))
+
+    for _ in range(100):
+        if workers() == 1:
+            break
+        time.sleep(0.1)
+
+    count = workers()
+
+    # Let the reader go before the checks: a process that waits cannot quit.
+    # Without O_NONBLOCK the test would wait for a reader that never comes.
+    for _ in range(100):
+        try:
+            os.close(os.open(app['component'], os.O_WRONLY | os.O_NONBLOCK))
+            break
+        except OSError as e:
+            if e.errno != errno.ENXIO:
+                raise
+            time.sleep(0.1)
+    else:
+        pytest.fail('no process reads the FIFO')
+
+    assert count == 1, 'the prototype started a worker'
+    assert findall(r'not a regular file') != [], 'the reason is logged'
+
+
+def test_wasm_component_start_timeout(findall):
+    # Only a worker can be killed after "start_timeout", so with this option
+    # the prototype does not compile.
+    _, app = component_conf(processes=2, limits={"start_timeout": 60})
+
+    assert 'success' in load_app(app)
+    assert client.get()['body'] == 'Hello'
+    assert len(findall(COMPILED)) == 2, 'each worker compiles'
+    assert findall(r'each process prepares') != [], 'the reason is logged'

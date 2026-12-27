@@ -105,6 +105,9 @@ static void nxt_app_new_port_handler(nxt_task_t *task,
 nxt_str_t  nxt_server = nxt_string(NXT_SERVER);
 
 
+static void  *nxt_app_module_dl;
+
+
 static uint32_t  compat[] = {
     NXT_VERNUM, NXT_DEBUG,
 };
@@ -1219,6 +1222,29 @@ nxt_proto_setup(nxt_task_t *task, nxt_process_t *process)
 static nxt_int_t
 nxt_proto_start(nxt_task_t *task, nxt_process_data_t *data)
 {
+    void  (*prepare)(nxt_task_t *task);
+
+    /*
+     * Optional.  The privileges are already dropped and no worker exists
+     * yet.  Threads that it leaves do not exist in the workers.
+     *
+     * The prototype handles no messages while this runs.  So with
+     * "start_timeout", which ends a slow worker, the workers do the work.
+     */
+
+    if (nxt_app_module_dl != NULL) {
+        prepare = dlsym(nxt_app_module_dl, "nxt_app_module_prepare");
+
+        if (prepare != NULL && nxt_app_conf->start_timeout == 0) {
+            prepare(task);
+
+        } else if (prepare != NULL) {
+            nxt_log(task, NXT_LOG_NOTICE,
+                    "\"%V\" has \"start_timeout\": each process prepares "
+                    "the application itself", &nxt_app_conf->name);
+        }
+    }
+
     nxt_debug(task, "prototype waiting for clone messages");
 
     return NXT_OK;
@@ -2073,6 +2099,8 @@ nxt_app_module_load(nxt_task_t *task, const char *name)
                   name, err != NULL ? err : "(null)");
         return NULL;
     }
+
+    nxt_app_module_dl = dl;
 
     app = dlsym(dl, "nxt_app_module");
 

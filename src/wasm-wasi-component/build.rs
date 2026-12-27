@@ -11,6 +11,7 @@ fn main() {
         .header("./wrapper.h")
         // only generate bindings for `nxt_*` header files
         .allowlist_file(".*nxt_.*.h")
+        .allowlist_var("O_NONBLOCK")
         // generates an "improper_ctypes" warning and we don't need it anyway
         .blocklist_function("nxt_vsprintf")
         // Tell cargo to invalidate the built crate whenever any of the
