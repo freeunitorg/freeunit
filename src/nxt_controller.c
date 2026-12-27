@@ -294,7 +294,10 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
         return NXT_ERROR;
     }
 
-    if (ret == NXT_OK) {
+    if (ret == NXT_DONE) {
+        nxt_controller_stored_refused(task);
+
+    } else if (ret == NXT_OK) {
         ret = nxt_controller_file_read(task, rt->ver, &ver, mp);
         if (nxt_slow_path(ret == NXT_ERROR)) {
             return NXT_ERROR;
@@ -384,9 +387,13 @@ nxt_controller_file_read(nxt_task_t *task, const char *name, nxt_str_t *str,
     } else if (file.error != NXT_ENOENT) {
         nxt_alert(task, "cannot read \"%s\": open() failed %E", name,
                   file.error);
+
+    } else {
+        return NXT_DECLINED;
     }
 
-    return NXT_DECLINED;
+    /* The file is there, but what it holds is not known. */
+    return NXT_DONE;
 
 fail:
 
@@ -2692,6 +2699,11 @@ nxt_controller_process_cert(nxt_task_t *task,
             goto cert_not_found;
         }
 
+        /* What a refused conf.json names is not known for sure: keep all. */
+        if (nxt_controller_stored_lost) {
+            goto cert_refused_stored;
+        }
+
         del = nxt_mp_get(c->mem_pool, sizeof(nxt_controller_cert_delete_t));
         if (nxt_slow_path(del == NULL)) {
             goto alloc_fail;
@@ -2780,6 +2792,17 @@ cert_in_stored:
     resp.status = 400;
     resp.title = (u_char *) "Certificate is used in the stored configuration.";
     nxt_str_set(&resp.detail, "The running configuration is not stored.");
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+cert_refused_stored:
+
+    resp.status = 400;
+    resp.title = (u_char *) "The stored configuration was not applied.";
+    nxt_str_set(&resp.detail, "A certificate cannot be deleted until a change "
+                "of the configuration is stored.");
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);
@@ -3214,6 +3237,10 @@ nxt_controller_process_script(nxt_task_t *task,
             goto script_not_found;
         }
 
+        if (nxt_controller_stored_lost) {
+            goto script_refused_stored;
+        }
+
         del = nxt_mp_get(c->mem_pool, sizeof(nxt_controller_script_delete_t));
         if (nxt_slow_path(del == NULL)) {
             goto alloc_fail;
@@ -3295,6 +3322,17 @@ script_in_stored:
     resp.status = 400;
     resp.title = (u_char *) "JS module is used in the stored configuration.";
     nxt_str_set(&resp.detail, "The running configuration is not stored.");
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+script_refused_stored:
+
+    resp.status = 400;
+    resp.title = (u_char *) "The stored configuration was not applied.";
+    nxt_str_set(&resp.detail, "A JS module cannot be deleted until a change "
+                "of the configuration is stored.");
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);
