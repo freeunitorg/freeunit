@@ -14,6 +14,8 @@
 static void nxt_signal_handler(nxt_task_t *task, void *obj, void *data);
 static void nxt_signal_sigterm_handler(nxt_task_t *task, void *obj, void *data);
 static void nxt_signal_sigquit_handler(nxt_task_t *task, void *obj, void *data);
+static void nxt_discovery_sigchld_handler(nxt_task_t *task, void *obj,
+    void *data);
 
 
 const nxt_sig_event_t  nxt_process_signals[] = {
@@ -22,6 +24,24 @@ const nxt_sig_event_t  nxt_process_signals[] = {
     nxt_event_signal(SIGQUIT, nxt_signal_sigquit_handler),
     nxt_event_signal(SIGTERM, nxt_signal_sigterm_handler),
     nxt_event_signal(SIGCHLD, nxt_signal_handler),
+    nxt_event_signal(SIGUSR1, nxt_signal_handler),
+    nxt_event_signal(SIGUSR2, nxt_signal_handler),
+    nxt_event_signal_end,
+};
+
+
+/*
+ * The discovery process forks one child per language module and reaps it
+ * with waitpid() in nxt_discovery_fork().  Its SIGCHLD is expected, so it
+ * is logged at the debug level, not as an ignored signal.
+ */
+
+const nxt_sig_event_t  nxt_discovery_signals[] = {
+    nxt_event_signal(SIGHUP,  nxt_signal_handler),
+    nxt_event_signal(SIGINT,  nxt_signal_sigterm_handler),
+    nxt_event_signal(SIGQUIT, nxt_signal_sigquit_handler),
+    nxt_event_signal(SIGTERM, nxt_signal_sigterm_handler),
+    nxt_event_signal(SIGCHLD, nxt_discovery_sigchld_handler),
     nxt_event_signal(SIGUSR1, nxt_signal_handler),
     nxt_event_signal(SIGUSR2, nxt_signal_handler),
     nxt_event_signal_end,
@@ -64,4 +84,12 @@ nxt_signal_sigquit_handler(nxt_task_t *task, void *obj, void *data)
     /* A graceful exit. */
 
     nxt_process_quit(task, 0);
+}
+
+
+static void
+nxt_discovery_sigchld_handler(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_debug(task, "sigchld handler signo:%d (%s), reaped in "
+              "nxt_discovery_fork()", (int) (uintptr_t) obj, data);
 }

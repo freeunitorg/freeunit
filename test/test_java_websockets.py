@@ -114,6 +114,33 @@ def test_java_websockets_handshake_header(unit_pid):
     assert resp['headers']['X-Handshake'] == '1', 'handshake header'
 
 
+def test_java_websockets_close_no_session(wait_for_record):
+    # The application upgrades the connection without a WebSocket session, so
+    # the close handler gets a Java exception.  It must not reach the next
+    # request.
+    client.load('upgrade_error', processes=1)
+
+    resp = client.get(
+        url='/upgrade',
+        headers={
+            'Host': 'localhost',
+            'Upgrade': 'websocket',
+            'Connection': 'Upgrade',
+            'Sec-WebSocket-Key': ws.key(),
+            'Sec-WebSocket-Version': 13,
+        },
+        read_timeout=1,
+    )
+    assert resp['status'] == 101, 'upgrade'
+
+    assert (
+        wait_for_record(r'NullPointerException') is not None
+    ), 'exception reported'
+
+    for _ in range(3):
+        assert client.get()['status'] == 200, 'next request'
+
+
 def test_java_websockets_mirror():
     client.load('websockets_mirror')
 

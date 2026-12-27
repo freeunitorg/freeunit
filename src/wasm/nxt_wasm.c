@@ -54,6 +54,11 @@ nxt_wasm_do_send_headers(nxt_wasm_ctx_t *ctx, uint32_t offset)
      * value_len) tuple arrive from the guest WASM module.  Bound them
      * against the linear-memory size before any dereference.
      */
+    if (nxt_slow_path(ctx->req == NULL)) {
+        nxt_unit_alert(NULL, "WASM send_headers after response_end");
+        return;
+    }
+
     if (offset > NXT_WASM_MEM_SIZE - sizeof(nxt_wasm_response_fields_t)) {
         nxt_unit_req_alert(ctx->req,
                            "WASM send_headers offset %u out of range", offset);
@@ -159,6 +164,12 @@ nxt_wasm_do_send_response(nxt_wasm_ctx_t *ctx, uint32_t offset)
     nxt_wasm_response_t      *resp;
     nxt_unit_request_info_t  *req = ctx->req;
 
+    /* A guest may call this after response_end, which ended the request. */
+    if (nxt_slow_path(req == NULL)) {
+        nxt_unit_alert(NULL, "WASM send_response after response_end");
+        return;
+    }
+
     if (!nxt_unit_response_is_init(req)) {
         nxt_unit_response_init(req, ctx->status, 0, 0);
     }
@@ -209,6 +220,11 @@ nxt_wasm_request_handler(nxt_unit_request_info_t *req)
     nxt_wasm_ctx.req = req;
 
     NXT_WASM_DO_HOOK(NXT_WASM_FH_REQUEST_INIT);
+
+    /* The hook can end the response, which releases the request. */
+    if (nxt_wasm_ctx.req == NULL) {
+        goto request_done;
+    }
 
     wr = (nxt_wasm_request_t *)nxt_wasm_ctx.baddr;
 
@@ -315,7 +331,12 @@ nxt_wasm_request_handler(nxt_unit_request_info_t *req)
         goto out_err_500;
     }
 
-    if (content_len == content_sent) {
+    /*
+     * The guest may end the response before it has the whole body:
+     * nxt_wasm_response_end() then released the request, and "req" must
+     * not be read again.
+     */
+    if (content_len == content_sent || nxt_wasm_ctx.req == NULL) {
         goto request_done;
     }
 
@@ -341,7 +362,7 @@ nxt_wasm_request_handler(nxt_unit_request_info_t *req)
         if (err) {
             goto out_err_500;
         }
-    } while (content_sent < content_len);
+    } while (content_sent < content_len && nxt_wasm_ctx.req != NULL);
 
     goto request_done;
 
@@ -412,7 +433,7 @@ static nxt_int_t
 nxt_wasm_setup(nxt_task_t *task, nxt_process_t *process,
                nxt_common_app_conf_t *conf)
 {
-    int                      n, i, err;
+    int                      n, i, j, err;
     nxt_conf_value_t         *dirs = NULL;
     nxt_wasm_app_conf_t      *c;
     nxt_wasm_func_handler_t  *fh;
@@ -452,15 +473,24 @@ nxt_wasm_setup(nxt_task_t *task, nxt_process_t *process,
         return NXT_ERROR;
     }
 
-    for (i = 0; i < n; i++) {
+    for (i = 0, j = 0; i < n; i++) {
         nxt_str_t         str;
         nxt_conf_value_t  *value;
 
         value = nxt_conf_get_array_element(dirs, i);
         nxt_conf_get_string(value, &str);
 
-        nxt_wasm_ctx.dirs[i] = nxt_zalloc(str.length + 1);
-        memcpy(nxt_wasm_ctx.dirs[i], str.start, str.length);
+        /* Only a stored configuration can have such an entry. */
+        if (nxt_conf_type(value) != NXT_CONF_STRING
+            || memchr(str.start, '\0', str.length) != NULL)
+        {
+            nxt_log(task, NXT_LOG_WARN, "skipped \"filesystem\" entry %d: "
+                    "not a string, or has a null character", i);
+            continue;
+        }
+
+        nxt_wasm_ctx.dirs[j] = nxt_zalloc(str.length + 1);
+        memcpy(nxt_wasm_ctx.dirs[j++], str.start, str.length);
     }
 
 out_init:

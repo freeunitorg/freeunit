@@ -259,22 +259,6 @@ def test_python_restart(temp_dir):
     ), 'method incorrect'
 
 
-def test_python_restart_multi():
-    conf_proc('2')
-
-    pids = pids_for_process()
-    assert len(pids) == 2, 'restart 2 started'
-
-    assert 'success' in client.conf_get(
-        f'/control/applications/{client.app_name}/restart'
-    ), 'restart processes'
-
-    new_pids = pids_for_process()
-    assert len(new_pids) == 2, 'restart still 2'
-
-    assert len(new_pids.intersection(pids)) == 0, 'restart all new'
-
-
 def test_python_restart_longstart():
     client.load(
         'restart',

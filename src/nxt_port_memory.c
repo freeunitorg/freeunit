@@ -1150,10 +1150,7 @@ nxt_port_broadcast_shm_ack(nxt_task_t *task, nxt_port_t *port, void *data)
     /*
      * A port of a dead process stays in process->ports while an in-flight
      * request still holds a reference to it.  nxt_port_close() sets pair[1]
-     * to -1 but keeps the old number in socket.fd.  A write to that port gets
-     * EBADF, or it goes to the socket of a new worker that got the same
-     * number.  That worker then quits with "too many port socket messages".
-     * So skip a closed port.
+     * to -1, and nobody needs a message there any more.  So skip a closed port.
      *
      * The check does not race.  This handler runs on port->engine.
      * nxt_port_write_enable() sets port->engine to the engine that creates

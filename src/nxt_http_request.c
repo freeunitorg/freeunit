@@ -43,6 +43,11 @@ static nxt_http_name_value_t *nxt_http_cookie(nxt_array_t *array, u_char *name,
     size_t name_length, u_char *start, const u_char *end);
 
 
+#if (NXT_TESTS)
+nxt_uint_t  nxt_http_test_buf_mem_failures;
+#endif
+
+
 #define NXT_HTTP_COOKIE_HASH                                                  \
     (nxt_http_field_hash_end(                                                 \
      nxt_http_field_hash_char(                                                \
@@ -202,8 +207,19 @@ nxt_http_validate_host(nxt_str_t *host, nxt_mp_t *mp)
         }
     }
 
-    if (dot_pos == host_length - 1) {
+    /*
+     * Cut one trailing dot of the host part.  Test the last byte of the
+     * host part.  The last dot of the value can be in the port.
+     */
+
+    if (host_length != 0 && h[host_length - 1] == '.') {
         host_length--;
+    }
+
+    /* An http URI must not have an empty host (RFC 9110, Section 4.2.1). */
+
+    if (nxt_slow_path(host_length == 0)) {
+        return NXT_HTTP_BAD_REQUEST;
     }
 
     host->length = host_length;
@@ -636,27 +652,39 @@ void
 nxt_http_request_action(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_action_t *action)
 {
-    nxt_int_t  ret;
+    if (nxt_fast_path(action != NULL
+                      && nxt_http_rewrite(task, r) == NXT_OK))
+    {
+        nxt_http_request_action_run(task, r, action);
+        return;
+    }
 
-    if (nxt_fast_path(action != NULL)) {
+    nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
+}
 
-        do {
-            ret = nxt_http_rewrite(task, r);
-            if (nxt_slow_path(ret != NXT_OK)) {
-                break;
-            }
 
-            action = action->handler(task, r, action);
+/*
+ * Run an action without the "rewrite" of r->action, which has run already.
+ * A "pass" with variables needs this: the action that it resolves to is not
+ * stored in r->action, so r->action is still the action with the "pass".
+ */
+void
+nxt_http_request_action_run(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_action_t *action)
+{
+    for ( ;; ) {
+        action = action->handler(task, r, action);
 
-            if (action == NULL) {
-                return;
-            }
+        if (action == NULL) {
+            return;
+        }
 
-            if (action == NXT_HTTP_ACTION_ERROR) {
-                break;
-            }
-
-        } while (r->pass_count++ < 255);
+        if (nxt_slow_path(action == NXT_HTTP_ACTION_ERROR
+                          || r->pass_count++ >= 255
+                          || nxt_http_rewrite(task, r) != NXT_OK))
+        {
+            break;
+        }
     }
 
     nxt_http_request_error(task, r, NXT_HTTP_INTERNAL_SERVER_ERROR);
@@ -1146,6 +1174,14 @@ nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r, size_t size)
     nxt_buf_t  *b;
 
     b = nxt_buf_mem_alloc(r->mem_pool, size, 0);
+
+#if (NXT_TESTS)
+    if (nxt_http_test_buf_mem_failures > 0) {
+        nxt_http_test_buf_mem_failures--;
+        b = NULL;
+    }
+#endif
+
     if (nxt_fast_path(b != NULL)) {
         b->completion_handler = nxt_http_request_mem_buf_completion;
         b->parent = r;

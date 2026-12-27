@@ -380,6 +380,16 @@ def test_node_application_set_header_array_empty_first():
     assert 'Set-Cookie' not in resp['headers'], 'empty array first'
 
 
+def test_node_application_append_header():
+    client.load('append_header')
+
+    resp = client.get()
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Set-Cookie'] == ['a=1', 'b=2', 'c=3'], 'append'
+    assert resp['headers']['X-New'] == '1', 'no such header yet'
+    assert resp['body'] == 'true', 'returns the response'
+
+
 @pytest.mark.skip('not yet')
 def test_node_application_status_message():
     client.load('status_message')
@@ -391,6 +401,26 @@ def test_node_application_get_header_type():
     client.load('get_header_type')
 
     assert client.get()['headers']['X-Type'] == 'number', 'get header type'
+
+
+def test_node_application_header_line_break(wait_for_record):
+    client.load('header_line_break')
+
+    resp = client.get()
+    assert resp['status'] == 200
+
+    headers = resp['headers']
+    assert headers['X-Value'] == 'a  b'
+    assert headers['X-List'] == ['a', 'b c']
+    assert headers['X-Nul'] == 'a b'
+    assert headers['X-Latin1'] == 'a b'
+    assert headers['X-Later'] == 'a b'
+    assert headers['X-Na_me'] == '1'
+
+    assert (
+        wait_for_record(r'\[warn\].*CR, LF or NUL in a response header value')
+        is not None
+    )
 
 
 def test_node_application_header_name_case():
@@ -541,3 +571,82 @@ def test_node_application_header_name_long(wait_for_record):
             resp['body'] == f'Response header name is too long ({length} '
             'bytes, the limit is 255)'
         ), f'caught body {length}'
+
+
+def test_node_application_write_after_end(wait_for_record):
+    client.load('write_after_end')
+
+    # The data of a write() after end() must not reach the client, and the
+    # callback runs once, with the error.
+    assert client.get()['body'] == 'end', 'body'
+    assert (
+        wait_for_record(r'error event: Write after end') is not None
+    ), 'error event'
+    assert (
+        wait_for_record(r'write returned false, callbacks: Write after end$')
+        is not None
+    ), 'return value and callback'
+
+
+@pytest.mark.parametrize(
+    'name, codec',
+    [
+        ('utf8', 'utf-8'),
+        ('UTF-8', 'utf-8'),
+        ('latin1', 'latin-1'),
+        ('utf16le', 'utf-16-le'),
+    ],
+)
+def test_node_application_write_encoding(name, codec):
+    client.load('write_encoding')
+
+    resp = client.get(
+        headers={
+            'Host': 'localhost',
+            'X-Encoding': name,
+            'Connection': 'close',
+        },
+        encoding='latin-1',
+    )
+
+    assert resp['body'] == 'ab\u00e9\u00e9c'.encode(codec).decode(
+        'latin-1'
+    ), 'body bytes'
+
+
+def load_queued():
+    # The large body does not fit in shared memory, so its tail is queued.
+    client.load('write_queued', processes=1)
+    assert 'success' in client.conf(
+        {'shm': 10 * 1024 * 1024}, 'applications/write_queued/limits'
+    ), 'shm limit'
+
+
+def test_node_application_end_after_queued_write(wait_for_record):
+    load_queued()
+
+    body = client.get(url='/end', read_buffer_size=1024 * 1024)['body']
+
+    assert wait_for_record(r'write returned false') is not None, 'queued'
+    assert len(body) == 32 * 1024 * 1024, 'body length'
+
+
+def test_node_application_drain_queued_responses(wait_for_record):
+    load_queued()
+
+    # The client does not read yet, so shared memory stays full, and the
+    # small response is queued behind the large one.
+    large = client.get(url='/large', no_recv=True)
+    assert wait_for_record(r'large returned false') is not None, 'large'
+
+    small = client.get(url='/small', no_recv=True)
+    assert wait_for_record(r'small returned false') is not None, 'small'
+
+    # Both applications wait for "drain" before they call end().
+    resp = client.recvall(large, buff_size=1024 * 1024)
+    large.close()
+    assert resp.endswith(b'\r\nend\r\n0\r\n\r\n'), 'large response ends'
+
+    resp = client.recvall(small)
+    small.close()
+    assert resp.endswith(b'\r\nend\r\n0\r\n\r\n'), 'small response ends'

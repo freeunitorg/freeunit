@@ -1,0 +1,79 @@
+name: "Alpine edge"
+
+# Alpine edge gets new packages first, and the Alpine packages of FreeUnit
+# are built there first.  This builds on alpine:edge and checks that unitd
+# loads the PHP modules of PHP 8.4, 8.5 and 8.6 together: only edge has the
+# three with one libxml2.  It also runs the timing tests of the stable job
+# with the edge toolchain and Python.
+#
+# Edge changes every day, so a failure here can come from a new package and
+# not from the change under test.  It runs every night, on a manual run, and
+# on a pull request or a master push that changes the discovery or the PHP
+# build.  The stable Alpine job (alpine-timing.yml) gates every pull request.
+
+on:
+  pull_request:
+    paths:
+      - 'auto/modules/php'
+      - 'src/nxt_application.c'
+      - 'src/nxt_php_sapi.c'
+      - '.github/scripts/alpine-php-modules.sh'
+      - '.github/scripts/alpine-timing.sh'
+      - '.github/workflows/alpine-edge.yml'
+  push:
+    branches: [ master ]
+    paths:
+      - 'auto/modules/php'
+      - 'src/nxt_application.c'
+      - 'src/nxt_php_sapi.c'
+      - '.github/scripts/alpine-php-modules.sh'
+      - '.github/scripts/alpine-timing.sh'
+      - '.github/workflows/alpine-edge.yml'
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+
+  edge:
+    name: edge (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          # In edge/testing, php86 for aarch64 (8.6.0-r0) still links
+          # libxml2.so.2, which edge no longer has.  Make it required here
+          # when a rebuilt php86 links libxml2.so.16.
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            php_optional: "86"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: PHP 8.4, 8.5 and 8.6 modules in one unitd
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} \
+            -e PHP_OPTIONAL="${{ matrix.php_optional }}" \
+            -v "$GITHUB_WORKSPACE:/src" -w /src alpine:edge \
+            sh .github/scripts/alpine-php-modules.sh
+
+      # The first step leaves a root-owned build tree, so the container
+      # removes it before the timing script configures again.
+      - name: Timing tests
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} \
+            -v "$GITHUB_WORKSPACE:/src" -w /src alpine:edge \
+            sh -c 'rm -rf build Makefile && sh .github/scripts/alpine-timing.sh'

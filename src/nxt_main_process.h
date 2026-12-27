@@ -21,6 +21,7 @@ typedef enum {
 
 nxt_int_t nxt_main_process_start(nxt_thread_t *thr, nxt_task_t *task,
     nxt_runtime_t *runtime);
+nxt_bool_t nxt_main_process_exit_waits(nxt_runtime_t *rt);
 nxt_int_t nxt_main_file_store(nxt_task_t *task, const char *dir,
     const char *tmp_name, const char *name, u_char *buf, size_t size);
 
@@ -69,15 +70,17 @@ NXT_EXPORT extern const nxt_process_init_t  nxt_app_process;
 
 extern const nxt_sig_event_t  nxt_main_process_signals[];
 extern const nxt_sig_event_t  nxt_process_signals[];
+extern const nxt_sig_event_t  nxt_discovery_signals[];
 
 #if (NXT_TESTS)
-void nxt_main_test_process_new_failures(nxt_uint_t failures);
+nxt_uint_t nxt_main_test_process_new_failures(nxt_uint_t failures);
 void nxt_main_test_run_start_process_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 void nxt_main_test_run_whoami_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 void nxt_main_test_whoami_ready_failures(nxt_uint_t failures);
 void nxt_main_test_store_set_delay(nxt_msec_t delay);
+void nxt_main_test_store_fork_failures(nxt_uint_t failures);
 void nxt_main_test_store_schedule(nxt_task_t *task, u_char *p, size_t size);
 nxt_pid_t nxt_main_test_store_pid(void);
 nxt_bool_t nxt_main_test_store_exited(nxt_task_t *task, nxt_pid_t pid,

@@ -659,6 +659,53 @@ mod tests {
         );
     }
 
+    /// unitd binds an abstract name when started with --control unix:@name.
+    /// The client must connect to that name and not to a file called "@name".
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn can_send_a_request_to_an_abstract_socket() {
+        use rand::distr::{Alphanumeric, SampleString};
+        use std::io::{Read, Write};
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        let name = format!("unit-client-test-{}", Alphanumeric.sample_string(&mut rand::rng(), 10));
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).expect("abstract address");
+        let listener = UnixListener::bind_addr(&address).expect("bind abstract socket");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .expect("write response");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        let control_socket = ControlSocket::try_from(format!("unix:@{}", name)).expect("parse unix:@name");
+        let unit_client = UnitClient::new(control_socket);
+        let request = Request::builder()
+            .method("GET")
+            .uri(unit_client.control_socket.create_uri_with_path("/status"))
+            .body(Full::new(Bytes::new()))
+            .expect("build request");
+
+        let body = unit_client.send_request_and_collect_body(request).await;
+        let body = body.unwrap_or_else(|error| panic!("request to unix:@{} failed: {:?}", name, error));
+        assert_eq!(body.as_ref(), b"{}");
+
+        let request = server.join().expect("server thread");
+        assert!(request.starts_with("GET /status "), "unexpected request: {:?}", request);
+    }
+
     // Integration tests
 
     #[tokio::test]

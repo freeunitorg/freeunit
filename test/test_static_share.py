@@ -69,6 +69,31 @@ def test_share_array_fallback():
     assert client.get()['status'] == 201
 
 
+def test_share_array_status(temp_dir):
+    # No share has a file to send.  The response has the status of the
+    # last share: 404 for a missing file, 403 for a type that "types"
+    # does not allow.
+    missing = '/blah.png'
+    forbidden = f'{temp_dir}/assets/dir/file'
+
+    action_update({"share": [forbidden, missing], "types": ["image/*"]})
+    assert client.get()['status'] == 404, 'last share 404'
+    assert client.head()['status'] == 404, 'last share 404 HEAD'
+
+    action_update({"share": [missing, forbidden], "types": ["image/*"]})
+    assert client.get()['status'] == 403, 'last share 403'
+    assert client.head()['status'] == 403, 'last share 403 HEAD'
+
+    action_update(
+        {
+            "share": [missing, forbidden],
+            "types": ["image/*"],
+            "fallback": {"return": 201},
+        }
+    )
+    assert client.get()['status'] == 201, 'fallback after 403'
+
+
 def test_share_array_invalid():
     assert 'error' in client.conf({"share": []}, 'routes/0/action')
     assert 'error' in client.conf({"share": {}}, 'routes/0/action')

@@ -188,10 +188,11 @@ while IFS=$tab read -r path kind a1 a2; do
         grep -q "^\[Unreleased\]: .*/compare/unitctl/$re\.\.\.HEAD\$" "$path" \
             || err "$path: [Unreleased] does not compare from unitctl/$ver" ;;
     security-md)
-        # Match the status cell exactly: "✅ Active" or "✅ LTS".  LC_ALL=C
-        # makes grep match the check mark byte by byte in any locale.
-        LC_ALL=C grep -Eq "^\\| *$minor_re\\.x *\\| *✅ *(Active|LTS) *\\|" "$path" \
-            || err "$path: no ${ver%.*}.x row whose status cell is \"✅ Active\" or \"✅ LTS\""
+        # Match the status cell exactly: "✅ Active".  FreeUnit has no
+        # long-term support line.  LC_ALL=C makes grep match the check mark
+        # byte by byte in any locale.
+        LC_ALL=C grep -Eq "^\\| *$minor_re\\.x *\\| *✅ *Active *\\|" "$path" \
+            || err "$path: no ${ver%.*}.x row whose status cell is \"✅ Active\""
         # Exactly one line is Active.  A release that makes a new line Active
         # must retire the one before it.
         n=$(LC_ALL=C grep -Ec '^\| *[^|]*\| *✅ *Active *\|' "$path" || true)

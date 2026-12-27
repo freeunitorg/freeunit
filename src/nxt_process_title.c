@@ -116,19 +116,27 @@ nxt_process_arguments(nxt_task_t *task, char **orig_argv, char ***orig_envp)
         }
     }
 
+    if (argv_end == end) {
+        /*
+         * There is no reason to modify environ if arguments
+         * and environment are not contiguous.  Nothing is copied
+         * then, so the copy is not allocated: it would leak.  An
+         * empty environment, as "env -i" gives, takes this path.
+         */
+        nxt_debug(task, "arguments and environment are not contiguous");
+        goto done;
+    }
+
     p = nxt_malloc(strings_size);
     if (p == NULL) {
         return;
     }
 
-    if (argv_end == end) {
-        /*
-         * There is no reason to modify environ if arguments
-         * and environment are not contiguous.
-         */
-        nxt_debug(task, "arguments and environment are not contiguous");
-        goto done;
-    }
+    /*
+     * From here on the copy is in use even if a loop below stops early:
+     * argv[0] always moves into it, so nxt_process_argv[0] points to its
+     * start, and the environ copy is set as the global environ.
+     */
 
     end = argv[0];
 

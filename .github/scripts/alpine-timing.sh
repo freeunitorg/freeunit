@@ -8,15 +8,24 @@
 # tests in that shape.  Run inside an Alpine container, from the source tree:
 #
 #   docker run --rm --platform linux/arm/v7 -v "$PWD:/src" -w /src \
-#       alpine:3.24 sh .github/scripts/alpine-timing.sh
+#       alpine:3.25 sh .github/scripts/alpine-timing.sh
 #
-# MODE=c builds and runs the C tests only (for emulated architectures, where
-# the pytest process checks cannot see the process titles).
+# test_discovery.py runs here for the word size and musl: discovery forks a
+# child per language module, and these legs are the 32-bit ones (386, armv7)
+# that run pytest.
+#
+# The threads_stack test runs here for the small thread stack of musl.
+#
+# MODE=c runs the C tests and builds the Python module, with no pytest (for
+# emulated architectures, where the pytest process checks cannot see the
+# process titles).
 
 set -eu
 
 MODE=${MODE:-pytest}
-FILES=${FILES:-test/test_asgi_websockets.py test/test_python_shm_limit.py}
+FILES=${FILES:-test/test_asgi_websockets.py test/test_python_shm_limit.py \
+    test/test_discovery.py \
+    test/test_python_application.py::test_python_application_threads_stack}
 
 apk add --no-cache build-base linux-headers openssl-dev pcre2-dev \
     python3-dev py3-pytest py3-openssl procps-ng util-linux-misc > /dev/null
@@ -29,6 +38,10 @@ make -j"$(nproc)"
 if [ "$MODE" = c ]; then
     make -j"$(nproc)" tests
     ./build/tests
+
+    # No pytest here, but a build break of the Python module still fails.
+    ./configure python --config=python3-config
+    make -j"$(nproc)"
     exit 0
 fi
 

@@ -8,6 +8,7 @@
 #include <nxt_conf.h>
 #include <nxt_cert.h>
 #include <nxt_main_process.h>
+#include <nxt_checked.h>
 #include <nxt_span.h>
 
 #include <dirent.h>
@@ -93,6 +94,8 @@ static nxt_int_t nxt_cert_name_text(NXT_X509_CONST X509_NAME *x509_name,
 static nxt_conf_value_t *nxt_cert_alt_names_details(nxt_mp_t *mp,
     STACK_OF(GENERAL_NAME) *alt_names);
 static void nxt_cert_buf_completion(nxt_task_t *task, void *obj, void *data);
+static nxt_int_t nxt_cert_store_name(nxt_buf_t *b, nxt_span_t *span,
+    nxt_str_t *name);
 
 
 static nxt_lvlhsh_t  nxt_cert_info;
@@ -295,6 +298,18 @@ nxt_cert_bio(nxt_task_t *task, BIO *bio)
             goto done;
         }
 
+        if (nxt_strcmp(type, PEM_STRING_ECPARAMETERS) == 0) {
+            /*
+             * "openssl ecparam -genkey" writes the curve before the key.
+             * The key names its curve itself, so the block is not needed.
+             */
+            OPENSSL_free(data);
+            OPENSSL_free(header);
+            OPENSSL_free(type);
+
+            continue;
+        }
+
         nxt_alert(task, "unsupported PEM type: \"%s\"", type);
 
     done:
@@ -448,6 +463,8 @@ nxt_cert_info_init(nxt_task_t *task, nxt_array_t *certs)
         cert = nxt_cert_fd(task, items[i].fd);
 
         if (nxt_slow_path(cert == NULL)) {
+            nxt_alert(task, "the stored certificate \"%V\" is not loaded",
+                      &items[i].name);
             continue;
         }
 
@@ -1255,6 +1272,7 @@ nxt_cert_store_load(nxt_task_t *task, nxt_mp_t *mp)
         nxt_memzero(&file, sizeof(nxt_file_t));
 
         file.name = buf;
+        file.log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                             NXT_FILE_OWNER_ACCESS);
@@ -1494,10 +1512,12 @@ void
 nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
     u_char               *p;
+    size_t               size;
     nxt_int_t            ret;
     nxt_str_t            name;
     nxt_file_t           file;
     nxt_port_t           *port;
+    nxt_span_t           span;
     nxt_runtime_t        *rt;
     nxt_port_msg_type_t  type;
 
@@ -1530,6 +1550,9 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
+    /* A CERT_GET request has no descriptor.  Close any that came with it. */
+    nxt_port_recv_msg_close_fds(msg);
+
     nxt_memzero(&file, sizeof(nxt_file_t));
 
     file.fd = -1;
@@ -1542,10 +1565,25 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto error;
     }
 
-    name.start = msg->buf->mem.pos;
-    name.length = nxt_strlen(name.start);
+    /*
+     * Main builds a path from the name and does not trust the router:
+     * check it as for CERT_STORE and CERT_DELETE, with no bytes after it.
+     */
+    if (nxt_slow_path(nxt_cert_store_name(msg->buf, &span, &name) != NXT_OK
+                      || nxt_span_len(&span) != 0))
+    {
+        nxt_alert(task, "cert_get_handler: invalid certificate name");
+        goto error;
+    }
 
-    file.name = nxt_malloc(rt->certs.length + name.length + 1);
+    /* "<certs><name>" and its NUL. */
+    if (nxt_slow_path(nxt_size_add(rt->certs.length, name.length, &size) != 0
+                      || nxt_size_add(size, 1, &size) != 0))
+    {
+        goto error;
+    }
+
+    file.name = nxt_malloc(size);
 
     if (nxt_slow_path(file.name == NULL)) {
         goto error;
@@ -1553,6 +1591,8 @@ nxt_cert_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     p = nxt_cpymem(file.name, rt->certs.start, rt->certs.length);
     p = nxt_cpymem(p, name.start, name.length + 1);
+
+    file.log_level = NXT_LOG_ERR;
 
     ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                         NXT_FILE_OWNER_ACCESS);
@@ -1567,8 +1607,7 @@ error:
 
     if (nxt_port_socket_write(task, port, type, file.fd,
                               msg->port_msg.stream, 0, NULL)
-        != NXT_OK
-        && file.fd != -1)
+        != NXT_OK)
     {
         /*
          * On send failure (e.g. malloc failure inside the port machinery)
@@ -1578,8 +1617,13 @@ error:
          * file.name has already been freed above and the latter would
          * dereference it through "%FN" on a close-failure log path.
          */
-        nxt_fd_close(file.fd);
-        file.fd = -1;
+        if (file.fd != -1) {
+            nxt_fd_close(file.fd);
+            file.fd = -1;
+        }
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, 0, NULL);
     }
 }
 
@@ -1665,11 +1709,11 @@ fail:
 
 
 /*
- * The name of a bundle in a message of the controller: NUL-terminated, not
- * empty, at most NXT_CERT_NAME_MAX_LENGTH bytes, without "/", and not
- * starting with ".".  The controller checks the name already, but it is
- * unprivileged, and main builds a path from the name.  "span" is left at
- * the first byte after the NUL.
+ * The name of a bundle in a message of the controller or the router: in one
+ * buffer, NUL-terminated, not empty, at most NXT_CERT_NAME_MAX_LENGTH bytes,
+ * without "/", and not starting with ".".  The senders check the name
+ * already, but they are unprivileged, and main builds a path from the name.
+ * "span" is left at the first byte after the NUL.
  */
 static nxt_int_t
 nxt_cert_store_name(nxt_buf_t *b, nxt_span_t *span, nxt_str_t *name)
@@ -1677,7 +1721,7 @@ nxt_cert_store_name(nxt_buf_t *b, nxt_span_t *span, nxt_str_t *name)
     u_char        *nul;
     const u_char  *start;
 
-    if (b == NULL) {
+    if (b == NULL || b->next != NULL) {
         return NXT_ERROR;
     }
 

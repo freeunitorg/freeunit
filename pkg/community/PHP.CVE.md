@@ -2,7 +2,7 @@
 
 **Checked:** 2026-10-29
 **Scope:** the PHP images of this repository. The repository builds `php-8.3`, `php-8.4`,
-and `php-8.5`. The list of versions comes from `pkg/eol.json`.
+`php-8.5`, `php-8.6` and `php-8.6-zts`. The list of versions comes from `pkg/eol.json`.
 
 This document maps the PHP and Brotli CVEs of 2026 to these images.
 It also records which mitigations the repository implements and which ones it lacks.
@@ -20,17 +20,22 @@ It also records which mitigations the repository implements and which ones it la
 | CVE-2026-91766 | medium — cross-origin credential leak on HTTP stream wrapper redirects | ext-standard | < 8.2.34, < 8.3.35, < 8.4.26, < 8.5.11 | 8.2.34, 8.3.35, 8.4.26, 8.5.11 |
 | CVE-2026-91768 | medium — IPv6 ACL bypass in `listen.allowed_clients` of FastCGI | PHP-FPM | < 8.2.34, < 8.3.35, < 8.4.26, < 8.5.11 | 8.2.34, 8.3.35, 8.4.26, 8.5.11 |
 
-Two separate batches of fixes exist. The batch of 8.5.11 closes four CVEs.
+The table lists two batches of fixes. The batch of 8.5.11 closes four CVEs.
 The batch of 8.5.12 closes two critical RCEs.
-PHP 8.5.12 contains both batches, so 8.5.12 is the minimum safe version on the 8.5 branch.
+PHP 8.5.12 contains both batches.
+
+PHP 8.2.37, 8.3.38, 8.4.29, 8.5.14 and 8.6.1 fix more security issues. The table above
+does not list them. See the [PHP changelog](https://www.php.net/ChangeLog-8.php).
+These releases are the minimum versions that `pkg/docker/verify-php-cve.sh` accepts.
 
 The images of this repository need these PHP versions:
 
 | Image | First safe version |
 |-------|---------------------------|
-| `php-8.3` | 8.3.36 |
-| `php-8.4` | 8.4.27 |
-| `php-8.5` | 8.5.12 |
+| `php-8.3` | 8.3.38 |
+| `php-8.4` | 8.4.29 |
+| `php-8.5` | 8.5.14 |
+| `php-8.6`, `php-8.6-zts` | 8.6.1 |
 
 ### Brotli library
 
@@ -57,9 +62,10 @@ The value `On` in `php -i` marks a vulnerable state.
 
 | Mitigation | Status | Evidence |
 |------------|--------|----------|
-| PHP runtime at 8.3.36 or newer | Partial | The base tag `php:8.3-cli-trixie` floats. It resolves to the newest 8.3.x at build time. The build asserts no version. |
-| PHP runtime at 8.4.27 or newer | Partial | The base tag `php:8.4-cli-trixie` floats. It resolves to the newest 8.4.x at build time. The build asserts no version. |
-| PHP runtime at 8.5.12 or newer | Partial | The base tag `php:8.5-cli-trixie` floats. It resolves to the newest 8.5.x at build time. The build asserts no version. |
+| PHP runtime at 8.3.38 or newer | Partial | The base tag `php:8.3-cli-trixie` floats. It resolves to the newest 8.3.x at build time. The build asserts no version. |
+| PHP runtime at 8.4.29 or newer | Partial | The base tag `php:8.4-cli-trixie` floats. It resolves to the newest 8.4.x at build time. The build asserts no version. |
+| PHP runtime at 8.5.14 or newer | Partial | The base tag `php:8.5-cli-trixie` floats. It resolves to the newest 8.5.x at build time. The build asserts no version. |
+| PHP runtime at 8.6.1 or newer | Partial | `php-8.6` starts from the FreeUnit NTS base, and `pkg/docker/php-nts/Dockerfile.8.6` names the PHP version. `php-8.6-zts` starts from the floating tag `php:8.6-cli-trixie`. |
 | `session.upload_progress.enabled=0` | Done | The PHP images write `/usr/local/etc/php/conf.d/zz-freeunit-security.ini` at build time. The `RUN_php` value in `pkg/docker/Makefile` creates it. The `zz-` prefix makes it load last in `conf.d`. |
 | `libbrotli1` at 1.1.0-2+deb13u1 or newer | Partial | The Dockerfile installs `libbrotli-dev` after `apt-get upgrade`. The version comes from the apt sources of the base image, not from a pin. A build that runs before `trixie-security` publishes the fix keeps the vulnerable library. |
 | `pkg/docker/verify-php-cve.sh` | Done | The file checks the PHP version, the ini setting, the `libbrotli1` version and the daemon version of an image. |
@@ -182,7 +188,7 @@ EOF
 
 sleep 3
 docker exec "$N" curl -s http://localhost:8081/
-# Expected: 8.5.12
+# Expected: 8.5.14 or newer
 
 docker rm -f "$N"
 ```

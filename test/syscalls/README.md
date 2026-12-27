@@ -70,8 +70,12 @@ refresh.
 `share` route, fetches a static file over it, asserts HTTP 200 and the expected
 body, then stops the daemon with `SIGQUIT` -- all inside `strace -f`, so
 startup, configuration, request handling and teardown are in one trace.  The
-served request is a static `share` route and nothing else: no application, no
-language module, no prototype process.  Run as root (which is how it runs in
+served request is a static `share` route and nothing else: no application and
+no prototype process.  The modules directory holds one stub language module,
+`test/discovery_module.c`, built with the flags of the build: discovery forks
+a child per module file (`pipe2`, `poll`, `wait4` and the fork of the libc),
+and with an empty directory that path does not run.  The stub registers
+itself and is never started, so it adds no interpreter syscalls.  Run as root (which is how it runs in
 the container) the router drops to the unprivileged default user, so `setgid`
 and `setuid` are in the trace.
 

@@ -15,7 +15,10 @@ stall requests that were still queued.
 """
 
 import os
+import re
 import signal
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -375,3 +378,82 @@ def test_python_requeue_last_worker_unaccounted(skip_alert, skip_fds_check):
     # The late process is adopted and serves.
     assert _wait(lambda: processes()['running'] >= 1), processes()
     assert client.get()['status'] == 200
+
+
+def test_python_requeue_last_worker_client_gone(
+    skip_alert, skip_fds_check, unit_pid
+):
+    """The last worker acknowledges a request and dies, and the client is gone.
+
+    The router's main thread can see the death before the engine reads the
+    acknowledgement.  The engine then ends the request while the handler that
+    looks at unacknowledged requests is still in its queue.  The worker and
+    the router are stopped in turn to get that order; it still comes in a part
+    of the rounds only, so there are many.
+    """
+
+    skip_fds_check(main=True, router=True, controller=True)
+    skip_alert(r'app process \d+ exited on signal 9')
+
+    client.load(
+        'requeue_count',
+        processes={"spare": 0, "max": 1, "idle_timeout": 30},
+    )
+
+    log = f'{option.temp_dir}/requeue.log'
+
+    def router_pid():
+        out = subprocess.check_output(
+            ['ps', '-ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
+        ).decode()
+
+        m = re.search(fr'^\s*(\d+)\s+{unit_pid}\s+unit: router', out, re.M)
+        return None if m is None else int(m.group(1))
+
+    router = router_pid()
+    assert router, 'router'
+
+    for i in range(40):
+        assert client.get()['status'] == 200, f'round {i}'
+
+        pids = _wait(_app_pids)
+        assert pids, 'no application process'
+
+        app = pids.pop()
+        os.kill(app, signal.SIGSTOP)
+
+        try:
+            sock = client.get(
+                headers={
+                    'Host': 'localhost',
+                    'X-Tag': f'gone{i}',
+                    'X-Log': log,
+                    'X-Delay': '30',
+                },
+                no_recv=True,
+            )
+            time.sleep(0.03)
+
+            os.kill(router, signal.SIGSTOP)
+
+        finally:
+            os.kill(app, signal.SIGCONT)
+
+        try:
+            assert _wait(lambda: f'gone{i}' in _lines(log)), 'request started'
+
+            os.kill(app, signal.SIGKILL)
+            time.sleep(0.05)
+
+            # Reset the connection, so that the router does not linger on it.
+            sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)
+            )
+            sock.close()
+
+        finally:
+            os.kill(router, signal.SIGCONT)
+
+        time.sleep(0.05)
+
+        assert router_pid() == router, f'router restarted, round {i}'

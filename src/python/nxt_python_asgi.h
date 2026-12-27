@@ -35,6 +35,7 @@ typedef struct {
     PyObject         *loop_remove_reader;
     PyObject         *quit_future;
     PyObject         *quit_future_set_result;
+    PyObject         *tasks;
     PyObject         **target_lifespans;
 } nxt_py_asgi_ctx_data_t;
 
@@ -47,6 +48,8 @@ PyObject *nxt_py_asgi_add_field(void *data, int i, PyObject *n, PyObject *v);
 PyObject *nxt_py_asgi_set_result_soon(nxt_unit_request_info_t *req,
     nxt_py_asgi_ctx_data_t *ctx_data, PyObject *future, PyObject *result);
 PyObject *nxt_py_asgi_new_msg(nxt_unit_request_info_t *req, PyObject *type);
+int nxt_py_asgi_future_done(PyObject *future);
+void nxt_py_asgi_task_done(nxt_py_asgi_ctx_data_t *ctx_data, PyObject *task);
 PyObject *nxt_py_asgi_new_scope(nxt_unit_request_info_t *req, PyObject *type,
     PyObject *spec_version);
 
@@ -57,12 +60,14 @@ PyObject *nxt_py_asgi_next(PyObject *self);
 
 int nxt_py_asgi_http_init(void);
 PyObject *nxt_py_asgi_http_create(nxt_unit_request_info_t *req);
+void nxt_py_asgi_http_request_done(PyObject *self, int rc);
 void nxt_py_asgi_http_data_handler(nxt_unit_request_info_t *req);
 int nxt_py_asgi_http_drain(nxt_queue_link_t *lnk);
 void nxt_py_asgi_http_close_handler(nxt_unit_request_info_t *req);
 
 int nxt_py_asgi_websocket_init(void);
 PyObject *nxt_py_asgi_websocket_create(nxt_unit_request_info_t *req);
+void nxt_py_asgi_websocket_request_done(PyObject *self, int rc);
 void nxt_py_asgi_websocket_handler(nxt_unit_websocket_frame_t *ws);
 void nxt_py_asgi_websocket_close_handler(nxt_unit_request_info_t *req);
 

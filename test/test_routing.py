@@ -443,6 +443,132 @@ def test_routes_match_regex_negative_case_sensitive(require):
     assert client.get(url='/BLAH')['status'] == 200, '/BLAH'
 
 
+def regex_utf():
+    # "\\x{43f}" is a valid code point only in UTF mode.  PCRE2 with
+    # Unicode support compiles patterns in UTF mode; PCRE 1 matches bytes
+    # and rejects the pattern.
+    return 'success' in route(
+        {"match": {"uri": "~^/\\x{43f}$"}, "action": {"return": 200}}
+    )
+
+
+def test_routes_match_regex_utf8(require, wait_for_record, findall):
+    require({'modules': {'regex': True}})
+
+    if not regex_utf():
+        pytest.skip('PCRE 1 or PCRE2 without Unicode support matches bytes')
+
+    assert client.get(url='/%D0%BF')['status'] == 200, 'code point'
+    assert client.get(url='/%D0%B0')['status'] == 404, 'other code point'
+
+    route_match({"uri": "~^/.$"})
+    assert client.get(url='/%D0%BF')['status'] == 200, 'dot'
+    assert client.get(url='/%D0%BF%D0%BF')['status'] == 404, 'dot two'
+
+    route_match({"uri": "~^/[а-я]+$"})
+    assert client.get(url='/%D0%BF%D1%8F')['status'] == 200, 'class'
+    assert client.get(url='/%D0%BFz')['status'] == 404, 'class miss'
+
+    # A subject with invalid UTF-8 matches bytes, as before UTF mode.
+    route_match({"uri": "~^/.*$"})
+    assert client.get(url='/%FF')['status'] == 200, 'invalid uri'
+    assert client.get(url='/a')['status'] == 200, 'valid uri'
+
+    route_match({"headers": {"x-blah": "~^a.*$"}})
+    assert (
+        client.http(
+            b'GET / HTTP/1.1\r\nHost: localhost\r\nX-Blah: a\xff\r\n'
+            b'Connection: close\r\n\r\n',
+            raw=True,
+            encoding='latin-1',
+        )['status']
+        == 200
+    ), 'invalid header'
+
+    # "\\xff" is the code point U+00FF on valid UTF-8, and the byte FF on
+    # a subject that is not valid UTF-8.
+    route_match({"uri": "~^/\\xff$"})
+    assert client.get(url='/%C3%BF')['status'] == 200, 'escape code point'
+    assert client.get(url='/%FF')['status'] == 200, 'escape byte'
+
+    # A pattern that is valid only in UTF mode has no byte-mode twin, so a
+    # subject that is not valid UTF-8 fails the request.
+    route_match({"uri": "~^/\\x{43f}$"})
+    assert client.get(url='/%D0%BF')['status'] == 200, 'UTF-only pattern'
+    assert client.get(url='/%FF')['status'] == 500, 'UTF-only invalid'
+
+    # "(*UTF)" sets UTF mode in the pattern, so its twin matches in UTF mode
+    # too, and an invalid byte fails the request, as before.
+    route_match({"uri": "~(*UTF)^/.*$"})
+    assert client.get(url='/a')['status'] == 200, '(*UTF) valid'
+    assert client.get(url='/%FF')['status'] == 500, '(*UTF) invalid'
+
+    # A class of bytes such as "[\\x80-\\xff]" is a class of code points
+    # U+0080 to U+00FF, so it no longer matches a Cyrillic path.
+    route_match({"uri": "~^/[\\x80-\\xff]+$"})
+    assert client.get(url='/%D0%BF')['status'] == 404, 'byte class'
+    assert client.get(url='/%C3%BF')['status'] == 200, 'byte class U+00FF'
+
+    # "\\xc3\\xa9" is U+00C3 U+00A9, not the UTF-8 bytes of U+00E9, and a
+    # notice at load says so.
+    route_match({"uri": "~^/caf\\xc3\\xa9$"})
+    assert (
+        wait_for_record(r'\[notice\].+has a byte escape at offset 5')
+        is not None
+    ), 'byte escape notice'
+    assert client.get(url='/caf%C3%A9')['status'] == 404, 'UTF-8 bytes'
+    assert client.get(url='/caf%C3%83%C2%A9')['status'] == 200, 'code points'
+
+    # "\\x{c3}\\x{a9}" too, and a leading zero does not hide it.
+    route_match({"uri": "~^/caf\\x{c3}\\x{0a9}$"})
+    assert (
+        wait_for_record(r'regex "\^/caf\\x\{c3\}.+byte escape at offset 5')
+        is not None
+    ), 'braced byte escape notice'
+    assert client.get(url='/caf%C3%A9')['status'] == 404, 'braced UTF-8 bytes'
+
+    # With "(*UTF)" "\\xe9" was a code point before UTF mode too, so there
+    # is no notice for it.
+    route_match({"uri": "~(*UTF)^/caf\\xe9$"})
+    assert client.get(url='/caf%C3%A9')['status'] == 200, '(*UTF) escape'
+    assert not findall(r'regex "\(\*UTF\).+has a byte escape'), '(*UTF) notice'
+
+
+def test_routes_match_regex_deny_invalid_utf8(require):
+    require({'modules': {'regex': True}})
+
+    assert 'success' in client.conf(
+        [
+            {"match": {"uri": "~^/admin/.*$"}, "action": {"return": 403}},
+            {"action": {"return": 200}},
+        ],
+        'routes',
+    )
+
+    assert client.get(url='/admin/a')['status'] == 403, 'admin'
+    assert client.get(url='/a')['status'] == 200, 'other'
+
+    # An invalid byte must not let a client skip the deny rule.
+    assert client.get(url='/admin/%FF')['status'] == 403, 'invalid byte'
+    assert client.get(url='/admin/%D0%BF%FF')['status'] == 403, 'mixed'
+
+
+def test_routes_match_regex_negative_invalid_utf8(require):
+    require({'modules': {'regex': True}})
+
+    assert 'success' in client.conf(
+        [
+            {"match": {"uri": "!~^/admin/.*$"}, "action": {"return": 200}},
+            {"action": {"return": 403}},
+        ],
+        'routes',
+    )
+
+    assert client.get(url='/admin/a')['status'] == 403, 'admin'
+    assert client.get(url='/a')['status'] == 200, 'other'
+    assert client.get(url='/admin/%FF')['status'] == 403, 'invalid byte'
+
+
 def test_routes_pass_encode():
     python_dir = f'{option.test_dir}/python'
 
@@ -916,19 +1042,144 @@ def test_routes_match_host_idn_stored(
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+def test_routes_source_malformed_stored(
+    requires_restart, wait_for_record, monkeypatch
+):
+    """Earlier versions accepted a malformed IPv4 address with a prefix below
+    32.  unitd still loads a stored configuration with one, warns, and matches
+    the same addresses as before.  The pattern does not stop an update of
+    another part of the configuration, and it can be corrected."""
+
+    routes = [
+        {"match": {"source": "10.0.0/8"}, "action": {"return": 403}},
+        {"match": {"destination": "192.168/16"}, "action": {"return": 403}},
+        {"match": {"source": "!10.0.0/8"}, "action": {"return": 200}},
+    ]
+    conf = client.conf_get()
+    conf['routes'] = routes
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    (statedir / 'conf.json').write_text(json.dumps(conf))
+
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        assert client.conf_get('routes') == routes, 'stored configuration'
+
+        for pattern in ('10.0.0/8', '192.168/16', '!10.0.0/8'):
+            assert wait_for_record(
+                r'\[warn\].+the restored configuration has the address '
+                rf'pattern "{pattern}", which is not a valid IPv4 address'
+            ), pattern
+
+        assert client.get()['status'] == 200, 'served'
+
+        assert 'success' in client.conf(
+            {"http": {"idle_timeout": 60}}, 'settings'
+        ), 'update of another part'
+        assert 'success' in client.conf_post(
+            {"match": {"uri": "/new"}, "action": {"return": 204}}, 'routes'
+        ), 'new route'
+        assert len(client.conf_get('routes')) == 4, 'new route stored'
+        assert 'success' in client.conf_delete('routes/3'), 'delete'
+        assert 'success' in client.conf(routes, 'routes'), 'same routes'
+
+        assert client.get()['status'] == 200, 'served after the updates'
+
+        routes[0]['match']['source'] = '10.0.0.0/8'
+        routes[1]['match']['destination'] = '192.168.0.0/16'
+        routes[2]['match']['source'] = '!10.0.0.0/8'
+        assert 'success' in client.conf(routes, 'routes'), 'update'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_routes_source_malformed(wait_for_record):
+    """Earlier versions accepted a malformed IPv4 address with a prefix below
+    32 in the control API.  A container that applies its configuration at
+    each start depends on it, so the API accepts such a pattern with a
+    warning, and it matches the same addresses as before."""
+
+    assert 'success' in client.conf(
+        {
+            "*:8080": {
+                "pass": "routes",
+                "client_ip": {
+                    "header": "X-Forwarded-For",
+                    "source": ["127.0.0.1"],
+                },
+            }
+        },
+        'listeners',
+    )
+
+    def status(addr):
+        return client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Forwarded-For': addr,
+                'Connection': 'close',
+            }
+        )['status']
+
+    route_match({"source": "10.0.0/8"})
+    assert wait_for_record(
+        r'\[warn\].+the configuration has the address pattern "10.0.0/8", '
+        r'which is not a valid IPv4 address'
+    ), 'warning'
+
+    # The mask is applied to INADDR_NONE: this is 255.0.0.0/8.
+    assert status('10.1.2.3') == 404, 'as before'
+    assert status('255.1.2.3') == 200, 'as before 2'
+
+    route_match({"source": "!10.0.0/8"})
+    assert status('10.1.2.3') == 200, 'negative'
+
+    route_match({"destination": "192.168/16"})
+    assert client.get()['status'] == 404, 'destination'
+
+    # A valid address is still required with the prefix 32.
+    route_match_invalid({"source": "10.0.0/32"})
+
+    assert 'success' in client.conf(
+        {
+            "*:8080": {
+                "pass": "routes",
+                "client_ip": {
+                    "header": "X-Forwarded-For",
+                    "source": ["10.0.0/8"],
+                },
+            }
+        },
+        'listeners',
+    ), 'client_ip source'
+
+
 def test_routes_match_host_port():
     route_match({"host": "example.com"})
 
     host('example.com:8080', 200)
+    host('example.com.:8080', 200)
+    host('example.com.:8.0', 200)
 
 
 def test_routes_match_host_empty():
     route_match({"host": ""})
 
-    host('', 200)
+    host('', 400)
+    host('.', 400)
     assert (
         client.get(http_10=True, headers={})['status'] == 200
     ), 'match host empty 2'
+    assert (
+        client.get(headers={})['status'] == 200
+    ), 'match host empty, no Host, 1.1'
     assert client.get()['status'] == 404, 'match host empty 3'
 
 
@@ -1378,10 +1629,23 @@ def test_routes_match_headers_invalid():
 
 
 def test_routes_match_headers_empty_rule():
-    route_match({"headers": {"host": ""}})
+    route_match({"headers": {"x-blah": ""}})
 
-    assert client.get()['status'] == 404, 'localhost'
-    host('', 200)
+    def blah(value, status):
+        assert (
+            client.get(
+                headers={
+                    'Host': 'localhost',
+                    'X-Blah': value,
+                    'Connection': 'close',
+                }
+            )['status']
+            == status
+        ), 'match headers empty rule'
+
+    assert client.get()['status'] == 404, 'no field'
+    blah('test', 404)
+    blah('', 200)
 
 
 def test_routes_match_headers_empty():
@@ -1487,6 +1751,7 @@ def test_routes_match_arguments_chars():
 
     def check_args(args, query):
         route_match({"arguments": args})
+        query = query.replace(' ', '%20')
         assert client.get(url=f'/?{query}')['status'] == 200
 
     check_args({chars: chars}, f'{chars}={chars}')
@@ -1509,15 +1774,15 @@ def test_routes_match_arguments_empty():
 
 def test_routes_match_arguments_space():
     route_match({"arguments": {"+fo o%20": "%20b+a r"}})
-    assert client.get(url='/? fo o = b a r&')['status'] == 200
+    assert client.get(url='/? fo o = b a r&')['status'] == 400
     assert client.get(url='/?+fo+o+=+b+a+r&')['status'] == 200
     assert client.get(url='/?%20fo%20o%20=%20b%20a%20r&')['status'] == 200
 
     route_match({"arguments": {"%20foo": " bar"}})
-    assert client.get(url='/? foo= bar')['status'] == 200
+    assert client.get(url='/? foo= bar')['status'] == 400
     assert client.get(url='/?+foo=+bar')['status'] == 200
     assert client.get(url='/?%20foo=%20bar')['status'] == 200
-    assert client.get(url='/?+foo= bar')['status'] == 200
+    assert client.get(url='/?+foo= bar')['status'] == 400
     assert client.get(url='/?%20foo=+bar')['status'] == 200
 
 
@@ -1728,7 +1993,9 @@ def test_routes_match_query():
     assert client.get(url='/?a=b&c=d')['status'] == 200
 
     route_match({"query": "a=b%26c%3Dd+e"})
-    assert client.get(url='/?a=b&c=d e')['status'] == 200
+    assert client.get(url='/?a=b&c=d e')['status'] == 400
+    assert client.get(url='/?a=b&c=d+e')['status'] == 200
+    assert client.get(url='/?a=b&c=d%20e')['status'] == 200
 
 
 def test_routes_match_query_array():
@@ -2094,6 +2361,23 @@ def test_routes_source_cidr():
     assert get_ipv6()['status'] == 404, '0 ipv6'
 
 
+def test_routes_source_cidr_zero_prefix(findall):
+    # With the prefix 0 no bit of the address is compared, so the short
+    # forms name any IPv4 address, as they did before 1.37.4.
+    for pattern in ('0/0', '0.0/0', '0.0.0/0'):
+        route_match({"source": pattern})
+        assert client.get()['status'] == 200, pattern
+
+    route_match({"source": "!0/0"})
+    assert client.get()['status'] == 404, 'negative'
+
+    route_match({"destination": "0/0"})
+    assert client.get()['status'] == 200, 'destination'
+
+    # The patterns are valid, so there is no warning about them.
+    assert not findall(r'which is not a valid IPv4 address'), 'no warning'
+
+
 def test_routes_source_cidr_ipv6():
     assert 'success' in client.conf(
         {
@@ -2184,6 +2468,11 @@ def test_routes_match_source():
         }
     )
     route_match({"source": ["2001::", "[2002::]:8000", "[2003::]:8080-8090"]})
+    route_match({"source": ["1:2:3:4:5:6:7::", "1:2:3:4:5:6:7::/112"]})
+
+    # Not valid, but a stored configuration can have it.
+    route_match({"source": ["fe80::1:", "[fe80::1:]:8080"]})
+
     route_match(
         {
             "source": [
@@ -2461,3 +2750,22 @@ def test_route_return_101_websocket_handshake():
 
     # The fixture fails the test if the router process was restarted.
     assert client.get()['status'] == 101, 'router lost after the frame'
+
+
+def test_routes_match_regex_no_subject(require):
+    # Without "?" or Host the subject is NULL, which PCRE1, and PCRE2 before
+    # 10.40, refuse.
+    require({'modules': {'regex': True}})
+
+    def check(match, status, **kwargs):
+        route_match(match)
+        assert client.get(**kwargs)['status'] == status, match
+
+    check({"query": "~^$"}, 200)
+    check({"query": "~foo"}, 404)
+    check({"query": "!~foo"}, 200)
+
+    no_host = {'http_10': True, 'headers': {'Connection': 'close'}}
+
+    check({"host": "~^$"}, 200, **no_host)
+    check({"host": "!~foo"}, 200, **no_host)

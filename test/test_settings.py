@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import unit_run, unit_stop
+from conftest import pid_by_name, unit_run, unit_stop
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.tls import ApplicationTLS
 from unit.option import option
@@ -416,29 +416,49 @@ Connection: close
         raw=True,
     )
 
-    time.sleep(2)
+    # Each gap is about 2 s: the 1 s read above and this sleep.  The body
+    # takes longer than the timeout, and each gap is shorter.
+    time.sleep(1)
 
     (resp, sock) = client.http(
         b"""012""", start=True, sock=sock, read_timeout=1, raw=True
     )
 
-    time.sleep(2)
+    time.sleep(1)
 
     (resp, sock) = client.http(
         b"""345""", start=True, sock=sock, read_timeout=1, raw=True
     )
 
-    time.sleep(2)
+    time.sleep(1)
 
     resp = client.http(b"""6789""", sock=sock, raw=True)
 
     assert resp['status'] == 200, 'status body read timeout update'
 
 
+def wait_for_close(timeout=5):
+    # The router closes the connection when send_timeout fires.  The client
+    # must not read before that: each read lets the router write more.  The
+    # limit is by the clock: the default send_timeout is 30 s, and slow
+    # requests to /status must not let the wait reach it.
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        if Status.get('/connections/closed') == 1:
+            return
+
+        time.sleep(0.1)
+
+    pytest.fail('send_timeout did not close the connection')
+
+
 def test_settings_send_timeout(temp_dir):
     client.load('body_generate')
 
-    def req(addr, data_len):
+    def req(addr, data_len, expect_close=False):
+        Status.init()
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(addr)
 
@@ -453,7 +473,12 @@ Connection: close
 
         data = sock.recv(16).decode()
 
-        time.sleep(3)
+        if expect_close:
+            wait_for_close()
+
+        else:
+            # Longer than the old value, 1 s.
+            time.sleep(2)
 
         data += client.recvall(sock).decode()
 
@@ -475,7 +500,7 @@ Connection: close
 
     assert 'success' in client.conf({'http': {'send_timeout': 1}}, 'settings')
 
-    data = req(addr, data_len)
+    data = req(addr, data_len, expect_close=True)
     assert re.search(r'200 OK', data), 'send timeout status'
     assert len(data) < data_len, 'send timeout data '
 
@@ -498,7 +523,9 @@ def test_settings_send_timeout_recovery(temp_dir):
     # normal request on the same listener.
     client.load('body_generate')
 
-    def req(addr, data_len):
+    def req(addr, data_len, expect_close=False):
+        Status.init()
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
         # A router that stops serving after an abort is exactly what this test
@@ -518,7 +545,8 @@ Connection: close
 
         data = sock.recv(16).decode()
 
-        time.sleep(3)
+        if expect_close:
+            wait_for_close()
 
         data += client.recvall(sock).decode()
 
@@ -542,7 +570,7 @@ Connection: close
 
     try:
         for i in range(3):
-            data = req(addr, data_len)
+            data = req(addr, data_len, expect_close=True)
             assert re.search(r'200 OK', data), f'aborted status {i}'
             assert len(data) < data_len, f'aborted data {i}'
 
@@ -1033,7 +1061,10 @@ def test_settings_send_min_rate_fast_read(timeout):
         sock.settimeout(10)
 
         for close in (False, True):
-            time.sleep(3)
+            if close:
+                # An idle time longer than the grace time.
+                time.sleep(3)
+
             sock.sendall(
                 b'GET / HTTP/1.1\r\n'
                 b'Host: localhost\r\n'
@@ -1167,38 +1198,53 @@ def test_settings_send_min_rate_gap_longer_than_grace(search_in_file):
 def test_settings_send_min_rate_stream_slow_read(
     system, temp_dir, wait_for_record
 ):
-    # An application sends a stream in bursts, 1.5 s apart.  The client
-    # keeps the socket send buffer full.  Each 1.5 s it reads only one burst.
-    # Then the parts of the burst that wait can go out before send_timeout.
-    # Thus each write event empties the router write queue, and each send
-    # period stops there.  The router must check the rate at that point
-    # too.  Otherwise it never checks this client, and the client reads
-    # below the floor for as long as the stream lasts.
+    # An application sends a stream in bursts, 2 s apart.  The client keeps
+    # the socket send buffer full.  Each 2 s it reads only one burst.  Then
+    # the parts of the burst that wait can go out before send_timeout.  Thus
+    # each write event empties the router write queue, and each send period
+    # stops there.  The router must check the rate at that point too.
+    # Otherwise it never checks this client, and the client reads below the
+    # floor for as long as the stream lasts.
     #
     # The test uses a unix socket.  On Linux, the kernel takes a unix socket
-    # write of 32 KiB whole or not at all, and the send buffer has the fixed
-    # size net.core.wmem_default.  A write event comes when 3/4 of the
-    # buffer is free.  Thus a part that does not fit waits whole, and the
-    # next write event sends all the parts that wait.  No write sends only
-    # some of the queued data.
+    # write of 32 KiB whole or not at all.  A write event comes when 3/4 of
+    # the send buffer is free.  Thus a part that does not fit waits whole,
+    # and the next write event sends all the parts that wait.  No write
+    # sends only some of the queued data.
     if system != 'Linux':
         pytest.skip('Linux unix socket buffers only')
 
-    # A new unix socket gets this size, the router socket too.  A container
-    # can have no /proc/sys/net/core/wmem_default, so ask a socket.
-    pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    wmem = pair[0].getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
-    pair[0].close()
-    pair[1].close()
-
-    # The first burst fills the send buffer, and 2 or 3 parts wait.  Each
-    # next burst is a little more than the space that a write event frees.
-    # The client reads one burst each time, so 2 or 3 parts wait in each
-    # cycle, for about 1 s.  With wmem_default 212992: 9, then 6 parts.
     part = 32768
-    first = wmem // part + 3
-    parts = wmem * 3 // 4 // part + 2
+
+    # Count the parts that a new unix socket takes before a write blocks.
+    # The router socket is new too, so it takes the same number.  The count
+    # depends on the kernel: it adds its own overhead to each part.  Thus
+    # count the parts, do not compute them from SO_SNDBUF.
+    pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    pair[0].setblocking(False)
+    fill = 0
+
+    try:
+        while fill < 1000:
+            pair[0].send(b'x' * part)
+            fill += 1
+
+    except BlockingIOError:
+        pass
+
+    finally:
+        pair[0].close()
+        pair[1].close()
+
+    assert 2 <= fill < 1000, 'send buffer parts'
+
+    # The first burst fills the send buffer, and 2 parts wait.  Each next
+    # burst is one full buffer.  The client reads one full buffer each time.
+    # Then 2 parts wait in each cycle, from the burst until the read.
+    first = fill + 2
+    parts = fill
     bursts = 5
+    interval = 2
     length = part * (first + parts * (bursts - 1))
 
     client.load('send_bursts')
@@ -1209,12 +1255,21 @@ def test_settings_send_min_rate_stream_slow_read(
         {f'unix:{addr}': {'application': 'send_bursts'}}, 'listeners'
     )
 
-    # The router measures about one burst for each 1 s of waiting.  The
-    # floor is four bursts each second.
-    min_rate_conf({'send_timeout': 2, 'send_min_rate': 4 * parts * part})
+    # The client reads 1.25 s after each burst.  Thus the parts wait about
+    # 1.2 s in each cycle.  The router adds the cycles until they reach the
+    # grace time, 3 s; this is after 3 cycles.  It then measures less than
+    # one burst for each second of waiting.  The floor is four bursts each
+    # second.
+    #
+    # The send_timeout gap timer starts when a part waits.  It closes the
+    # connection if the client reads 1.8 s later than the schedule.  That
+    # close writes no record, so the test fails.  Then the message shows
+    # the reads.
+    min_rate_conf({'send_timeout': 3, 'send_min_rate': 4 * parts * part})
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     start = time.monotonic()
+    reads = []
 
     def read(size):
         # Returns "size" bytes, or less if the connection closes.
@@ -1223,7 +1278,8 @@ def test_settings_send_min_rate_stream_slow_read(
         while len(data) < size:
             try:
                 chunk = sock.recv(min(65536, size - len(data)))
-            except OSError:
+            except OSError as e:
+                reads.append(f'error {e!r}')
                 break
 
             if not chunk:
@@ -1243,10 +1299,9 @@ def test_settings_send_min_rate_stream_slow_read(
             + f'X-Parts: {parts}\r\n'.encode()
             + f'X-Part-Size: {part}\r\n'.encode()
             + f'X-Bursts: {bursts}\r\n'.encode()
-            + b'X-Interval: 1.5\r\n'
-            b'Connection: close\r\n\r\n'
+            + f'X-Interval: {interval}\r\n'.encode()
+            + b'Connection: close\r\n\r\n'
         )
-        start = time.monotonic()
 
         head = b''
         while not head.endswith(b'\r\n\r\n'):
@@ -1256,28 +1311,45 @@ def test_settings_send_min_rate_stream_slow_read(
 
             head += byte
 
+        # The head is sent just before the first part.  The application
+        # starts its schedule just before it, so count the client schedule
+        # from here.
+        start = time.monotonic()
+
         assert head.startswith(b'HTTP/1.1 200'), 'stream status'
 
         total = 0
 
         for burst in range(bursts):
-            time.sleep(max(0, start + 1.5 * burst + 1 - time.monotonic()))
+            time.sleep(
+                max(0, start + interval * burst + 1.25 - time.monotonic())
+            )
 
             size = parts * part if burst < bursts - 1 else length - total
             got = len(read(size))
             total += got
 
+            reads.append(
+                f'{got} of {size} bytes at {time.monotonic() - start:.2f} s'
+            )
+
             if got < size:
                 break
 
-        assert total < length, 'slow stream reader stopped'
+        assert total < length, (
+            f'slow stream reader stopped: {fill} parts fill the buffer; '
+            f'reads: {"; ".join(reads)}'
+        )
 
         assert (
             wait_for_record(
                 r'client send rate is less than send_min_rate', wait=50
             )
             is not None
-        ), 'slow stream reader stopped by the floor'
+        ), (
+            f'slow stream reader stopped by the floor: {fill} parts fill '
+            f'the buffer; reads: {"; ".join(reads)}'
+        )
 
     finally:
         sock.close()
@@ -1285,7 +1357,9 @@ def test_settings_send_min_rate_stream_slow_read(
 
         # The application still runs its schedule.  Let it end before the
         # next test changes the configuration.
-        time.sleep(max(0, start + 7 - time.monotonic()))
+        time.sleep(
+            max(0, start + interval * (bursts - 1) + 0.5 - time.monotonic())
+        )
 
 
 def test_settings_min_rate_validation():
@@ -1688,8 +1762,8 @@ def test_settings_log_route(findall, search_in_file, wait_for_record):
     url = '/disable_logging'
     assert client.get(url=url)['status'] == 200
 
-    time.sleep(1)
-
+    # The router logs the request line before it sends the response, so
+    # there is nothing to wait for.
     check_no_record(template_req_line(url))
 
     # total
@@ -1697,3 +1771,68 @@ def test_settings_log_route(findall, search_in_file, wait_for_record):
     assert len(findall(r'\[notice\].*http request line')) == 7
     assert len(findall(r'\[notice\].*selected')) == 10
     assert len(findall(r'\[info\].*discarded')) == 2
+
+
+def test_settings_listen_threads_failed_apply(skip_alert):
+    """More listen_threads than the router has descriptors for: the apply
+    fails part way through making the new engines and threads.  Before
+    nxt_router_engines_abort() the engines made so far stayed, with their
+    epoll, eventfd and port descriptors, so a few such requests left the
+    router unable to accept a connection.  The fd check of the test run
+    compares the router with its count before the test."""
+    resource = pytest.importorskip('resource')
+
+    if not hasattr(resource, 'prlimit'):
+        pytest.skip('requires prlimit')
+
+    skip_alert(
+        r'failed to apply new conf',
+        r'Too many open files',
+        r'socketpair.*failed',
+        r'memfd_create.*failed',
+        r'eventfd.*failed',
+        r'epoll_create.*failed',
+        r'pthread_create.*failed',
+    )
+
+    # One thread to start with: the default is one per CPU, and on a host
+    # with as many CPUs as asked for below the apply would add no engine.
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [{"action": {"return": 200}}],
+            "applications": {},
+            "settings": {"listen_threads": 1},
+        }
+    )
+
+    router = int(pid_by_name('unit: router'))
+    fds = len(list(Path(f'/proc/{router}/fd').iterdir()))
+
+    try:
+        limit = resource.prlimit(router, resource.RLIMIT_NOFILE)
+
+        # Room for some engines but not for all of them: depending on the
+        # count the apply fails in nxt_router_engines_create() or after
+        # nxt_router_threads_create() started some threads.
+        resource.prlimit(router, resource.RLIMIT_NOFILE, (fds + 150, limit[1]))
+
+    except (PermissionError, ValueError):
+        # The router runs as another user: this needs CAP_SYS_RESOURCE.
+        pytest.skip('cannot lower the router descriptor limit')
+
+    try:
+        for threads in [40, 200, 1000]:
+            assert 'error' in client.conf(
+                {
+                    "listeners": {"*:8080": {"pass": "routes"}},
+                    "routes": [{"action": {"return": 200}}],
+                    "applications": {},
+                    "settings": {"listen_threads": threads},
+                }
+            ), f'listen_threads {threads}'
+
+    finally:
+        resource.prlimit(router, resource.RLIMIT_NOFILE, limit)
+
+    assert client.get()['status'] == 200

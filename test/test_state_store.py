@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -39,11 +40,13 @@ import pytest
 
 from conftest import unit_run, unit_stop
 from unit.applications.proto import ApplicationProto
+from unit.applications.tls import ApplicationTLS
 from unit.log import Log
 from unit import port as port_map
 from unit.utils import waitforsocket
 
 client = ApplicationProto()
+client_tls = ApplicationTLS()
 
 
 SMALL_CONF = {
@@ -175,6 +178,138 @@ def test_state_store_full_filesystem(requires_restart, skip_alert):
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+def test_state_store_failed_certificate(requires_restart, require, skip_alert):
+    """After a failed store the disk still has the configuration before it.
+    A certificate that only that configuration names must stay, or the next
+    start refuses the configuration."""
+
+    require({'modules': {'openssl': 'any'}})
+
+    if os.geteuid() != 0:
+        pytest.skip('requires root to mount a tmpfs')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    mounted = subprocess.run(
+        ['mount', '-t', 'tmpfs', '-o', 'size=64k', 'none', str(statedir)],
+        check=False,
+        capture_output=True,
+    )
+
+    if mounted.returncode != 0:
+        shutil.rmtree(statedir, ignore_errors=True)
+        pytest.skip(f'could not mount a tmpfs: {mounted.stderr.decode()}')
+
+    skip_alert(
+        r'failed to store current configuration',
+        r'write\(.*conf\.json\.tmp',
+        r'state store child \d+ failed',
+    )
+
+    tls_conf = {
+        "listeners": {
+            "*:8080": {"pass": "routes", "tls": {"certificate": "default"}}
+        },
+        "routes": [{"action": {"return": 200}}],
+    }
+
+    def delete_cert():
+        return client_tls.conf_delete('/certificates/default')
+
+    try:
+        os.chmod(statedir, 0o755)
+
+        unit_run(state_dir=str(statedir))
+
+        client_tls.certificate()
+        assert 'success' in client_tls.conf(tls_conf), 'the TLS store'
+
+        # Each configuration runs, but none reaches the disk.
+        for routes in (400, 401):
+            assert 'error' in client_tls.conf(big_conf(routes)), 'large PUT'
+            assert 'error' in delete_cert(), 'the disk names the certificate'
+
+        unit_stop()
+        unit_run(state_dir=str(statedir))
+
+        assert client_tls.get_ssl()['status'] == 200, 'loaded on restart'
+
+        # A store that succeeds releases the certificate.
+        assert 'error' in client_tls.conf(big_conf(400)), 'large PUT again'
+        assert 'success' in client_tls.conf(SMALL_CONF), 'the small store'
+        assert 'success' in delete_cert(), 'nothing names the certificate'
+
+    finally:
+        unit_stop()
+        subprocess.run(
+            ['umount', str(statedir)], check=False, capture_output=True
+        )
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_failed_start_certificate(
+    requires_restart, require, skip_alert
+):
+    """When a start cannot apply the stored configuration, unitd runs with an
+    empty one.  The certificate that the stored one names must stay."""
+
+    require({'modules': {'openssl': 'any'}})
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    skip_alert(
+        r'bind\(.*failed',
+        r'failed to apply (new conf|previous configuration)',
+    )
+
+    def delete_cert():
+        return client_tls.conf_delete('/certificates/default')
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        client_tls.certificate()
+        assert 'success' in client_tls.conf(
+            {
+                "listeners": {
+                    "*:8080": {
+                        "pass": "routes",
+                        "tls": {"certificate": "default"},
+                    }
+                },
+                "routes": [{"action": {"return": 200}}],
+            }
+        ), 'the TLS store'
+
+        unit_stop()
+
+        with socket.socket() as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            busy.bind(('0.0.0.0', port_map.port(8080)))
+            busy.listen(1)
+
+            unit_run(state_dir=str(statedir))
+
+            assert client_tls.conf_get('listeners') == {}, 'the port is busy'
+            assert 'error' in delete_cert(), 'the disk names the certificate'
+
+        unit_stop()
+        unit_run(state_dir=str(statedir))
+
+        assert client_tls.get_ssl()['status'] == 200, 'loaded on restart'
+
+        assert 'success' in client_tls.conf(SMALL_CONF), 'a new store'
+        assert 'success' in delete_cert(), 'nothing names the certificate'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
 def numbered_conf(i):
     """SMALL_CONF, made different per store by a setting."""
 
@@ -240,33 +375,11 @@ def restart_and_get_timeout(statedir):
     return client.conf_get('settings/http/header_read_timeout')
 
 
-def test_state_store_survives_exit(requires_restart):
-    """A configuration answered with 200 is stored even when SIGTERM
-    reaches main while the store runs."""
-
-    unit_stop()
-
-    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
-
-    try:
-        temp_dir = put_and_terminate(statedir, 1)
-
-        stored = stored_timeout(statedir)
-        loaded = restart_and_get_timeout(statedir)
-
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-        assert stored == 30, 'stored before exit'
-        assert loaded == 30, 'loaded on restart'
-
-    finally:
-        unit_stop()
-        shutil.rmtree(statedir, ignore_errors=True)
-
-
-def test_state_store_many_at_exit(requires_restart):
-    """Four accepted configurations leave the last one on disk when SIGTERM
-    follows the last answer, and no store child outlives main.
+@pytest.mark.parametrize('count', [1, 4])
+def test_state_store_at_exit(requires_restart, count):
+    """A configuration answered with 200 is stored when SIGTERM follows the
+    last answer: the only one, or the last of four.  No store child outlives
+    main.
 
     Every answer waits for its store, so no store waits in line here.  The
     C test nxt_main_store_test() covers a store that waits behind another,
@@ -275,17 +388,18 @@ def test_state_store_many_at_exit(requires_restart):
     unit_stop()
 
     statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    expected = 30 + count - 1
 
     try:
-        temp_dir = put_and_terminate(statedir, 4)
+        temp_dir = put_and_terminate(statedir, count)
 
         stored = stored_timeout(statedir)
         loaded = restart_and_get_timeout(statedir)
 
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-        assert stored == 33, 'the last store won'
-        assert loaded == 33, 'loaded on restart'
+        assert stored == expected, 'the last store won'
+        assert loaded == expected, 'loaded on restart'
 
     finally:
         unit_stop()
@@ -425,6 +539,161 @@ def test_state_store_version_invalid(requires_restart, skip_alert, version):
             r'invalid version string'
         ), 'alert'
         assert client.conf_get('listeners') == {}, 'nothing restored'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+@pytest.mark.parametrize('reason', ['json', 'invalid', 'version', 'bind'])
+def test_state_store_refused_logged(requires_restart, skip_alert, reason):
+    """The log says that unitd runs an empty configuration, and that a change
+    replaces the refused file."""
+
+    if reason == 'bind':
+        try:
+            with open('/proc/sys/net/ipv4/ip_nonlocal_bind') as f:
+                if f.read().strip() != '0':
+                    pytest.skip('ip_nonlocal_bind lets 192.0.2.1 be bound')
+        except OSError:
+            pass
+
+    skip_alert(
+        r'failed to restore previous configuration',
+        r'the previous configuration is invalid',
+        r'failed to apply previous configuration',
+        r'failed to apply new conf',
+        r'bind\(.+\) failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    content = {
+        'json': '{"listeners": {"*:8080": {"pass": "rou',
+        'invalid': '{"listeners": {"*:8080": {"pass": "blah"}}}',
+        'version': '{"listeners": {}}',
+        # An address for documentation (RFC 5737): bind() fails.
+        'bind': '{"listeners": {"192.0.2.1:8080": {"pass": "routes"}}, '
+        '"routes": []}',
+    }[reason]
+
+    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was not applied'
+
+    try:
+        conf_json.write_text(content)
+
+        if reason == 'version':
+            (statedir / 'version').write_text('13700x')
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(
+            r'\[warn\].+unitd runs with an empty configuration, because the '
+            r'stored one was not applied, .+ replaces ".+conf\.json", so '
+            r'correct the cause'
+        ), 'the log says what runs'
+        assert conf_json.read_text() == content, 'the start keeps the file'
+        assert not Log.findall(replaced), 'nothing replaced yet'
+
+        assert 'success' in client.conf('[]', 'routes'), 'change'
+        assert Log.wait_for_record(replaced), 'the log says so'
+
+        assert 'success' in client.conf('[]', 'routes'), 'second change'
+        assert len(Log.findall(replaced)) == 1, 'said once'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+@pytest.mark.parametrize('name', ['conf.json', 'version'])
+def test_state_store_unreadable_logged(requires_restart, skip_alert, name):
+    """A state file that unitd cannot read does not pass in silence."""
+
+    skip_alert(r'cannot read ')
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+
+    try:
+        (statedir / 'conf.json').write_text(
+            json.dumps(port_map.expected(SMALL_CONF))
+        )
+        (statedir / name).unlink(missing_ok=True)
+        (statedir / name).mkdir()
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(
+            rf'\[alert\] .+cannot read ".+{name}": it is not a regular file'
+        ), 'the log names the file'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+def test_state_store_refused_not_stored(requires_restart, skip_alert):
+    """A new router can refuse a configuration that runs but was never stored.
+    The log must not name the older conf.json as the refused one."""
+
+    skip_alert(
+        r'failed to store current configuration',
+        r'unlink\(.+conf\.json\.tmp.+ failed',
+        r'state store child \d+ failed',
+        r'bind\(.+\) failed',
+        r'failed to apply new conf',
+        r'failed to apply previous configuration',
+        r'process \d+ exited on signal 9',
+        r'sendmsg.+failed',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    port = port_map.port(8080)
+
+    try:
+        (statedir / 'conf.json.tmp').mkdir()
+
+        main = int(unit_run(state_dir=str(statedir))['pid'])
+
+        assert 'error' in client.conf(SMALL_CONF), 'not stored'
+        assert client.get()['status'] == 200, 'runs'
+
+        router = subprocess.check_output(
+            ['pgrep', '-P', str(main), '-f', 'unit: router']
+        )
+
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+            # Take the port while main cannot start a new router.
+            os.kill(main, signal.SIGSTOP)
+            try:
+                os.kill(int(router), signal.SIGKILL)
+
+                for _ in range(100):
+                    try:
+                        sock.bind(('0.0.0.0', port))
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+
+                sock.listen()
+
+            finally:
+                os.kill(main, signal.SIGCONT)
+
+            assert Log.wait_for_record(
+                r'\[warn\].+unitd runs with an empty configuration, because '
+                r'the last one, which was not stored, was refused'
+            ), 'the log says what was refused'
+
+        assert not Log.findall(r'correct the cause'), 'conf.json is not named'
 
     finally:
         unit_stop()

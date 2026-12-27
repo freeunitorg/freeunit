@@ -53,6 +53,8 @@ and are available for `linux/amd64` and `linux/arm64`.
 | Variant | Image |
 |---------|-------|
 | minimal | `ghcr.io/freeunitorg/freeunit:latest-minimal` |
+| PHP 8.6 | `ghcr.io/freeunitorg/freeunit:latest-php-8.6` |
+| PHP 8.6, thread-safe (ZTS) | `ghcr.io/freeunitorg/freeunit:latest-php-8.6-zts` |
 | PHP 8.5 | `ghcr.io/freeunitorg/freeunit:latest-php-8.5` |
 | PHP 8.4 | `ghcr.io/freeunitorg/freeunit:latest-php-8.4` |
 | PHP 8.3 | `ghcr.io/freeunitorg/freeunit:latest-php-8.3` |
@@ -198,6 +200,7 @@ source of knowledge about the control API.
 - **Chat:** [t.me/freeunit_support](https://t.me/freeunit_support)
 - **Contact:** [team@freeunit.org](mailto:team@freeunit.org)
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Principles:** see [PRINCIPLES.md](PRINCIPLES.md)
 - **Security:** see [SECURITY.md](SECURITY.md)
 
 ## License

@@ -1546,3 +1546,40 @@ def test_node_websockets_worker_idle_after_close():
 
     assert processes['running'] == 1, 'running after close'
     assert processes['idle'] == 1, 'idle after close'
+
+
+def test_node_websockets_server_close(wait_for_record):
+    client.load('websockets/close')
+
+    _, sock, _ = ws.upgrade()
+
+    ws.frame_write(sock, ws.OP_TEXT, 'close')
+
+    frame = ws.frame_read(sock)
+    assert frame['opcode'] == ws.OP_CLOSE, 'close opcode'
+    assert frame['code'] == 1000, 'close code'
+
+    # The reply of the client completes the handshake, so the connection
+    # must not stay open until closeTimeout (2 seconds).
+    ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close())
+
+    assert client.recvall(sock, read_timeout=1) == b'', 'no more data'
+    assert (
+        wait_for_record(r'close event 1000 bye', wait=5) is not None
+    ), 'close event'
+
+    sock.close()
+
+
+def test_node_websockets_server_close_timeout(wait_for_record):
+    client.load('websockets/close')
+
+    _, sock, _ = ws.upgrade()
+
+    ws.frame_write(sock, ws.OP_TEXT, 'close')
+    assert ws.frame_read(sock)['opcode'] == ws.OP_CLOSE, 'close opcode'
+
+    # No reply from the client: the event comes with the timeout.
+    assert wait_for_record(r'close event 1000 bye') is not None, 'close event'
+
+    sock.close()

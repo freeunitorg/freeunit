@@ -54,6 +54,7 @@ typedef enum {
     NXT_UNIT_MSG_TEST_PLAIN_HELD,
     NXT_UNIT_MSG_TEST_NO_CHUNK,
     NXT_UNIT_MSG_TEST_WRITE_FIRST,
+    NXT_UNIT_MSG_TEST_DEAD_SEGMENT,
 } nxt_unit_msg_test_mode_t;
 
 
@@ -96,6 +97,9 @@ static pid_t                    nxt_unit_msg_test_pid;
 static nxt_unit_ctx_t           *nxt_unit_msg_test_ctx;
 static nxt_unit_ctx_t           *nxt_unit_msg_test_follower;
 static nxt_port_mmap_header_t   *nxt_unit_msg_test_seg0;
+/* For nxt_unit_msg_test_dead_segment(). */
+static nxt_unit_request_info_t  *nxt_unit_msg_test_fail_mmap;
+static nxt_unit_buf_t           *nxt_unit_msg_test_other_buf;
 static uint16_t                 nxt_unit_msg_test_reply_port
                                     = NXT_UNIT_MSG_TEST_ROUTER_PORT;
 static uint32_t                 nxt_unit_msg_test_stream
@@ -126,12 +130,15 @@ static int nxt_unit_msg_test_respond_held(nxt_unit_request_info_t *req);
 static int nxt_unit_msg_test_respond_no_chunk(nxt_unit_request_info_t *req);
 static int nxt_unit_msg_test_respond_write_first(
     nxt_unit_request_info_t *req);
+static int nxt_unit_msg_test_dead_segment(nxt_unit_request_info_t *req);
 
 static void nxt_unit_msg_test_stall_step(const nxt_port_msg_t *msg);
 
 /* grok-713 harness: a port_send callback that blocks like the Go adapter. */
 int nxt_unit_port_send_flags(nxt_unit_ctx_t *ctx) __attribute__((weak));
 static int  nxt_unit_msg_test_full_fd = -1;
+
+static int  nxt_unit_msg_test_recv_fd = -1;
 static int  nxt_unit_msg_test_wake_cb;
 static int  nxt_unit_msg_test_wake_dropped;
 static int  nxt_unit_msg_test_quit_dropped;
@@ -283,6 +290,12 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
         nxt_unit_request_done(req, NXT_UNIT_OK);
 
         return;
+
+    case NXT_UNIT_MSG_TEST_DEAD_SEGMENT:
+        nxt_unit_msg_test_handler_ok =
+            nxt_unit_msg_test_dead_segment(req) == NXT_UNIT_OK;
+
+        break;
     }
 
     nxt_unit_request_done(req, NXT_UNIT_ERROR);
@@ -292,17 +305,44 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
 static nxt_unit_msg_test_stall_t  nxt_unit_msg_test_stall;
 
 
+/* The size of a frame to retain, or 0. */
+static int  nxt_unit_msg_test_ws_retain;
+static int  nxt_unit_msg_test_ws_retained;
+
+
 static void
 nxt_unit_msg_test_websocket(nxt_unit_websocket_frame_t *ws)
 {
+    int      copied, busy;
     char     buf[16];
-    ssize_t  n;
+    ssize_t  n, len;
 
     nxt_unit_msg_test_ws_calls++;
 
-    n = nxt_unit_websocket_read(ws, buf, sizeof(buf));
+    n = 0;
+    len = 3;
 
-    nxt_unit_msg_test_ws_ok = ws->payload_len == 3 && n == 3
+    if (nxt_unit_msg_test_ws_retain) {
+        /*
+         * A frame of up to a quarter of a chunk leaves its chunk, a larger
+         * one stays there.  The read goes on from the same byte.
+         */
+        len = nxt_unit_msg_test_ws_retain - 8;
+        copied = nxt_unit_msg_test_ws_retain <= PORT_MMAP_CHUNK_SIZE / 4;
+
+        n = nxt_unit_websocket_read(ws, buf, 1);
+
+        if (nxt_unit_websocket_retain(ws) == NXT_UNIT_OK) {
+            busy = nxt_port_mmap_get_chunk_busy(
+                                          nxt_unit_msg_test_seg0->free_map, 3);
+            nxt_unit_msg_test_ws_retained = (copied == (busy == 0));
+        }
+    }
+
+    n += nxt_unit_websocket_read(ws, buf + n, sizeof(buf) - n);
+
+    nxt_unit_msg_test_ws_ok = ws->payload_len == (uint64_t) len
+                              && n == nxt_min(len, (ssize_t) sizeof(buf))
                               && memcmp(buf, "abc", 3) == 0;
 
     /* The first payload byte of each frame, in the order of the calls. */
@@ -325,6 +365,17 @@ nxt_unit_msg_test_close(nxt_unit_request_info_t *req)
 }
 
 
+/* Takes a whole segment on a thread of its own. */
+static void *
+nxt_unit_msg_test_other_thread(void *data)
+{
+    nxt_unit_msg_test_other_buf =
+        nxt_unit_response_buf_alloc(data, PORT_MMAP_DATA_SIZE);
+
+    return NULL;
+}
+
+
 static ssize_t
 nxt_unit_msg_test_send(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     const void *buf, size_t buf_size, const void *oob, size_t oob_size)
@@ -334,6 +385,28 @@ nxt_unit_msg_test_send(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_unit_msg_test_dgram_t  *d;
 
     msg = buf;
+
+    /*
+     * The send of a new segment fails after another thread appended the
+     * next one.
+     */
+    if (nxt_unit_msg_test_fail_mmap != NULL
+        && msg->type == _NXT_PORT_MSG_MMAP)
+    {
+        pthread_t                thread;
+        nxt_unit_request_info_t  *req;
+
+        req = nxt_unit_msg_test_fail_mmap;
+        nxt_unit_msg_test_fail_mmap = NULL;
+
+        if (pthread_create(&thread, NULL, nxt_unit_msg_test_other_thread, req)
+            == 0)
+        {
+            pthread_join(thread, NULL);
+        }
+
+        return -1;
+    }
 
     if (nxt_unit_msg_test_full_fd != -1 && buf_size >= sizeof(nxt_port_msg_t)
         && (msg->type == _NXT_PORT_MSG_RPC_READY
@@ -451,9 +524,40 @@ static ssize_t
 nxt_unit_msg_test_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port, void *buf,
     size_t buf_size, void *oob, size_t *oob_size)
 {
-    *oob_size = 0;
+    struct cmsghdr  *cmsg;
+    nxt_port_msg_t  msg;
 
-    return 0;
+    if (nxt_unit_msg_test_recv_fd == -1) {
+        *oob_size = 0;
+
+        return 0;
+    }
+
+    /* One MMAP message with this descriptor. */
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = getpid();
+    msg.type = _NXT_PORT_MSG_MMAP;
+    msg.last = 1;
+
+    memcpy(buf, &msg, sizeof(msg));
+
+    cmsg = oob;
+
+    memset(cmsg, 0, CMSG_SPACE(sizeof(int)));
+
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+
+    memcpy(CMSG_DATA(cmsg), &nxt_unit_msg_test_recv_fd, sizeof(int));
+
+    *oob_size = CMSG_SPACE(sizeof(int));
+
+    nxt_unit_msg_test_recv_fd = -1;
+
+    return sizeof(msg);
 }
 
 
@@ -832,6 +936,50 @@ nxt_unit_msg_test_mmaps_grow_case(void *data)
     return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
 }
 
+
+
+/*
+ * nxt_unit_create_port() left both ends of its socketpair open when either
+ * setsockopt(SO_PASSCRED) call failed, so each failed context left two
+ * descriptors.  The injected failure makes the first call fail, then the
+ * second, and both descriptors must be closed after the context fails.
+ */
+static int
+nxt_unit_msg_test_passcred_case(void *data)
+{
+#if (NXT_HAVE_SOCKOPT_SO_PASSCRED)
+    int             n, fds[2];
+    nxt_unit_ctx_t  *ctx2;
+
+    for (n = 1; n <= 2; n++) {
+        nxt_unit_test_passcred_failure(n);
+
+        ctx2 = nxt_unit_ctx_alloc(nxt_unit_msg_test_ctx, NULL);
+
+        nxt_unit_test_passcred_failure(0);
+
+        if (ctx2 != NULL) {
+            printf("unit msg test: a context was made after the SO_PASSCRED "
+                   "call %d failed\n", n);
+            return 1;
+        }
+
+        nxt_unit_test_passcred_sockets(fds);
+
+        if (fds[0] == -1 || fds[1] == -1
+            || fcntl(fds[0], F_GETFD) != -1
+            || fcntl(fds[1], F_GETFD) != -1)
+        {
+            printf("unit msg test: after the SO_PASSCRED call %d failed, "
+                   "the socketpair %d, %d is not closed\n", n, fds[0],
+                   fds[1]);
+            return 1;
+        }
+    }
+#endif
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
 
 /*
  * A context is freed with a read buffer parked on segment 9, and with a
@@ -1531,6 +1679,57 @@ nxt_unit_msg_test_split_body_fd_case(void *data)
 
 
 /*
+ * A request whose body starts in preread_content ("ab") and ends in a
+ * REQ_BODY message that has its payload ("cd") in the message itself.  The
+ * router sends a body part like this when the part is too small for a
+ * record of shared memory: the last bytes of a body that is larger than a
+ * segment.  The part was not read, so the body was never complete and the
+ * request handler did not run.
+ */
+static int
+nxt_unit_msg_test_plain_body_case(void *data)
+{
+    int             rc;
+    u_char          buf[sizeof(nxt_port_msg_t) + 2];
+    nxt_port_msg_t  msg;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_SPLIT_BODY;
+
+    rc = nxt_unit_msg_test_send_request(2, nxt_unit_msg_test_edit_more_body);
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0) {
+        return 2;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = nxt_unit_msg_test_stream;
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.reply_port = nxt_unit_msg_test_reply_port;
+    msg.type = _NXT_PORT_MSG_REQ_BODY;
+    msg.last = 0;
+
+    memcpy(buf, &msg, sizeof(msg));
+    memcpy(buf + sizeof(msg), "cd", 2);
+
+    rc = nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, buf, sizeof(buf),
+                                   -1);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        printf("unit msg test: plain body rc %d, handler %d, ok %d\n",
+               rc, nxt_unit_msg_test_handler_calls,
+               nxt_unit_msg_test_handler_ok);
+        fflush(stdout);
+
+        return 3;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
  * When read() on content_fd fails (e.g. EBADF on a write-only pipe end)
  * after preread bytes ("ab") have already been copied from content_buf,
  * nxt_unit_request_read() must return the 2 preread bytes rather than -1.
@@ -1817,7 +2016,8 @@ nxt_unit_msg_test_unacked_case(void *data)
  */
 
 static int
-nxt_unit_msg_test_send_to_port(pid_t pid, uint16_t reply_port)
+nxt_unit_msg_test_ctx_send_to_port(nxt_unit_ctx_t *ctx, pid_t pid,
+    uint16_t reply_port)
 {
     u_char               *p;
     u_char               buf[sizeof(nxt_port_msg_t)
@@ -1846,8 +2046,15 @@ nxt_unit_msg_test_send_to_port(pid_t pid, uint16_t reply_port)
     memcpy(buf, &msg, sizeof(msg));
     memcpy(buf + sizeof(msg), &rec, sizeof(rec));
 
-    return nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, buf, sizeof(buf),
-                                     -1);
+    return nxt_unit_test_process_msg(ctx, buf, sizeof(buf), -1);
+}
+
+
+static int
+nxt_unit_msg_test_send_to_port(pid_t pid, uint16_t reply_port)
+{
+    return nxt_unit_msg_test_ctx_send_to_port(nxt_unit_msg_test_ctx, pid,
+                                              reply_port);
 }
 
 
@@ -2153,6 +2360,144 @@ nxt_unit_msg_test_port_not_ready_case(void *data)
 
 
 /*
+ * A request waits in the awaiting_req list of its reply port until NEW_PORT
+ * comes.  A context that was freed, or that got a QUIT with no parameter,
+ * ended the request and left it in the list.  When the port came,
+ * nxt_unit_add_port() used the request and its context, which were freed.
+ *
+ * "end" 0: the context is freed.  1: it quits, then it is freed.  2: it
+ * stays and gets its request back when the port comes.
+ */
+
+static int
+nxt_unit_msg_test_port_wait_case(void *data)
+{
+    int             rc, end, pair[2];
+    void            *queue;
+    nxt_unit_ctx_t  *ctx, *ctx2;
+    nxt_port_msg_t  msg;
+
+    end = *(const int *) data;
+    ctx = nxt_unit_msg_test_ctx;
+
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_READ_BODY;
+
+    nxt_unit_msg_test_handler_calls = 0;
+    nxt_unit_msg_test_close_calls = 0;
+    nxt_unit_msg_test_get_ports = 0;
+
+    ctx2 = nxt_unit_ctx_alloc(ctx, NULL);
+    if (ctx2 == NULL) {
+        return 1;
+    }
+
+    rc = nxt_unit_msg_test_ctx_send_to_port(ctx2, nxt_unit_msg_test_pid, 9);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0
+        || nxt_unit_msg_test_get_ports != 1
+        || !nxt_unit_test_port_awaited(ctx, nxt_unit_msg_test_pid, 9))
+    {
+        printf("unit msg test: the request does not wait for its port: "
+               "rc %d, handler %d, %d GET_PORT\n", rc,
+               nxt_unit_msg_test_handler_calls, nxt_unit_msg_test_get_ports);
+        fflush(stdout);
+
+        return 1;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = nxt_unit_msg_test_pid;
+    msg.last = 1;
+
+    if (end == 1) {
+        /* A QUIT with no parameter is NXT_PORT_QUIT_NORMAL. */
+        msg.type = _NXT_PORT_MSG_QUIT;
+
+        (void) nxt_unit_test_process_msg(ctx2, &msg, sizeof(msg), -1);
+
+        if (nxt_unit_msg_test_close_calls != 1) {
+            printf("unit msg test: the quit made %d close calls, expected "
+                   "1\n", nxt_unit_msg_test_close_calls);
+            fflush(stdout);
+
+            return 2;
+        }
+    }
+
+    if (end == 0) {
+        nxt_unit_done(ctx2);
+    }
+
+    if (end != 2 && nxt_unit_test_port_awaited(ctx, nxt_unit_msg_test_pid, 9)) {
+        printf("unit msg test: the request of a context that %s is still "
+               "in the list of its port\n",
+               (end == 0) ? "was freed" : "quit");
+        fflush(stdout);
+
+        return 3;
+    }
+
+    if (end == 1) {
+        nxt_unit_done(ctx2);
+    }
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == -1) {
+        return 4;
+    }
+
+    queue = mmap(NULL, sizeof(nxt_port_queue_t), PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (queue == MAP_FAILED) {
+        return 4;
+    }
+
+    nxt_port_queue_init(queue);
+
+    /* The NEW_PORT answer comes to the main context. */
+    rc = nxt_unit_test_add_queue_port(ctx, nxt_unit_msg_test_pid, 9, pair[0],
+                                      queue);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 0
+        || nxt_unit_test_port_awaited(ctx, nxt_unit_msg_test_pid, 9))
+    {
+        printf("unit msg test: the port: rc %d, handler %d\n", rc,
+               nxt_unit_msg_test_handler_calls);
+        fflush(stdout);
+
+        return 5;
+    }
+
+    if (end == 2) {
+        /* Any message makes the context look at its ready requests. */
+        msg.type = _NXT_PORT_MSG_RPC_READY;
+
+        (void) nxt_unit_test_process_msg(ctx2, &msg, sizeof(msg), -1);
+
+        nxt_unit_done(ctx2);
+
+    } else {
+        /* The port is ready: a new request does not wait. */
+        rc = nxt_unit_msg_test_send_to_port(nxt_unit_msg_test_pid, 9);
+    }
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || nxt_unit_msg_test_get_ports != 1)
+    {
+        printf("unit msg test: after the port came: rc %d, handler %d, "
+               "%d GET_PORT, expected rc %d, handler 1, 1 GET_PORT\n", rc,
+               nxt_unit_msg_test_handler_calls, nxt_unit_msg_test_get_ports,
+               NXT_UNIT_OK);
+        fflush(stdout);
+
+        return 6;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
  * A sibling process that keeps changing the preread offset while the
  * request is checked and then used.  libunit resolved the sptr once for
  * the check and again for the body start, so a change in between put the
@@ -2362,6 +2707,55 @@ nxt_unit_msg_test_respond_held(nxt_unit_request_info_t *req)
     }
 
     return rc;
+}
+
+
+/*
+ * With a "shm" limit of two segments, one is live and the entry of the failed
+ * one stays.  The failed one must not count against the limit.
+ */
+static int
+nxt_unit_msg_test_dead_segment(nxt_unit_request_info_t *req)
+{
+    char     part[NXT_UNIT_MSG_TEST_WRITE_SIZE];
+    ssize_t  n;
+
+    if (nxt_unit_response_init(req, 200, 0, 0) != NXT_UNIT_OK) {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_unit_msg_test_fail_mmap = req;
+
+    if (nxt_unit_response_buf_alloc(req, PORT_MMAP_DATA_SIZE) != NULL
+        || nxt_unit_msg_test_other_buf == NULL)
+    {
+        return NXT_UNIT_ERROR;
+    }
+
+    memset(part, 'B', sizeof(part));
+
+    /* At the limit it writes nothing, and does not wait. */
+    n = nxt_unit_response_write_nb(req, part, sizeof(part), 0);
+
+    nxt_unit_buf_free(nxt_unit_msg_test_other_buf);
+
+    return (n == (ssize_t) sizeof(part)) ? NXT_UNIT_OK : NXT_UNIT_ERROR;
+}
+
+
+static int
+nxt_unit_msg_test_dead_segment_case(void *data)
+{
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_DEAD_SEGMENT;
+
+    if (nxt_unit_msg_test_send_request(2, NULL) != NXT_UNIT_OK
+        || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        return 2;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
 }
 
 
@@ -3703,12 +4097,15 @@ nxt_unit_msg_test_drain_timeout_case(void *data)
 static int
 nxt_unit_msg_test_websocket_case(void *data)
 {
-    int           rc, whole;
+    int           rc, size, whole;
     u_char        *p;
 
     static const u_char  mask[4] = { 0x10, 0x20, 0x30, 0x40 };
 
     whole = *(const int *) data;
+
+    nxt_unit_msg_test_ws_retain = (whole > 1) ? whole : 0;
+    size = (whole > 1) ? whole : 11;
 
     nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_UPGRADE;
 
@@ -3726,8 +4123,8 @@ nxt_unit_msg_test_websocket_case(void *data)
 
     p[0] = 0x81;
     p[1] = 0x80 | 126;
-    p[2] = 0;
-    p[3] = 3;
+    p[2] = (size - 8) >> 8;
+    p[3] = (size - 8) & 0xFF;
     memcpy(p + 4, mask, 4);
     p[8] = 'a' ^ mask[0];
     p[9] = 'b' ^ mask[1];
@@ -3736,8 +4133,10 @@ nxt_unit_msg_test_websocket_case(void *data)
     nxt_unit_msg_test_ws_calls = 0;
     nxt_unit_msg_test_ws_ok = 0;
 
+    nxt_port_mmap_set_chunk_busy(nxt_unit_msg_test_seg0->free_map, 3);
+
     rc = nxt_unit_msg_test_send_chunk(_NXT_PORT_MSG_WEBSOCKET, 0, 3,
-                                      whole ? 11 : 2);
+                                      whole ? size : 2);
 
     if (whole) {
         if (rc != NXT_UNIT_OK || nxt_unit_msg_test_ws_calls != 1
@@ -3746,6 +4145,17 @@ nxt_unit_msg_test_websocket_case(void *data)
             printf("unit msg test: frame: rc %d, handler %d ok %d\n", rc,
                    nxt_unit_msg_test_ws_calls, nxt_unit_msg_test_ws_ok);
             return 2;
+        }
+
+        if (nxt_unit_msg_test_ws_retain && !nxt_unit_msg_test_ws_retained) {
+            printf("unit msg test: a retained frame of %d bytes: wrong chunk "
+                   "state\n", size);
+            return 5;
+        }
+
+        if (nxt_port_mmap_get_chunk_busy(nxt_unit_msg_test_seg0->free_map, 3)) {
+            printf("unit msg test: a frame that is done holds its chunk\n");
+            return 6;
         }
 
     } else {
@@ -4072,6 +4482,71 @@ nxt_unit_msg_test_shm_ack_case(void *data)
 
 
 /*
+ * The router's segment is lost while nxt_unit_wait_shm_ack() reads on, which
+ * it does under a request handler.  The process must not quit there: a quit
+ * frees the request whose handler is on the stack.  The wait goes on to the
+ * ack, and the QUIT is sent to the own port for later.
+ */
+static int
+nxt_unit_msg_test_shm_ack_lost_case(void *data)
+{
+    int              notify;
+    void             *queue;
+    size_t           held;
+    uint8_t          marker;
+    nxt_port_msg_t   msg;
+    nxt_unit_port_t  *port;
+
+    port = nxt_unit_test_ctx_read_port(nxt_unit_msg_test_ctx);
+    queue = nxt_unit_test_port_queue(port);
+
+    if (queue == NULL) {
+        printf("unit msg test: the read port has no queue\n");
+        return 1;
+    }
+
+    /* A segment of no size is refused, as a lost one is. */
+    nxt_unit_msg_test_recv_fd = nxt_unit_msg_test_shm(0);
+    if (nxt_unit_msg_test_recv_fd == -1) {
+        return 1;
+    }
+
+    marker = _NXT_PORT_MSG_READ_SOCKET;
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.pid = getpid();
+    msg.type = _NXT_PORT_MSG_SHM_ACK;
+
+    if (nxt_port_queue_send(queue, &marker, 1, &notify) != NXT_OK
+        || nxt_port_queue_send(queue, &msg, sizeof(msg), &notify) != NXT_OK)
+    {
+        return 2;
+    }
+
+    if (nxt_unit_test_wait_shm_ack(nxt_unit_msg_test_ctx, &held)
+        != NXT_UNIT_OK)
+    {
+        return 3;
+    }
+
+    if (!nxt_unit_test_ctx_online(nxt_unit_msg_test_ctx)) {
+        return 4;
+    }
+
+    /* The QUIT waits in the read port; read it as the read loop does. */
+
+    (void) nxt_unit_process_port_msg(nxt_unit_msg_test_ctx, port);
+
+    if (nxt_unit_test_ctx_online(nxt_unit_msg_test_ctx)) {
+        return 5;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
  * nxt_unit_memcasecmp() folds the case of two bytes only when the bytes
  * differ.  Its results, value and sign, must stay those of the old loop
  * that folded every byte.  The reference below is that loop, with its own
@@ -4356,8 +4831,14 @@ main(void)
     nxt_unit_init_t      init;
     nxt_port_mmap_msg_t  rec[2];
 
-    static const int  whole_frame = 1, short_frame = 0;
+    static const int  whole_frame = 1, short_frame = 0,
+                      retained_frame = 11;
+#ifndef NXT_MMAP_TINY_CHUNK
+    static const int  retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
+                      retained_kept = PORT_MMAP_CHUNK_SIZE / 4 + 1;
+#endif
     static const int  get_port_fails = 1, process_not_found = 0;
+    static const int  ctx_freed = 0, ctx_quit = 1, ctx_stays = 2;
 
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, ready) == -1
         || socketpair(AF_UNIX, SOCK_DGRAM, 0, router) == -1
@@ -4383,6 +4864,9 @@ main(void)
     init.callbacks.port_send = nxt_unit_msg_test_send;
     init.callbacks.port_recv = nxt_unit_msg_test_recv;
     init.callbacks.quit = nxt_unit_msg_test_quit;
+
+    /* Two segments, for nxt_unit_msg_test_dead_segment_case(). */
+    init.shm_limit = 2 * PORT_MMAP_DATA_SIZE;
 
     init.ready_port.id.pid = getpid();
     init.ready_port.id.id = 1;
@@ -4501,6 +4985,10 @@ main(void)
                                "grows", nxt_unit_msg_test_mmaps_grow_case,
                                NULL, NXT_UNIT_OK);
 
+    nxt_unit_msg_test_in_child("a failed SO_PASSCRED setup closes the "
+                               "socketpair", nxt_unit_msg_test_passcred_case,
+                               NULL, NXT_UNIT_OK);
+
     nxt_unit_msg_test_in_child("a freed context leaves no read buffer "
                                "waiting", nxt_unit_msg_test_ctx_free_case,
                                NULL, NXT_UNIT_OK);
@@ -4523,6 +5011,10 @@ main(void)
     nxt_unit_msg_test_in_child("a request body split across content_buf and "
                                "content_fd is read without overflow",
                                nxt_unit_msg_test_split_body_fd_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a body part in a plain message is read",
+                               nxt_unit_msg_test_plain_body_case, NULL,
                                NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a content_fd read error after preread bytes "
@@ -4568,6 +5060,21 @@ main(void)
                                nxt_unit_msg_test_port_not_ready_case, NULL,
                                NXT_UNIT_OK);
 
+    nxt_unit_msg_test_in_child("a freed context leaves no request that "
+                               "waits for a port",
+                               nxt_unit_msg_test_port_wait_case,
+                               (void *) &ctx_freed, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a context that quit leaves no request that "
+                               "waits for a port",
+                               nxt_unit_msg_test_port_wait_case,
+                               (void *) &ctx_quit, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a request that waits for a port goes back "
+                               "to its context",
+                               nxt_unit_msg_test_port_wait_case,
+                               (void *) &ctx_stays, NXT_UNIT_OK);
+
     nxt_unit_msg_test_in_child("preread offset changed after the check is "
                                "not followed",
                                nxt_unit_msg_test_preread_race_case, NULL,
@@ -4590,6 +5097,11 @@ main(void)
     nxt_unit_msg_test_in_child("without shared memory a response keeps its "
                                "order on the socket",
                                nxt_unit_msg_test_no_shm_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a segment whose send failed leaves room in "
+                               "the shm limit",
+                               nxt_unit_msg_test_dead_segment_case, NULL,
                                NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a plain buffer keeps its request on the "
@@ -4626,6 +5138,24 @@ main(void)
                                nxt_unit_msg_test_websocket_case,
                                (void *) &whole_frame, NXT_UNIT_OK);
 
+    nxt_unit_msg_test_in_child("a retained small websocket frame releases "
+                               "its chunk",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_frame, NXT_UNIT_OK);
+
+#ifndef NXT_MMAP_TINY_CHUNK
+    /* A quarter of a tiny chunk is less than the header of a frame. */
+
+    nxt_unit_msg_test_in_child("the largest websocket frame that is copied",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_copied, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a larger retained websocket frame stays in "
+                               "its chunk",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_kept, NXT_UNIT_OK);
+#endif
+
     nxt_unit_msg_test_in_child("truncated websocket frame is refused",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &short_frame, NXT_UNIT_OK);
@@ -4643,6 +5173,11 @@ main(void)
     nxt_unit_msg_test_in_child("messages read while waiting for SHM_ACK "
                                "wait shrunk",
                                nxt_unit_msg_test_shm_ack_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a segment lost under a request handler "
+                               "does not quit there",
+                               nxt_unit_msg_test_shm_ack_lost_case, NULL,
                                NXT_UNIT_OK);
 
     /*

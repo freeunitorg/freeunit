@@ -743,7 +743,13 @@ nxt_http_action_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
     nxt_conf_get_string(acf.pass, &pass);
 
-    action->u.tstr = nxt_tstr_compile(rtcf->tstr_state, &pass, 0);
+    /*
+     * nxt_http_pass_segments() decodes each segment of the result.  A
+     * variable such as $uri is already decoded: it is written encoded, so
+     * that the name is the value that the route rules compared.
+     */
+    action->u.tstr = nxt_tstr_compile(rtcf->tstr_state, &pass,
+                                      NXT_TSTR_URI_ENCODE);
     if (nxt_slow_path(action->u.tstr == NULL)) {
         return NXT_ERROR;
     }
@@ -1487,7 +1493,7 @@ nxt_http_pass_query(nxt_task_t *task, nxt_http_request_t *r,
         return;
     }
 
-    nxt_http_request_action(task, r, action);
+    nxt_http_request_action_run(task, r, action);
 }
 
 
@@ -1619,7 +1625,9 @@ nxt_http_action_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
         return NULL;
     }
 
-    action->u.tstr = nxt_tstr_compile(rtcf->tstr_state, pass, 0);
+    /* As in nxt_http_action_init(): a variable value is data. */
+    action->u.tstr = nxt_tstr_compile(rtcf->tstr_state, pass,
+                                      NXT_TSTR_URI_ENCODE);
     if (nxt_slow_path(action->u.tstr == NULL)) {
         return NULL;
     }
@@ -2272,6 +2280,14 @@ nxt_http_route_pattern(nxt_http_request_t *r, nxt_http_route_pattern_t *pattern,
             if (nxt_slow_path(engine->regex_match == NULL)) {
                 return NXT_ERROR;
             }
+        }
+
+        /*
+         * A request without "?" or Host has no subject.  PCRE1, and PCRE2
+         * before 10.40, fail on NULL also when the length is zero.
+         */
+        if (start == NULL) {
+            start = (u_char *) "";
         }
 
         return nxt_regex_match(pattern->u.regex, start, length,

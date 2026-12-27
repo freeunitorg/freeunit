@@ -8,6 +8,10 @@
  * used to read a partial last record past mem.free.  The records sit at the
  * end of a page followed by a PROT_NONE page, so an overrun faults in every
  * build; each case runs in a child.  The other rows pin the per-field checks.
+ *
+ * A message whose first record gives no buffer must reach its handler with
+ * an empty buffer.  It reached the handler with msg->buf at NULL, and many
+ * handlers read msg->buf with no check.
  */
 
 #include <nxt_main.h>
@@ -48,6 +52,10 @@ static const nxt_mmap_read_case_t  nxt_mmap_read_cases[] = {
 
 static nxt_task_t  *nxt_mmap_read_task;
 static nxt_port_t  *nxt_mmap_read_port;
+
+static nxt_uint_t  nxt_mmap_read_handled;
+static nxt_buf_t   *nxt_mmap_read_handled_buf;
+static size_t      nxt_mmap_read_handled_size;
 
 
 static int
@@ -110,6 +118,91 @@ nxt_mmap_read_child(void *data)
     return nbufs != tc->expect_bufs || msg.size != len
            || (size_t) (in->mem.pos - start)
               != tc->expect_bufs * sizeof(nxt_port_mmap_msg_t);
+}
+
+
+static void
+nxt_mmap_read_test_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_mmap_read_handled++;
+    nxt_mmap_read_handled_buf = msg->buf;
+    nxt_mmap_read_handled_size = msg->size;
+}
+
+
+/*
+ * The message goes through nxt_port_read_msg_process(), as a message from
+ * the socket does.  Its record names a segment that the sender does not
+ * have.
+ */
+
+static nxt_int_t
+nxt_mmap_read_test_dispatch(nxt_thread_t *thr, nxt_task_t *task)
+{
+    nxt_buf_t            *in, *b;
+    nxt_port_t           *port;
+    nxt_port_mmap_msg_t  record;
+    nxt_port_recv_msg_t  msg;
+
+    port = nxt_mmap_read_port;
+
+    in = nxt_buf_mem_alloc(port->mem_pool, sizeof(nxt_port_mmap_msg_t), 0);
+    if (nxt_slow_path(in == NULL)) {
+        return NXT_ERROR;
+    }
+
+    record.mmap_id = 1;
+    record.chunk_id = 0;
+    record.size = 100;
+
+    nxt_memcpy(in->mem.pos, &record, sizeof(nxt_port_mmap_msg_t));
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.port = port;
+    msg.buf = in;
+    msg.size = sizeof(nxt_port_msg_t) + sizeof(nxt_port_mmap_msg_t);
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port_msg.pid = nxt_pid + 41;
+    msg.port_msg.type = _NXT_PORT_MSG_DATA;
+    msg.port_msg.last = 1;
+    msg.port_msg.mmap = 1;
+
+    nxt_mmap_read_handled = 0;
+    nxt_mmap_read_handled_buf = NULL;
+    nxt_mmap_read_handled_size = 0;
+
+    port->handler = nxt_mmap_read_test_handler;
+
+    nxt_port_test_run_read_msg_process(task, port, &msg);
+
+    NXT_TEST_CHECK(thr->log, nxt_mmap_read_handled == 1,
+                   "port mmap read test: the handler ran %ui times",
+                   nxt_mmap_read_handled);
+
+    b = nxt_mmap_read_handled_buf;
+
+    NXT_TEST_CHECK(thr->log, b != NULL,
+                   "port mmap read test: the handler got no buffer for a "
+                   "record of an unknown segment");
+
+    NXT_TEST_CHECK(thr->log,
+                   nxt_mmap_read_handled_size == 0
+                   && nxt_buf_used_size(b) == 0,
+                   "port mmap read test: the handler got %uz bytes for a "
+                   "record of an unknown segment",
+                   nxt_mmap_read_handled_size);
+
+    /* As a message with no payload: a handler can read to the end only. */
+    NXT_TEST_CHECK(thr->log, b->mem.pos == b->mem.start,
+                   "port mmap read test: the empty buffer does not start at "
+                   "the start of its memory");
+
+    NXT_TEST_CHECK(thr->log, msg.buf == in,
+                   "port mmap read test: the read buffer was not given back");
+
+    return NXT_OK;
 }
 
 
@@ -226,6 +319,10 @@ nxt_port_mmap_read_test(nxt_thread_t *thr)
                           "failed", tc.tail);
             goto done;
         }
+    }
+
+    if (nxt_mmap_read_test_dispatch(thr, task) != NXT_OK) {
+        goto done;
     }
 
     /*

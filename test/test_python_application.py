@@ -4,6 +4,7 @@ import os
 import pwd
 import re
 import subprocess
+import sys
 import threading
 import time
 import venv
@@ -108,6 +109,25 @@ a""".encode(),
     assert resp['headers']['Request-Uri'] == '/bar', 'REQUEST_URI unchanged'
 
 
+def test_python_application_request_uri_fragment():
+    # A raw "#" starts the fragment.  REQUEST_URI ends before it.
+    client.load('variables')
+
+    resp = client.post(
+        url='/a?q=1#frag',
+        headers={
+            'Host': 'localhost',
+            'Content-Type': 'text/html',
+            'Custom-Header': 'blah',
+            'Connection': 'close',
+        },
+        body='',
+    )
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Request-Uri'] == '/a?q=1', 'REQUEST_URI'
+
+
 def test_python_application_header_dup():
     client.load('header_dup')
 
@@ -142,24 +162,26 @@ def test_python_application_query_string():
 def test_python_application_query_string_space():
     client.load('query_string')
 
-    resp = client.get(url='/ ?var1=val1&var2=val2')
+    resp = client.get(url='/%20?var1=val1&var2=val2')
     assert (
         resp['headers']['Query-String'] == 'var1=val1&var2=val2'
     ), 'Query-String space'
 
-    resp = client.get(url='/ %20?var1=val1&var2=val2')
+    resp = client.get(url='/%20%20?var1=val1&var2=val2')
     assert (
         resp['headers']['Query-String'] == 'var1=val1&var2=val2'
     ), 'Query-String space 2'
 
-    resp = client.get(url='/ %20 ?var1=val1&var2=val2')
+    resp = client.get(url='/%20%20%20?var1=val1&var2=val2')
     assert (
         resp['headers']['Query-String'] == 'var1=val1&var2=val2'
     ), 'Query-String space 3'
 
-    resp = client.get(url='/blah %20 blah? var1= val1 & var2=val2')
+    resp = client.get(
+        url='/blah%20%20%20blah?%20var1=%20val1%20&%20var2=val2'
+    )
     assert (
-        resp['headers']['Query-String'] == ' var1= val1 & var2=val2'
+        resp['headers']['Query-String'] == '%20var1=%20val1%20&%20var2=val2'
     ), 'Query-String space 4'
 
 
@@ -257,6 +279,61 @@ def test_python_application_204_transfer_encoding():
     assert (
         'Transfer-Encoding' not in client.get()['headers']
     ), '204 header transfer encoding'
+
+
+@pytest.mark.parametrize(
+    'value, fields',
+    [
+        ('chunked', ['chunked']),
+        ('Chunked', ['chunked']),
+        # Another coding describes the body, so it is not dropped.
+        ('gzip', ['gzip', 'chunked']),
+    ],
+)
+def test_python_application_transfer_encoding(value, fields):
+    # A client may refuse a response with two "chunked" fields.
+    client.load('chunked')
+
+    raw = client.post(
+        headers={
+            'Host': 'localhost',
+            'Connection': 'close',
+            'X-Transfer': value,
+        },
+        body='0123456789',
+        raw_resp=True,
+    )
+
+    head, _, body = raw.partition('\r\n\r\n')
+    sent = re.findall(r'^transfer-encoding: (.*?)\r?$', head, re.I | re.M)
+
+    assert head.startswith('HTTP/1.1 200 '), 'status'
+    assert sent == fields, 'Transfer-Encoding'
+    assert body == 'a\r\n0123456789\r\n0\r\n\r\n', 'one chunked coding'
+
+
+def test_python_application_transfer_encoding_own_http_10():
+    # Without the chunked coding of the router, the field can describe a body
+    # that the application has framed.  A proxy that sends HTTP/1.0 reads it.
+    client.load('chunked')
+
+    body = '3\r\nabc\r\n0\r\n\r\n'
+
+    raw = client.post(
+        headers={
+            'Host': 'localhost',
+            'Connection': 'close',
+            'X-Transfer': 'chunked',
+        },
+        body=body,
+        http_10=True,
+        raw_resp=True,
+    )
+
+    head, _, resp_body = raw.partition('\r\n\r\n')
+
+    assert head.count('Transfer-Encoding: chunked') == 1, 'field kept'
+    assert resp_body == body, 'body as sent'
 
 
 def test_python_application_ctx_iter_atexit(wait_for_record):
@@ -437,6 +514,27 @@ def test_python_application_start_response_exit():
     client.load('start_response_exit')
 
     assert client.get()['status'] == 500, 'start response exit'
+
+
+def test_python_application_start_response_failed():
+    client.load('start_response_failed')
+
+    # The failed second call must not take the limit of the first one away.
+    resp = client.get()
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Content-Length'] == '3', 'content length'
+    assert resp['body'] == 'abc', 'body limited by content length'
+
+
+@pytest.mark.parametrize('status', ['1000', '65736'])
+def test_python_application_status_too_big(status):
+    client.load('start_response_failed')
+
+    assert client.get(url='/status?999')['status'] == 999, 'biggest status'
+
+    # 65736 is 200 in 16 bits.
+    assert client.get(url=f'/status?{status}')['status'] == 503, 'too big'
 
 
 def test_python_application_header_name_long(wait_for_record):
@@ -1074,6 +1172,38 @@ def test_python_application_threads():
     assert len(socks) == len(threads), 'threads differs'
 
 
+def test_python_application_threads_stack():
+    # musl gives a thread 128K of stack, and compiling a nested expression
+    # crashed the process in a worker thread.  Every thread has to serve it.
+
+    client.load('threads', threads=4)
+
+    socks = [
+        client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '1',
+                'X-Depth': '90',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+        for _ in range(4)
+    ]
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
+
+
 def test_python_application_upload_empty_file():
     client.load('upload')
 
@@ -1345,3 +1475,70 @@ def test_python_prototype_killed_mid_start(skip_alert, findall):
     assert client.get(read_timeout=30)['status'] == 200, 'recovered'
     assert _proto_pid('slow_start') not in (None, pid), 'fresh prototype'
     assert findall(fr'process {pid} exited on signal 9'), 'kill logged'
+
+
+def test_python_application_threads_daemon(wait_for_record, findall):
+    # At exit, a dummy thread must not stop the wait for the daemon threads.
+    # Before Python 3.13 the dummy threads stay until the process exits, so
+    # only an older module shows the error.
+
+    old = [
+        v
+        for v in option.available['modules']['python']
+        if version.parse('3') <= version.parse(v) < version.parse('3.13')
+    ]
+    if not old:
+        pytest.skip('needs a Python 3 older than 3.13')
+
+    client.load('threads_daemon', threads=4)
+
+    assert 'success' in client.conf(
+        f'"python {old[0]}"', 'applications/threads_daemon/type'
+    )
+
+    socks = [client.get(no_recv=True) for _ in range(8)]
+
+    for sock in socks:
+        client.recvall(sock)
+        sock.close()
+
+    assert client.get(url='/daemon')['status'] == 200, 'status'
+
+    assert 'success' in client.conf({"listeners": {}, "applications": {}})
+
+    assert (
+        wait_for_record(r'daemon thread finished') is not None
+    ), 'daemon thread'
+    assert findall(r'cannot join a dummy thread') == [], 'dummy thread'
+
+
+@pytest.mark.skipif(sys.maxsize < 2**33, reason='needs 64-bit sizes')
+def test_python_application_body_4g(findall):
+    # The size of one part of the body was cut to 32 bits.
+
+    if any(
+        version.parse(v) < version.parse('3')
+        for v in option.available['modules']['python']
+    ):
+        pytest.skip('bytes(size) needs Python 3')
+
+    client.load('body_4g')
+
+    if findall(r'\[debug\]'):
+        pytest.skip('a --debug build fills the 4 GiB, they take real memory')
+
+    sock = client.get(no_recv=True)
+    sock.settimeout(10)
+
+    size = 0
+
+    while size < 1024 * 1024:
+        data = sock.recv(65536)
+        if not data:
+            break
+
+        size += len(data)
+
+    sock.close()
+
+    assert size >= 1024 * 1024, 'body is not cut'

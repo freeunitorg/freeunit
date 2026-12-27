@@ -20,7 +20,7 @@ from unit.option import Options
 # main pid of the unitd that ran the staged test, so a fresh unitd does
 # not see it.
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-PROCESS_TIMEOUT = 2
+PROCESS_TIMEOUT = 1
 LEFTOVER = 'unit: "stuck" prototype'
 
 CONFTEST = f'''

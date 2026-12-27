@@ -643,7 +643,10 @@ public class Request implements HttpServletRequest, DynamicPathRequest
     @Override
     public void login(String username, String password) throws ServletException
     {
-        log("login: " + username + "," + password);
+        log("login: " + username);
+        log("login: WARNING: the server has no login mechanism and does not"
+            + " check the password; to return without an error is deprecated,"
+            + " in 1.38 this call will throw ServletException");
     }
 
     @Override
@@ -1039,7 +1042,14 @@ public class Request implements HttpServletRequest, DynamicPathRequest
         }
 
         try {
-            URI uri = new URI(getRequestURI());
+            /*
+                The base is the path that the container mapped, not the
+                request URI as the client sent it.
+             */
+            String base = context_path
+                          + ((filter_path != null) ? filter_path : "/");
+
+            URI uri = new URI(null, null, base, null);
             uri = uri.resolve(path);
 
             return context.getRequestDispatcher(uri);

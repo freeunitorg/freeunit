@@ -52,6 +52,31 @@ def test_static_chroot(temp_dir):
     assert client.get(url='/file')['status'] == 403, 'chroot 403'
 
 
+def test_static_chroot_const_share_index(temp_dir):
+    Path(f'{temp_dir}/assets/dir/index.html').write_text(
+        'dir index', encoding='utf-8'
+    )
+
+    assert 'success' in update_action(
+        f'{temp_dir}/assets/', f'{temp_dir}/assets/dir/'
+    )
+    resp = client.get()
+    assert resp['status'] == 200, 'const share, index'
+    assert resp['body'] == 'dir index', 'const share, index body'
+
+    assert 'success' in update_action(
+        f'{temp_dir}/assets/', f'{temp_dir}/assets/'
+    )
+    resp = client.get()
+    assert resp['status'] == 200, 'share is chroot, index'
+    assert resp['body'] == '0123456789', 'share is chroot, index body'
+
+    assert 'success' in update_action(
+        f'{temp_dir}/assets/dir', f'{temp_dir}/assets/'
+    )
+    assert client.get()['status'] == 403, 'index outside chroot'
+
+
 def test_share_chroot_array(temp_dir):
     assert 'success' in update_action(
         f'{temp_dir}/assets/dir', ["/blah", f'{temp_dir}/assets$uri']
@@ -135,6 +160,32 @@ def test_static_chroot_empty():
 
     assert 'success' in update_action("", ".$uri")
     assert client.get(url=test_path)['status'] == 200, 'empty relative'
+
+
+def test_static_chroot_variable_empty(temp_dir):
+    Path(f'{temp_dir}/assets/dir/link').symlink_to(
+        f'{temp_dir}/assets/index.html'
+    )
+
+    share = f'{temp_dir}/assets$uri'
+
+    assert 'success' in update_action('$arg_root', share)
+
+    # The link leads out of the chroot.
+    root = f'{temp_dir}/assets/dir'
+
+    assert client.get(url=f'/dir/file?root={root}')['status'] == 200
+    assert client.get(url=f'/dir/link?root={root}')['status'] == 404
+
+    # A template that gives an empty string must not remove the chroot.
+    assert client.get(url='/dir/link')['status'] == 404, 'empty chroot'
+    assert client.get(url='/dir/link?root=')['status'] == 404, 'empty chroot 2'
+
+    assert 'success' in client.conf(
+        {'share': share, 'chroot': '$arg_root', 'fallback': {'return': 204}},
+        'routes/0/action',
+    )
+    assert client.get(url='/dir/link')['status'] == 204, 'fallback'
 
 
 def test_static_chroot_relative(require):

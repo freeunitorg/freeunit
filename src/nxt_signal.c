@@ -46,6 +46,16 @@ nxt_event_engine_signals(const nxt_sig_event_t *sigev)
         goto fail;
     }
 
+    /*
+     * exec() keeps an ignored SIGCHLD of the parent of unitd.  The kernel
+     * then reaps the children itself: waitpid() returns ECHILD, and main gets
+     * no SIGCHLD.  All processes of Unit, also the applications, inherit
+     * this action.
+     */
+    if (nxt_signal_action(SIGCHLD, SIG_DFL) != NXT_OK) {
+        goto fail;
+    }
+
     sigemptyset(&signals->sigmask);
 
     while (sigev->signo != 0) {
