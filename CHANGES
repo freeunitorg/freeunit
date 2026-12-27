@@ -96,7 +96,7 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        process; the bug had appeared in 1.37.1.
 
     *) Change: the router keeps more freed request memory for the next
-       requests, up to 464 KiB in each thread with the sizes that it uses;
+       requests, up to 590 KiB in each thread with the sizes that it uses;
        this can save CPU on systems with musl, such as Alpine Linux.
 
 
