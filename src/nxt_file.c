@@ -429,54 +429,23 @@ nxt_file_owner_ids(const char *owner, const char *group, uid_t *uid,
 #endif
 
 
-#if defined(O_PATH) && defined(AT_EMPTY_PATH)
-
 /*
- * On Linux 4.13 and later, a process that has CAP_NET_ADMIN can get
- * a descriptor of the file of a Unix socket from the socket.  1.38 changes
- * only a file that it can check this way.
- */
-
-static nxt_bool_t
-nxt_file_socket_checkable(nxt_fd_t s)
-{
-#if (NXT_LINUX)
-#if defined(SIOCUNIXFILE)
-    int  fd;
-
-    fd = ioctl(s, SIOCUNIXFILE);
-
-    if (fd != -1) {
-        (void) close(fd);
-        return 1;
-    }
-#endif
-
-    return 0;
-
-#else
-
-    /* Only Linux has SIOCUNIXFILE, so other systems get no warning. */
-
-    return 1;
-
-#endif
-}
-
-#endif
-
-
-/*
- * Sets the mode and the owner of a socket file that bind() has just made.
- * An id of -1 stays unchanged.
+ * Sets the mode and the owner of the file of a Unix socket that bind() has
+ * just made.  An id of -1 stays unchanged.
  *
  * The caller gives the mode to bind() with umask(), so usually only the owner
  * is set here.  But a default ACL of the directory can take permissions away
  * from the mode.
  *
- * Nothing here follows a symbolic link, and only a socket that this process
- * owns and that has no other name is changed.  The descriptor names one file
- * from the check to the change.
+ * On Linux 4.11 and later, a process that has CAP_NET_ADMIN gets a descriptor
+ * of the file from the socket.  This is the file that bind() made, and the
+ * path must still name it.
+ *
+ * If not, the file is opened by its path, and a symbolic link is not
+ * followed.  Then the file is changed only when it is a socket that this
+ * process owns and that has no other name.
+ *
+ * The descriptor names one file from the check to the change.
  */
 
 nxt_int_t
@@ -488,14 +457,26 @@ nxt_file_socket_access(nxt_fd_t s, nxt_file_name_t *name,
 #if defined(O_PATH) && defined(AT_EMPTY_PATH)
     int          fd;
     char         path[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
+    nxt_err_t    err;
     nxt_int_t    ret;
-    nxt_bool_t   chmod_file;
-    struct stat  st;
+    nxt_bool_t   bound, chmod_file, created;
+    struct stat  st, lst;
 
-    fd = open((char *) name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-    if (nxt_slow_path(fd == -1)) {
-        nxt_thread_log_alert("open(\"%FN\") failed %E", name, nxt_errno);
-        return NXT_ERROR;
+    fd = -1;
+
+#if defined(SIOCUNIXFILE)
+    /* The argument is not used, but the musl ioctl() reads one. */
+    fd = ioctl(s, SIOCUNIXFILE, NULL);
+#endif
+
+    bound = (fd != -1);
+
+    if (!bound) {
+        fd = open((char *) name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (nxt_slow_path(fd == -1)) {
+            nxt_thread_log_alert("open(\"%FN\") failed %E", name, nxt_errno);
+            return NXT_ERROR;
+        }
     }
 
     ret = NXT_ERROR;
@@ -511,35 +492,48 @@ nxt_file_socket_access(nxt_fd_t s, nxt_file_name_t *name,
     chown_file = ((uid != (uid_t) -1 && uid != st.st_uid)
                   || (gid != (gid_t) -1 && gid != st.st_gid));
 
-    if (nxt_slow_path(!S_ISSOCK(st.st_mode)
-                      || ((chmod_file || chown_file)
-                          && (st.st_uid != geteuid() || st.st_nlink != 1))))
-    {
+    if (bound) {
+        created = (lstat((char *) name, &lst) == 0
+                   && lst.st_dev == st.st_dev
+                   && lst.st_ino == st.st_ino);
+
+    } else {
+        created = (S_ISSOCK(st.st_mode)
+                   && (!(chmod_file || chown_file)
+                       || (st.st_uid == geteuid() && st.st_nlink == 1)));
+    }
+
+    if (nxt_slow_path(!created)) {
         nxt_thread_log_alert("\"%FN\" is not the socket that was created",
                              name);
         goto done;
     }
 
-    if ((chmod_file || chown_file) && !nxt_file_socket_checkable(s)) {
-        nxt_thread_log_error(NXT_LOG_WARN, "deprecated: cannot check that "
-            "\"%FN\" is the socket that was created; FreeUnit 1.38 plans not "
-            "to change the mode or the owner of such a file.  The check needs "
-            "Linux 4.13 and CAP_NET_ADMIN", name);
-    }
+#if (NXT_LINUX)
+    /* Only Linux has SIOCUNIXFILE, so other systems get no warning. */
 
-    if (chmod_file) {
+    if (!bound && (chmod_file || chown_file)) {
+        nxt_thread_log_error(NXT_LOG_WARN, "cannot check that \"%FN\" is "
+            "the socket that was created.  The check needs Linux 4.11 and "
+            "CAP_NET_ADMIN", name);
+    }
+#endif
+
+    /*
+     * fchmodat() with AT_EMPTY_PATH needs Linux 6.6, and chmod() needs
+     * a mounted /proc.  Without both the mode stays as bind() made it,
+     * and it never has more permissions than "access".
+     */
+    if (chmod_file && fchmodat(fd, "", access, AT_EMPTY_PATH) != 0) {
+        err = nxt_errno;
+
         (void) nxt_sprintf((u_char *) path, (u_char *) path + sizeof(path),
                            "/proc/self/fd/%d%Z", fd);
 
-        /*
-         * fchmodat() with AT_EMPTY_PATH needs Linux 6.6, and chmod() needs
-         * a mounted /proc.  Without both the mode stays as bind() made it,
-         * and it never has more permissions than "access".
-         */
-        if (fchmodat(fd, "", access, AT_EMPTY_PATH) != 0
-            && nxt_slow_path(chmod(path, access) != 0))
-        {
-            nxt_thread_log_alert("chmod(\"%FN\") failed %E", name, nxt_errno);
+        if (nxt_slow_path(chmod(path, access) != 0)) {
+            nxt_thread_log_alert("fchmodat(\"%FN\") failed %E, "
+                                 "chmod(\"%s\") failed %E",
+                                 name, err, path, nxt_errno);
         }
     }
 
