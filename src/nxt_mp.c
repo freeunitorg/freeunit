@@ -291,7 +291,7 @@ nxt_mp_thread_adopt(nxt_mp_t *mp)
  * nxt_http_request_t is larger than a page of the request pool, and it is
  * about 1000 bytes in a 32-bit build and 1700 bytes in a 64-bit one.  A copy
  * of the response header fields is often larger.  Such an allocation always
- * takes 2048 or 4096 bytes, so others can reuse the memory.
+ * takes 2048, 2304 or 4096 bytes, so others can reuse the memory.
  */
 
 
@@ -317,18 +317,18 @@ static nxt_atomic_t  nxt_mp_test_cluster_drains;
 #if (NXT_MP_CLUSTER_CACHE)
 
 /*
- * A bin keeps blocks of one size and alignment.  The router uses five bins:
+ * A bin keeps blocks of one size and alignment.  The router uses six bins:
  * request clusters of 4096 bytes, connection clusters of 1024 bytes, large
- * allocations of 2048 and of 4096 bytes, and the headers: nxt_mp_t and the
- * descriptors of clusters.  An event engine runs one handler for all ready
- * connections before it runs the next one, so many requests hold their
+ * allocations of 2048, of 2304 and of 4096 bytes, and the headers: nxt_mp_t
+ * and the descriptors of clusters.  An event engine runs one handler for all
+ * ready connections before it runs the next one, so many requests hold their
  * memory at once.  With 16 blocks in a bin, a thread with more than 16 ready
  * connections gives memory back to malloc() and takes it again on every
  * pass.  A bin keeps up to 64 blocks and 128 KiB, so with these sizes a
- * thread keeps at most 464 KiB.  A block that finds no room is freed.
+ * thread keeps at most 590 KiB.  A block that finds no room is freed.
  */
 
-#define NXT_MP_CLUSTER_CACHE_BINS  5
+#define NXT_MP_CLUSTER_CACHE_BINS  6
 #define NXT_MP_CLUSTER_CACHE_SAME  64
 #define NXT_MP_CLUSTER_CACHE_BIN   (128 * 1024)
 #define NXT_MP_CLUSTER_CACHE_SIZE  4096
@@ -336,10 +336,18 @@ static nxt_atomic_t  nxt_mp_test_cluster_drains;
 #define NXT_MP_LARGE_CACHE_MIN     768
 #define NXT_MP_LARGE_CACHE_SIZE    4096
 
+/*
+ * The read buffer of an HTTP/1 connection is just over 2048 bytes: the
+ * default header_buffer_size, nxt_buf_t and the block descriptor.  A request
+ * holds it, so it has a size of its own and does not take 4096 bytes.
+ */
+#define NXT_MP_LARGE_CACHE_BUF     2304
+
 /* The size that a cached large allocation of "size" bytes takes. */
 #define nxt_mp_large_size(size)                                               \
     (((size) <= NXT_MP_LARGE_CACHE_SIZE / 2) ? NXT_MP_LARGE_CACHE_SIZE / 2    \
-                                             : NXT_MP_LARGE_CACHE_SIZE)
+     : ((size) <= NXT_MP_LARGE_CACHE_BUF) ? NXT_MP_LARGE_CACHE_BUF            \
+                                          : NXT_MP_LARGE_CACHE_SIZE)
 
 
 typedef struct {
