@@ -10,6 +10,7 @@ use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::process::exit;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -150,6 +151,7 @@ unsafe extern "C" fn start(
         }
         let mut wasm_init = wasm_init.assume_init();
         wasm_init.callbacks.request_handler = Some(request_handler);
+        wasm_init.callbacks.quit = Some(quit_handler);
 
         let unit_ctx = bindings::nxt_unit_init(&mut wasm_init);
         if unit_ctx.is_null() {
@@ -194,12 +196,30 @@ unsafe fn handle_result(
     }
 }
 
+/// Requests that the Tokio threads still hold.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// libunit calls this when the context quits.  With a request in flight the
+/// process ends here.  A graceful quit is completed by the last
+/// `request_done()`, on a Tokio thread, and that does not wake the main
+/// thread out of `nxt_unit_run()`: the process would stay, and serve nothing.
+unsafe extern "C" fn quit_handler(_ctx: *mut bindings::nxt_unit_ctx_t) {
+    if IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        _exit(0);
+    }
+}
+
+extern "C" {
+    fn _exit(status: c_int) -> !;
+}
+
 unsafe extern "C" fn request_handler(
     info: *mut bindings::nxt_unit_request_info_t,
 ) {
     // Enqueue this request to get processed by the Tokio event loop, and
     // otherwise immediately return.
     let state = GLOBAL_STATE.get().unwrap();
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     state
         .sender
         .blocking_send(NxtRequestInfo {
@@ -354,6 +374,9 @@ impl GlobalState {
             Ok(()) => info.request_done(),
             Err(e) => info.fail(&e),
         }
+
+        // Only after request_done(): the quit it can run must see this one.
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 
     async fn handle_inner(

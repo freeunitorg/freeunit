@@ -488,7 +488,7 @@ struct nxt_unit_ctx_impl_s {
     /*
      * The requests that nxt_unit_app_queue_recv() took and counted against
      * "request_limit", and that are not in active_req yet.  A graceful quit
-     * waits for them.  Used only with run_shared.
+     * waits for them.
      */
     nxt_atomic_t                  claimed;
 
@@ -3920,6 +3920,7 @@ nxt_unit_read_buf_get(nxt_unit_ctx_t *ctx)
 
     if (nxt_fast_path(rbuf != NULL)) {
         nxt_socket_msg_oob_reset(&rbuf->oob);
+        rbuf->claimed = 0;
     }
 
     return rbuf;
@@ -7098,6 +7099,7 @@ static int
 nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx)
 {
     int                  rc;
+    uint8_t              claimed;
     nxt_unit_read_buf_t  *rbuf;
 
     rbuf = nxt_unit_read_buf_get(ctx);
@@ -7112,7 +7114,18 @@ nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx)
         return rc;
     }
 
+    claimed = rbuf->claimed;
+
     rc = nxt_unit_process_read_msg(ctx, rbuf);
+
+    /*
+     * The request is in active_req now, or its buffer is in pending_rbuf.
+     * Both hold off a graceful quit.
+     */
+    if (nxt_slow_path(claimed)) {
+        nxt_unit_claim_done(ctx);
+    }
+
     if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
         return NXT_UNIT_ERROR;
     }
@@ -7385,6 +7398,12 @@ nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx)
         lnk = nxt_queue_first(&ctx_impl->pending_rbuf);
         nxt_queue_remove(lnk);
 
+        /*
+         * A request in this buffer is in neither queue until it is
+         * processed: count it, so that no other thread completes a quit.
+         */
+        nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+
         pthread_mutex_unlock(&ctx_impl->mutex);
 
         rbuf = nxt_queue_link_data(lnk, nxt_unit_read_buf_t, link);
@@ -7397,6 +7416,8 @@ nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx)
         } else {
             nxt_unit_read_buf_release(ctx, rbuf);
         }
+
+        nxt_atomic_fetch_add(&ctx_impl->claimed, -1);
     }
 
     if (processed && !ctx_impl->ready) {
@@ -7904,6 +7925,7 @@ static int
 nxt_unit_process_port_msg_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port)
 {
     int                  rc;
+    uint8_t              claimed;
     uint64_t             now;
     nxt_unit_impl_t      *lib;
     nxt_unit_read_buf_t  *rbuf;
@@ -7980,7 +8002,14 @@ recv:
         return rc;
     }
 
+    claimed = rbuf->claimed;
+
     rc = nxt_unit_process_read_msg(ctx, rbuf);
+
+    if (nxt_slow_path(claimed)) {
+        nxt_unit_claim_done(ctx);
+    }
+
     if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
         return NXT_UNIT_ERROR;
     }
@@ -8988,22 +9017,31 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
     if (quit_param == NXT_QUIT_GRACEFUL) {
         pthread_mutex_lock(&ctx_impl->mutex);
 
-        quit = nxt_queue_is_empty(&ctx_impl->active_req)
+        quit = ctx_impl->online
+               && nxt_queue_is_empty(&ctx_impl->active_req)
                && nxt_queue_is_empty(&ctx_impl->pending_rbuf)
                && nxt_atomic_load(&ctx_impl->wait_items) == 0
                && nxt_atomic_load(&ctx_impl->claimed) == 0
                && ctx_impl->detached == NXT_UNIT_DETACHED_NONE;
 
-        pthread_mutex_unlock(&ctx_impl->mutex);
-
     } else {
-        quit = 1;
+        pthread_mutex_lock(&ctx_impl->mutex);
+
+        quit = ctx_impl->online;
         ctx_impl->quit_param = NXT_QUIT_GRACEFUL;
     }
 
+    /*
+     * Threads that end requests can be here at the same time.  Only one of
+     * them takes the context offline.
+     */
     if (quit) {
         ctx_impl->online = 0;
+    }
 
+    pthread_mutex_unlock(&ctx_impl->mutex);
+
+    if (quit) {
         if (cb->quit != NULL) {
             cb->quit(ctx);
         }
@@ -10040,16 +10078,14 @@ retry:
             if (lib->request_limit != 0) {
                 ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
 
-                if (ctx_impl->run_shared) {
-                    /*
-                     * Other threads use the context.  When request_count
-                     * reaches the limit, one that ends a request can quit
-                     * the context at once.  So hold off a quit first, until
-                     * this request is in active_req.
-                     */
-                    nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
-                    rbuf->claimed = 1;
-                }
+                /*
+                 * Another thread can use the context.  When request_count
+                 * reaches the limit, one that ends a request can quit the
+                 * context at once.  So hold off a quit first, until this
+                 * request is in active_req.
+                 */
+                nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+                rbuf->claimed = 1;
 
                 count = nxt_atomic_fetch_add(&lib->request_count, 1) + 1;
 
