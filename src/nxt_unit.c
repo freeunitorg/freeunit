@@ -626,6 +626,7 @@ struct nxt_unit_impl_s {
     nxt_atomic_t             request_count;
 
     uint32_t                 request_data_size;
+    uint8_t                  pid_mark;  /* See NXT_UNIT_PID_MARK_ENV. */
     uint32_t                 shm_mmap_limit;
     uint32_t                 request_limit;
 
@@ -785,6 +786,7 @@ nxt_unit_init(nxt_unit_init_t *init)
 
     lib->pid = read_port.id.pid;
     nxt_unit_pid = lib->pid;
+    lib->pid_mark = (getenv(NXT_UNIT_PID_MARK_ENV) != NULL);
 
     ctx = &lib->main_ctx.ctx;
 
@@ -9485,6 +9487,7 @@ nxt_unit_port_send_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_nncq_atomic_t *pos, int flags)
 {
     int                   notify;
+    uint8_t               mark[1 + sizeof(pid_t)];
     ssize_t               ret;
     nxt_int_t             rc;
     nxt_port_msg_t        msg;
@@ -9546,9 +9549,17 @@ nxt_unit_port_send_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     }
 
     if (port_impl->queue != NULL) {
-        msg.type = _NXT_PORT_MSG_READ_SOCKET;
+        /*
+         * The mark for another process carries the pid of the sender, so the
+         * router can tell the marks of a process that has exited.
+         */
+        mark[0] = _NXT_PORT_MSG_READ_SOCKET;
+        memcpy(mark + 1, &lib->pid, sizeof(pid_t));
 
-        rc = nxt_port_queue_send(port_impl->queue, &msg.type, 1, &notify);
+        rc = nxt_port_queue_send(port_impl->queue, mark,
+                                 (lib->pid_mark && port->id.pid != lib->pid)
+                                     ? sizeof(mark) : 1,
+                                 &notify);
         if (nxt_slow_path(rc != NXT_OK)) {
             nxt_unit_alert(ctx, "port_send: port %d,%d queue overflow",
                            (int) port->id.pid, (int) port->id.id);
