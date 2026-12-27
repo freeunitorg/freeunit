@@ -3200,7 +3200,7 @@ nxt_router_remove_pid_read(nxt_task_t *task, nxt_port_t *port, void *data)
 
     rp = data;
 
-    nxt_port_read_pending(task, port);
+    nxt_port_read_orphaned(task, port, rp->pid);
 
     nxt_router_remove_pid_release(task, rp);
 }
@@ -7447,6 +7447,8 @@ nxt_router_thread_exit_handler(nxt_task_t *task, void *obj, void *data)
     /* Works posted while the thread was ending hold the port. */
     nxt_port_post_cancel(task, engine, nxt_router_remove_pid_read,
                          nxt_router_remove_pid_cancel);
+
+    nxt_port_mark_unwatch(task, port);
 
     /*
      * The worker thread is gone, so nothing reads port->pair[0] any more:

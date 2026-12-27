@@ -144,6 +144,14 @@ the pool memory of the prototype process; the bug had appeared in 1.37.1.
 </para>
 </change>
 
+<change type="change">
+<para>
+the router keeps more freed request memory for the next requests, up to
+464 KiB in each thread with the sizes that it uses; this can save CPU on
+systems with musl, such as Alpine Linux.
+</para>
+</change>
+
 <change type="bugfix">
 <para>
 on SIGQUIT the router exited at once, so the responses of the requests that
