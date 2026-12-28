@@ -161,7 +161,8 @@ static nxt_unit_mmap_buf_t *nxt_unit_request_preread(
 static ssize_t nxt_unit_buf_read(nxt_unit_buf_t **b, uint64_t *len, void *dst,
     size_t size);
 static nxt_port_mmap_header_t *nxt_unit_mmap_get(nxt_unit_ctx_t *ctx,
-    nxt_unit_port_t *port, nxt_chunk_id_t *c, int *n, int min_n, int probe);
+    nxt_unit_port_t *port, nxt_chunk_id_t *c, int *n, int min_n, int probe,
+    int nowait);
 static int nxt_unit_send_oosm(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port);
 static int nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx);
 static nxt_unit_mmap_t *nxt_unit_mmap_at(nxt_unit_mmaps_t *mmaps, uint32_t i);
@@ -172,7 +173,7 @@ static int nxt_unit_send_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     int fd);
 static int nxt_unit_get_outgoing_buf(nxt_unit_request_info_t *req,
     uint32_t size, uint32_t min_size, nxt_unit_mmap_buf_t *mmap_buf,
-    char *local_buf);
+    char *local_buf, int nowait);
 static int nxt_unit_incoming_mmap(nxt_unit_ctx_t *ctx, pid_t pid, int fd);
 
 static void nxt_unit_awake_ctx(nxt_unit_ctx_t *ctx,
@@ -200,6 +201,8 @@ static nxt_unit_process_t *nxt_unit_process_get(nxt_unit_ctx_t *ctx, pid_t pid);
 static nxt_unit_process_t *nxt_unit_process_find(nxt_unit_impl_t *lib,
     pid_t pid, int remove);
 static nxt_unit_process_t *nxt_unit_process_pop_first(nxt_unit_impl_t *lib);
+static nxt_unit_buf_t *nxt_unit_response_buf_alloc_impl(
+    nxt_unit_request_info_t *req, uint32_t size, int *nb_rc);
 static int nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx);
 static nxt_bool_t nxt_unit_port_socket_ready(nxt_unit_port_t *port);
 static int nxt_unit_read_buf(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf);
@@ -3220,10 +3223,12 @@ nxt_unit_request_group_dup_fields(nxt_unit_request_info_t *req)
 }
 
 
-int
-nxt_unit_response_init(nxt_unit_request_info_t *req,
-    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size)
+static int
+nxt_unit_response_init_impl(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size,
+    int nonblocking)
 {
+    int                           rc;
     uint32_t                      buf_size;
     nxt_unit_buf_t                *buf;
     nxt_unit_request_info_impl_t  *req_impl;
@@ -3273,9 +3278,12 @@ nxt_unit_response_init(nxt_unit_request_info_t *req,
         req_impl->state = NXT_UNIT_RS_START;
     }
 
-    buf = nxt_unit_response_buf_alloc(req, buf_size);
+    rc = NXT_UNIT_ERROR;
+
+    buf = nxt_unit_response_buf_alloc_impl(req, buf_size,
+                                           nonblocking ? &rc : NULL);
     if (nxt_slow_path(buf == NULL)) {
-        return NXT_UNIT_ERROR;
+        return rc;
     }
 
 init_response:
@@ -3294,6 +3302,24 @@ init_response:
     req_impl->state = NXT_UNIT_RS_RESPONSE_INIT;
 
     return NXT_UNIT_OK;
+}
+
+
+int
+nxt_unit_response_init(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size)
+{
+    return nxt_unit_response_init_impl(req, status, max_fields_count,
+                                       max_fields_size, 0);
+}
+
+
+int
+nxt_unit_response_init_nb(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size)
+{
+    return nxt_unit_response_init_impl(req, status, max_fields_count,
+                                       max_fields_size, 1);
 }
 
 
@@ -3619,8 +3645,9 @@ nxt_unit_response_is_sent(nxt_unit_request_info_t *req)
 }
 
 
-nxt_unit_buf_t *
-nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
+static nxt_unit_buf_t *
+nxt_unit_response_buf_alloc_impl(nxt_unit_request_info_t *req, uint32_t size,
+    int *nb_rc)
 {
     int                           rc;
     nxt_unit_mmap_buf_t           *mmap_buf;
@@ -3648,7 +3675,13 @@ nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
 
     nxt_unit_mmap_buf_insert_tail(&req_impl->outgoing_buf, mmap_buf);
 
-    rc = nxt_unit_get_outgoing_buf(req, size, size, mmap_buf, NULL);
+    /*
+     * Non-blocking mode if "nb_rc" is given.  The buffer is of the full size
+     * in both modes.  One of up to NXT_UNIT_MAX_PLAIN_SIZE is a plain one
+     * without free shared memory and never waits.
+     */
+    rc = nxt_unit_get_outgoing_buf(req, size, size, mmap_buf, NULL,
+                                   nb_rc != NULL);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
         nxt_unit_mmap_buf_release(mmap_buf);
 
@@ -3657,7 +3690,23 @@ nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
         return NULL;
     }
 
+    /* Non-blocking mode: no shared memory for now. */
+    if (nxt_slow_path(mmap_buf->buf.start == NULL)) {
+        nxt_unit_buf_free(&mmap_buf->buf);
+
+        *nb_rc = NXT_UNIT_AGAIN;
+
+        return NULL;
+    }
+
     return &mmap_buf->buf;
+}
+
+
+nxt_unit_buf_t *
+nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
+{
+    return nxt_unit_response_buf_alloc_impl(req, size, NULL);
 }
 
 
@@ -4226,7 +4275,7 @@ nxt_unit_response_write_nb(nxt_unit_request_info_t *req, const void *start,
         min_part_size = nxt_min(min_part_size, PORT_MMAP_CHUNK_SIZE);
 
         rc = nxt_unit_get_outgoing_buf(req, part_size, min_part_size,
-                                       &mmap_buf, local_buf);
+                                       &mmap_buf, local_buf, 0);
         if (nxt_slow_path(rc != NXT_UNIT_OK)) {
             return -rc;
         }
@@ -4328,7 +4377,7 @@ nxt_unit_response_write_cb(nxt_unit_request_info_t *req,
         buf_size = nxt_min(read_info->buf_size, PORT_MMAP_DATA_SIZE);
 
         rc = nxt_unit_get_outgoing_buf(req, buf_size, buf_size,
-                                       &mmap_buf, local_buf);
+                                       &mmap_buf, local_buf, 0);
         if (nxt_slow_path(rc != NXT_UNIT_OK)) {
             return rc;
         }
@@ -5435,7 +5484,7 @@ nxt_unit_websocket_sendv(nxt_unit_request_info_t *req, uint8_t opcode,
     alloc_size = nxt_min(buf_size, PORT_MMAP_DATA_SIZE);
 
     rc = nxt_unit_get_outgoing_buf(req, alloc_size, alloc_size,
-                                   &mmap_buf, local_buf);
+                                   &mmap_buf, local_buf, 0);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
         return rc;
     }
@@ -5477,7 +5526,7 @@ nxt_unit_websocket_sendv(nxt_unit_request_info_t *req, uint8_t opcode,
                 alloc_size = nxt_min(buf_size, PORT_MMAP_DATA_SIZE);
 
                 rc = nxt_unit_get_outgoing_buf(req, alloc_size, alloc_size,
-                                               &mmap_buf, local_buf);
+                                               &mmap_buf, local_buf, 0);
                 if (nxt_slow_path(rc != NXT_UNIT_OK)) {
                     return rc;
                 }
@@ -5605,7 +5654,7 @@ nxt_unit_websocket_done(nxt_unit_websocket_frame_t *ws)
 
 static nxt_port_mmap_header_t *
 nxt_unit_mmap_get(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
-    nxt_chunk_id_t *c, int *n, int min_n, int probe)
+    nxt_chunk_id_t *c, int *n, int min_n, int probe, int nowait)
 {
     int                     res, nchunks, i;
     uint32_t                outgoing_size, live;
@@ -5697,28 +5746,44 @@ retry:
             return NULL;
         }
 
-        if (min_n == 0) {
-            *n = 0;
-        }
-
         if (nxt_slow_path(nxt_atomic_load(&lib->outgoing.allocated_chunks)
                           + min_n
                           >= live * PORT_MMAP_CHUNK_COUNT))
         {
             /* Memory allocated by application, but not send to router. */
+
+            /*
+             * A caller that does not wait tries again: other requests can
+             * hold these chunks, unless "min_n" never fits.
+             */
+            if (min_n == 0
+                || (nowait && (uint32_t) min_n <= live * PORT_MMAP_CHUNK_COUNT))
+            {
+                *n = 0;
+            }
+
             return NULL;
         }
 
         /* Notify router about OOSM condition. */
 
         res = nxt_unit_send_oosm(ctx, port);
-        if (nxt_slow_path(res != NXT_UNIT_OK)) {
+
+        /*
+         * Return if caller does not wait: "*n" is zeroed for "no memory for
+         * now".  It stays for a failed send, so that the caller gets an
+         * error, unless the send can succeed later.
+         */
+
+        if (min_n == 0 || nowait) {
+            if (res != NXT_UNIT_ERROR) {
+                *n = 0;
+            }
+
             return NULL;
         }
 
-        /* Return if caller can handle OOSM condition. Non-blocking mode. */
-
-        if (min_n == 0) {
+        if (nxt_slow_path(res != NXT_UNIT_OK)) {
             return NULL;
         }
 
@@ -5776,8 +5841,15 @@ nxt_unit_send_oosm(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port)
     msg.nf = 0;
     msg.mf = 0;
 
+    errno = 0;
+
     res = nxt_unit_port_send(ctx, lib->router_port, &msg, sizeof(msg), NULL);
     if (nxt_slow_path(res != sizeof(msg))) {
+        /* A full socket, unlike a router that is gone, is no lasting error. */
+        if (errno == NXT_EAGAIN || errno == ENOBUFS) {
+            return NXT_UNIT_AGAIN;
+        }
+
         return NXT_UNIT_ERROR;
     }
 
@@ -6238,7 +6310,8 @@ nxt_unit_test_shm_probe_failures(unsigned int failures)
 
 static int
 nxt_unit_get_outgoing_buf(nxt_unit_request_info_t *req, uint32_t size,
-    uint32_t min_size, nxt_unit_mmap_buf_t *mmap_buf, char *local_buf)
+    uint32_t min_size, nxt_unit_mmap_buf_t *mmap_buf, char *local_buf,
+    int nowait)
 {
     int                           nchunks, min_nchunks, plain_ok;
     uint32_t                      now;
@@ -6290,13 +6363,13 @@ nxt_unit_get_outgoing_buf(nxt_unit_request_info_t *req, uint32_t size,
     }
 
     hdr = nxt_unit_mmap_get(ctx, req->response_port, &c, &nchunks,
-                            min_nchunks, plain_ok);
+                            min_nchunks, plain_ok, nowait);
     if (nxt_slow_path(hdr == NULL)) {
         if (plain_ok) {
             goto plain;
         }
 
-        if (nxt_fast_path(min_nchunks == 0 && nchunks == 0)) {
+        if (nxt_fast_path(nchunks == 0)) {
             mmap_buf->hdr = NULL;
             mmap_buf->buf.start = NULL;
             mmap_buf->buf.free = NULL;
@@ -9818,6 +9891,9 @@ retry:
             nxt_unit_warn(ctx, "sendmsg(%d, %d) failed: %s (%d)",
                           fd, (int) buf_size, strerror(err), err);
         }
+
+        /* Logging may change it, and a caller looks at it. */
+        errno = err;
 
     } else {
         nxt_unit_debug(ctx, "sendmsg(%d, %d, %d): %d", fd, (int) buf_size,
