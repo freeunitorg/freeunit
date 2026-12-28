@@ -256,6 +256,13 @@ jobs:
       # skips the entry saved before the remap existed: restoring that one
       # rebuilt all 117 crates on every run, and a primary-key hit stopped
       # the post step from replacing it.
+      # The runner image can have an older stable Rust for some weeks after
+      # a release.  Update it, so that the otel crate is built and tested
+      # with the current stable, as the wasm-wasi-component and unitctl jobs
+      # do.  The cache key below carries the new version.
+      - name: Update stable Rust
+        run: rustup update stable --no-self-update
+
       - name: Read rustc version
         id: rustc
         run: |
