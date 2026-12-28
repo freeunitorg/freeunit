@@ -462,6 +462,8 @@ static void nxt_router_app_port_ready(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_router_app_port_error(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static void nxt_router_app_start_again(nxt_task_t *task, nxt_app_t *app,
+    uint32_t count);
 static void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count, nxt_bool_t unaccounted);
 static void nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
@@ -8340,7 +8342,65 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         return;
     }
 
+    if (nxt_slow_path(restarted)) {
+        nxt_router_app_start_again(task, app, n);
+        return;
+    }
+
     nxt_router_app_start_failed(task, app, n, 0);
+}
+
+
+/*
+ * A restart ended "count" starts: the old prototype went away and took the
+ * new workers with it.  Such a worker still counted as a pending process
+ * when the exits of the old workers were handled, so no replacement was
+ * started for it.  Start one now, as nxt_router_app_port_ready() does for a
+ * worker that did become ready.  A slot that is not needed is given back.
+ */
+
+static void
+nxt_router_app_start_again(nxt_task_t *task, nxt_app_t *app, uint32_t count)
+{
+    nxt_bool_t  start;
+
+    /* The start held no reference to the application. */
+
+    if (nxt_slow_path(!nxt_router_app_use_unless_zero(app))) {
+        nxt_router_app_start_failed(task, app, count, 0);
+        return;
+    }
+
+    for ( /* void */ ; count != 0; count--) {
+        start = 0;
+
+        nxt_thread_mutex_lock(&app->mutex);
+
+        if (!task->thread->engine->shutdown) {
+            /* The slots without a start do not count as pending. */
+            nxt_atomic_fetch_add(&app->pending_processes, -(int) count);
+
+            start = nxt_router_app_can_start(app)
+                    && nxt_router_app_need_start(app);
+
+            nxt_atomic_fetch_add(&app->pending_processes, count);
+        }
+
+        nxt_thread_mutex_unlock(&app->mutex);
+
+        if (!start) {
+            break;
+        }
+
+        /* The new start takes over the slot. */
+        nxt_router_start_app_process(task, app);
+    }
+
+    if (count != 0) {
+        nxt_router_app_start_failed(task, app, count, 0);
+    }
+
+    nxt_router_app_release_posted(task, app);
 }
 
 

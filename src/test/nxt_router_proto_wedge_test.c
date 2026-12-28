@@ -294,6 +294,41 @@ nxt_router_proto_wedge_test(nxt_thread_t *thr)
         goto done;
     }
 
+    /*
+     * A restart while two slots wait for the old prototype.  One of the two
+     * spare workers is there, so one slot goes to a new start, and the other
+     * slot goes back.
+     */
+
+    app->pending_processes = 2;
+    app->use_count = 3;
+
+    nxt_router_start_app_process_handler(task, router_port, app);
+    nxt_router_start_app_process_handler(task, router_port, app);
+
+    app->generation++;
+    app->spare_processes = 2;
+    app->idle_processes = 1;
+
+    nxt_router_test_app_starts = 0;
+    nxt_router_test_app_start_hold = 1;
+
+    nxt_port_rpc_close(task, router_port);
+
+    nxt_router_test_app_start_hold = 0;
+
+    if (nxt_router_test_app_starts != 1 || app->pending_processes != 1
+        || app->use_count != 1 || joint->use_count != 1)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router proto wedge test: restart left starts %ui "
+                      "pending %uA app use %d joint %uD "
+                      "(expected 1, 1, 1 and 1)",
+                      nxt_router_test_app_starts, app->pending_processes,
+                      (int) app->use_count, joint->use_count);
+        goto done;
+    }
+
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "router proto wedge test passed");
 
     ret = NXT_OK;
