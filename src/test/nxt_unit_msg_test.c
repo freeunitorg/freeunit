@@ -4538,6 +4538,11 @@ nxt_unit_msg_test_shm_ack_lost_case(void *data)
         return 2;
     }
 
+    /* nxt_unit_msg_test_recv() makes the message; the socket wakes poll(). */
+    if (send(port->out_fd, &marker, 1, 0) != 1) {
+        return 2;
+    }
+
     if (nxt_unit_test_wait_shm_ack(nxt_unit_msg_test_ctx, &held)
         != NXT_UNIT_OK)
     {
