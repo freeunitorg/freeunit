@@ -266,6 +266,8 @@ static ssize_t nxt_unit_sendmsg(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     int flags);
 static int nxt_unit_ctx_port_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_unit_read_buf_t *rbuf);
+static int nxt_unit_ctx_port_wait(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
+    nxt_unit_read_buf_t *rbuf, int router_fd);
 nxt_inline void nxt_unit_rbuf_cpy(nxt_unit_read_buf_t *dst,
     nxt_unit_read_buf_t *src);
 static int nxt_unit_shared_port_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
@@ -5792,6 +5794,7 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
     nxt_unit_ctx_impl_t  *ctx_impl;
     nxt_unit_read_buf_t  *rbuf;
 
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
 
     /*
@@ -5817,7 +5820,8 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
         }
 
         do {
-            res = nxt_unit_ctx_port_recv(ctx, ctx_impl->read_port, rbuf);
+            res = nxt_unit_ctx_port_wait(ctx, ctx_impl->read_port, rbuf,
+                                         lib->router_port->out_fd);
         } while (res == NXT_UNIT_AGAIN);
 
         if (res == NXT_UNIT_ERROR) {
@@ -5874,8 +5878,6 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
     /* Read from the port once the handler has returned. */
 
     if (nxt_slow_path(lost)) {
-        lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
-
         if (ctx != &lib->main_ctx.ctx) {
             nxt_unit_send_quit(ctx, &lib->main_ctx, NXT_QUIT_NORMAL);
         }
@@ -9826,11 +9828,57 @@ retry:
 }
 
 
+/*
+ * Waits until "fd" is readable, or until the router is gone.  Only the router
+ * holds the read end of its port, so when it exits, for any reason, the write
+ * end hangs up in every process and thread, and stays so.
+ */
+
+static int
+nxt_unit_router_poll(nxt_unit_ctx_t *ctx, int fd, int router_fd)
+{
+    struct pollfd  fds[2];
+
+    fds[0].fd = fd;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+
+    fds[1].fd = router_fd;
+    fds[1].events = 0;
+    fds[1].revents = 0;
+
+    if (poll(fds, 2, -1) == -1) {
+        return (errno == EINTR) ? NXT_UNIT_AGAIN : NXT_UNIT_ERROR;
+    }
+
+    /* The messages sent before the router exited come first. */
+
+    if (fds[0].revents != 0) {
+        return NXT_UNIT_OK;
+    }
+
+    nxt_unit_debug(ctx, "the router is gone, revents %04X", fds[1].revents);
+
+    return NXT_UNIT_ERROR;
+}
+
+
 static int
 nxt_unit_ctx_port_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_unit_read_buf_t *rbuf)
 {
+    return nxt_unit_ctx_port_wait(ctx, port, rbuf, -1);
+}
+
+
+/* With "router_fd" set, returns NXT_UNIT_ERROR also when the router is gone. */
+
+static int
+nxt_unit_ctx_port_wait(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
+    nxt_unit_read_buf_t *rbuf, int router_fd)
+{
     int                   res, read;
+    nxt_unit_impl_t       *lib;
     nxt_unit_ctx_impl_t   *ctx_impl;
     nxt_unit_port_impl_t  *port_impl;
 
@@ -9891,7 +9939,23 @@ retry:
         return NXT_UNIT_AGAIN;
     }
 
-    if (nxt_slow_path(ctx_impl->detached_retries > 0 && port->in_fd != -1)) {
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+
+    /*
+     * The messages of an application with its own port_recv() need not come
+     * through "in_fd": poll() could miss them.
+     */
+    if (nxt_slow_path(router_fd != -1 && port->in_fd != -1
+                      && lib->callbacks.port_recv == NULL))
+    {
+        res = nxt_unit_router_poll(ctx, port->in_fd, router_fd);
+        if (res != NXT_UNIT_OK) {
+            return res;
+        }
+
+    } else if (nxt_slow_path(ctx_impl->detached_retries > 0
+                             && port->in_fd != -1))
+    {
         res = nxt_unit_detached_poll(ctx, port->in_fd);
         if (res != NXT_UNIT_OK) {
             return res;
