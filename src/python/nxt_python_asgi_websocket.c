@@ -32,6 +32,10 @@ typedef struct {
 } nxt_py_asgi_penging_frame_t;
 
 
+/* A connection keeps up to this number of free frame nodes. */
+#define NXT_PY_ASGI_WS_FREE_NODES  64
+
+
 typedef struct {
     PyObject_HEAD
     nxt_unit_request_info_t  *req;
@@ -46,6 +50,8 @@ typedef struct {
     nxt_queue_t              pending_frames;
     uint64_t                 pending_payload_len;
     int                      pending_fins;
+    nxt_queue_t              free_nodes;
+    int                      free_count;
 } nxt_py_asgi_websocket_t;
 
 
@@ -75,6 +81,10 @@ static uint64_t nxt_py_asgi_websocket_pending_len(
 static void nxt_py_asgi_websocket_drop_unfinished(nxt_py_asgi_websocket_t *ws);
 static nxt_unit_websocket_frame_t *nxt_py_asgi_websocket_pop_frame(
     nxt_py_asgi_websocket_t *ws);
+static nxt_py_asgi_penging_frame_t *nxt_py_asgi_websocket_node_get(
+    nxt_py_asgi_websocket_t *ws);
+static void nxt_py_asgi_websocket_node_put(nxt_py_asgi_websocket_t *ws,
+    nxt_py_asgi_penging_frame_t *p);
 static PyObject *nxt_py_asgi_websocket_disconnect_msg(
     nxt_py_asgi_websocket_t *ws);
 static PyObject *nxt_py_asgi_websocket_done(PyObject *self, PyObject *future);
@@ -112,8 +122,9 @@ static PyTypeObject nxt_py_asgi_websocket_type = {
  * settings/http/websocket/max_frame_size, applied by the router before the
  * frame reaches this worker (the max_frame_size check in
  * nxt_h1p_conn_ws_frame_header_read()); the router does no accounting across
- * frames, which is what is bounded here.  A suspended frame pins router shared
- * memory, in 16 KiB chunks per frame, not worker heap.
+ * frames, which is what is bounded here.  A suspended frame is retained: a
+ * small one is a copy in the worker, a larger one pins router shared memory
+ * in 16 KiB chunks.
  */
 #define NXT_PY_ASGI_WS_MAX_BUFFER  (10 * 1024 * 1024)
 
@@ -150,6 +161,8 @@ nxt_py_asgi_websocket_create(nxt_unit_request_info_t *req)
         nxt_queue_init(&ws->pending_frames);
         ws->pending_payload_len = 0;
         ws->pending_fins = 0;
+        nxt_queue_init(&ws->free_nodes);
+        ws->free_count = 0;
     }
 
     return (PyObject *) ws;
@@ -917,7 +930,7 @@ nxt_py_asgi_websocket_suspend_frame(nxt_unit_websocket_frame_t *frame)
         return;
     }
 
-    p = nxt_unit_malloc(frame->req->ctx, sizeof(nxt_py_asgi_penging_frame_t));
+    p = nxt_py_asgi_websocket_node_get(ws);
     if (nxt_slow_path(p == NULL)) {
         nxt_unit_req_alert(ws->req,
                            "Failed to allocate buffer to suspend frame.");
@@ -942,7 +955,7 @@ nxt_py_asgi_websocket_suspend_frame(nxt_unit_websocket_frame_t *frame)
         nxt_unit_req_alert(ws->req,
                            "pending_payload_len overflow on suspend.");
 
-        nxt_unit_free(ws->req->ctx, p);
+        nxt_py_asgi_websocket_node_put(ws, p);
         nxt_unit_websocket_done(frame);
 
         PyErr_SetString(PyExc_RuntimeError,
@@ -963,7 +976,7 @@ nxt_py_asgi_websocket_pop_msg(nxt_py_asgi_websocket_t *ws,
     nxt_unit_websocket_frame_t *frame)
 {
     int                         fin;
-    char                        *buf;
+    char                        *buf, small_text[1024];
     uint8_t                     code_buf[2], opcode;
     uint16_t                    code;
     PyObject                    *msg, *data, *type, *data_key;
@@ -1020,7 +1033,11 @@ nxt_py_asgi_websocket_pop_msg(nxt_py_asgi_websocket_t *ws,
 
     switch (opcode) {
     case NXT_WEBSOCKET_OP_TEXT:
-        buf = nxt_unit_malloc(frame->req->ctx, payload_len);
+        /* A small message is joined on the stack, without malloc(). */
+
+        buf = (payload_len <= sizeof(small_text))
+              ? small_text
+              : nxt_unit_malloc(frame->req->ctx, payload_len);
         if (nxt_slow_path(buf == NULL)) {
             nxt_unit_req_alert(ws->req,
                                "Failed to allocate buffer for payload (%d).",
@@ -1130,7 +1147,9 @@ nxt_py_asgi_websocket_pop_msg(nxt_py_asgi_websocket_t *ws,
 
             data = PyUnicode_DecodeUTF8(buf, payload_len, NULL);
 
-            nxt_unit_free(ws->req->ctx, buf);
+            if (buf != small_text) {
+                nxt_unit_free(ws->req->ctx, buf);
+            }
 
             if (nxt_slow_path(data == NULL)) {
                 nxt_unit_req_alert(ws->req,
@@ -1206,7 +1225,7 @@ nxt_py_asgi_websocket_pop_frame(nxt_py_asgi_websocket_t *ws)
     ws->pending_payload_len -= frame->payload_len;
     ws->pending_fins -= frame->header->fin;
 
-    nxt_unit_free(frame->req->ctx, p);
+    nxt_py_asgi_websocket_node_put(ws, p);
 
     nxt_unit_req_debug(frame->req, "asgi_websocket_pop_frame: "
                        "%d, %"PRIu64", %d",
@@ -1244,9 +1263,47 @@ nxt_py_asgi_websocket_drop_unfinished(nxt_py_asgi_websocket_t *ws)
 
         ws->pending_payload_len -= frame->payload_len;
 
-        nxt_unit_free(frame->req->ctx, p);
+        nxt_py_asgi_websocket_node_put(ws, p);
         nxt_unit_websocket_done(frame);
     }
+}
+
+
+/*
+ * The nodes of the frame queue are kept for the next frames.  With musl,
+ * malloc() and free() for each queued frame can map and unmap a page again
+ * and again.
+ */
+
+static nxt_py_asgi_penging_frame_t *
+nxt_py_asgi_websocket_node_get(nxt_py_asgi_websocket_t *ws)
+{
+    nxt_queue_link_t  *lnk;
+
+    if (nxt_queue_is_empty(&ws->free_nodes)) {
+        return nxt_unit_malloc(ws->req->ctx,
+                               sizeof(nxt_py_asgi_penging_frame_t));
+    }
+
+    lnk = nxt_queue_first(&ws->free_nodes);
+    nxt_queue_remove(lnk);
+    ws->free_count--;
+
+    return nxt_queue_link_data(lnk, nxt_py_asgi_penging_frame_t, link);
+}
+
+
+static void
+nxt_py_asgi_websocket_node_put(nxt_py_asgi_websocket_t *ws,
+    nxt_py_asgi_penging_frame_t *p)
+{
+    if (ws->free_count >= NXT_PY_ASGI_WS_FREE_NODES) {
+        nxt_unit_free(ws->req->ctx, p);
+        return;
+    }
+
+    nxt_queue_insert_head(&ws->free_nodes, &p->link);
+    ws->free_count++;
 }
 
 
@@ -1406,6 +1463,7 @@ nxt_py_asgi_websocket_done(PyObject *self, PyObject *future)
 void
 nxt_py_asgi_websocket_request_done(PyObject *self, int rc)
 {
+    nxt_queue_link_t         *lnk;
     nxt_py_asgi_websocket_t  *ws;
 
     ws = (nxt_py_asgi_websocket_t *) self;
@@ -1416,6 +1474,17 @@ nxt_py_asgi_websocket_request_done(PyObject *self, int rc)
 
     /* A task still waiting in receive() learns that the request is over. */
     nxt_py_asgi_websocket_emit_disconnect(ws);
+
+    while (!nxt_queue_is_empty(&ws->free_nodes)) {
+        lnk = nxt_queue_first(&ws->free_nodes);
+        nxt_queue_remove(lnk);
+
+        nxt_unit_free(ws->req->ctx,
+                      nxt_queue_link_data(lnk, nxt_py_asgi_penging_frame_t,
+                                          link));
+    }
+
+    ws->free_count = 0;
 
     nxt_unit_request_done(ws->req, rc);
 

@@ -30,6 +30,12 @@
 /* nxt_unit_websocket_retain() copies a frame of up to this size. */
 #define NXT_UNIT_WEBSOCKET_COPY_SIZE  (PORT_MMAP_CHUNK_SIZE / 4)
 
+/* A copy of up to this size is kept in the frame object itself. */
+#define NXT_UNIT_WEBSOCKET_INLINE_SIZE  256
+
+/* A context keeps up to this number of free websocket frame objects. */
+#define NXT_UNIT_WEBSOCKET_FREE_FRAMES  1024
+
 #define NXT_UNIT_MAX_PLAIN_SIZE  1024
 #define NXT_UNIT_LOCAL_BUF_SIZE  \
     (NXT_UNIT_MAX_PLAIN_SIZE + sizeof(nxt_port_msg_t))
@@ -447,6 +453,11 @@ struct nxt_unit_websocket_frame_impl_s {
     nxt_queue_link_t            link;
 
     nxt_unit_ctx_impl_t         *ctx_impl;
+
+    /* The number of frames in "free_ws" from this one on, while free. */
+    uint32_t                    free_depth;
+
+    char                        small[NXT_UNIT_WEBSOCKET_INLINE_SIZE];
 };
 
 
@@ -2973,7 +2984,9 @@ nxt_unit_websocket_frame_get(nxt_unit_ctx_t *ctx)
 static void
 nxt_unit_websocket_frame_release(nxt_unit_websocket_frame_t *ws)
 {
-    nxt_unit_websocket_frame_impl_t  *ws_impl;
+    uint32_t                         depth;
+    nxt_unit_ctx_impl_t              *ctx_impl;
+    nxt_unit_websocket_frame_impl_t  *ws_impl, *head;
 
     ws_impl = nxt_container_of(ws, nxt_unit_websocket_frame_impl_t, ws);
 
@@ -2983,11 +2996,31 @@ nxt_unit_websocket_frame_release(nxt_unit_websocket_frame_t *ws)
 
     ws->req = NULL;
 
-    pthread_mutex_lock(&ws_impl->ctx_impl->mutex);
+    ctx_impl = ws_impl->ctx_impl;
+    depth = 0;
 
-    nxt_queue_insert_tail(&ws_impl->ctx_impl->free_ws, &ws_impl->link);
+    pthread_mutex_lock(&ctx_impl->mutex);
 
-    pthread_mutex_unlock(&ws_impl->ctx_impl->mutex);
+    /* The free frames are a stack: the first one knows how deep it is. */
+    if (!nxt_queue_is_empty(&ctx_impl->free_ws)) {
+        head = nxt_queue_link_data(nxt_queue_first(&ctx_impl->free_ws),
+                                   nxt_unit_websocket_frame_impl_t, link);
+        depth = head->free_depth;
+    }
+
+    if (depth < NXT_UNIT_WEBSOCKET_FREE_FRAMES) {
+        ws_impl->free_depth = depth + 1;
+        nxt_queue_insert_head(&ctx_impl->free_ws, &ws_impl->link);
+
+        ws_impl = NULL;
+    }
+
+    pthread_mutex_unlock(&ctx_impl->mutex);
+
+    /* A burst of retained frames must not stay allocated. */
+    if (ws_impl != NULL) {
+        nxt_unit_free(&ctx_impl->ctx, ws_impl);
+    }
 }
 
 
@@ -2999,6 +3032,72 @@ nxt_unit_websocket_frame_free(nxt_unit_ctx_t *ctx,
 
     nxt_unit_free(ctx, ws_impl);
 }
+
+
+#if (NXT_TESTS)
+
+int
+nxt_unit_test_websocket_retained_inline(nxt_unit_websocket_frame_t *ws)
+{
+    nxt_unit_websocket_frame_impl_t  *ws_impl;
+
+    ws_impl = nxt_container_of(ws, nxt_unit_websocket_frame_impl_t, ws);
+
+    return ws_impl->buf->buf.start == ws_impl->small;
+}
+
+
+/*
+ * Takes "n" frame objects, releases them all, and returns the number of free
+ * ones.  Returns -1 on an error.
+ */
+int
+nxt_unit_test_websocket_frames_burst(nxt_unit_ctx_t *ctx, int n)
+{
+    int                              i, count, depth;
+    nxt_unit_ctx_impl_t              *ctx_impl;
+    nxt_unit_websocket_frame_impl_t  **frames, *ws_impl;
+
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+    frames = nxt_unit_malloc(ctx, n * sizeof(frames[0]));
+    if (frames == NULL) {
+        return -1;
+    }
+
+    for (i = 0; i < n; i++) {
+        frames[i] = nxt_unit_websocket_frame_get(ctx);
+        if (frames[i] == NULL) {
+            return -1;
+        }
+
+        frames[i]->buf = NULL;
+    }
+
+    for (i = 0; i < n; i++) {
+        nxt_unit_websocket_frame_release(&frames[i]->ws);
+    }
+
+    nxt_unit_free(ctx, frames);
+
+    count = 0;
+    depth = 0;
+
+    nxt_queue_each(ws_impl, &ctx_impl->free_ws,
+                   nxt_unit_websocket_frame_impl_t, link)
+    {
+        if (count == 0) {
+            depth = ws_impl->free_depth;
+        }
+
+        count++;
+
+    } nxt_queue_loop;
+
+    return (count == depth) ? count : -1;
+}
+
+#endif
 
 
 uint16_t
@@ -5501,7 +5600,7 @@ nxt_unit_websocket_retain(nxt_unit_websocket_frame_t *ws)
 
     buf = ws_impl->buf;
 
-    if (buf->free_ptr != NULL) {
+    if (buf->free_ptr != NULL || buf->buf.start == ws_impl->small) {
         return NXT_UNIT_OK;
     }
 
@@ -5514,10 +5613,21 @@ nxt_unit_websocket_retain(nxt_unit_websocket_frame_t *ws)
         return NXT_UNIT_OK;
     }
 
-    b = nxt_unit_malloc(ws->req->ctx, size);
-    if (nxt_slow_path(b == NULL)) {
-        /* A frame in shared memory stays valid without the copy. */
-        return (buf->hdr != NULL) ? NXT_UNIT_OK : NXT_UNIT_ERROR;
+    /*
+     * A small copy goes into the frame object, which is reused.  With musl,
+     * malloc() and free() for each queued message can map and unmap a page
+     * again and again.
+     */
+
+    if (size <= NXT_UNIT_WEBSOCKET_INLINE_SIZE) {
+        b = ws_impl->small;
+
+    } else {
+        b = nxt_unit_malloc(ws->req->ctx, size);
+        if (nxt_slow_path(b == NULL)) {
+            /* A frame in shared memory stays valid without the copy. */
+            return (buf->hdr != NULL) ? NXT_UNIT_OK : NXT_UNIT_ERROR;
+        }
     }
 
     memcpy(b, start, size);
@@ -5543,7 +5653,7 @@ nxt_unit_websocket_retain(nxt_unit_websocket_frame_t *ws)
         buf->hdr = NULL;
     }
 
-    buf->free_ptr = b;
+    buf->free_ptr = (b == ws_impl->small) ? NULL : b;
 
     return NXT_UNIT_OK;
 }

@@ -315,9 +315,10 @@ static int  nxt_unit_msg_test_ws_retained;
 static void
 nxt_unit_msg_test_websocket(nxt_unit_websocket_frame_t *ws)
 {
-    int      copied, busy;
-    char     buf[16];
-    ssize_t  n, len;
+    int                     copied, busy;
+    char                    buf[16];
+    ssize_t                 n, len;
+    nxt_websocket_header_t  *header;
 
     nxt_unit_msg_test_ws_calls++;
 
@@ -334,14 +335,34 @@ nxt_unit_msg_test_websocket(nxt_unit_websocket_frame_t *ws)
 
         n = nxt_unit_websocket_read(ws, buf, 1);
 
+        /* The second call finds the frame retained and changes nothing. */
         if (nxt_unit_websocket_retain(ws) == NXT_UNIT_OK) {
-            busy = nxt_port_mmap_get_chunk_busy(
+            header = ws->header;
+
+            /* A copy of up to 256 bytes lies in the frame object. */
+            if (nxt_unit_test_websocket_retained_inline(ws)
+                == (nxt_unit_msg_test_ws_retain <= 256)
+                && nxt_unit_websocket_retain(ws) == NXT_UNIT_OK
+                && ws->header == header)
+            {
+                busy = nxt_port_mmap_get_chunk_busy(
                                           nxt_unit_msg_test_seg0->free_map, 3);
-            nxt_unit_msg_test_ws_retained = (copied == (busy == 0));
+                nxt_unit_msg_test_ws_retained = (copied == (busy == 0));
+            }
         }
     }
 
     n += nxt_unit_websocket_read(ws, buf + n, sizeof(buf) - n);
+
+    /* A context keeps at most 1024 free frame objects, also the next time. */
+    if (!nxt_unit_msg_test_ws_retain
+        && (nxt_unit_test_websocket_frames_burst(ws->req->ctx, 1100) != 1024
+            || nxt_unit_test_websocket_frames_burst(ws->req->ctx, 1100)
+               != 1024))
+    {
+        printf("unit msg test: wrong number of free frames\n");
+        n = -1;
+    }
 
     nxt_unit_msg_test_ws_ok = ws->payload_len == (uint64_t) len
                               && n == nxt_min(len, (ssize_t) sizeof(buf))
@@ -4850,6 +4871,9 @@ main(void)
 #ifndef NXT_MMAP_TINY_CHUNK
     static const int  retained_copied = PORT_MMAP_CHUNK_SIZE / 4,
                       retained_kept = PORT_MMAP_CHUNK_SIZE / 4 + 1;
+    /* Around the largest copy that lies in the frame object. */
+    static const int  retained_255 = 255, retained_256 = 256,
+                      retained_257 = 257;
 #endif
     static const int  get_port_fails = 1, process_not_found = 0;
     static const int  ctx_freed = 0, ctx_quit = 1, ctx_stays = 2;
@@ -5156,6 +5180,20 @@ main(void)
                                "its chunk",
                                nxt_unit_msg_test_websocket_case,
                                (void *) &retained_frame, NXT_UNIT_OK);
+
+#ifndef NXT_MMAP_TINY_CHUNK
+    nxt_unit_msg_test_in_child("a retained websocket frame of 255 bytes",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_255, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a retained websocket frame of 256 bytes",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_256, NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a retained websocket frame of 257 bytes",
+                               nxt_unit_msg_test_websocket_case,
+                               (void *) &retained_257, NXT_UNIT_OK);
+#endif
 
 #ifndef NXT_MMAP_TINY_CHUNK
     /* A quarter of a tiny chunk is less than the header of a frame. */
