@@ -7,6 +7,7 @@ the application is removed from the configuration.
 """
 
 import errno
+import mmap
 import os
 import re
 import signal
@@ -30,8 +31,10 @@ prerequisites = {
 
 APP = 'app_exit_shm'
 
-# src/nxt_port_memory_int.h
-SEGMENT_SIZE = 10 * 1024 * 1024 + 4096
+# src/nxt_port_memory_int.h.  /proc/<pid>/maps shows whole pages, and a page
+# can be 64K.
+PAGE = mmap.PAGESIZE
+SEGMENT_SIZE = (10 * 1024 * 1024 + 4096 + PAGE - 1) // PAGE * PAGE
 FREE_MAP = 24
 CHUNKS = 640
 
@@ -64,7 +67,11 @@ def _read_busy(router):
                 for start, end in (
                     (int(m[1], 16), int(m[2], 16))
                     for m in re.finditer(
-                        r'^([0-9a-f]+)-([0-9a-f]+) .*memfd:', maps.read(), re.M
+                        # A build without memfd_create() uses shm_open().
+                        r'^([0-9a-f]+)-([0-9a-f]+) '
+                        r'.*(?:memfd:|/dev/shm/unit\.)',
+                        maps.read(),
+                        re.M,
                     )
                 )
                 if end - start == SEGMENT_SIZE
