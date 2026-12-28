@@ -271,3 +271,21 @@ def test_wasm_component_limits_requests():
 
     for _ in range(6):
         assert client.get(read_timeout=5)['status'] == 200
+
+
+def test_wasm_component_large_response():
+    # A body larger than the shared memory is sent in parts, as the router
+    # frees it, and arrives whole.
+    client.load('large_response', limits={'shm': 10485760})
+
+    size = 32 * 1024 * 1024
+
+    for _ in range(3):
+        resp = client.get(
+            url=f'/?{size}', read_buffer_size=1024 * 1024, read_timeout=10
+        )
+
+        assert resp['status'] == 200, 'status'
+        # Not compared in the assert: a diff of 32 MiB takes too long.
+        complete = resp['body'] == 'x' * size
+        assert complete, 'body'

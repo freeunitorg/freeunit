@@ -55,6 +55,7 @@ typedef enum {
     NXT_UNIT_MSG_TEST_NO_CHUNK,
     NXT_UNIT_MSG_TEST_WRITE_FIRST,
     NXT_UNIT_MSG_TEST_DEAD_SEGMENT,
+    NXT_UNIT_MSG_TEST_NB_HEADERS,
 } nxt_unit_msg_test_mode_t;
 
 
@@ -158,6 +159,75 @@ nxt_unit_msg_test_assert(int cond, const char *name)
 
         nxt_unit_msg_test_failures++;
     }
+}
+
+
+/*
+ * Headers that do not wait.  With a free chunk, a busy one, then free ones,
+ * headers larger than a chunk must take a run past the first one, not report
+ * "no memory for now" for ever.  At the shm limit they must report it, and
+ * not wait for the router.
+ */
+static int
+nxt_unit_msg_test_nb_headers(nxt_unit_request_info_t *req)
+{
+    int             i, rc;
+    nxt_unit_buf_t  *full, *rest, *one[5], *first, *second;
+
+    /*
+     * Both segments of the limit are in use but for three separate chunks.
+     * No run of two is free.
+     */
+    full = nxt_unit_response_buf_alloc(req, PORT_MMAP_DATA_SIZE);
+
+    for (i = 0; i < 5; i++) {
+        one[i] = nxt_unit_response_buf_alloc(req, 2000);
+    }
+
+    rest = nxt_unit_response_buf_alloc(req, PORT_MMAP_DATA_SIZE
+                                            - 5 * PORT_MMAP_CHUNK_SIZE);
+
+    if (full == NULL || rest == NULL || one[4] == NULL) {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_unit_buf_free(one[0]);
+    nxt_unit_buf_free(one[2]);
+    nxt_unit_buf_free(one[4]);
+
+    rc = nxt_unit_response_init_nb(req, 200, 1, PORT_MMAP_CHUNK_SIZE);
+
+    nxt_unit_buf_free(one[1]);
+    nxt_unit_buf_free(one[3]);
+    nxt_unit_buf_free(rest);
+    nxt_unit_buf_free(full);
+
+    if (rc != NXT_UNIT_AGAIN) {
+        return NXT_UNIT_ERROR;
+    }
+
+    /* A free chunk, a busy one, then free ones. */
+    first = nxt_unit_response_buf_alloc(req, 2000);
+    second = nxt_unit_response_buf_alloc(req, 2000);
+
+    if (first == NULL || second == NULL) {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_unit_buf_free(first);
+
+    rc = nxt_unit_response_init_nb(req, 200, 1, PORT_MMAP_CHUNK_SIZE);
+
+    if (rc != NXT_UNIT_OK
+        || req->response_buf->end - req->response_buf->start
+           <= PORT_MMAP_CHUNK_SIZE)
+    {
+        return NXT_UNIT_ERROR;
+    }
+
+    nxt_unit_buf_free(second);
+
+    return NXT_UNIT_OK;
 }
 
 
@@ -296,6 +366,12 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
     case NXT_UNIT_MSG_TEST_DEAD_SEGMENT:
         nxt_unit_msg_test_handler_ok =
             nxt_unit_msg_test_dead_segment(req) == NXT_UNIT_OK;
+
+        break;
+
+    case NXT_UNIT_MSG_TEST_NB_HEADERS:
+        nxt_unit_msg_test_handler_ok =
+            nxt_unit_msg_test_nb_headers(req) == NXT_UNIT_OK;
 
         break;
     }
@@ -2757,6 +2833,29 @@ nxt_unit_msg_test_dead_segment(nxt_unit_request_info_t *req)
 }
 
 
+#ifndef NXT_MMAP_TINY_CHUNK
+
+static int
+nxt_unit_msg_test_nb_headers_case(void *data)
+{
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_NB_HEADERS;
+
+    /* A wait for the router would never end. */
+    alarm(10);
+
+    if (nxt_unit_msg_test_send_request(2, NULL) != NXT_UNIT_OK
+        || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok)
+    {
+        return 2;
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+#endif
+
+
 static int
 nxt_unit_msg_test_dead_segment_case(void *data)
 {
@@ -5117,6 +5216,15 @@ main(void)
                                "the shm limit",
                                nxt_unit_msg_test_dead_segment_case, NULL,
                                NXT_UNIT_OK);
+
+#ifndef NXT_MMAP_TINY_CHUNK
+    /* A tiny segment cannot hold the buffers of this case. */
+
+    nxt_unit_msg_test_in_child("headers that do not wait take a full run, "
+                               "or none",
+                               nxt_unit_msg_test_nb_headers_case, NULL,
+                               NXT_UNIT_OK);
+#endif
 
     nxt_unit_msg_test_in_child("a plain buffer keeps its request on the "
                                "socket", nxt_unit_msg_test_plain_held_case,
