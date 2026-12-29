@@ -169,6 +169,22 @@ jobs:
       - store_artifacts:
           path: /tmp/junit
 
+  # TEMPORARY, not for merge.
+  diag-python:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run:
+          name: Install packages
+          command: |
+            brew update --quiet
+            brew install make openssl@3 pcre2 python@3.14
+      - run:
+          name: Load the Python module
+          command: sh .circleci/diag-python.sh
+
 workflows:
   macos:
     when: >-
@@ -183,4 +199,4 @@ workflows:
       pipeline.parameters.run_macos
       or pipeline.git.branch == "claude/project-thread-4187nz"
     jobs:
-      - full-macos
+      - diag-python
