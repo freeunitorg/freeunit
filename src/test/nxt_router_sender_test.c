@@ -4,7 +4,7 @@
 
 /*
  * Test for the sender checks on the main port of the router
- * (src/nxt_router.c, issue #341).  The router accepts these message types
+ * (src/nxt_router_port.c, issue #341).  The router accepts these message types
  * only from these senders:
  *
  *   QUIT, CHANGE_FILE, ACCESS_LOG      main

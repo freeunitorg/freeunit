@@ -4,7 +4,7 @@
 
 /*
  * Regression test for descriptor ownership in
- * nxt_router_new_port_handler() (src/nxt_router.c).
+ * nxt_router_new_port_handler() (src/nxt_router_port.c).
  *
  * An application NEW_PORT carries the worker's socket in fd[0] and the
  * queue it wants the router to map in fd[1].  The router maps the queue
