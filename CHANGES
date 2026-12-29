@@ -419,6 +419,15 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
        came in one message, such as a redirect without a body, had no
        "unit.application.name" and "unit.application.type".
 
+    *) Bugfix: on macOS, a TLS certificate bundle or an njs module could not
+       be uploaded: the request failed with "Failed to store certificate."
+       or a similar script error, because macOS has no pread() on shared
+       memory.
+
+    *) Bugfix: on macOS, unitd started as root could fail to load a language
+       module, such as the Homebrew Python or Ruby: the Objective-C runtime
+       aborted the discovery child for that module.
+
     *) Bugfix: a request with a body in a temporary file could get a 503
        response when the process that took it ended in another request
        before the body came. The application had not seen such a request,
