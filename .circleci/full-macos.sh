@@ -120,6 +120,20 @@ run_unitctl() {
     tools/unitctl/target/debug/unitctl instances
 }
 
+# What a killed process of unitd left behind: the head of one unit.log, and
+# the newest crash report of macOS, which names the reason of an abort().
+show_crash() {
+    echo "==================== head of one unit.log"
+    sudo sh -c 'for f in /tmp/unit-test-*/unit.log; do head -n 30 "$f"; break; done' || true
+
+    sleep 15
+    echo "==================== newest crash report"
+    sudo sh -c 'ls -t /Library/Logs/DiagnosticReports/*.ips \
+        /var/root/Library/Logs/DiagnosticReports/*.ips \
+        /Users/*/Library/Logs/DiagnosticReports/*.ips 2>/dev/null \
+        | head -n 1 | while read -r f; do echo "$f"; head -c 6000 "$f"; done' || true
+}
+
 run_tests() {
     mkdir -p "$JUNIT"
     chmod o+x "$HOME"
@@ -173,6 +187,7 @@ run_tests() {
     if [ "$status" -ne 0 ]; then
         echo "==================== alerts left in the unit.log files"
         sudo sh -c 'grep "\[alert\]" /tmp/unit-test-*/unit.log' | head -n 60 || true
+        show_crash
         echo "failed:$failed"
     fi
 
