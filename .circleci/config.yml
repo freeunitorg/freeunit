@@ -245,7 +245,7 @@ jobs:
       - run:
           name: Install packages
           command: |
-            brew install make openssl@3 pcre2 gnu-sed grep gawk openjdk@21
+            brew install make openssl@3 pcre2 gnu-sed grep gawk maven openjdk@21
             echo "export PATH=\"$(brew --prefix openjdk@21)/bin:\$PATH\"" >> "$BASH_ENV"
       - install-rust
       - run:
