@@ -782,6 +782,22 @@ message, such as a redirect without a body, had no "unit.application.name" and
 
 <change type="bugfix">
 <para>
+on macOS, a TLS certificate bundle or an njs module could not be uploaded:
+the request failed with "Failed to store certificate." or a similar script
+error, because macOS has no pread() on shared memory.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+on macOS, unitd started as root could fail to load a language module, such as
+the Homebrew Python or Ruby: the Objective-C runtime aborted the discovery
+child for that module.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 a request with a body in a temporary file could get a 503 response when the
 process that took it ended in another request before the body came.  The
 application had not seen such a request, and on Linux the router now sends it

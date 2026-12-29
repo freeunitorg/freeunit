@@ -78,6 +78,8 @@ nxt_port_method_t
 nxt_port_mmap_get_method(nxt_task_t *task, nxt_port_t *port, nxt_buf_t *b);
 
 nxt_int_t nxt_shm_open(nxt_task_t *task, size_t size);
+nxt_int_t nxt_shm_read(nxt_task_t *task, nxt_fd_t fd, void *dst,
+    size_t size);
 
 void nxt_process_broadcast_shm_ack(nxt_task_t *task, nxt_process_t *process);
 
