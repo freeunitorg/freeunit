@@ -165,7 +165,16 @@ systems with musl, such as Alpine Linux.
 <para>
 with OpenTelemetry, spans for a collector on "localhost", 127.0.0.0/8 or [::1]
 were sent to the proxy of the "http_proxy" environment variable, which cannot
-reach it.  They now go directly.
+reach it.  They now go directly, and over OTLP/HTTP a redirect from such a
+collector is followed only to a loopback address.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry over OTLP/HTTP, a 301, 302 or 303 answer of the collector
+was followed without the spans, which were then counted as sent.  Now such an
+export fails.
 </para>
 </change>
 
