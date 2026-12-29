@@ -550,9 +550,9 @@ nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
  * prototype has to be forked and to the prototype when a worker has, but the
  * handler is armed on the router port in both cases
  * (nxt_router_start_app_process_handler() registers on the router port it
- * was called with, src/nxt_router.c:5069 and :459;
- * nxt_router_app_prefork() on rt->port_by_type[NXT_PROCESS_ROUTER],
- * src/nxt_router.c:3365).  Main forks the prototype but never owns the RPC
+ * was called with; nxt_router_app_rpc_create() on
+ * rt->port_by_type[NXT_PROCESS_ROUTER]; both are in
+ * src/nxt_router_app.c).  Main forks the prototype but never owns the RPC
  * for it.  nxt_router_new_port_handler() then feeds a stream-bearing
  * NEW_PORT to nxt_port_rpc_handler() (src/nxt_router.c:788-791), which is
  * what retires the registration.  NXT_OK here means the announcement was

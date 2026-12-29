@@ -39,11 +39,94 @@ void nxt_router_app_restart_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 void nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 
-/* nxt_router.c: the applications. */
-
 nxt_int_t nxt_router_port_queue_map(nxt_task_t *task, nxt_port_t *port,
     nxt_fd_t fd);
+
+/*
+ * nxt_router.c: the requests that wait for a process, called when one has
+ * died or has become ready.
+ */
+
+void nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data);
+void nxt_router_app_resend_post(nxt_task_t *task, nxt_app_t *app);
+
+
+/*
+ * nxt_router_app.c: the life of application processes, that is start,
+ * readiness, idle, quit and exit, and the counters of nxt_app_t for it.
+ */
+
+/* The configuration makes, prepares and drops an application. */
+
+void nxt_router_app_rpc_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
+    nxt_app_t *app);
+void nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app);
+void nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data);
+void nxt_router_app_idle_timeout(nxt_task_t *task, void *obj, void *data);
+void nxt_router_free_app(nxt_task_t *task, void *obj, void *data);
+
+/* A request needs a process, takes one and leaves it. */
+
+void nxt_router_app_use(nxt_task_t *task, nxt_app_t *app, int i);
+nxt_bool_t nxt_router_app_start_reserve(nxt_app_t *app,
+    nxt_bool_t *unanswerable);
+nxt_int_t nxt_router_start_app_process(nxt_task_t *task, nxt_app_t *app);
+void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
+    uint32_t count, nxt_bool_t unaccounted);
+uint32_t nxt_router_app_busy_readers(nxt_app_t *app);
+nxt_bool_t nxt_router_app_port_busy(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, const char *reason);
+void nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, nxt_apr_action_t action);
+void nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
+    nxt_request_rpc_data_t *req_rpc_data, nxt_port_t *app_port);
+void nxt_router_app_abandoned_settle(nxt_task_t *task,
+    nxt_request_rpc_data_t *req_rpc_data);
+
+/* A process works on after its response, or has ended such work. */
+
 void nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state);
+
+
+nxt_inline nxt_bool_t
+nxt_queue_chk_remove(nxt_queue_link_t *lnk)
+{
+    if (lnk->next != NULL) {
+        nxt_queue_remove(lnk);
+
+        lnk->next = NULL;
+
+        return 1;
+    }
+
+    return 0;
+}
+
+
+/*
+ * More requests than queue readers to take them, or too few spare processes.
+ * A busy reader of a detached process stands for one more request while there
+ * are requests.  A process with an event loop may go on serving; then one
+ * more process starts than is needed, up to "max".
+ */
+
+nxt_inline nxt_bool_t
+nxt_router_app_need_start(nxt_app_t *app)
+{
+    nxt_atomic_uint_t  requests;
+
+    requests = nxt_atomic_load(&app->active_requests);
+
+    if (requests != 0) {
+        requests += nxt_router_app_busy_readers(app);
+    }
+
+    return (requests > nxt_atomic_load(&app->port_hash_count)
+                       + nxt_atomic_load(&app->pending_processes))
+           || (app->spare_processes
+                > nxt_atomic_load(&app->idle_processes)
+                  + nxt_atomic_load(&app->pending_processes));
+}
 
 
 #endif  /* _NXT_ROUTER_INT_H_INCLUDED_ */

@@ -32,7 +32,7 @@
  * nxt_assert, so the check survives a non-debug build.
  *
  * The baselines alternate between 0 and a non-zero value because an
- * over-release at baseline 0 is the case that hides: nxt_router.c clamps
+ * over-release at baseline 0 is the case that hides: nxt_router_app.c clamps
  * the count to pending_processes rather than letting it wrap, so the
  * counter simply stays at 0 and an equality check against 0 cannot tell
  * the difference.  At a non-zero baseline the same bug shows up plainly.

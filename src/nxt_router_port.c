@@ -9,7 +9,7 @@
  * The messages of the main port of the router: who may send each of them,
  * and the handlers of the ones that are about ports, processes and shared
  * memory.  The handlers that change an application, a request or the
- * configuration are in nxt_router.c.
+ * configuration are in nxt_router.c and nxt_router_app.c.
  */
 
 #include <nxt_router_int.h>

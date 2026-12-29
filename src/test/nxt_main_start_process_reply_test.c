@@ -35,7 +35,7 @@
  * The prototype's own START_PROCESS handler is covered here too.  It is the
  * other end of the same message -- the router sends one to main to get a
  * prototype and one to the prototype to get a worker
- * (src/nxt_router.c:469 and :3379) -- and until issue #270 it checked
+ * (src/nxt_router_app.c) -- and until issue #270 it checked
  * nothing at all, although every worker it forks inherits the write end of
  * the prototype's port.  Its cases are refusals only, and each is run in a
  * forked child: a handler that does not refuse goes on to fork a worker
