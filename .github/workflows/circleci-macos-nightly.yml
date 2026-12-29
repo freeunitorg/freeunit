@@ -1,0 +1,47 @@
+name: "CircleCI macOS nightly"
+
+on:
+  # Starts the macOS C tests on CircleCI (.circleci/config.yml) once a night,
+  # and only if master has no passed run of them yet: macOS minutes are
+  # expensive, so this check runs on Linux first.  Needs the repository
+  # secret CIRCLECI_TOKEN, a personal API token of CircleCI.
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  statuses: read
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Trigger CircleCI if master has changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CIRCLECI_TOKEN: ${{ secrets.CIRCLECI_TOKEN }}
+          # The commit status which CircleCI sets for the job.
+          CONTEXT: "ci/circleci: c-tests-macos"
+        run: |
+          if [ -z "$CIRCLECI_TOKEN" ]; then
+              echo "::notice::no CIRCLECI_TOKEN secret, nothing to do"
+              exit 0
+          fi
+
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)"
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" \
+              --jq '[.[] | select(.context == env.CONTEXT and .state == "success")] | length')"
+
+          if [ "$passed" -gt 0 ]; then
+              echo "::notice::the macOS C tests already passed on $sha"
+              exit 0
+          fi
+
+          # The token goes through a config on stdin, not the command line.
+          printf 'header = "Circle-Token: %s"\n' "$CIRCLECI_TOKEN" |
+              curl --config - --fail-with-body -sS -X POST \
+                  -H 'Content-Type: application/json' \
+                  -d '{"branch":"master","parameters":{"run_macos_nightly":true}}' \
+                  "https://circleci.com/api/v2/project/gh/$GITHUB_REPOSITORY/pipeline"

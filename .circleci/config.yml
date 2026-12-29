@@ -1,9 +1,9 @@
 # The macOS C tests of .github/workflows/build-test-macos.yml on CircleCI's
 # macOS executor.  Keep the two in step.
 #
-# The C tests run once a day: a schedule trigger of the project, on master,
-# with run_macos_nightly set to true.  Such a trigger is set in CircleCI and
-# reads this file from the branch it runs.  Nothing runs on a push.
+# The C tests run once a day, when master has changed: the GitHub workflow
+# circleci-macos-nightly.yml starts a pipeline with run_macos_nightly set to
+# true.  Nothing runs on a push.
 #
 # Two more workflows run only by hand, on any branch that has this file:
 # run_macos (the C tests, then pytest with Python, PHP and OpenTelemetry, and
