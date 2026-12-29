@@ -34,9 +34,14 @@ def build_define(header, name):
 
 def sysctl():
     try:
-        out = subprocess.check_output(
-            ['sysctl', '-a'], stderr=subprocess.STDOUT
-        ).decode()
+        # Not check_output(): busybox sysctl exits with 1 when it cannot
+        # read one of the keys, as in a container.
+        out = subprocess.run(
+            ['sysctl', '-a'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        ).stdout.decode()
     except FileNotFoundError:
         pytest.skip('requires sysctl')
 

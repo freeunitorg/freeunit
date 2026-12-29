@@ -39,7 +39,7 @@ def setup_method_fixture(temp_dir):
 
     try:
         subprocess.run(
-            ["umount", "--lazy", f"{option.temp_dir}/jars"],
+            ["umount", "-l", f"{option.temp_dir}/jars"],
             stderr=subprocess.STDOUT,
             check=True,
         )

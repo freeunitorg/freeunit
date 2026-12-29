@@ -50,7 +50,7 @@ def setup_method_fixture(temp_dir):
 
     try:
         subprocess.check_output(
-            ["umount", "--lazy", f'{temp_dir}/assets/dir/mount'],
+            ["umount", "-l", f'{temp_dir}/assets/dir/mount'],
             stderr=subprocess.STDOUT,
         )
 

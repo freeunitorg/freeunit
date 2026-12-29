@@ -39,6 +39,11 @@ class ApplicationWasmComponent(ApplicationProto):
         except subprocess.CalledProcessError:
             return None
 
+        # cargo-component leaves the component with mode 0600.  A root unitd
+        # reads it as the application user.
+        for component in Path(app_path).glob('target/*/release/*.wasm'):
+            component.chmod(0o644)
+
         return output
 
     def load(
