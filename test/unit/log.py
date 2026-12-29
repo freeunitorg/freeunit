@@ -1,3 +1,4 @@
+import glob
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ def print_log_on_assert(func):
             func(*args, **kwargs)
         except AssertionError as exception:
             Log.print_log(*args, **kwargs)
+            exception.log_printed = True
             raise exception
 
     return inner_function
@@ -21,6 +23,10 @@ def print_log_on_assert(func):
 
 class Log:
     pos = {}
+    # Files which unitd wrote to before a test made it open a new unit.log.
+    earlier = []
+    # The temp directories of this session, for the output of --save-log.
+    temp_dirs = []
 
     @staticmethod
     @print_log_on_assert
@@ -80,8 +86,23 @@ class Log:
             sys.stdout.write(log)
 
     @staticmethod
-    def print_path():
-        print(f'Path to {UNIT_LOG}:\n{Log.get_path()}\n')
+    def print_path(temp_dirs=None):
+        # unit.log.* hold the earlier parts, if a test reopened the log.
+        # stderr.log is what a "Unitd" printed before it opened its log.
+        # An empty list is a session which made no directory at all.
+        if temp_dirs is None:
+            temp_dirs = [option.temp_dir]
+
+        paths = []
+        for temp_dir in temp_dirs:
+            # Only the files which are there: a directory may be gone.
+            directory = glob.escape(temp_dir)
+            # A test may move the log into a directory of its own.
+            for name in (f'{UNIT_LOG}*', 'stderr.log', f'*/{UNIT_LOG}*'):
+                found = sorted(glob.glob(f'{directory}/{name}'))
+                paths += filter(os.path.isfile, found)
+
+        print(f'Path to {UNIT_LOG}:\n' + '\n'.join(paths) + '\n')
 
     @staticmethod
     def read(*args, **kwargs):
@@ -89,13 +110,24 @@ class Log:
             return file.read()
 
     @staticmethod
-    def set_pos(pos, name=UNIT_LOG):
-        Log.pos[name] = pos
+    def read_new():
+        # The lines which the teardown has not read yet, the older ones first.
+        log = ''
+        for name in [*Log.earlier, UNIT_LOG]:
+            with open(Log.get_path(name), 'rb') as file:
+                start = file.seek(Log.pos.get(name, 0))
+                new = file.read()
+
+            log += new.decode('utf-8', 'ignore')
+
+            # unitd may be in the middle of a line.  Read that one again the
+            # next time, or an alert split in two halves is seen in neither.
+            Log.pos[name] = start + new.rfind(b'\n') + 1
+
+        return log
 
     @staticmethod
-    def swap(name):
-        pos = Log.pos.get(UNIT_LOG, 0)
-        Log.pos[UNIT_LOG] = Log.pos.get(name, 0)
+    def set_pos(pos, name=UNIT_LOG):
         Log.pos[name] = pos
 
     @staticmethod
