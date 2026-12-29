@@ -12,6 +12,9 @@ ossl="$(brew --prefix openssl@3)"
 pcre="$(brew --prefix pcre2)"
 py="$(brew --prefix python@3.14)"
 
+# The unprivileged processes of unitd must reach the build.
+chmod o+x "$HOME"
+
 for tree in "$PWD" /tmp/v1373; do
     (
         cd "$tree" || exit 1
@@ -23,23 +26,27 @@ for tree in "$PWD" /tmp/v1373; do
         gmake -j6 && gmake -j6 python3.14
     ) > /tmp/build.log 2>&1 || tail -n 30 /tmp/build.log
 
-    for objc in unset YES; do
-        dir="$(mktemp -d /tmp/diag.XXXXXX)"
-        (
-            if [ "$objc" = YES ]; then
-                export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
-            fi
-            exec "$tree/build/sbin/unitd" --no-daemon --statedir "$dir" \
+    for user in runner root; do
+        for objc in unset YES; do
+            dir="$(mktemp -d /tmp/diag.XXXXXX)"
+            chmod 755 "$dir"
+            set -- "$tree/build/sbin/unitd" --no-daemon --statedir "$dir" \
                 --modulesdir "$tree/build/lib/unit/modules" \
                 --pid "$dir/pid" --log "$dir/log" --tmpdir "$dir" \
                 --control "unix:$dir/sock"
-        ) &
-        pid=$!
-        sleep 8
-        kill "$pid"
-        wait "$pid"
-        echo "==================== $tree, OBJC switch: $objc"
-        grep -E 'module:|alert|emerg' "$dir/log" || cat "$dir/log"
+            if [ "$objc" = YES ]; then
+                set -- env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES "$@"
+            fi
+            if [ "$user" = root ]; then
+                set -- sudo "$@"
+            fi
+            "$@" &
+            sleep 8
+            sudo kill "$(sudo cat "$dir/pid")"
+            wait
+            echo "==================== RESULT $tree, $user, OBJC switch: $objc"
+            sudo grep -E 'module:|alert|emerg' "$dir/log" | cut -c 21-220
+        done
     done
 done
 
