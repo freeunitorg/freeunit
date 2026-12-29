@@ -176,6 +176,13 @@ struct nxt_process_s {
      */
     uint32_t                 announced_stream;
 
+    /*
+     * Main has reaped this process.  The record stays while a port of it
+     * is held, so a message that it sent before it exited can still be
+     * read.
+     */
+    nxt_bool_t               reaped;
+
     /* The router has asked it to exit, see nxt_port_replace_sender(). */
     nxt_bool_t               replaced;
 

@@ -1192,9 +1192,18 @@ nxt_main_gate_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     }
 
     if (nxt_slow_path(!nxt_main_process_is_child(pprocess, pid))) {
-        if (nxt_main_process_live(rt, pid) == NULL) {
+        /*
+         * A prototype reports a worker and can exit before main reads the
+         * report.  Its SIGCHLD has then emptied its list of workers, so a
+         * name that is not in the list is not wrong.  A name that is in the
+         * list is still handled: the WHOAMI of a worker can be read after
+         * the SIGCHLD too, and the worker is then added to the list.
+         * A report of a reaped prototype that names a process which was
+         * never its worker is dropped here too.  It changes no record.
+         */
+        if (pprocess->reaped || nxt_main_process_live(rt, pid) == NULL) {
             nxt_debug(task, "message type %uD from process %PI names process "
-                      "%PI, which main has no record of; dropped",
+                      "%PI, which is not its child; dropped",
                       (uint32_t) msg->port_msg.type, sender, pid);
 #if (NXT_TESTS)
             nxt_main_test_port_msgs_dropped++;
@@ -1306,6 +1315,14 @@ nxt_uint_t
 nxt_main_test_port_alerted(void)
 {
     return nxt_main_test_port_msgs_alerted;
+}
+
+
+void
+nxt_main_test_run_sigchld_handler(nxt_task_t *task)
+{
+    nxt_main_process_sigchld_handler(task, (void *) (uintptr_t) SIGCHLD,
+                                     (void *) "SIGCHLD");
 }
 
 #endif
@@ -2056,6 +2073,8 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
             }
 
             nxt_main_process_cleanup(task, process);
+
+            process->reaped = 1;
 
             /*
              * ->stream is no longer cleared here.  It is cleared where the
