@@ -1,9 +1,11 @@
 # The macOS C tests of .github/workflows/build-test-macos.yml on CircleCI's
 # macOS executor.  Keep the two in step.
 #
-# It runs after a merge (a push to master or 1.37), or by hand: trigger a
+# The C tests run after a merge (a push to master or 1.37).  The macos-full
+# workflow (pytest with Python, PHP and OpenTelemetry, and unitctl) is long
+# and macOS minutes are expensive, so it runs only by hand: trigger a
 # pipeline on any branch that has this file and set run_macos to true.
-# No pull request waits for it.
+# That runs the C tests too.  No pull request waits for any of it.
 
 version: 2.1
 
@@ -11,6 +13,88 @@ parameters:
   run_macos:
     type: boolean
     default: false
+
+# Steps which the jobs of macos-full share.
+commands:
+  # No HOMEBREW_NO_AUTO_UPDATE in these jobs: the formulae in the image are
+  # older than PHP 8.5.
+  install-packages:
+    parameters:
+      extra:
+        type: string
+        default: ""
+    steps:
+      - run:
+          name: Install packages
+          command: brew install make openssl@3 pcre2 python@3.14 << parameters.extra >>
+
+  install-rust:
+    steps:
+      - run:
+          name: Install Rust
+          command: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --component rustfmt
+            echo '. "$HOME/.cargo/env"' >> "$BASH_ENV"
+
+  build-unit:
+    parameters:
+      flags:
+        type: string
+        default: ""
+    steps:
+      - run:
+          name: Build unitd
+          command: |
+            OSSL="$(brew --prefix openssl@3)"
+            PCRE="$(brew --prefix pcre2)"
+            ./configure --openssl << parameters.flags >> \
+              --cc-opt="-I${OSSL}/include -I${PCRE}/include" \
+              --ld-opt="-L${OSSL}/lib -Wl,-rpath,${OSSL}/lib -L${PCRE}/lib -Wl,-rpath,${PCRE}/lib"
+            gmake -j6
+
+  build-python:
+    steps:
+      - run:
+          name: Build the Python module
+          command: |
+            PY="$(brew --prefix python@3.14)"
+            ./configure python --config="${PY}/bin/python3.14-config" \
+              --lib-path="${PY}/Frameworks/Python.framework/Versions/3.14/lib"
+            gmake -j6 python3.14
+
+  # As on Linux, the suite runs as root.  The unprivileged processes of
+  # unitd need to reach the build, under the home of the CircleCI user.
+  run-pytest:
+    parameters:
+      tests:
+        type: string
+    steps:
+      - run:
+          name: Install pytest
+          command: |
+            "$(brew --prefix python@3.14)/bin/python3.14" -m venv /tmp/venv
+            /tmp/venv/bin/pip install -r test/requirements.txt
+      - run:
+          name: Run pytest
+          command: |
+            chmod o+x "$HOME"
+            sudo env TMPDIR=/tmp /tmp/venv/bin/pytest -o addopts= -q -rfE \
+              --print-log --port 18080 --junitxml=/tmp/junit/pytest.xml \
+              << parameters.tests >>
+          no_output_timeout: 10m
+      - store_test_results:
+          path: /tmp/junit
+      - store_artifacts:
+          path: /tmp/junit
+
+executors:
+  macos:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+    environment:
+      TMPDIR: /tmp
 
 jobs:
   # The C test programs on arm64 macOS, which has 16 KiB pages (issue 595,
@@ -95,47 +179,32 @@ jobs:
           command: sh .github/scripts/macos-smoke.sh detached
           no_output_timeout: 5m
 
-  # The pytest suite with the Python and PHP modules from Homebrew.  It is
-  # long and macOS minutes are expensive, so it runs only by hand.  Tests
-  # of modules which are not built are skipped.
-  pytest-macos:
-    macos:
-      xcode: 16.4.0
-    resource_class: m4pro.medium
-
-    environment:
-      TMPDIR: /tmp
-
+  # The whole suite, as the Python legs of build-test.yml run it between
+  # them.  Tests of modules which are not built are skipped.
+  pytest-python:
+    executor: macos
     steps:
       - checkout
-
-      # No HOMEBREW_NO_AUTO_UPDATE: the formulae in the image are older than
-      # PHP 8.5.
+      - install-packages
+      - build-unit
+      - build-python
+      - install-rust
       - run:
-          name: Install packages
-          command: brew install make openssl@3 pcre2 php@8.5 python@3.14
-
-      - run:
-          name: Configure unit
+          name: Build fake_upstream
           command: |
-            OSSL="$(brew --prefix openssl@3)"
-            PCRE="$(brew --prefix pcre2)"
-            ./configure --openssl \
-              --cc-opt="-I${OSSL}/include -I${PCRE}/include" \
-              --ld-opt="-L${OSSL}/lib -Wl,-rpath,${OSSL}/lib -L${PCRE}/lib -Wl,-rpath,${PCRE}/lib"
+            cargo build --release --manifest-path test/fake_upstream/Cargo.toml
+            sudo mkdir -p /usr/local/bin
+            sudo cp test/fake_upstream/target/release/fake_upstream /usr/local/bin/
+      - run-pytest:
+          tests: test
 
-      - run:
-          name: Build unitd
-          command: gmake -j6
-
-      - run:
-          name: Build the Python module
-          command: |
-            PY="$(brew --prefix python@3.14)"
-            ./configure python --config="${PY}/bin/python3.14-config" \
-              --lib-path="${PY}/Frameworks/Python.framework/Versions/3.14/lib"
-            gmake -j6 python3.14
-
+  pytest-php:
+    executor: macos
+    steps:
+      - checkout
+      - install-packages:
+          extra: php@8.5
+      - build-unit
       - run:
           name: Build the PHP module
           command: |
@@ -144,28 +213,65 @@ jobs:
             ./configure php --module=php --config="${PHP}/bin/php-config" \
               --lib-path="${PHP}/lib"
             gmake -j6 php
+      - run-pytest:
+          tests: test/test_php*.py
 
+  pytest-otel:
+    executor: macos
+    steps:
+      - checkout
+      - install-packages
+      - install-rust
+      - build-unit:
+          flags: --otel
+      - build-python
       - run:
-          name: Install pytest
+          name: Build fake_otlp
           command: |
-            "$(brew --prefix python@3.14)/bin/python3.14" -m venv /tmp/venv
-            /tmp/venv/bin/pip install -r test/requirements.txt
+            cargo build --release --manifest-path test/fake_otlp/Cargo.toml
+            sudo mkdir -p /usr/local/bin
+            sudo cp test/fake_otlp/target/release/fake_otlp /usr/local/bin/
+      - run-pytest:
+          tests: test/test_otel.py
 
-      # As on Linux, the suite runs as root.  The unprivileged processes of
-      # unitd need to reach the build, under the home of the CircleCI user.
+  # The unitctl tests of unitctl.yml, then a few commands against a running
+  # unitd.
+  unitctl:
+    executor: macos
+    steps:
+      - checkout
       - run:
-          name: Run pytest
+          name: Install packages
           command: |
-            chmod o+x "$HOME"
-            sudo env TMPDIR=/tmp /tmp/venv/bin/pytest -o addopts= -q -rfE \
-              --print-log --port 18080 --junitxml=/tmp/junit/pytest.xml test
-          no_output_timeout: 10m
-
-      - store_test_results:
-          path: /tmp/junit
-
-      - store_artifacts:
-          path: /tmp/junit
+            brew install make openssl@3 pcre2 gnu-sed grep gawk openjdk@21
+            echo "export PATH=\"$(brew --prefix openjdk@21)/bin:\$PATH\"" >> "$BASH_ENV"
+      - install-rust
+      - run:
+          name: Test unitctl
+          working_directory: tools/unitctl
+          command: |
+            gmake test
+            cargo build --bin unitctl
+      - build-unit
+      - run:
+          name: unitctl against a running unitd
+          command: |
+            dir=/tmp/unitctl-smoke
+            mkdir -p "$dir/state"
+            ./build/sbin/unitd --no-daemon --statedir "$dir/state" \
+              --pid "$dir/unit.pid" --log "$dir/unit.log" \
+              --control "unix:$dir/control.sock" --tmpdir "$dir" &
+            unitd_pid=$!
+            trap 'cat "$dir/unit.log"; kill $unitd_pid; wait $unitd_pid || true' EXIT
+            ctl() {
+              tools/unitctl/target/debug/unitctl -s "unix:$dir/control.sock" -w 5 "$@"
+            }
+            ctl status
+            echo '{"listeners":{"127.0.0.1:8393":{"pass":"routes"}},"routes":[{"action":{"return":204}}]}' > "$dir/config.json"
+            ctl execute -m PUT -p /config -f "$dir/config.json"
+            ctl listeners | grep 8393
+            tools/unitctl/target/debug/unitctl instances
+          no_output_timeout: 5m
 
 workflows:
   macos:
@@ -176,9 +282,12 @@ workflows:
     jobs:
       - c-tests-macos
 
-  macos-pytest:
+  macos-full:
     when: >-
       pipeline.parameters.run_macos
       or pipeline.git.branch == "claude/project-thread-4187nz"
     jobs:
-      - pytest-macos
+      - pytest-python
+      - pytest-php
+      - pytest-otel
+      - unitctl
