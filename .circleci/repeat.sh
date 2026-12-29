@@ -32,10 +32,15 @@ for tree in "$PWD" /tmp/v1373; do
     i=1
     while [ "$i" -le 5 ]; do
         echo "==================== RUN $i in $tree, $(git log -1 --format=%h)"
-        sudo env TMPDIR=/tmp OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES \
-            /tmp/venv/bin/pytest -o addopts= -q -rfE \
-            test/test_asgi_websockets*.py 2>&1 \
-            | grep -E '^(FAILED|ERROR)|fds|passed|failed|Error:' | cut -c 1-300
+        # The default limit of open files on macOS is too low for these.
+        sudo sh -c 'ulimit -n 10240
+            exec env TMPDIR=/tmp OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES \
+                /tmp/venv/bin/pytest -o addopts= -q -rfE \
+                test/test_asgi_websockets*.py' > "/tmp/run-$i.log" 2>&1
+        echo "exit status $?"
+        grep -E '^(FAILED|ERROR)|fds|Error| passed| failed' "/tmp/run-$i.log" \
+            | cut -c 1-300 | head -n 40
+        tail -n 5 "/tmp/run-$i.log" | cut -c 1-300
         i=$((i + 1))
     done
 done
