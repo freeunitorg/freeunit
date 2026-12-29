@@ -1,0 +1,47 @@
+id: worker-state-owner
+valid:
+  - |
+    nxt_uint_t f(nxt_app_t *app, nxt_port_t *port) {
+        return nxt_atomic_load(&app->idle_processes) + port->active_requests;
+    }
+  - |
+    void f(nxt_app_t *app) {
+        nxt_atomic_fetch_add(&app->active_requests, 1);
+    }
+  - |
+    void f(nxt_status_app_t *app_stat, nxt_app_t *app) {
+        app_stat->pending_processes = nxt_atomic_load(&app->pending_processes);
+    }
+  - |
+    nxt_bool_t f(nxt_port_t *port) {
+        return port->active_websockets == 0;
+    }
+invalid:
+  - |
+    void f(nxt_port_t *main_app_port) {
+        main_app_port->active_requests++;
+    }
+  - |
+    void f(nxt_port_t *app_port) {
+        app_port->main_app_port->active_websockets++;
+    }
+  - |
+    void f(nxt_port_t *port) {
+        port->active_websockets -= 1;
+    }
+  - |
+    void f(nxt_port_t *port, nxt_port_t *main_app_port) {
+        port->main_app_port = main_app_port;
+    }
+  - |
+    void f(nxt_app_t *app) {
+        nxt_atomic_fetch_add(&app->port_hash_count, 1);
+    }
+  - |
+    void f(nxt_port_t *port) {
+        nxt_atomic_xchg(&port->quit_sent, 2);
+    }
+  - |
+    void f(nxt_port_t *port) {
+        (void) nxt_atomic_cmp_set(&port->quit_sent, 0, 1);
+    }

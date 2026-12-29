@@ -113,14 +113,19 @@ nxt_int_t nxt_router_start_app_process(nxt_task_t *task, nxt_app_t *app);
 void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count, nxt_bool_t unaccounted);
 uint32_t nxt_router_app_busy_readers(nxt_app_t *app);
-nxt_bool_t nxt_router_app_port_busy(nxt_task_t *task, nxt_app_t *app,
-    nxt_port_t *port, const char *reason);
+nxt_bool_t nxt_router_app_port_take(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *app_port);
 void nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, nxt_apr_action_t action);
 void nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
     nxt_request_rpc_data_t *req_rpc_data, nxt_port_t *app_port);
 void nxt_router_app_abandoned_settle(nxt_task_t *task,
     nxt_request_rpc_data_t *req_rpc_data);
+
+/* A running process announces the port of one more context. */
+
+void nxt_router_app_context_port_add(nxt_app_t *app, nxt_port_t *main_app_port,
+    nxt_port_t *port);
 
 /* A process works on after its response, or has ended such work. */
 

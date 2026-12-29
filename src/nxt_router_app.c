@@ -179,6 +179,8 @@ static void nxt_router_app_old_port_handler(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_router_app_joint_use(nxt_task_t *task,
     nxt_app_joint_t *app_joint, int i);
+static nxt_bool_t nxt_router_app_port_busy(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port, const char *reason);
 static nxt_bool_t nxt_router_app_port_idle(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port);
 
@@ -2323,7 +2325,7 @@ nxt_router_app_busy_readers(nxt_app_t *app)
  * "reason" is for the debug log only.
  */
 
-nxt_bool_t
+static nxt_bool_t
 nxt_router_app_port_busy(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
     const char *reason)
 {
@@ -2608,12 +2610,78 @@ nxt_router_app_abandoned_settle(nxt_task_t *task,
 }
 
 
+/*
+ * Add the port of one more context of a process whose main port works
+ * already.  The main port itself is added by nxt_router_app_port_ready().
+ */
+
+void
+nxt_router_app_context_port_add(nxt_app_t *app, nxt_port_t *main_app_port,
+    nxt_port_t *port)
+{
+    nxt_thread_mutex_lock(&app->mutex);
+
+    /*
+     * A request that this context acknowledged can release the port
+     * after REMOVE_PID, and the release updates the main port.  So
+     * the port holds a reference to the main port.  nxt_port_release()
+     * drops it.  A port that is already in the hash is not counted
+     * again, nor is one of a process whose slot the idle timer has
+     * given back: nxt_router_app_port_close() does not uncount it.
+     */
+    if (nxt_port_hash_add(&app->port_hash, port) == NXT_OK) {
+        port->app = app;
+        port->main_app_port = main_app_port;
+        nxt_port_inc_use(main_app_port);
+
+        if (!nxt_router_port_slot_free(port)) {
+            nxt_atomic_fetch_add(&app->port_hash_count, 1);
+        }
+    }
+
+    nxt_router_app_check(app);
+    nxt_thread_mutex_unlock(&app->mutex);
+}
+
+
+/*
+ * A worker acknowledged a request: count the request on the worker and hold
+ * the port of the context that took it.  nxt_router_app_port_release() undoes
+ * both.  Called with app->mutex held; answers whether the caller must start a
+ * process once it has dropped the lock, see nxt_router_app_port_busy().
+ */
+
+nxt_bool_t
+nxt_router_app_port_take(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *app_port)
+{
+    nxt_bool_t  start_process;
+    nxt_port_t  *main_app_port;
+
+    main_app_port = app_port->main_app_port;
+
+    start_process = nxt_router_app_port_busy(task, app, main_app_port, "ack");
+
+    main_app_port->active_requests++;
+
+    if (nxt_slow_path(nxt_router_port_slot_free(main_app_port))) {
+        /* See nxt_router_app_quit_slot_free(). */
+        nxt_atomic_fetch_add(&app->port_hash_count, 1);
+    }
+
+    nxt_port_inc_use(app_port);
+
+    return start_process;
+}
+
+
 void
 nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
     nxt_apr_action_t action)
 {
     int                inc_use;
-    uint32_t           got_response, dec_requests, dec_websockets;
+    uint32_t           got_response, dec_requests;
+    uint32_t           inc_websockets, dec_websockets;
     nxt_bool_t         adjust_idle_timer;
     nxt_atomic_int_t   req_dec;
     nxt_port_t         *main_app_port;
@@ -2623,6 +2691,7 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
     inc_use = 0;
     got_response = 0;
     dec_requests = 0;
+    inc_websockets = 0;
     dec_websockets = 0;
 
     switch (action) {
@@ -2638,6 +2707,7 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
         break;
     case NXT_APR_UPGRADE:
         got_response = 1;
+        inc_websockets = 1;
         break;
     case NXT_APR_CLOSE:
         inc_use = -1;
@@ -2658,7 +2728,8 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
      * A websocket is upgraded from a request a worker has answered, so the
      * port it is released on is that worker's own port, never the shared one.
      */
-    nxt_assert(dec_websockets == 0 || port->id != NXT_SHARED_PORT_ID);
+    nxt_assert(inc_websockets + dec_websockets == 0
+               || port->id != NXT_SHARED_PORT_ID);
 
     if (port->id == NXT_SHARED_PORT_ID) {
         nxt_thread_mutex_lock(&app->mutex);
@@ -2676,7 +2747,7 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
     nxt_thread_mutex_lock(&app->mutex);
 
     main_app_port->active_requests -= got_response + dec_requests;
-    main_app_port->active_websockets -= dec_websockets;
+    main_app_port->active_websockets += inc_websockets - dec_websockets;
     nxt_atomic_fetch_add(&app->active_requests, req_dec);
 
     if (nxt_slow_path(nxt_router_port_slot_free(main_app_port))) {
@@ -2700,7 +2771,6 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
         nxt_event_engine_post(app->engine, &app->adjust_idle_work);
     }
 
-    /* ? */
     if (main_app_port->pair[1] == -1) {
         nxt_debug(task, "app '%V' %p port %p already closed (pid %PI dead?)",
                   &app->name, app, main_app_port, main_app_port->pid);
@@ -2745,7 +2815,22 @@ nxt_router_test_app_port_ready_hook_set(void (*hook)(nxt_task_t *task,
 }
 
 
-/* For src/test/nxt_router_websocket_test.c. */
+/*
+ * For src/test/nxt_router_websocket_test.c and
+ * src/test/nxt_router_idle_quit_test.c.
+ */
+
+void
+nxt_router_test_app_port_take(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port)
+{
+    nxt_thread_mutex_lock(&app->mutex);
+
+    (void) nxt_router_app_port_take(task, app, port);
+
+    nxt_thread_mutex_unlock(&app->mutex);
+}
+
 
 void
 nxt_router_test_app_port_release(nxt_task_t *task, nxt_app_t *app,

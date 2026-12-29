@@ -1,0 +1,65 @@
+id: worker-state-owner
+snapshots:
+  ? |
+    void f(nxt_app_t *app) {
+        nxt_atomic_fetch_add(&app->port_hash_count, 1);
+    }
+  : labels:
+    - source: nxt_atomic_fetch_add(&app->port_hash_count, 1)
+      style: primary
+      start: 29
+      end: 75
+  ? |
+    void f(nxt_port_t *app_port) {
+        app_port->main_app_port->active_websockets++;
+    }
+  : labels:
+    - source: app_port->main_app_port->active_websockets++
+      style: primary
+      start: 35
+      end: 79
+  ? |
+    void f(nxt_port_t *main_app_port) {
+        main_app_port->active_requests++;
+    }
+  : labels:
+    - source: main_app_port->active_requests++
+      style: primary
+      start: 40
+      end: 72
+  ? |
+    void f(nxt_port_t *port) {
+        (void) nxt_atomic_cmp_set(&port->quit_sent, 0, 1);
+    }
+  : labels:
+    - source: nxt_atomic_cmp_set(&port->quit_sent, 0, 1)
+      style: primary
+      start: 38
+      end: 80
+  ? |
+    void f(nxt_port_t *port) {
+        nxt_atomic_xchg(&port->quit_sent, 2);
+    }
+  : labels:
+    - source: nxt_atomic_xchg(&port->quit_sent, 2)
+      style: primary
+      start: 31
+      end: 67
+  ? |
+    void f(nxt_port_t *port) {
+        port->active_websockets -= 1;
+    }
+  : labels:
+    - source: port->active_websockets -= 1
+      style: primary
+      start: 31
+      end: 59
+  ? |
+    void f(nxt_port_t *port, nxt_port_t *main_app_port) {
+        port->main_app_port = main_app_port;
+    }
+  : labels:
+    - source: port->main_app_port = main_app_port
+      style: primary
+      start: 58
+      end: 93

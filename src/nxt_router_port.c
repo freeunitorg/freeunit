@@ -341,12 +341,9 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * Its start stream was retired by the first announcement
      * (nxt_port_process_ready_handler(), src/nxt_port.c), so the repeat
      * carries none.  The port is live and its queue, if it brought one, was
-     * mapped above -- leave it alone.  Falling through would re-add it to
-     * the application hash: nxt_port_hash_add() declines the duplicate key,
-     * but ->port_hash_count is incremented regardless, and
-     * nxt_router_app_need_start() reads that count, so the router would
-     * believe it has workers it does not have.  It would also send a second
-     * PORT_ACK for one port.
+     * mapped above -- leave it alone.  Falling through would not count the
+     * port again, because nxt_port_hash_add() declines the duplicate key, but
+     * it would send a second PORT_ACK for one port.
      *
      * Created by this message: an application main port announced with no
      * stream at all, which no start is waiting on and nothing else will
@@ -355,8 +352,8 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * registration this message caused instead.
      *
      * An assertion is not enough for either: nxt_assert() compiles out in a
-     * release build, which is exactly where the miscount and the orphan
-     * would do their damage.
+     * release build, which is exactly where the second PORT_ACK and the
+     * orphan would do their damage.
      */
     if (nxt_slow_path(port->id == 0)) {
 
@@ -390,28 +387,7 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     app = main_app_port->app;
 
     if (nxt_fast_path(app != NULL)) {
-        nxt_thread_mutex_lock(&app->mutex);
-
-        /*
-         * A request that this context acknowledged can release the port
-         * after REMOVE_PID, and the release updates the main port.  So
-         * the port holds a reference to the main port.  nxt_port_release()
-         * drops it.  A port that is already in the hash is not counted
-         * again, nor is one of a process whose slot the idle timer has
-         * given back: nxt_router_app_port_close() does not uncount it.
-         */
-        if (nxt_port_hash_add(&app->port_hash, port) == NXT_OK) {
-            port->app = app;
-            port->main_app_port = main_app_port;
-            nxt_port_inc_use(main_app_port);
-
-            if (!nxt_router_port_slot_free(port)) {
-                nxt_atomic_fetch_add(&app->port_hash_count, 1);
-            }
-        }
-
-        nxt_router_app_check(app);
-        nxt_thread_mutex_unlock(&app->mutex);
+        nxt_router_app_context_port_add(app, main_app_port, port);
     }
 
     nxt_port_socket_write(task, port, NXT_PORT_MSG_PORT_ACK, -1, 0, 0, NULL);

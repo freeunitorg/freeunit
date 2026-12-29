@@ -38,6 +38,10 @@ typedef enum {
     NXT_APR_NEW_PORT,
     NXT_APR_REQUEST_FAILED,
     NXT_APR_GOT_RESPONSE,
+    /*
+     * The answer was an upgrade: the request ends and a websocket session
+     * begins, which counts in the worker's active_websockets.
+     */
     NXT_APR_UPGRADE,
     NXT_APR_CLOSE,
     /*

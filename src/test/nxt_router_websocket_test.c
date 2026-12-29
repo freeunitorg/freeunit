@@ -6,7 +6,7 @@
  * Regression test for the websocket accounting in
  * nxt_router_app_port_release() (src/nxt_router_app.c).
  *
- * A websocket upgrade counts the session on the worker's main port, and
+ * NXT_APR_UPGRADE counts the session on the worker's main port, and
  * nxt_router_app_port_idle() keeps a port with a session out of the idle
  * queues.  Nothing uncounted it, so a worker that had served one upgrade
  * never rejoined the idle economy: the reaper never saw it and its slot
@@ -56,7 +56,7 @@ typedef struct {
 static const nxt_router_websocket_test_step_t
     nxt_router_websocket_test_steps[] =
 {
-    { "the first upgrade", 1, 0, NXT_APR_UPGRADE, 1, 0, 5 },
+    { "the first upgrade", 1, 0, NXT_APR_UPGRADE, 1, 0, 4 },
     { "a second session on the same worker", 1, 0, NXT_APR_UPGRADE, 2, 0, 5 },
     { "the first session closes", 0, 0, NXT_APR_WEBSOCKET_CLOSE, 1, 0, 4 },
     { "a plain request closes", 0, 0, NXT_APR_CLOSE, 1, 0, 3 },
@@ -75,18 +75,11 @@ nxt_router_websocket_test_step(nxt_thread_t *thr, nxt_task_t *task,
 
     if (step->upgrade) {
         /*
-         * What the two handlers ahead of the release do: the acknowledgement
-         * counts the request on the port, see
-         * nxt_router_req_headers_ack_handler(), and the response counts the
-         * session, see nxt_router_response_ready_handler().  NXT_APR_UPGRADE
-         * gives the request back and leaves the session behind.
+         * The acknowledgement counts the request on the port and holds the
+         * port.  NXT_APR_UPGRADE gives the request back, counts the session
+         * and leaves the reference to the close.
          */
-        nxt_thread_mutex_lock(&app->mutex);
-
-        port->active_requests++;
-        port->active_websockets++;
-
-        nxt_thread_mutex_unlock(&app->mutex);
+        nxt_router_test_app_port_take(task, app, port);
     }
 
     nxt_thread_mutex_lock(&app->mutex);
@@ -197,12 +190,13 @@ nxt_router_websocket_test(nxt_thread_t *thr)
     port->pair[1] = 0;
 
     /*
-     * One reference for the fixture and one for each of the four releases
-     * below that drops one, so the port outlives the table.  The first
-     * release takes one back when it puts the port into app->ports, which
-     * is why the table starts at 5.
+     * One reference for each of the two plain requests, whose releases below
+     * drop them.  Each upgrade takes its own.  The first release takes one
+     * more when it puts the port into app->ports: that one is left at the
+     * end, so the port outlives the table, and it is why the table starts
+     * at 4.
      */
-    port->use_count = 4;
+    port->use_count = 2;
 
     for (i = 0; i < nxt_nitems(nxt_router_websocket_test_steps); i++) {
         if (nxt_slow_path(nxt_router_websocket_test_step(thr, task, port, app,
