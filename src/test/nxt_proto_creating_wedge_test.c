@@ -20,7 +20,7 @@
  *
  * The prototype's own death is covered: the router keys that RPC on the
  * prototype (nxt_router_start_app_process_handler() calls
- * nxt_port_rpc_ex_set_peer(), src/nxt_router.c), so REMOVE_PID for the
+ * nxt_port_rpc_ex_set_peer(), src/nxt_router_app.c), so REMOVE_PID for the
  * prototype reaches nxt_port_rpc_remove_peer() and fails the start.  A child
  * that dies while CREATING has no such backstop: the armed handler owns an
  * app->pending_processes slot, and a leaked slot makes

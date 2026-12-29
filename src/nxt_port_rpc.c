@@ -238,7 +238,7 @@ nxt_port_rpc_register_handler_ex(nxt_task_t *task, nxt_port_t *port,
  * that a start it asked for will not be answered, and that wants to keep
  * watching the stream for the reply that may still come: the worker's late
  * PROCESS_READY, or the REMOVE_PID for it that the process's death produces.
- * See nxt_router_app_start_expired() in src/nxt_router.c.
+ * See nxt_router_app_start_expired() in src/nxt_router_app.c.
  *
  * Only safe from inside that stream's own handler, because
  * nxt_port_rpc_handler() deletes the registration before it runs the handler

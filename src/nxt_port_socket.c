@@ -302,7 +302,7 @@ nxt_port_release_send_msg(nxt_port_send_msg_t *msg)
  * nxt_port_socket_write2() answers NXT_OK on the paths that still reach
  * here, on purpose.  Callers that ignore the return rely on the port to
  * finish what they handed it, such as the START_PROCESS deadline in
- * src/nxt_router.c; skipping this call would orphan those buffers instead.
+ * src/nxt_router_app.c; skipping this call would orphan those buffers instead.
  * The inline first fragment of a send to a dead peer no longer comes this
  * way: nothing of it was consumed, so it is reported and stays the
  * caller's.

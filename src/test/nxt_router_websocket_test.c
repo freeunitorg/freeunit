@@ -4,7 +4,7 @@
 
 /*
  * Regression test for the websocket accounting in
- * nxt_router_app_port_release() (src/nxt_router.c).
+ * nxt_router_app_port_release() (src/nxt_router_app.c).
  *
  * A websocket upgrade counts the session on the worker's main port, and
  * nxt_router_app_port_idle() keeps a port with a session out of the idle
