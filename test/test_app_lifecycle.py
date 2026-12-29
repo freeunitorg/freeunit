@@ -645,7 +645,7 @@ def test_app_lifecycle_restart_control(app):
         app.restart()
 
         # Wait for the OLD generation to go before sampling the new one.
-        # nxt_router_app_restart_handler() (src/nxt_router.c) sends QUIT to
+        # nxt_router_app_restart_handler() (src/nxt_router_app.c) sends QUIT to
         # the old prototype and replies RPC_READY_LAST in the same handler,
         # so restart() returns while the old prototype and its workers are
         # normally still alive.  Sampling first would take the first set of

@@ -14,6 +14,7 @@
 
 #include <nxt_router_int.h>
 #include <nxt_port_memory_int.h>
+#include <nxt_port_queue.h>
 #include <nxt_span.h>
 
 
@@ -53,6 +54,8 @@ typedef struct {
 } nxt_router_remove_pid_t;
 
 
+static nxt_int_t nxt_router_port_queue_map(nxt_task_t *task, nxt_port_t *port,
+    nxt_fd_t fd);
 static nxt_bool_t nxt_router_msg_from(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, nxt_process_type_t type);
 static nxt_bool_t nxt_router_pid_is(nxt_task_t *task, nxt_pid_t pid,
@@ -220,6 +223,25 @@ nxt_router_greet_controller(nxt_task_t *task, nxt_port_t *controller_port)
 {
     nxt_port_socket_write(task, controller_port, NXT_PORT_MSG_PROCESS_READY,
                           -1, 0, 0, NULL);
+}
+
+
+static nxt_int_t
+nxt_router_port_queue_map(nxt_task_t *task, nxt_port_t *port, nxt_fd_t fd)
+{
+    void  *mem;
+
+    nxt_assert(fd != -1);
+
+    mem = nxt_port_queue_mmap(task, fd, sizeof(nxt_port_queue_t));
+    if (nxt_slow_path(mem == NULL)) {
+
+        return NXT_ERROR;
+    }
+
+    port->queue = mem;
+
+    return NXT_OK;
 }
 
 

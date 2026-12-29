@@ -35,12 +35,10 @@ void nxt_router_oosm_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 /* nxt_router.c: the handlers that nxt_router_gates[] calls. */
 
 void nxt_router_conf_data_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
-void nxt_router_app_restart_handler(nxt_task_t *task,
-    nxt_port_recv_msg_t *msg);
 void nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 
-nxt_int_t nxt_router_port_queue_map(nxt_task_t *task, nxt_port_t *port,
-    nxt_fd_t fd);
+/* An application of the running configuration, by its name. */
+nxt_app_t *nxt_router_app_find(nxt_queue_t *queue, nxt_str_t *name);
 
 
 /* nxt_router_request.c: the path of a request to an application and back. */
@@ -99,6 +97,12 @@ void nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app);
 void nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data);
 void nxt_router_app_idle_timeout(nxt_task_t *task, void *obj, void *data);
 void nxt_router_free_app(nxt_task_t *task, void *obj, void *data);
+nxt_int_t nxt_router_app_queue_init(nxt_task_t *task, nxt_port_t *port);
+
+/* The controller asks to restart an application. */
+
+void nxt_router_app_restart_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg);
 
 /* A request needs a process, takes one and leaves it. */
 

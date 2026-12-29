@@ -17,7 +17,6 @@
 #include <nxt_http.h>
 #include <nxt_port_memory_int.h>
 #include <nxt_router_request.h>
-#include <nxt_app_queue.h>
 #include <nxt_port_queue.h>
 #include <nxt_checked.h>
 #include <nxt_http_compression.h>
@@ -88,9 +87,6 @@ static nxt_int_t nxt_router_prefork(nxt_task_t *task, nxt_process_t *process,
     nxt_mp_t *mp);
 static nxt_int_t nxt_router_start(nxt_task_t *task, nxt_process_data_t *data);
 
-static void nxt_router_app_old_port_handler(nxt_task_t *task, void *obj,
-    void *data);
-
 static nxt_router_temp_conf_t *nxt_router_temp_conf(nxt_task_t *task);
 static void nxt_router_conf_start(nxt_task_t *task, nxt_port_t *port,
     uint32_t stream, nxt_fd_t fd, size_t size);
@@ -115,7 +111,6 @@ static nxt_http_forward_t *nxt_router_conf_forward(nxt_task_t *task,
 static nxt_int_t nxt_router_conf_forward_header(nxt_mp_t *mp,
     nxt_conf_value_t *conf, nxt_http_forward_header_t *fh);
 
-static nxt_app_t *nxt_router_app_find(nxt_queue_t *queue, nxt_str_t *name);
 static nxt_int_t nxt_router_apps_hash_test(nxt_lvlhsh_query_t *lhq, void *data);
 static nxt_int_t nxt_router_apps_hash_add(nxt_router_conf_t *rtcf,
     nxt_app_t *app);
@@ -124,8 +119,6 @@ static nxt_app_t *nxt_router_apps_hash_get(nxt_router_conf_t *rtcf,
 static void nxt_router_apps_hash_use(nxt_task_t *task, nxt_router_conf_t *rtcf,
     int i);
 
-static nxt_int_t nxt_router_app_queue_init(nxt_task_t *task,
-    nxt_port_t *port);
 static nxt_int_t nxt_router_port_queue_init(nxt_task_t *task,
     nxt_port_t *port);
 static void nxt_router_listen_socket_rpc_create(nxt_task_t *task,
@@ -547,144 +540,6 @@ nxt_router_conf_deferred_handler(nxt_task_t *task, void *obj, void *data)
 
     nxt_port_use(task, port, -1);
 }
-
-
-static void
-nxt_router_app_old_port_handler(nxt_task_t *task, void *obj, void *data)
-{
-    nxt_port_use(task, obj, -1);
-}
-
-
-void
-nxt_router_app_restart_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
-{
-    nxt_app_t            *app;
-    nxt_int_t            ret;
-    nxt_str_t            app_name;
-    nxt_port_t           *reply_port, *shared_port, *old_shared_port;
-    nxt_port_t           *proto_port;
-    nxt_port_msg_type_t  reply;
-
-    reply_port = nxt_runtime_port_find(task->thread->runtime,
-                                       msg->port_msg.pid,
-                                       msg->port_msg.reply_port);
-    if (nxt_slow_path(reply_port == NULL)) {
-        nxt_alert(task, "app_restart_handler: reply port not found");
-        return;
-    }
-
-    app_name.length = nxt_buf_mem_used_size(&msg->buf->mem);
-    app_name.start = msg->buf->mem.pos;
-
-    nxt_debug(task, "app_restart_handler: %V", &app_name);
-
-    app = nxt_router_app_find(&nxt_router->apps, &app_name);
-
-    if (nxt_fast_path(app != NULL)) {
-        shared_port = nxt_port_new(task, NXT_SHARED_PORT_ID, nxt_pid,
-                                   NXT_PROCESS_APP);
-        if (nxt_slow_path(shared_port == NULL)) {
-            goto fail;
-        }
-
-        ret = nxt_port_socket_init(task, shared_port, 0);
-        if (nxt_slow_path(ret != NXT_OK)) {
-            nxt_port_use(task, shared_port, -1);
-            goto fail;
-        }
-
-        ret = nxt_router_app_queue_init(task, shared_port);
-        if (nxt_slow_path(ret != NXT_OK)) {
-            nxt_port_write_close(shared_port);
-            nxt_port_read_close(shared_port);
-            nxt_port_use(task, shared_port, -1);
-            goto fail;
-        }
-
-        nxt_port_write_enable(task, shared_port);
-
-        nxt_thread_mutex_lock(&app->mutex);
-
-        proto_port = app->proto_port;
-
-        if (proto_port != NULL) {
-            nxt_debug(task, "send QUIT to prototype '%V' pid %PI", &app->name,
-                      proto_port->pid);
-
-            app->proto_port = NULL;
-            proto_port->app = NULL;
-        }
-
-        app->generation++;
-
-        shared_port->app = app;
-
-        old_shared_port = app->shared_port;
-        old_shared_port->app = NULL;
-
-        app->shared_port = shared_port;
-
-        /* No new process reads the old queue: send its requests again. */
-
-        nxt_queue_add(&app->requeue_req, &app->ack_waiting_req);
-        nxt_queue_init(&app->ack_waiting_req);
-
-        nxt_thread_mutex_unlock(&app->mutex);
-
-        nxt_router_app_resend_post(task, app);
-
-        /*
-         * Requests use the old port and its queue until they leave it, so
-         * nxt_port_release() closes the port.  A doorbell that waits for a
-         * full socket also holds the port.  With the read end closed here,
-         * the socket fails when the last old process exits, which drops the
-         * doorbell.  ->quit_sent makes that failure an info record.
-         */
-
-        nxt_fd_close(old_shared_port->pair[0]);
-        old_shared_port->pair[0] = -1;
-
-        (void) nxt_atomic_cmp_set(&old_shared_port->quit_sent, 0, 1);
-
-        /* The poll can have queued a write callback of the port already. */
-
-        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
-                           nxt_router_app_old_port_handler, task,
-                           old_shared_port, NULL);
-
-        if (proto_port != NULL) {
-            (void) nxt_port_socket_write(task, proto_port, NXT_PORT_MSG_QUIT,
-                                         -1, 0, 0, NULL);
-
-            nxt_port_close(task, proto_port);
-
-            nxt_port_use(task, proto_port, -1);
-        }
-
-        reply = NXT_PORT_MSG_RPC_READY_LAST;
-
-    } else {
-
-fail:
-
-        reply = NXT_PORT_MSG_RPC_ERROR;
-    }
-
-    nxt_port_socket_write(task, reply_port, reply, -1, msg->port_msg.stream,
-                          0, NULL);
-}
-
-
-#if (NXT_TESTS)
-
-void
-nxt_router_test_app_restart(nxt_task_t *task, nxt_port_recv_msg_t *msg)
-{
-    nxt_router_app_restart_handler(task, msg);
-}
-
-#endif
 
 
 void
@@ -2666,7 +2521,7 @@ nxt_router_conf_forward_header(nxt_mp_t *mp, nxt_conf_value_t *conf,
 }
 
 
-static nxt_app_t *
+nxt_app_t *
 nxt_router_app_find(nxt_queue_t *queue, nxt_str_t *name)
 {
     nxt_app_t  *app;
@@ -2680,34 +2535,6 @@ nxt_router_app_find(nxt_queue_t *queue, nxt_str_t *name)
     } nxt_queue_loop;
 
     return NULL;
-}
-
-
-static nxt_int_t
-nxt_router_app_queue_init(nxt_task_t *task, nxt_port_t *port)
-{
-    void       *mem;
-    nxt_int_t  fd;
-
-    fd = nxt_shm_open(task, sizeof(nxt_app_queue_t));
-    if (nxt_slow_path(fd == -1)) {
-        return NXT_ERROR;
-    }
-
-    mem = nxt_mem_mmap(NULL, sizeof(nxt_app_queue_t),
-                       PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (nxt_slow_path(mem == MAP_FAILED)) {
-        nxt_fd_close(fd);
-
-        return NXT_ERROR;
-    }
-
-    nxt_app_queue_init(mem);
-
-    port->queue_fd = fd;
-    port->queue = mem;
-
-    return NXT_OK;
 }
 
 
@@ -2733,25 +2560,6 @@ nxt_router_port_queue_init(nxt_task_t *task, nxt_port_t *port)
     nxt_port_queue_init(mem);
 
     port->queue_fd = fd;
-    port->queue = mem;
-
-    return NXT_OK;
-}
-
-
-nxt_int_t
-nxt_router_port_queue_map(nxt_task_t *task, nxt_port_t *port, nxt_fd_t fd)
-{
-    void  *mem;
-
-    nxt_assert(fd != -1);
-
-    mem = nxt_port_queue_mmap(task, fd, sizeof(nxt_port_queue_t));
-    if (nxt_slow_path(mem == NULL)) {
-
-        return NXT_ERROR;
-    }
-
     port->queue = mem;
 
     return NXT_OK;
