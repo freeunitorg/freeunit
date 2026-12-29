@@ -529,6 +529,8 @@ int      nxt_unit_test_add_queue_port(nxt_unit_ctx_t *ctx, pid_t pid,
 void     nxt_unit_test_new_mmap_failures(unsigned int failures);
 void     nxt_unit_test_shm_probe_failures(unsigned int failures);
 void     nxt_unit_test_read_buf_failures(unsigned int failures);
+int      nxt_unit_test_websocket_retained_inline(nxt_unit_websocket_frame_t *ws);
+int      nxt_unit_test_websocket_frames_burst(nxt_unit_ctx_t *ctx, int n);
 void     nxt_unit_test_passcred_failure(unsigned int n);
 void     nxt_unit_test_passcred_sockets(int fds[2]);
 int      nxt_unit_test_memcasecmp(const void *p1, const void *p2,
