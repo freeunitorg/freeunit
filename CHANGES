@@ -450,6 +450,12 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
     *) Bugfix: the router accepted a WebSocket upgrade for a request that no
        application process held.
 
+    *) Bugfix: with OpenTelemetry over OTLP/HTTP, spans for a collector on
+       "localhost", 127.0.0.0/8 or [::1] were sent to the proxy of the
+       "http_proxy" environment variable, which cannot reach it. They now go
+       directly, and a redirect from such a collector is followed only to a
+       loopback address.
+
     *) Change: on Linux, unitd now logs a warning when it attempts to change
        the mode or the owner of a Unix socket file and cannot check that the
        file is the socket that it created. For the control socket the

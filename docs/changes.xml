@@ -841,6 +841,15 @@ process held.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+with OpenTelemetry over OTLP/HTTP, spans for a collector on "localhost",
+127.0.0.0/8 or [::1] were sent to the proxy of the "http_proxy" environment
+variable, which cannot reach it. They now go directly, and a redirect from
+such a collector is followed only to a loopback address.
+</para>
+</change>
+
 <change type="change">
 <para>
 on Linux, unitd now logs a warning when it attempts to change the mode or the owner of a

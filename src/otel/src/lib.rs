@@ -31,6 +31,7 @@ use opentelemetry_sdk::trace::{
 };
 use opentelemetry_sdk::Resource;
 use std::ffi::{c_char, CStr, CString};
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -269,6 +270,66 @@ impl<E: SdkSpanExporter> SdkSpanExporter for FailureTrackingExporter<E> {
     }
 }
 
+/// The endpoint the exporter will use. It takes an empty one from the
+/// environment, or falls back to the collector on localhost.
+fn effective_endpoint(endpoint: &str) -> String {
+    if !endpoint.is_empty() {
+        return endpoint.to_string();
+    }
+
+    ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "http://localhost:4318".to_string())
+}
+
+/// Whether the endpoint names this host: "localhost" or a loopback address.
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+
+    host.trim_end_matches('.') == "localhost"
+        || ip
+            .parse::<IpAddr>()
+            .is_ok_and(|addr| addr.to_canonical().is_loopback())
+}
+
+/// Build the HTTP client of the exporter.
+///
+/// reqwest takes a proxy from the environment, such as `http_proxy`. A proxy
+/// on another host cannot reach a collector on the loopback interface of this
+/// one, so such a collector is always reached directly. `no_proxy` still
+/// controls the other collectors. A loopback collector may redirect only to a
+/// loopback address: the direct client must not reach another host.
+fn build_http_client(endpoint: &str) -> Result<reqwest::blocking::Client, String> {
+    let mut client = reqwest::blocking::Client::builder().timeout(EXPORT_TIMEOUT);
+
+    if is_loopback_endpoint(endpoint) {
+        let local_only = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() <= 10
+                && is_loopback_endpoint(attempt.url().as_str())
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+
+        client = client.no_proxy().redirect(local_only);
+    }
+
+    client
+        .build()
+        .map_err(|e| format!("couldn't build otel http client: {e}"))
+}
+
 /// Build the OTLP/HTTP exporter: the blocking reqwest client, no async runtime.
 ///
 /// opentelemetry-otlp 0.33 retries a failed export up to 3 times by default.
@@ -276,8 +337,11 @@ impl<E: SdkSpanExporter> SdkSpanExporter for FailureTrackingExporter<E> {
 /// retries would hold the queue while the collector fails. A failed batch is
 /// counted as failed in /status and dropped.
 fn build_http_exporter(endpoint: String) -> Result<SpanExporter, String> {
+    let client = build_http_client(&effective_endpoint(&endpoint))?;
+
     SpanExporter::builder()
         .with_http()
+        .with_http_client(client)
         .with_endpoint(endpoint)
         .with_protocol(Protocol::HttpBinary)
         .with_timeout(EXPORT_TIMEOUT)
@@ -894,8 +958,36 @@ mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::sync::MutexGuard;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, MutexGuard};
     use std::time::Instant;
+
+    #[test]
+    fn loopback_endpoints() {
+        for url in [
+            "http://127.0.0.1:4318/v1/traces",
+            "http://127.1.2.3/v1/traces",
+            "http://localhost:4318/v1/traces",
+            "http://LOCALHOST:4318/v1/traces",
+            "http://localhost.:4318/v1/traces",
+            "http://[::ffff:127.0.0.1]:4318/v1/traces",
+            "http://[::1]:4318/v1/traces",
+        ] {
+            assert!(is_loopback_endpoint(url), "{url}");
+        }
+
+        for url in [
+            "http://collector:4318/v1/traces",
+            "http://localhost.example/v1/traces",
+            "http://10.0.0.1:4318/v1/traces",
+            "http://[::ffff:10.0.0.1]:4318/v1/traces",
+            "http://[2001:db8::1]:4318/v1/traces",
+            "not a url",
+        ] {
+            assert!(!is_loopback_endpoint(url), "{url}");
+        }
+    }
 
     /*
      * Count the allocations of one request-path call.
@@ -1274,6 +1366,135 @@ mod tests {
             "is_init() took {elapsed:?} while the provider lock was held"
         );
         assert_eq!(v, 0);
+    }
+
+    /// Read a whole request, so that the answer does not reset the connection.
+    fn read_request(stream: &mut TcpStream) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut length = 0;
+
+        while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+
+            line.clear();
+        }
+
+        let _ = reader.read_exact(&mut vec![0; length]);
+    }
+
+    /// Answer each connection with `response` and count them.
+    fn count_requests(response: String) -> (u16, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU64::new(0));
+        let counter = count.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                read_request(&mut stream);
+
+                counter.fetch_add(1, Ordering::SeqCst);
+
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        (port, count)
+    }
+
+    /// Send one span through the exporter.
+    fn export_one(exporter: SpanExporter) {
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .with_sampler(Sampler::AlwaysOn)
+            .build();
+
+        provider.tracer(TRACER_NAME).start(SPAN_NAME).end();
+
+        let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn loopback_collector_is_reached_without_the_proxy() {
+        // REQUEST_METHOD makes reqwest ignore HTTP_PROXY, as under CGI.
+        const VARS: [&str; 7] = [
+            "http_proxy",
+            "HTTP_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+            "REQUEST_METHOD",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+        ];
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
+                          Connection: close\r\n\r\n";
+
+        // The other tests that build a client hold this lock too.
+        let _serial = serial();
+
+        let remote = "http://collector.invalid/v1/traces";
+        let (collector_port, collector) = count_requests(OK.to_string());
+        let (proxy_port, proxy) = count_requests(OK.to_string());
+        // 0.0.0.0 reaches the collector, but is not a loopback address.
+        let redirect = |host: &str| {
+            count_requests(format!(
+                "HTTP/1.1 307 Temporary Redirect\r\n\
+                 Location: http://{host}:{collector_port}/moved\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+        };
+        let (moved_port, moved) = redirect("127.0.0.1");
+        let (away_port, away) = redirect("0.0.0.0");
+
+        let saved = VARS.map(std::env::var_os);
+        for var in VARS {
+            std::env::remove_var(var);
+        }
+        std::env::set_var("http_proxy", format!("http://127.0.0.1:{proxy_port}"));
+
+        let local = format!("http://127.0.0.1:{collector_port}");
+        let direct = build_http_exporter(format!("{local}/v1/traces"));
+        let proxied = build_http_exporter(remote.to_string());
+        let [to_local, to_other] = [moved_port, away_port]
+            .map(|port| build_http_exporter(format!("http://127.0.0.1:{port}/")));
+
+        // An empty endpoint: the exporter takes it from the environment.
+        std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", &local);
+        let from_env = build_http_exporter(String::new());
+
+        for (var, value) in VARS.iter().zip(saved) {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+        }
+
+        let sent = || {
+            [&collector, &proxy, &moved, &away].map(|c| c.load(Ordering::SeqCst))
+        };
+
+        export_one(direct.unwrap());
+        assert_eq!(sent(), [1, 0, 0, 0]);
+
+        export_one(from_env.unwrap());
+        assert_eq!(sent(), [2, 0, 0, 0]);
+
+        // The variable was in effect: another collector goes to the proxy.
+        export_one(proxied.unwrap());
+        assert_eq!(sent(), [2, 1, 0, 0]);
+
+        export_one(to_local.unwrap());
+        assert_eq!(sent(), [3, 1, 1, 0]);
+
+        // Not followed: the collector gets nothing more.
+        export_one(to_other.unwrap());
+        assert_eq!(sent(), [3, 1, 1, 1]);
     }
 
     #[test]
