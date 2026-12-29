@@ -1,16 +1,22 @@
 # The macOS C tests of .github/workflows/build-test-macos.yml on CircleCI's
 # macOS executor.  Keep the two in step.
 #
-# The C tests run after a merge (a push to master or 1.37).  The macos-full
-# workflow (pytest with Python, PHP and OpenTelemetry, and unitctl) is long
-# and macOS minutes are expensive, so it runs only by hand: trigger a
-# pipeline on any branch that has this file and set run_macos to true.
-# That runs the C tests too.  run_macos_modules builds and tests every
-# language module, as a user and as root.  No pull request waits for any of it.
+# The C tests run once a day: a schedule trigger of the project, on master,
+# with run_macos_nightly set to true.  Such a trigger is set in CircleCI and
+# reads this file from the branch it runs.  Nothing runs on a push.
+#
+# Two more workflows run only by hand, on any branch that has this file:
+# run_macos (the C tests, then pytest with Python, PHP and OpenTelemetry, and
+# unitctl) and run_macos_modules (every language module, as a user and as
+# root).  They are long and macOS minutes are expensive.  No pull request
+# waits for any of it.
 
 version: 2.1
 
 parameters:
+  run_macos_nightly:
+    type: boolean
+    default: false
   run_macos_modules:
     type: boolean
     default: false
@@ -213,8 +219,7 @@ jobs:
 workflows:
   macos:
     when: >-
-      pipeline.git.branch == "master"
-      or pipeline.git.branch == "1.37"
+      pipeline.parameters.run_macos_nightly
       or pipeline.parameters.run_macos
     jobs:
       - c-tests-macos
