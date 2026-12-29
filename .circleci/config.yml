@@ -1,0 +1,186 @@
+# The macOS C tests of .github/workflows/build-test-macos.yml on CircleCI's
+# macOS executor.  Keep the two in step.
+#
+# The C tests run after a merge (a push to master or 1.37).  The macos-full
+# workflow (pytest with Python, PHP and OpenTelemetry, and unitctl) is long
+# and macOS minutes are expensive, so it runs only by hand: trigger a
+# pipeline on any branch that has this file and set run_macos to true.
+# That runs the C tests too.  No pull request waits for any of it.
+
+version: 2.1
+
+parameters:
+  run_macos:
+    type: boolean
+    default: false
+
+jobs:
+  # The C test programs on arm64 macOS, which has 16 KiB pages (issue 595,
+  # https://github.com/freeunitorg/freeunit/issues/595).  Xcode 16.4.0 is the
+  # macOS 15 image; it is pinned so that an image change is a deliberate
+  # commit.  No modules, no pytest, no sudo.
+  c-tests-macos:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+
+    environment:
+      # The default macOS TMPDIR is long; a unix socket path under it can
+      # pass the 104-byte sun_path limit.
+      TMPDIR: /tmp
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+
+    steps:
+      - checkout
+
+      - run:
+          name: Install packages
+          command: brew install make openssl@3 pcre2
+
+      - run:
+          name: Show the machine and the page size
+          command: |
+            uname -m
+            sysctl hw.pagesize
+
+      # auto/ssltls probes plain -lssl, and macOS has no OpenSSL headers, so
+      # the Homebrew paths go in by hand.  rpath, not DYLD_LIBRARY_PATH: SIP
+      # strips DYLD_* from the environment of /bin/sh.
+      - run:
+          name: Configure unit (--tests --openssl)
+          command: |
+            OSSL="$(brew --prefix openssl@3)"
+            PCRE="$(brew --prefix pcre2)"
+            ./configure --tests --openssl \
+              --cc-opt="-I${OSSL}/include -I${PCRE}/include" \
+              --ld-opt="-L${OSSL}/lib -Wl,-rpath,${OSSL}/lib -L${PCRE}/lib -Wl,-rpath,${PCRE}/lib"
+
+      - run:
+          name: Build unitd and libunit
+          command: |
+            gmake -j3
+            gmake -j3 build/lib/libunit.a
+
+      - run:
+          name: Build C tests
+          command: gmake -j3 tests
+
+      # A healthy run takes a few minutes; macOS minutes are the expensive
+      # ones, so a hung step is cut short.
+      - run:
+          name: Run C tests
+          command: ./build/tests
+          no_output_timeout: 5m
+
+      - run:
+          name: Run libunit malformed port message test
+          command: ./build/unit_msg_test
+          no_output_timeout: 5m
+
+      - run:
+          name: Run libunit close-provenance test
+          command: ./build/unit_close_test
+          no_output_timeout: 5m
+
+      - run:
+          name: Run libunit port_recv fd-ownership test
+          command: ./build/unit_port_recv_test
+          no_output_timeout: 5m
+
+      - run:
+          name: Run unitd and serve a request from unit_app_test
+          command: sh .github/scripts/macos-smoke.sh smoke
+          no_output_timeout: 5m
+
+      - run:
+          name: Serve a detached request from unit_app_test
+          command: sh .github/scripts/macos-smoke.sh detached
+          no_output_timeout: 5m
+
+  # The whole suite with the Python and PHP 8.5 modules, the OpenTelemetry
+  # test against a --otel build, and unitctl.  It is one job on one machine:
+  # the Free plan runs one macOS job at a time, so the shards run side by
+  # side inside it, each with its own copy of the tree and its own ports.
+  full-macos:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+
+    environment:
+      TMPDIR: /tmp
+      PHP_VERSION: 8.5.14
+      PHP_SHA256: 1aa2b57cb65747377cb76c54c21780b6fb5b1906af431f8e2812e5ab3435e17e
+
+    steps:
+      - checkout
+
+      - run:
+          name: Show the machine
+          command: |
+            uname -m
+            sysctl hw.ncpu hw.memsize hw.pagesize
+            sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu || true
+            df -h /tmp
+
+      # "brew update" first: the formulae in the image are older than Python
+      # 3.14, and the image does not update them by itself.
+      - run:
+          name: Install packages
+          command: |
+            brew update --quiet
+            brew install make openssl@3 pcre2 python@3.14 pkgconf \
+              gnu-sed grep gawk maven openjdk@21
+            echo "export PATH=\"$(brew --prefix openjdk@21)/bin:\$PATH\"" >> "$BASH_ENV"
+
+      - run:
+          name: Install Rust
+          command: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --component rustfmt
+            echo '. "$HOME/.cargo/env"' >> "$BASH_ENV"
+
+      # The Homebrew formulae have no embed SAPI, so PHP is built here once
+      # and kept in the cache.
+      - restore_cache:
+          keys:
+            - php-embed-v1-{{ arch }}-xcode16.4-8.5.14
+
+      - run:
+          name: Build PHP with the embed SAPI
+          command: sh .circleci/full-macos.sh php
+
+      - save_cache:
+          key: php-embed-v1-{{ arch }}-xcode16.4-8.5.14
+          paths:
+            - ~/php-embed
+
+      - run:
+          name: Build unitd, the modules and unitctl
+          command: sh .circleci/full-macos.sh build
+
+      - run:
+          name: Run the tests, all shards at once
+          command: sh .circleci/full-macos.sh test
+          no_output_timeout: 45m
+
+      - store_test_results:
+          path: /tmp/junit
+
+      - store_artifacts:
+          path: /tmp/junit
+
+workflows:
+  macos:
+    when: >-
+      pipeline.git.branch == "master"
+      or pipeline.git.branch == "1.37"
+      or pipeline.parameters.run_macos
+    jobs:
+      - c-tests-macos
+
+  macos-full:
+    when: >-
+      pipeline.parameters.run_macos
+      or pipeline.git.branch == "claude/project-thread-4187nz"
+    jobs:
+      - full-macos
