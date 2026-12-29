@@ -9,6 +9,8 @@ import textwrap
 import time
 from pathlib import Path
 
+import pytest
+
 import conftest
 from unit import port as port_map
 from unit.log import Log
@@ -98,6 +100,7 @@ import os
 import pytest
 
 import unit_conftest
+from unit.option import option
 
 conftest = __import__('conftest')
 unit_instance = unit_conftest.unit_instance
@@ -152,12 +155,32 @@ def test_mounted(mounted):
     record(pgid=unit_instance['pgid'], temp_dir=unit_instance['temp_dir'])
 
 
+@pytest.fixture
+def cut_alert():
+    # The last step of the teardown before the last read of the log.
+    step = 'stop_processes' if option.restart else '_check_processes'
+    real = getattr(unit_conftest, step)
+
+    def write_cut_alert(*args):
+        setattr(unit_conftest, step, real)
+        with open(f'{option.temp_dir}/unit.log', 'a') as f:
+            f.write('2026/12/29 [alert] cut')
+        return real(*args)
+
+    yield
+    setattr(unit_conftest, step, write_cut_alert)
+
+
+def test_cut(cut_alert):
+    pass
+
+
 def test_base():
     record(base=int(os.environ['_UNIT_TEST_PORT_BASE']))
 '''
 
 
-def run_child(tmp_path, *names):
+def run_child(tmp_path, *names, options=()):
     (tmp_path / 'pytest.ini').write_text('[pytest]\n')
     (tmp_path / 'conftest.py').write_text(CONFTEST)
     (tmp_path / 'test_child.py').write_text(textwrap.dedent(TESTS))
@@ -187,6 +210,7 @@ def run_child(tmp_path, *names):
             '--durations-min=0',
             '--port',
             base,
+            *options,
             *[f'test_child.py::test_{name}' for name in names],
         ],
         cwd=tmp_path,
@@ -281,6 +305,16 @@ def test_recovery_still_mounted_keeps_dir(tmp_path):
         shutil.rmtree(kept, ignore_errors=True)
 
 
+@pytest.mark.parametrize('options', [[], ['--restart']])
+def test_recovery_cut_alert(options, tmp_path):
+    # The log ends in the middle of an alert: the test that caused it fails.
+    counts, _, text = run_child(tmp_path, 'cut', options=options)
+
+    assert counts == {'passed': 1, 'error': 1}, text
+    assert 'ERROR at teardown of test_cut' in text, text
+    assert 'AssertionError: alert(s)' in text, text
+
+
 def fake_unit(monkeypatch, tmp_path, restart):
     # A real process group, as unit_run() starts unitd.
     p = subprocess.Popen(['sleep', '60'], start_new_session=True)
@@ -324,9 +358,10 @@ def test_recovery_kills_group(monkeypatch, tmp_path):
     p, instance, temp_dir = fake_unit(monkeypatch, tmp_path, restart=False)
 
     try:
+        (temp_dir / 'unit.log').write_text('one\ncut')
         start = time.monotonic()
-        conftest._recover_unit()
 
+        assert conftest._recover_unit() == 'one\ncut'
         assert p.poll() == -signal.SIGTERM
         assert not conftest._group_alive(p, p.pid)
         assert instance == {}, 'unit_instance is cleared'

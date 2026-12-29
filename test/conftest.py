@@ -400,7 +400,7 @@ def run(request, deadline):
 
     # prepare log
 
-    log = Log.read_new()
+    log = Log.read_new(last=option.restart)
 
     if not option.save_log and option.restart:
         shutil.rmtree(unit['temp_dir'])
@@ -452,7 +452,7 @@ def run(request, deadline):
         read_before = len(log)
         if option.save_log or not option.restart:
             try:
-                log += Log.read_new()
+                log += Log.read_new(last=option.restart)
             except Exception as err:
                 print(f'\nlog not read: {err!r}', file=sys.stderr)
 
@@ -481,7 +481,7 @@ def run(request, deadline):
     # --restart: it stops unitd and may have deleted the log with temp_dir.
 
     if not option.restart:
-        log += Log.read_new()
+        log += Log.read_new(last=True)
 
     # print unit.log in case of error
 
@@ -1103,7 +1103,7 @@ def _recover_unit():
 
     # What unitd logged while it was stopped.  Read it now: the files go.
     try:
-        late = Log.read_new()
+        late = Log.read_new(last=True)
     except Exception as err:
         late = ''
         print(f'\nlog not read: {err!r}', file=sys.stderr)

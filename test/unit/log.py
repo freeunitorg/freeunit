@@ -110,21 +110,59 @@ class Log:
             return file.read()
 
     @staticmethod
-    def read_new():
+    def read_new(last=False):
         # The lines which the teardown has not read yet, the older ones first.
+        # unitd may be in the middle of a line.  Leave that one for the next
+        # time, unless this read is the last one of the test.
         log = ''
-        for name in [*Log.earlier, UNIT_LOG]:
-            with open(Log.get_path(name), 'rb') as file:
-                start = file.seek(Log.pos.get(name, 0))
-                new = file.read()
+        for name in list(Log.earlier):
+            try:
+                lines = Log._read_lines(name, last)
+            except FileNotFoundError:
+                # The checks of the teardown must go on without this file.
+                print(f'\n{name} is gone, not read', file=sys.stderr)
+                Log.earlier.remove(name)
+                Log.pos.pop(name, None)
+                continue
 
-            log += new.decode('utf-8', 'ignore')
+            # The next file does not go on with this line.
+            if lines and not lines.endswith('\n'):
+                lines += '\n'
 
-            # unitd may be in the middle of a line.  Read that one again the
-            # next time, or an alert split in two halves is seen in neither.
-            Log.pos[name] = start + new.rfind(b'\n') + 1
+            log += lines
 
-        return log
+        return log + Log._read_lines(UNIT_LOG, last)
+
+    @staticmethod
+    def _read_lines(name, last):
+        pos = Log.pos.get(name, 0)
+
+        with open(Log.get_path(name), 'rb') as file:
+            # Also a part before "pos": see below.
+            start = file.seek(max(pos - 4096, 0))
+            seen = pos - start
+            data = file.read()
+
+            if last:
+                # Give a line that is being written the time to end.
+                for _ in range(10):
+                    if len(data) <= seen or data.endswith(b'\n'):
+                        break
+
+                    time.sleep(0.01)
+                    data += file.read()
+
+        end = len(data) if last else data.rfind(b'\n') + 1
+        if end <= seen:
+            return ''
+
+        # The last read of the test before may have returned a line in part.
+        # Return it again, now with the rest: an alert that was cut must not
+        # be lost, even if it can count for both tests then.
+        begin = data.rfind(b'\n', 0, seen) + 1
+        Log.pos[name] = start + end
+
+        return data[begin:end].decode('utf-8', 'ignore')
 
     @staticmethod
     def set_pos(pos, name=UNIT_LOG):
@@ -132,13 +170,28 @@ class Log:
 
     @staticmethod
     def wait_for_record(pattern, name=UNIT_LOG, wait=150, flags=re.M):
+        def search(data):
+            log = data.decode(errors='ignore')
+            log = log.replace('\r\n', '\n').replace('\r', '\n')
+
+            return re.search(pattern, log, flags)
+
+        # A read can end in the middle of a record that is being written, or
+        # of a character.  So search whole lines only, but all that was read,
+        # because a pattern can span lines.
+        data = b''
+
         with Log.open(name) as file:
             for _ in range(wait):
-                found = re.search(pattern, file.read(), flags)
+                data += file.buffer.read()
+                found = search(data[: data.rfind(b'\n') + 1])
 
                 if found is not None:
-                    break
+                    return found
 
                 time.sleep(0.1)
 
-        return found
+            data += file.buffer.read()
+
+        # The wait is over: take a record that has no newline.
+        return search(data)
