@@ -388,6 +388,7 @@ nxt_router_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
             }
         }
 
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
     }
 

@@ -181,6 +181,84 @@ static nxt_bool_t nxt_router_app_port_idle(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port);
 
 
+#if (NXT_DEBUG && !NXT_TESTS)
+
+/*
+ * The counters of nxt_app_t say again what the ports of the application say.
+ * Two of them also count processes that have left app->port_hash, so there
+ * only a bound can be checked: a process whose slot was given back can exit
+ * before its requests are released, and a worker can be marked as detached
+ * after its port was closed.
+ */
+
+void
+nxt_router_app_check(nxt_app_t *app)
+{
+    nxt_uint_t         processes, lingering, detached, idle, readers, requests;
+    nxt_port_t         *port;
+    nxt_lvlhsh_each_t  lhe;
+
+    processes = 0;
+    lingering = 0;
+    detached = 0;
+    idle = 0;
+    readers = 0;
+    requests = 0;
+
+    nxt_memzero(&lhe, sizeof(nxt_lvlhsh_each_t));
+
+    while ((port = nxt_port_hash_each(&app->port_hash, &lhe)) != NULL) {
+
+        if (!nxt_router_port_slot_free(port)) {
+            readers++;
+        }
+
+        if (port->main_app_port != port) {
+            continue;
+        }
+
+        requests += port->active_requests;
+
+        if (nxt_router_port_slot_free(port)) {
+            lingering++;
+            readers += port->active_requests;
+
+        } else {
+            processes++;
+        }
+
+        if (port->detached) {
+            detached++;
+        }
+
+        nxt_assert(port->detached
+                   == (port->detached_app != 0 || port->detached_router != 0));
+
+        if (port->idle_link.next != NULL) {
+            idle++;
+
+            nxt_assert(port->active_requests == 0);
+            nxt_assert(port->active_websockets == 0);
+            nxt_assert(port->detached == 0);
+            nxt_assert(nxt_atomic_load(&port->quit_sent) == 0);
+        }
+    }
+
+    nxt_assert(nxt_atomic_load(&app->processes) == processes);
+    nxt_assert(nxt_atomic_load(&app->lingering_processes) == lingering);
+    nxt_assert(nxt_atomic_load(&app->idle_processes) == idle);
+    nxt_assert(nxt_atomic_load(&app->detached_processes) >= detached);
+    nxt_assert(nxt_atomic_load(&app->port_hash_count) >= readers);
+    nxt_assert(nxt_atomic_load(&app->active_requests) >= requests);
+
+    /* The start that the requests of a dead process wait for is reserved. */
+    nxt_assert(nxt_atomic_load(&app->requeue_pending) == 0
+               || nxt_atomic_load(&app->pending_processes) != 0);
+}
+
+#endif
+
+
 void
 nxt_router_start_app_process_handler(nxt_task_t *task, nxt_port_t *port,
     void *data)
@@ -1303,6 +1381,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         superseded = restarted || app->proto_port != NULL;
 
         if (nxt_slow_path(superseded)) {
+            nxt_router_app_check(app);
             nxt_thread_mutex_unlock(&app->mutex);
 
             nxt_debug(task, "proto port ready for an app that has no use for "
@@ -1315,6 +1394,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             port->app = app;
             app->proto_port = port;
 
+            nxt_router_app_check(app);
             nxt_thread_mutex_unlock(&app->mutex);
 
             nxt_port_use(task, port, 1);
@@ -1382,6 +1462,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             nxt_atomic_fetch_add(&app->pending_processes, 1);
         }
 
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
 
         nxt_port_socket_write(task, port, NXT_PORT_MSG_QUIT, -1, 0, 0, NULL);
@@ -1402,6 +1483,7 @@ nxt_router_app_port_ready(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
     nxt_router_app_check_max(task, app);
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     /*
@@ -2426,6 +2508,7 @@ nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
      */
     start_process = nxt_router_app_port_busy(task, app, port, "abandoned");
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     if (!changed) {
@@ -2506,6 +2589,7 @@ nxt_router_app_abandoned_settle(nxt_task_t *task,
         }
     }
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     if (adjust_idle_timer) {
@@ -2579,6 +2663,7 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
 
         nxt_atomic_fetch_add(&app->active_requests, req_dec);
 
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
 
         goto adjust_use;
@@ -2605,6 +2690,7 @@ nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
 
     adjust_idle_timer = nxt_router_app_port_idle(task, app, main_app_port);
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     if (adjust_idle_timer) {
@@ -2694,6 +2780,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
         app->proto_port = NULL;
         port->app = NULL;
 
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
 
         nxt_debug(task, "app '%V' prototype pid %PI closed", &app->name,
@@ -2715,6 +2802,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
     }
 
     if (port->id != 0) {
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
 
         nxt_debug(task, "app '%V' port (%PI, %d) closed", &app->name,
@@ -2901,6 +2989,7 @@ nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port)
         }
     }
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     nxt_debug(task, "app '%V' pid %PI closed", &app->name, port->pid);
@@ -3098,6 +3187,7 @@ nxt_router_app_port_replace(nxt_task_t *task, nxt_port_t *port)
             }
         }
 
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
     }
 
@@ -3454,6 +3544,7 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
 
         nxt_atomic_fetch_add(&app->idle_processes, -1);
 
+        nxt_router_app_check(app);
         nxt_thread_mutex_unlock(&app->mutex);
 
         nxt_debug(task, "app '%V' send QUIT to idle port %PI",
@@ -3524,6 +3615,7 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
         nxt_atomic_fetch_add(&app->pending_processes, 1);
     }
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     if (quit_port != NULL) {
@@ -3918,6 +4010,7 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
         }
     }
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     /*

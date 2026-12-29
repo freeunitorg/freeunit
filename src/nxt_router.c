@@ -5595,6 +5595,7 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
 
     nxt_port_inc_use(app_port);
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     if (unlinked) {
@@ -5824,6 +5825,7 @@ nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data)
             nxt_queue_insert_tail(&app->requeue_req, &r->app_link);
             nxt_atomic_xchg(&req_rpc_data->app_linked, 1);
 
+            nxt_router_app_check(app);
             nxt_thread_mutex_unlock(&app->mutex);
 
             parked = 1;
@@ -6209,6 +6211,7 @@ nxt_router_app_resend(nxt_task_t *task, nxt_http_request_t *r)
 
             nxt_router_app_request_park(app, &r->app_link, req_rpc_data);
 
+            nxt_router_app_check(app);
             nxt_thread_mutex_unlock(&app->mutex);
         }
 
@@ -6344,6 +6347,7 @@ nxt_router_app_port_get(nxt_task_t *task, nxt_app_t *app,
      */
     nxt_router_app_request_park(app, &r->app_link, req_rpc_data);
 
+    nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);
 
     /*

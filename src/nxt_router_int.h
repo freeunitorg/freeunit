@@ -56,6 +56,28 @@ void nxt_router_app_resend_post(nxt_task_t *task, nxt_app_t *app);
  * readiness, idle, quit and exit, and the counters of nxt_app_t for it.
  */
 
+/*
+ * nxt_router_app.c owns the state of the processes: the counters and queues
+ * of nxt_app_t for them, and in nxt_port_t ->active_requests,
+ * ->active_websockets, ->detached*, ->quit_sent, ->idle_start and
+ * ->idle_link.  It changes under app->mutex, with two exceptions.  While the
+ * configuration starts the first processes of a new application, only the
+ * main thread of the router knows that application, so this code takes no
+ * mutex.  And ->quit_sent goes from 0 to 1 without the mutex, in one atomic
+ * operation, when a QUIT is sent.
+ *
+ * The functions for running processes call nxt_router_app_check() before they
+ * release the mutex: a debug build counts the ports again there and stops at
+ * the first wrong counter.  The C tests make applications with only some of
+ * this state, so they go without.
+ */
+
+#if (NXT_DEBUG && !NXT_TESTS)
+void nxt_router_app_check(nxt_app_t *app);
+#else
+#define nxt_router_app_check(app)
+#endif
+
 /* The configuration makes, prepares and drops an application. */
 
 void nxt_router_app_rpc_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
