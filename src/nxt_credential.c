@@ -165,19 +165,22 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
  * So nxt_credential_groups_get() emulates getgrouplist(): at first the
  * function saves the super-user groups IDs, then calls initgroups() and saves
  * the specified user groups IDs, and then restores the super-user groups IDs.
- * This works at least on Linux, FreeBSD, and Solaris, but does not work
- * on MacOSX, getgroups(2):
+ * This works on Linux, FreeBSD, Solaris and MacOSX.
  *
- *   To provide compatibility with applications that use getgroups() in
- *   environments where users may be in more than {NGROUPS_MAX} groups,
- *   a variant of getgroups(), obtained when compiling with either the
- *   macros _DARWIN_UNLIMITED_GETGROUPS or _DARWIN_C_SOURCE defined, can
- *   be used that is not limited to {NGROUPS_MAX} groups.  However, this
- *   variant only returns the user's default group access list and not
- *   the group list modified by a call to setgroups(2).
- *
- * For such cases initgroups() is used in worker process as fallback.
+ * MacOSX needs the plain POSIX getgroups().  With _DARWIN_C_SOURCE defined,
+ * getgroups() is a variant which returns the default group access list of the
+ * user, not the groups set by initgroups().  It also starts a thread, and the
+ * Objective-C runtime then aborts a forked process which loads a framework,
+ * such as the discovery of a Homebrew Python module.
  */
+
+#if (NXT_MACOSX)
+extern int nxt_posix_getgroups(int gidsetsize, gid_t grouplist[])
+    __asm("_getgroups");
+#else
+#define nxt_posix_getgroups  getgroups
+#endif
+
 
 static nxt_int_t
 nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
@@ -186,7 +189,7 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
     nxt_int_t  ret;
     nxt_gid_t  *saved;
 
-    nsaved = getgroups(0, NULL);
+    nsaved = nxt_posix_getgroups(0, NULL);
 
     if (nxt_slow_path(nsaved == -1)) {
         nxt_alert(task, "getgroups(0, NULL) failed %E", nxt_errno);
@@ -194,15 +197,6 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
     }
 
     nxt_debug(task, "getgroups(0, NULL): %d", nsaved);
-
-    if (nsaved > NGROUPS_MAX) {
-        /* MacOSX case. */
-
-        uc->gids = NULL;
-        uc->ngroups = 0;
-
-        return NXT_OK;
-    }
 
     saved = nxt_mp_alloc(mp, nsaved * sizeof(nxt_gid_t));
 
@@ -212,7 +206,7 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
 
     ret = NXT_ERROR;
 
-    nsaved = getgroups(nsaved, saved);
+    nsaved = nxt_posix_getgroups(nsaved, saved);
 
     if (nxt_slow_path(nsaved == -1)) {
         nxt_alert(task, "getgroups(%d) failed %E", nsaved, nxt_errno);
@@ -238,7 +232,7 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
         }
     }
 
-    ngroups = getgroups(0, NULL);
+    ngroups = nxt_posix_getgroups(0, NULL);
 
     if (nxt_slow_path(ngroups == -1)) {
         nxt_alert(task, "getgroups(0, NULL) failed %E", nxt_errno);
@@ -253,7 +247,7 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
         goto restore;
     }
 
-    ngroups = getgroups(ngroups, uc->gids);
+    ngroups = nxt_posix_getgroups(ngroups, uc->gids);
 
     if (nxt_slow_path(ngroups == -1)) {
         nxt_alert(task, "getgroups(%d) failed %E", ngroups, nxt_errno);
