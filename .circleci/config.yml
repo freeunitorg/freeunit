@@ -171,8 +171,11 @@ jobs:
 
   # TEMPORARY, not for merge.
   diag-python:
+    parameters:
+      xcode:
+        type: string
     macos:
-      xcode: 16.4.0
+      xcode: << parameters.xcode >>
     resource_class: m4pro.medium
     steps:
       - checkout
@@ -199,4 +202,7 @@ workflows:
       pipeline.parameters.run_macos
       or pipeline.git.branch == "claude/project-thread-4187nz"
     jobs:
-      - diag-python
+      - diag-python:
+          matrix:
+            parameters:
+              xcode: ["16.4.0", "27.3.0"]
