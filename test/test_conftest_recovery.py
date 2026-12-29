@@ -11,6 +11,7 @@ from pathlib import Path
 
 import conftest
 from unit import port as port_map
+from unit.log import Log
 from unit.option import Options
 
 # The session cases run the real conftest.py in a child pytest session:
@@ -294,6 +295,12 @@ def fake_unit(monkeypatch, tmp_path, restart):
     # Options keeps its values in a class dict; see test_conftest_fd_kinds.py.
     monkeypatch.setitem(Options._options, 'restart', restart)
     monkeypatch.setitem(Options._options, 'save_log', False)
+    # The recovery reads the log: not the one of the unitd of the suite,
+    # or its lines would be taken from the teardown of this test.
+    (temp_dir / 'unit.log').write_text('')
+    monkeypatch.setitem(Options._options, 'temp_dir', str(temp_dir))
+    monkeypatch.setattr(Log, 'pos', {})
+    monkeypatch.setattr(Log, 'earlier', [])
 
     return p, instance, temp_dir
 

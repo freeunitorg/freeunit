@@ -467,7 +467,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: unit-logs-${{ matrix.runtime }}
-          path: ${{ env.TMPDIR || '/tmp' }}/unit-test-*/unit.log
+          path: ${{ env.TMPDIR || '/tmp' }}/unit-*/unit.log*
           if-no-files-found: warn
 
       # Sanitizer reports do not reliably fail pytest.  A UBSan violation that
