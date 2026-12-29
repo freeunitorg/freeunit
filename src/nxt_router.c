@@ -3078,12 +3078,73 @@ nxt_router_test_conf_applying(void)
 #endif
 
 
+/*
+ * The queue readers that a detached process keeps busy: one for each request
+ * that the router gave up on and for each piece of work after a response,
+ * but no more than the process has.  A process whose slot was given back is
+ * not in port_hash_count for them.  Called with app->mutex held.
+ *
+ * A reader that still answers the request whose work goes on counts twice for
+ * a moment, as the edge of that work names no request: then one more process
+ * can start than is needed, up to "max".
+ */
+
+static uint32_t
+nxt_router_app_busy_readers(nxt_app_t *app)
+{
+    uint32_t    busy, readers;
+    uint64_t    work;
+    nxt_port_t  *port;
+
+    if (nxt_atomic_load(&app->detached_processes) == 0) {
+        return 0;
+    }
+
+    busy = 0;
+
+    nxt_queue_each(port, &app->ports, nxt_port_t, app_link) {
+
+        if (port->detached == 0 || nxt_router_port_slot_free(port)) {
+            continue;
+        }
+
+        /* ->detached_app can be UINT32_MAX. */
+        work = (uint64_t) port->detached_router + port->detached_app;
+
+        /* A process has at least one reader, so do not count them for one. */
+        if (work > 1) {
+            readers = nxt_port_hash_count_pid(&app->port_hash, port->pid);
+            work = nxt_min(work, readers);
+        }
+
+        busy += work;
+
+    } nxt_queue_loop;
+
+    return busy;
+}
+
+
+/*
+ * More requests than queue readers to take them, or too few spare processes.
+ * A busy reader of a detached process stands for one more request while there
+ * are requests.  A process with an event loop may go on serving; then one
+ * more process starts than is needed, up to "max".
+ */
+
 nxt_inline nxt_bool_t
 nxt_router_app_need_start(nxt_app_t *app)
 {
-    return (nxt_atomic_load(&app->active_requests)
-              > nxt_atomic_load(&app->port_hash_count)
-                + nxt_atomic_load(&app->pending_processes))
+    nxt_atomic_uint_t  requests;
+
+    requests = nxt_atomic_load(&app->active_requests);
+
+    if (requests != 0) {
+        requests += nxt_router_app_busy_readers(app);
+    }
+
+    return (requests > nxt_atomic_load(&app->port_hash_count)
+                       + nxt_atomic_load(&app->pending_processes))
            || (app->spare_processes
                 > nxt_atomic_load(&app->idle_processes)
                   + nxt_atomic_load(&app->pending_processes));
@@ -9040,6 +9101,24 @@ nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
     nxt_port_inc_use(port);
 
     /*
+     * From now on the reader is busy, so the request must not be counted as
+     * one that waits too.  Uncount it here, under the same lock, and leave
+     * nxt_request_rpc_data_unlink() only the port to release.
+     */
+    if (req_rpc_data->apr_action == NXT_APR_REQUEST_FAILED
+        || req_rpc_data->apr_action == NXT_APR_GOT_RESPONSE)
+    {
+        port->active_requests--;
+        nxt_atomic_fetch_add(&app->active_requests, -1);
+
+        if (nxt_slow_path(nxt_router_port_slot_free(port))) {
+            nxt_atomic_fetch_add(&app->port_hash_count, -1);
+        }
+
+        req_rpc_data->apr_action = NXT_APR_CLOSE;
+    }
+
+    /*
      * Defensive, and symmetric with the detached START edge: a port with a
      * live request is not in an idle queue, so this normally finds nothing
      * to unwind and starts nothing.  It is here so that the flag and the
@@ -12042,6 +12121,21 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
 
                 start_process = nxt_router_app_port_busy(task, app, port,
                                                          "detached");
+            }
+
+            /*
+             * One more reader of this process is busy now, and a request may
+             * wait for it.  nxt_router_app_port_busy() looks only when it
+             * takes the port out of an idle queue, and nothing else looks
+             * again.
+             */
+
+            if (!start_process
+                && nxt_router_app_can_start(app)
+                && nxt_router_app_need_start(app))
+            {
+                nxt_atomic_fetch_add(&app->pending_processes, 1);
+                start_process = 1;
             }
         }
 
