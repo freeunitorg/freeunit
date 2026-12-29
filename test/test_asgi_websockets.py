@@ -1904,29 +1904,50 @@ def test_asgi_websockets_message_over_buffer_limit():
 
 
 def test_asgi_websockets_app_queue_full(wait_for_record):
-    client.load('websockets/stall')
+    gate = f'{option.temp_dir}/stall-gate'
+    # The load replaces the settings too.  The default "read_timeout" of
+    # 60 s must not close the connection while the application is held.
+    client.load(
+        'websockets/stall',
+        environment={'UNIT_TEST_STALL_GATE': gate},
+        settings={
+            'http': {
+                'websocket': {'read_timeout': 0, 'keepalive_interval': 0}
+            }
+        },
+    )
 
     _, sock, _ = ws.upgrade()
 
-    # The application blocks for 2 s on "stall" and reads nothing.  The
-    # router puts each frame of the next message in the application port
-    # queue, 16384 items, so 20000 one-byte frames fill it.  The router must
-    # wait for room, not close the connection.  The bytes differ, so a frame
-    # out of order shows.
-    ws.frame_write(sock, ws.OP_TEXT, 'stall')
+    # The application blocks on "hold" and reads nothing.  The router puts
+    # each frame of the next message in the application port queue, 16384
+    # items, so 17000 one-byte frames fill it.  The router must wait for
+    # room, not close the connection.  The bytes differ, so a frame out of
+    # order shows.  A fixed sleep would not do: sending the frames can take
+    # longer than it on a slow CPU, and then the queue never fills.
+    ws.frame_write(sock, ws.OP_TEXT, 'hold')
 
-    payload = bytes(i % 251 for i in range(20000))
-    ws.message(sock, ws.OP_BINARY, payload, fragmention_size=1)
+    # Not many more than the queue takes: the rest waits in the socket
+    # buffers while the application is held.
+    payload = bytes(i % 251 for i in range(17000))
+
+    try:
+        assert waitforfiles(gate + '.started', timeout=150), 'application held'
+        ws.message(sock, ws.OP_BINARY, payload, fragmention_size=1)
+
+        assert wait_for_record(
+            r'websocket: the application queue is full, reading from the '
+            r'client paused',
+            wait=1500,
+        ), 'paused'
+
+    finally:
+        Path(gate + '.release').touch()
 
     frame = ws.message_read(sock, read_timeout=30)
 
     assert frame['opcode'] == ws.OP_BINARY, 'opcode'
     assert frame['data'] == payload, 'payload'
-
-    assert wait_for_record(
-        r'websocket: the application queue is full, reading from the '
-        r'client paused'
-    ), 'paused'
 
     close_connection(sock)
 
