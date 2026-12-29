@@ -554,7 +554,7 @@ nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
  * rt->port_by_type[NXT_PROCESS_ROUTER]; both are in
  * src/nxt_router_app.c).  Main forks the prototype but never owns the RPC
  * for it.  nxt_router_new_port_handler() then feeds a stream-bearing
- * NEW_PORT to nxt_port_rpc_handler() (src/nxt_router.c:788-791), which is
+ * NEW_PORT to nxt_port_rpc_handler() (src/nxt_router_port.c), which is
  * what retires the registration.  NXT_OK here means the announcement was
  * queued for the router, not that the router acted on it: a router that has
  * no free descriptor or cannot map the queue of the port refuses the port,
@@ -1257,7 +1257,7 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * set, nxt_port_remove_notify_others() puts it into the REMOVE_PID that
      * reports this process's death, and nxt_router_remove_pid_handler()
      * turns a stream-bearing REMOVE_PID into an RPC_ERROR
-     * (src/nxt_router.c).  That is the right fallback for a start
+     * (src/nxt_router_port.c).  That is the right fallback for a start
      * that never completed, and a liability afterwards: stream identifiers
      * come from one 32-bit counter (nxt_stream_ident, src/nxt_port_rpc.c,
      * bumped in nxt_port_rpc_register_handler_ex()) that every request also

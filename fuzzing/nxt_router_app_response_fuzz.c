@@ -4,16 +4,16 @@
 
 /*
  * libFuzzer target for nxt_router_response_header_parse() in
- * src/nxt_router.c: the router decoding the nxt_unit_response_t that an
- * untrusted application handed back.  The fuzz input is the response buffer,
- * byte for byte: the header, the field array and whatever the sptr offsets
- * point at.
+ * src/nxt_router_request.c: the router decoding the nxt_unit_response_t that
+ * an untrusted application handed back.  The fuzz input is the response
+ * buffer, byte for byte: the header, the field array and whatever the sptr
+ * offsets point at.
  */
 
 #include <nxt_main.h>
 
 /* DO NOT TRY THIS AT HOME! */
-#include "nxt_router.c"
+#include "nxt_router_request.c"
 
 
 #define KMININPUTLENGTH  sizeof(nxt_unit_response_t)

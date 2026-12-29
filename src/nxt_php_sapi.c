@@ -2306,10 +2306,10 @@ nxt_php_register_variables(zval *track_vars_array TSRMLS_DC)
      * points req->path at the target's bytes when the target's own path is
      * already the decoded, normalized path and no rewrite action ran, and at
      * a separate copy when the path differs or a rewrite ran
-     * (src/nxt_router.c).  Comparing the two resolved pointers is that flag,
-     * without changing the shared nxt_unit_request_t: a request whose target
-     * needs neither a rewrite nor decoding or normalization does no further
-     * $_SERVER work and the key stays absent.  Like SCRIPT_NAME and
+     * (src/nxt_router_request.c).  Comparing the two resolved pointers is
+     * that flag, without changing the shared nxt_unit_request_t: a request
+     * whose target needs neither a rewrite nor decoding or normalization does
+     * no further $_SERVER work and the key stays absent.  Like SCRIPT_NAME and
      * DOCUMENT_ROOT the value is registered with its interned key and
      * without the INPUT_SERVER filter, which it does not need.
      */

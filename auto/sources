@@ -79,6 +79,7 @@ NXT_LIB_SRCS=" \
     src/nxt_router.c \
     src/nxt_router_app.c \
     src/nxt_router_port.c \
+    src/nxt_router_request.c \
     src/nxt_router_access_log.c \
     src/nxt_h1proto.c \
     src/nxt_status.c \

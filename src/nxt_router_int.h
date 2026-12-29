@@ -42,11 +42,24 @@ void nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 nxt_int_t nxt_router_port_queue_map(nxt_task_t *task, nxt_port_t *port,
     nxt_fd_t fd);
 
-/*
- * nxt_router.c: the requests that wait for a process, called when one has
- * died or has become ready.
- */
 
+/* nxt_router_request.c: the path of a request to an application and back. */
+
+/* The target of "pass": the configuration finds it, each request uses it. */
+typedef struct {
+    nxt_app_t  *app;
+    nxt_int_t  target;
+} nxt_http_app_conf_t;
+
+/*
+ * It owns the requests of an application, in nxt_app_t: ->active_requests,
+ * ->ack_waiting_req and ->requeue_req change under app->mutex, while
+ * ->requeue_pending and ->resend_pending go up under it and down in an atomic
+ * operation without it.  nxt_router_app.c uncounts a request in
+ * ->active_requests when it releases the port of the request.  When a process
+ * dies or a start fails, it takes requests out of the two queues, or counts
+ * them in ->requeue_pending, and calls the functions below.
+ */
 void nxt_router_app_requeue_handler(nxt_task_t *task, void *obj, void *data);
 void nxt_router_app_resend_post(nxt_task_t *task, nxt_app_t *app);
 
