@@ -128,7 +128,7 @@ jobs:
           name: Install packages
           command: |
             brew update --quiet
-            brew install make openssl@3 pcre2 python@3.14 pkgconf \
+            brew install make openssl@3 pcre2 python@3.14 pkgconf zlib zstd brotli \
               gnu-sed grep gawk maven openjdk@21
             echo "export PATH=\"$(brew --prefix openjdk@21)/bin:\$PATH\"" >> "$BASH_ENV"
 
@@ -169,25 +169,6 @@ jobs:
       - store_artifacts:
           path: /tmp/junit
 
-  # TEMPORARY, not for merge.
-  diag-python:
-    parameters:
-      xcode:
-        type: string
-    macos:
-      xcode: << parameters.xcode >>
-    resource_class: m4pro.medium
-    steps:
-      - checkout
-      - run:
-          name: Install packages
-          command: |
-            brew update --quiet
-            brew install make openssl@3 pcre2 python@3.14
-      - run:
-          name: Load the Python module
-          command: sh .circleci/diag-python.sh
-
 workflows:
   macos:
     when: >-
@@ -202,7 +183,4 @@ workflows:
       pipeline.parameters.run_macos
       or pipeline.git.branch == "claude/project-thread-4187nz"
     jobs:
-      - diag-python:
-          matrix:
-            parameters:
-              xcode: ["16.4.0", "27.3.0"]
+      - full-macos

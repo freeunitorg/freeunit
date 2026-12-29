@@ -34,11 +34,15 @@ build_php() {
 
 # $1: extra flags of the top configure.
 configure_unit() {
-    ossl="$(brew --prefix openssl@3)"
-    pcre="$(brew --prefix pcre2)"
-    ./configure --openssl "$@" \
-        --cc-opt="-I$ossl/include -I$pcre/include" \
-        --ld-opt="-L$ossl/lib -Wl,-rpath,$ossl/lib -L$pcre/lib -Wl,-rpath,$pcre/lib"
+    cc_opt=""
+    ld_opt=""
+    for name in openssl@3 pcre2 zlib zstd brotli; do
+        dir="$(brew --prefix "$name")"
+        cc_opt="$cc_opt -I$dir/include"
+        ld_opt="$ld_opt -L$dir/lib -Wl,-rpath,$dir/lib"
+    done
+    ./configure --openssl --zlib --zstd --brotli "$@" \
+        --cc-opt="$cc_opt" --ld-opt="$ld_opt"
 }
 
 build_python() {
@@ -84,7 +88,9 @@ build() {
 }
 
 # $1: tree, $2: name, $3: base port, then the test files.
-# As on Linux, the suite runs as root.
+# As on Linux, the suite runs as root.  As root, macOS aborts the child of
+# unitd which loads the Python module, unless the Objective-C fork safety
+# check is off.  The limit of open files is too low by default, too.
 run_pytest() {
     tree="$1"
     name="$2"
@@ -92,8 +98,11 @@ run_pytest() {
     shift 3
 
     cd "$tree"
-    sudo env TMPDIR=/tmp /tmp/venv/bin/pytest -o addopts= -q -rfE --print-log \
-        --port "$port" --junitxml="$JUNIT/$name.xml" "$@"
+    # shellcheck disable=SC2016
+    sudo sh -c 'ulimit -n 10240
+        exec env TMPDIR=/tmp OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES \
+            /tmp/venv/bin/pytest -o addopts= -q -rfE --print-log "$@"' \
+        sh --port "$port" --junitxml="$JUNIT/$name.xml" "$@"
 }
 
 # The unitctl tests of unitctl.yml, then a few commands against a running
@@ -159,6 +168,11 @@ run_tests() {
     pids="$pids $!"
     names="$names otel"
 
+    # The unit tests of the OpenTelemetry crate itself.
+    (cd "$WORK/otel/src/otel" && cargo test) > "$JUNIT/otel-rust.log" 2>&1 &
+    pids="$pids $!"
+    names="$names otel-rust"
+
     (run_unitctl) > "$JUNIT/unitctl.log" 2>&1 &
     pids="$pids $!"
     names="$names unitctl"
@@ -181,7 +195,9 @@ run_tests() {
 
     for name in $names; do
         echo "==================== $name"
-        tail -n 40 "$JUNIT/$name.log"
+        grep -E '^(FAILED|ERROR) |^test .*(ok|FAILED)$|^test result' \
+            "$JUNIT/$name.log" | cut -c 1-200
+        tail -n 8 "$JUNIT/$name.log" | cut -c 1-300
     done
 
     if [ "$status" -ne 0 ]; then
