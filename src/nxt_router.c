@@ -9,7 +9,7 @@
 #include <nxt_conf.h>
 #include <nxt_status.h>
 #if (NXT_TLS)
-#include <nxt_cert.h>
+#include <nxt_router_tls.h>
 #endif
 #if (NXT_HAVE_NJS)
 #include <nxt_script.h>
@@ -55,21 +55,6 @@ typedef struct {
     nxt_str_t         application;
     int               backlog;
 } nxt_router_listener_conf_t;
-
-
-#if (NXT_TLS)
-
-typedef struct {
-    nxt_str_t               name;
-    nxt_socket_conf_t       *socket_conf;
-    nxt_router_temp_conf_t  *temp_conf;
-    nxt_tls_init_t          *tls_init;
-    nxt_bool_t              last;
-
-    nxt_queue_link_t        link;  /* for nxt_socket_conf_t.tls */
-} nxt_router_tlssock_t;
-
-#endif
 
 
 #if (NXT_HAVE_NJS)
@@ -319,9 +304,6 @@ static void nxt_router_conf_ready(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf);
 static void nxt_router_conf_send(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf, nxt_port_msg_type_t type);
-#if (NXT_TLS)
-static void nxt_router_conf_error_tls(nxt_task_t *task, nxt_queue_t *sockets);
-#endif
 
 static nxt_int_t nxt_router_conf_create(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf, u_char *start, u_char *end);
@@ -353,13 +335,6 @@ static void nxt_router_listen_socket_ready(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_router_listen_socket_error(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
-#if (NXT_TLS)
-static void nxt_router_tls_rpc_handler(nxt_task_t *task,
-    nxt_port_recv_msg_t *msg, void *data);
-static nxt_int_t nxt_router_conf_tls_insert(nxt_router_temp_conf_t *tmcf,
-    nxt_conf_value_t *value, nxt_socket_conf_t *skcf, nxt_tls_init_t *tls_init,
-    nxt_bool_t last);
-#endif
 #if (NXT_HAVE_NJS)
 static void nxt_router_js_module_rpc_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
@@ -701,11 +676,6 @@ nxt_queue_t  updating_sockets;
 nxt_queue_t  keeping_sockets;
 nxt_queue_t  deleting_sockets;
 
-#if (NXT_TLS)
-/* See nxt_tls_init_t.conf_seq. */
-static uint64_t  nxt_router_conf_seq = 1;
-#endif
-
 /*
  * Set while a configuration apply is in progress, until nxt_router_conf_ready()
  * or nxt_router_conf_error() ends it.  All applies share the socket queues
@@ -763,14 +733,9 @@ nxt_router_start(nxt_task_t *task, nxt_process_data_t *data)
 #endif
 
 #if (NXT_TLS)
-    /* Without a TLS module the router runs on and refuses "tls". */
-    rt->tls = nxt_tls_lib_load(task);
-
-    if (rt->tls != NULL) {
-        ret = rt->tls->library_init(task);
-        if (nxt_slow_path(ret != NXT_OK)) {
-            return ret;
-        }
+    ret = nxt_router_tls_start(task, rt);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        return ret;
     }
 #endif
 
@@ -3179,9 +3144,6 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
     nxt_router_conf_t            *rtcf;
     nxt_router_temp_conf_t       *tmcf;
     const nxt_event_interface_t  *interface;
-#if (NXT_TLS)
-    nxt_router_tlssock_t         *tls;
-#endif
 #if (NXT_HAVE_NJS)
     nxt_router_js_module_t       *js_module;
 #endif
@@ -3202,15 +3164,7 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
     }
 
 #if (NXT_TLS)
-    qlk = nxt_queue_last(&tmcf->tls);
-
-    if (qlk != nxt_queue_head(&tmcf->tls)) {
-        nxt_queue_remove(qlk);
-
-        tls = nxt_queue_link_data(qlk, nxt_router_tlssock_t, link);
-
-        nxt_cert_store_get(task, &tls->name, tmcf->mem_pool,
-                           nxt_router_tls_rpc_handler, tls);
+    if (nxt_router_tls_cert_next(task, tmcf)) {
         return;
     }
 #endif
@@ -3281,7 +3235,7 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
 #if (NXT_TLS)
     /* The configuration can no longer be rejected. */
-    nxt_router_conf_seq++;
+    nxt_router_tls_conf_applied();
 #endif
 
     nxt_queue_add(&router->sockets, &updating_sockets);
@@ -3489,8 +3443,8 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
      * them: the listen joints are posted to the engines only on success.
      * The confs in keeping_sockets are the old ones and stay in use.
      */
-    nxt_router_conf_error_tls(task, &creating_sockets);
-    nxt_router_conf_error_tls(task, &updating_sockets);
+    nxt_router_tls_conf_abort(task, &creating_sockets);
+    nxt_router_tls_conf_abort(task, &updating_sockets);
 #endif
 
     /* The njs VM is not in the pool. */
@@ -3502,34 +3456,6 @@ nxt_router_conf_error(nxt_task_t *task, nxt_router_temp_conf_t *tmcf)
 
     nxt_mp_release(tmcf->mem_pool);
 }
-
-
-#if (NXT_TLS)
-
-static void
-nxt_router_conf_error_tls(nxt_task_t *task, nxt_queue_t *sockets)
-{
-    nxt_queue_link_t   *qlk;
-    nxt_socket_conf_t  *skcf;
-
-    for (qlk = nxt_queue_first(sockets);
-         qlk != nxt_queue_tail(sockets);
-         qlk = nxt_queue_next(qlk))
-    {
-        skcf = nxt_queue_link_data(qlk, nxt_socket_conf_t, link);
-
-        /*
-         * A conf without a bundle failed before its first context.  A
-         * bundle whose server_init() failed has a NULL context, and
-         * SSL_CTX_free(NULL) does nothing.
-         */
-        if (skcf->tls != NULL && skcf->tls->bundle != NULL) {
-            skcf->tls->lib->server_free(task, skcf->tls);
-        }
-    }
-}
-
-#endif
 
 
 static void
@@ -3884,11 +3810,6 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_port_t                  *port;
     nxt_router_t                *router;
     nxt_app_joint_t             *app_joint;
-#if (NXT_TLS)
-    double                      timeout;
-    nxt_tls_init_t              *tls_init;
-    nxt_conf_value_t            *certificate;
-#endif
 #if (NXT_HAVE_NJS)
     nxt_conf_value_t            *js_module;
 #endif
@@ -3916,21 +3837,6 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     static const nxt_str_t  listeners_path = nxt_string("/listeners");
     static const nxt_str_t  routes_path = nxt_string("/routes");
     static const nxt_str_t  access_log_path = nxt_string("/access_log");
-#if (NXT_TLS)
-#if (NXT_HAVE_TLS_MODULE)
-    static const nxt_str_t  tls_path = nxt_string("/tls");
-#endif
-    static const nxt_str_t  certificate_path = nxt_string("/tls/certificate");
-    static const nxt_str_t  conf_commands_path =
-                                nxt_string("/tls/conf_commands");
-    static const nxt_str_t  conf_cache_path =
-                                nxt_string("/tls/session/cache_size");
-    static const nxt_str_t  conf_timeout_path =
-                                nxt_string("/tls/session/timeout");
-    static const nxt_str_t  conf_tickets = nxt_string("/tls/session/tickets");
-    static const nxt_str_t  conf_ticket_lifetime_path =
-                                nxt_string("/tls/session/ticket_lifetime");
-#endif
 #if (NXT_HAVE_NJS)
     static const nxt_str_t  js_module_path = nxt_string("/settings/js_module");
 #endif
@@ -4297,31 +4203,14 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             }
 
 #if (NXT_HAVE_TLS_MODULE)
-            /*
-             * The controller refuses "tls" without a TLS module, but not in
-             * a stored configuration.  Such a listener is not opened: it
-             * must not answer without TLS, and it must not stop the others.
-             *
-             * This holds for a configuration that the controller restores
-             * after its own start or a start of the router.  A change from a
-             * client is refused: the controller loads the module on its own,
-             * so it can have one when a router that started later has none.
-             * It must not report success for a listener that is not open.
-             */
-            if (nxt_slow_path(task->thread->runtime->tls == NULL
-                              && nxt_conf_get_path(listener, &tls_path)
-                                 != NULL))
-            {
-                if (!tmcf->restored) {
-                    nxt_alert(task, "listener \"%V\" has \"tls\", but the "
-                              "TLS module is not loaded", &name);
-                    goto fail;
+            ret = nxt_router_tls_listener(task, tmcf, listener, &name);
+
+            if (nxt_slow_path(ret != NXT_OK)) {
+                if (ret == NXT_DECLINED) {
+                    continue;
                 }
 
-                nxt_alert(task, "listener \"%V\" has \"tls\", but the TLS "
-                          "module is not loaded: the listener is not opened",
-                          &name);
-                continue;
+                goto fail;
             }
 #endif
 
@@ -4422,68 +4311,9 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
             }
 
 #if (NXT_TLS)
-            certificate = nxt_conf_get_path(listener, &certificate_path);
-
-            if (certificate != NULL) {
-                tls_init = nxt_mp_zget(tmcf->mem_pool, sizeof(nxt_tls_init_t));
-                if (nxt_slow_path(tls_init == NULL)) {
-                    return NXT_ERROR;
-                }
-
-                tls_init->cache_size = 0;
-                tls_init->timeout = 300;
-                tls_init->sid_ctx_certificate = 1;
-
-                value = nxt_conf_get_path(listener, &conf_cache_path);
-                if (value != NULL) {
-                    tls_init->cache_size = nxt_conf_get_number(value);
-                }
-
-                value = nxt_conf_get_path(listener, &conf_timeout_path);
-                if (value != NULL) {
-                    timeout = nxt_conf_get_number(value);
-
-                    /* It must fit in "long" and in a TLS 1.2 ticket. */
-                    if (timeout > NXT_INT32_T_MAX) {
-                        nxt_log(task, NXT_LOG_WARN, "listener \"%V\": the TLS "
-                                "session \"timeout\" is too large, %d is used",
-                                &name, NXT_INT32_T_MAX);
-
-                        timeout = NXT_INT32_T_MAX;
-                    }
-
-                    tls_init->timeout = timeout;
-                }
-
-                tls_init->conf_cmds = nxt_conf_get_path(listener,
-                                                        &conf_commands_path);
-
-                tls_init->tickets_conf = nxt_conf_get_path(listener,
-                                                           &conf_tickets);
-
-                tls_init->ticket_lifetime = 0;
-                tls_init->listener = name;
-                tls_init->conf_seq = nxt_router_conf_seq;
-
-                value = nxt_conf_get_path(listener,
-                                          &conf_ticket_lifetime_path);
-                if (value != NULL) {
-                    tls_init->ticket_lifetime = nxt_conf_get_number(value);
-                }
-
-                n = nxt_conf_array_elements_count_or_1(certificate);
-
-                for (i = 0; i < n; i++) {
-                    value = nxt_conf_get_array_element_or_itself(certificate,
-                                                                 i);
-                    nxt_assert(value != NULL);
-
-                    ret = nxt_router_conf_tls_insert(tmcf, value, skcf,
-                                                     tls_init, i == 0);
-                    if (nxt_slow_path(ret != NXT_OK)) {
-                        goto fail;
-                    }
-                }
+            ret = nxt_router_tls_conf(task, tmcf, &name, listener, skcf);
+            if (nxt_slow_path(ret != NXT_OK)) {
+                goto fail;
             }
 #endif
 
@@ -4627,34 +4457,6 @@ fail:
 
     return NXT_ERROR;
 }
-
-
-#if (NXT_TLS)
-
-static nxt_int_t
-nxt_router_conf_tls_insert(nxt_router_temp_conf_t *tmcf,
-    nxt_conf_value_t *value, nxt_socket_conf_t *skcf,
-    nxt_tls_init_t *tls_init, nxt_bool_t last)
-{
-    nxt_router_tlssock_t  *tls;
-
-    tls = nxt_mp_get(tmcf->mem_pool, sizeof(nxt_router_tlssock_t));
-    if (nxt_slow_path(tls == NULL)) {
-        return NXT_ERROR;
-    }
-
-    tls->tls_init = tls_init;
-    tls->socket_conf = skcf;
-    tls->temp_conf = tmcf;
-    tls->last = last;
-    nxt_conf_get_string(value, &tls->name);
-
-    nxt_queue_insert_tail(&tmcf->tls, &tls->link);
-
-    return NXT_OK;
-}
-
-#endif
 
 
 #if (NXT_HAVE_NJS)
@@ -5422,94 +5224,6 @@ nxt_router_listen_socket_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
     nxt_router_conf_error(task, tmcf);
 }
-
-
-#if (NXT_TLS)
-
-static void
-nxt_router_tls_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    void *data)
-{
-    nxt_mp_t                *mp;
-    nxt_int_t               ret;
-    nxt_tls_conf_t          *tlscf;
-    nxt_router_tlssock_t    *tls;
-    nxt_tls_bundle_conf_t   *bundle;
-    nxt_router_temp_conf_t  *tmcf;
-
-    nxt_debug(task, "tls rpc handler");
-
-    tls = data;
-    tmcf = tls->temp_conf;
-
-    if (msg == NULL || msg->port_msg.type == _NXT_PORT_MSG_RPC_ERROR) {
-        goto fail;
-    }
-
-    mp = tmcf->router_conf->mem_pool;
-
-    if (tls->socket_conf->tls == NULL) {
-        tlscf = nxt_mp_zget(mp, sizeof(nxt_tls_conf_t));
-        if (nxt_slow_path(tlscf == NULL)) {
-            goto fail;
-        }
-
-        /*
-         * The core selects the TLS backend, so the core links the
-         * configuration to its table.  The connection entry point is
-         * reached through this table, not through a pointer the backend
-         * stores on the configuration.
-         */
-        tlscf->lib = task->thread->runtime->tls;
-        tlscf->no_wait_shutdown = 1;
-        tls->socket_conf->tls = tlscf;
-
-    } else {
-        tlscf = tls->socket_conf->tls;
-    }
-
-    tls->tls_init->conf = tlscf;
-
-    /*
-     * The error path frees bundle->ctx of every bundle in the chain, so
-     * the bundle must not hold a garbage pointer before server_init()
-     * sets it.
-     */
-    bundle = nxt_mp_zget(mp, sizeof(nxt_tls_bundle_conf_t));
-    if (nxt_slow_path(bundle == NULL)) {
-        goto fail;
-    }
-
-    if (nxt_slow_path(nxt_str_dup(mp, &bundle->name, &tls->name) == NULL)) {
-        goto fail;
-    }
-
-    /*
-     * The bundle owns the descriptor now.  server_init() closes it on
-     * every path and sets bundle->chain_file to -1.
-     */
-    bundle->chain_file = msg->fd[0];
-    msg->fd[0] = -1;
-
-    bundle->next = tlscf->bundle;
-    tlscf->bundle = bundle;
-
-    ret = task->thread->runtime->tls->server_init(task, mp, tls->tls_init,
-                                                  tls->last);
-    if (nxt_slow_path(ret != NXT_OK)) {
-        goto fail;
-    }
-
-    nxt_work_queue_add(&task->thread->engine->fast_work_queue,
-                       nxt_router_conf_apply, task, tmcf, NULL);
-    return;
-
-fail:
-
-    nxt_router_conf_error(task, tmcf);
-}
-
-#endif
 
 
 static void
@@ -7164,14 +6878,7 @@ nxt_router_conf_release(nxt_task_t *task, nxt_socket_conf_joint_t *joint)
     nxt_thread_spin_unlock(lock);
 
 #if (NXT_TLS)
-    /*
-     * The TLS configuration is allocated from rtcf->mem_pool.  Free it
-     * before the reference to rtcf is dropped: after that another thread
-     * may destroy the pool.
-     */
-    if (skcf->tls != NULL) {
-        skcf->tls->lib->server_free(task, skcf->tls);
-    }
+    nxt_router_tls_release(task, skcf);
 #endif
 
     nxt_thread_spin_lock(lock);
