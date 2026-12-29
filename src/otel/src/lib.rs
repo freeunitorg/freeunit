@@ -270,7 +270,20 @@ impl<E: SdkSpanExporter> SdkSpanExporter for FailureTrackingExporter<E> {
     }
 }
 
-/// Whether the endpoint names this host: "localhost", 127.0.0.0/8 or [::1].
+/// The endpoint the exporter will use. It takes an empty one from the
+/// environment, or falls back to the collector on localhost.
+fn effective_endpoint(endpoint: &str) -> String {
+    if !endpoint.is_empty() {
+        return endpoint.to_string();
+    }
+
+    ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "http://localhost:4318".to_string())
+}
+
+/// Whether the endpoint names this host: "localhost" or a loopback address.
 fn is_loopback_endpoint(endpoint: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
         return false;
@@ -282,8 +295,29 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
 
     let ip = host.trim_start_matches('[').trim_end_matches(']');
 
-    host == "localhost"
-        || ip.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())
+    host.trim_end_matches('.') == "localhost"
+        || ip
+            .parse::<IpAddr>()
+            .is_ok_and(|addr| addr.to_canonical().is_loopback())
+}
+
+/// Which redirects the client of the exporter follows.
+///
+/// Only 307 and 308 keep the POST and its body. reqwest follows 301, 302 and
+/// 303 with a GET, so a 200 there would count lost spans as sent; they are
+/// left to fail the export. The client of a loopback collector follows only
+/// to a loopback address: it has no proxy and must not reach another host.
+fn redirect_policy(loopback: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if matches!(attempt.status().as_u16(), 307 | 308)
+            && attempt.previous().len() <= 10
+            && (!loopback || is_loopback_endpoint(attempt.url().as_str()))
+        {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// Build the HTTP client of the exporter.
@@ -293,9 +327,13 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
 /// one, so such a collector is always reached directly. `no_proxy` still
 /// controls the other collectors.
 fn build_http_client(endpoint: &str) -> Result<reqwest::blocking::Client, String> {
-    let mut client = reqwest::blocking::Client::builder().timeout(EXPORT_TIMEOUT);
+    let loopback = is_loopback_endpoint(endpoint);
 
-    if is_loopback_endpoint(endpoint) {
+    let mut client = reqwest::blocking::Client::builder()
+        .timeout(EXPORT_TIMEOUT)
+        .redirect(redirect_policy(loopback));
+
+    if loopback {
         client = client.no_proxy();
     }
 
@@ -311,7 +349,7 @@ fn build_http_client(endpoint: &str) -> Result<reqwest::blocking::Client, String
 /// retries would hold the queue while the collector fails. A failed batch is
 /// counted as failed in /status and dropped.
 fn build_http_exporter(endpoint: String) -> Result<SpanExporter, String> {
-    let client = build_http_client(&endpoint)?;
+    let client = build_http_client(&effective_endpoint(&endpoint))?;
 
     SpanExporter::builder()
         .with_http()
@@ -932,8 +970,8 @@ mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, MutexGuard};
     use std::time::Instant;
 
@@ -944,6 +982,8 @@ mod tests {
             "http://127.1.2.3/v1/traces",
             "http://localhost:4318/v1/traces",
             "http://LOCALHOST:4318/v1/traces",
+            "http://localhost.:4318/v1/traces",
+            "http://[::ffff:127.0.0.1]:4318/v1/traces",
             "http://[::1]:4318/v1/traces",
         ] {
             assert!(is_loopback_endpoint(url), "{url}");
@@ -953,6 +993,7 @@ mod tests {
             "http://collector:4318/v1/traces",
             "http://localhost.example/v1/traces",
             "http://10.0.0.1:4318/v1/traces",
+            "http://[::ffff:10.0.0.1]:4318/v1/traces",
             "http://[2001:db8::1]:4318/v1/traces",
             "not a url",
         ] {
@@ -1339,49 +1380,146 @@ mod tests {
         assert_eq!(v, 0);
     }
 
-    /// Answer each connection with an empty 200 and count them.
-    fn count_requests() -> (u16, Arc<AtomicU64>) {
+    /// The method of each request and the length of the body it brought.
+    type Requests = Arc<Mutex<Vec<(String, usize)>>>;
+
+    /// Read a whole request, so that the answer does not reset the connection.
+    fn read_request(stream: &mut TcpStream) -> (String, usize) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut method = String::new();
+        let mut length = 0;
+
+        while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+            if method.is_empty() {
+                method = line.split(' ').next().unwrap_or("").to_string();
+            } else if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+
+            line.clear();
+        }
+
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            length = 0;
+        }
+
+        (method, length)
+    }
+
+    /// Answer each connection with `response` and record the requests.
+    fn serve(response: String) -> (u16, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let count = Arc::new(AtomicU64::new(0));
-        let counter = count.clone();
+        let requests = Requests::default();
+        let log = requests.clone();
 
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let _ = stream.read(&mut [0; 4096]);
+                let request = read_request(&mut stream);
 
-                counter.fetch_add(1, Ordering::SeqCst);
+                log.lock().unwrap().push(request);
 
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
-                      Connection: close\r\n\r\n",
-                );
+                let _ = stream.write_all(response.as_bytes());
             }
         });
 
-        (port, count)
+        (port, requests)
+    }
+
+    fn response(status: &str, headers: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    /// The number of requests, each of which must be a POST with a body.
+    fn posts(requests: &Requests) -> usize {
+        let requests = requests.lock().unwrap();
+
+        for (method, length) in requests.iter() {
+            assert_eq!(method, "POST");
+            assert!(*length > 0, "a POST without a body");
+        }
+
+        requests.len()
+    }
+
+    /// Send one span through the exporter.
+    fn export_one(exporter: SpanExporter) {
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .with_sampler(Sampler::AlwaysOn)
+            .build();
+
+        provider.tracer(TRACER_NAME).start(SPAN_NAME).end();
+
+        let _ = provider.shutdown();
     }
 
     #[test]
     fn loopback_collector_is_reached_without_the_proxy() {
-        const VARS: [&str; 4] = ["http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"];
+        // REQUEST_METHOD makes reqwest ignore HTTP_PROXY, as under CGI.
+        const VARS: [&str; 7] = [
+            "http_proxy",
+            "HTTP_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+            "REQUEST_METHOD",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+        ];
 
         // The other tests that build a client hold this lock too.
         let _serial = serial();
 
-        let (collector_port, collector) = count_requests();
-        let (proxy_port, proxy) = count_requests();
+        let remote = "http://collector.invalid/v1/traces";
+        let excluded = "http://excluded.invalid/v1/traces";
+        let (collector_port, collector) = serve(response("200 OK", ""));
+        let (traces_port, traces) = serve(response("200 OK", ""));
+        let (proxy_port, proxy) = serve(response("200 OK", ""));
+
+        // 0.0.0.0 reaches the collector, but is not a loopback address.
+        let redirect = |status: &str, host: &str| {
+            let location =
+                format!("Location: http://{host}:{collector_port}/moved\r\n");
+
+            serve(response(status, &location))
+        };
+        let (moved_port, moved) = redirect("307 Temporary Redirect", "127.0.0.1");
+        let (away_port, away) = redirect("307 Temporary Redirect", "0.0.0.0");
+        let (found_port, found) = redirect("302 Found", "127.0.0.1");
 
         let saved = VARS.map(std::env::var_os);
         for var in VARS {
             std::env::remove_var(var);
         }
         std::env::set_var("http_proxy", format!("http://127.0.0.1:{proxy_port}"));
+        std::env::set_var("no_proxy", "excluded.invalid");
 
-        let local = format!("http://127.0.0.1:{collector_port}/v1/traces");
-        let remote = "http://collector.invalid/v1/traces";
-        let clients = (build_http_client(&local), build_http_client(remote));
+        let local = format!("http://127.0.0.1:{collector_port}");
+        let direct = build_http_exporter(format!("{local}/v1/traces"));
+        let proxied = build_http_exporter(remote.to_string());
+        let no_proxy = build_http_exporter(excluded.to_string());
+        let [to_local, to_other, to_found] = [moved_port, away_port, found_port]
+            .map(|port| build_http_exporter(format!("http://127.0.0.1:{port}/")));
+
+        // An empty endpoint: the exporter takes it from the environment.
+        std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", &local);
+        let from_env = build_http_exporter(String::new());
+
+        // The variable for traces wins over the general one.
+        std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", remote);
+        std::env::set_var(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            format!("http://127.0.0.1:{traces_port}/v1/traces"),
+        );
+        let from_traces_env = build_http_exporter(String::new());
 
         for (var, value) in VARS.iter().zip(saved) {
             match value {
@@ -1390,13 +1528,37 @@ mod tests {
             }
         }
 
-        clients.0.unwrap().post(&local).send().unwrap();
-        assert_eq!(collector.load(Ordering::SeqCst), 1);
-        assert_eq!(proxy.load(Ordering::SeqCst), 0);
+        let sent = || {
+            [&collector, &traces, &proxy, &moved, &away, &found].map(posts)
+        };
+
+        export_one(direct.unwrap());
+        assert_eq!(sent(), [1, 0, 0, 0, 0, 0]);
+
+        export_one(from_env.unwrap());
+        assert_eq!(sent(), [2, 0, 0, 0, 0, 0]);
+
+        export_one(from_traces_env.unwrap());
+        assert_eq!(sent(), [2, 1, 0, 0, 0, 0]);
 
         // The variable was in effect: another collector goes to the proxy.
-        clients.1.unwrap().post(remote).send().unwrap();
-        assert_eq!(proxy.load(Ordering::SeqCst), 1);
+        export_one(proxied.unwrap());
+        assert_eq!(sent(), [2, 1, 1, 0, 0, 0]);
+
+        // no_proxy still excludes a collector from the proxy.
+        export_one(no_proxy.unwrap());
+        assert_eq!(sent(), [2, 1, 1, 0, 0, 0]);
+
+        export_one(to_local.unwrap());
+        assert_eq!(sent(), [3, 1, 1, 1, 0, 0]);
+
+        // Not followed: the collector gets nothing more.
+        export_one(to_other.unwrap());
+        assert_eq!(sent(), [3, 1, 1, 1, 1, 0]);
+
+        // A 302 would turn the POST into a GET without the spans.
+        export_one(to_found.unwrap());
+        assert_eq!(sent(), [3, 1, 1, 1, 1, 1]);
     }
 
     #[test]
