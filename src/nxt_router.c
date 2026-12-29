@@ -7501,6 +7501,28 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             goto fail;
         }
 
+        if (r->websocket_handshake
+            && r->status == NXT_HTTP_SWITCHING_PROTOCOLS)
+        {
+            /*
+             * The session is counted below on the main port of the worker
+             * that holds the request.  No worker holds it before the
+             * acknowledgement, and the last message of a request has
+             * released it above.  Checked here, while "fail:" can still put
+             * r->last back.
+             */
+            app_port = req_rpc_data->app_port;
+
+            if (nxt_slow_path(app_port == NULL
+                              || app_port->id == NXT_SHARED_PORT_ID))
+            {
+                nxt_alert(task, "process %PI sent an upgrade before the "
+                          "acknowledgement of the request or in the last "
+                          "message of the response", msg->port_msg.pid);
+                goto fail;
+            }
+        }
+
         if (nxt_buf_mem_used_size(&b->mem) == 0) {
             next = b->next;
             b->next = NULL;
