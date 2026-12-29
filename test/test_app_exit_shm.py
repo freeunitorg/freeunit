@@ -23,6 +23,7 @@ from packaging import version
 
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.websockets import ApplicationWebsocket
+from unit.option import option
 from unit.utils import waitforfiles
 
 prerequisites = {
@@ -174,26 +175,39 @@ def test_app_exit_shm_requests(count):
 
 def test_app_exit_shm_websocket():
     client = ApplicationPython(load_module='asgi')
-    client.load('websockets/stall', name=APP, processes=1)
+    gate = f'{option.temp_dir}/stall-gate'
+
+    # The test kills each process that it holds at the gate.
+    client.load(
+        'websockets/stall',
+        name=APP,
+        processes=1,
+        environment={'UNIT_TEST_STALL_GATE': gate},
+    )
 
     ws = ApplicationWebsocket()
 
-    for _ in range(3):
-        _, sock, _ = ws.upgrade()
+    try:
+        for _ in range(3):
+            _, sock, _ = ws.upgrade()
 
-        # The process does not read the frames after the first one.
-        ws.frame_write(sock, ws.OP_TEXT, 'stall')
+            # The process does not read the frames after the first one.
+            ws.frame_write(sock, ws.OP_TEXT, 'stall')
 
-        for _ in range(10):
-            ws.frame_write(sock, ws.OP_TEXT, 'x' * 20000)
+            for _ in range(10):
+                ws.frame_write(sock, ws.OP_TEXT, 'x' * 20000)
 
-        assert _wait_busy(lambda busy: busy >= 20) >= 20, 'frames are sent'
+            assert _wait_busy(lambda busy: busy >= 20) >= 20, 'frames are sent'
 
-        os.kill(_pid('application'), signal.SIGKILL)
+            os.kill(_pid('application'), signal.SIGKILL)
 
-        assert _wait_busy(lambda busy: busy == 0) == 0, 'released'
+            assert _wait_busy(lambda busy: busy == 0) == 0, 'released'
 
-        sock.close()
+            sock.close()
+
+    finally:
+        # Always release: a failed assert must not leave a process held.
+        Path(gate + '.release').touch()
 
 
 def test_app_exit_shm_live_process():
