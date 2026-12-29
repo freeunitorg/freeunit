@@ -36,7 +36,6 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     nxt_uint_t         family;
     nxt_socket_t       s;
     nxt_thread_t       *thr;
-    nxt_runtime_t      *rt;
     nxt_sockaddr_t     *sa;
     nxt_file_access_t  access;
 #if (NXT_HAVE_UNIX_DOMAIN)
@@ -122,8 +121,7 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
 
 #endif
 
-    rt = thr->runtime;
-    access = (rt->control_mode > 0 ? rt->control_mode : 0600) & 0777;
+    access = (ls->mode > 0 ? ls->mode : 0600) & 0777;
 
     /*
      * bind() creates the file of a Unix socket with this mode.  The mask
@@ -150,11 +148,7 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
     if (family == AF_UNIX && sa->u.sockaddr_un.sun_path[0] != '\0') {
         name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
 
-        /* The ids were resolved once, in nxt_runtime_controller_socket(). */
-        if (nxt_file_socket_access(name, access, rt->control_uid,
-                                   rt->control_gid)
-            != NXT_OK)
-        {
+        if (nxt_file_socket_access(name, access, ls->uid, ls->gid) != NXT_OK) {
             goto listen_fail;
         }
     }

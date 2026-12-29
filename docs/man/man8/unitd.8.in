@@ -34,6 +34,10 @@
 .Op Fl Fl control-mode Ar mode
 .Op Fl Fl control-user Ar user
 .Op Fl Fl control-group Ar group
+.Op Fl Fl status Ar socket
+.Op Fl Fl status-mode Ar mode
+.Op Fl Fl status-user Ar user
+.Op Fl Fl status-group Ar group
 .Op Fl Fl config Ar file
 .Op Fl Fl group Ar name
 .Op Fl Fl user Ar name
@@ -110,6 +114,27 @@ and can bind the name while
 does not run.
 Where untrusted local processes share the namespace, prefer a socket file
 in a directory that only trusted users can write.
+.It Fl Fl status Ar socket
+Opens a second, read-only control API socket in IPv4, IPv6,
+or UNIX-domain format.
+It serves only
+.Ql GET /status
+and its subpaths.
+It is not opened by default, and
+.Fl Fl control Cm none
+does not disable it.
+.It Fl Fl status-mode Ar mode
+Sets the permission of the UNIX-domain status socket; the default is 0600.
+.It Fl Fl status-user Ar user
+Sets the owner of the UNIX-domain status socket.
+.It Fl Fl status-group Ar group
+Sets the group of the UNIX-domain status socket.
+.Pp
+The status socket does not check peer credentials: its permissions (or
+network reachability) are the only access control, so it cannot be an
+abstract UNIX-domain socket.
+It serves at most 16 connections at a time, and a client has 5 seconds to
+send its request.
 .It Fl Fl config Ar file
 Loads the configuration from
 .Ar file

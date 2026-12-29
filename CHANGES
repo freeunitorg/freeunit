@@ -47,6 +47,13 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Feature: a read-only status socket. The new "--status" option opens a
+       second control API socket that serves only "GET /status" and its
+       subpaths. It does not check peer credentials: "--status-mode",
+       "--status-user" and "--status-group" set who can connect. So a
+       process that must not change the configuration, such as a web worker,
+       can read the status.
+
     *) Bugfix: a request with a body in a temporary file could get a 503
        response when the process that took it ended in another request
        before the body came. The application had not seen such a request,

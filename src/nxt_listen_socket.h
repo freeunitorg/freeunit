@@ -18,6 +18,11 @@ typedef struct {
 
     nxt_sockaddr_t            *sockaddr;
 
+    /* The file of a Unix socket: nxt_listen_socket_create() sets them. */
+    mode_t                    mode;                /* 0: the default, 0600 */
+    nxt_uid_t                 uid;                 /* -1: not changed */
+    nxt_gid_t                 gid;                 /* -1: not changed */
+
     uint32_t                  count;
 
     uint8_t                   flags;
