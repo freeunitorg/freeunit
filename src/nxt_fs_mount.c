@@ -152,10 +152,6 @@ nxt_fs_mount(nxt_task_t *task, nxt_fs_mount_t *mnt, int dst_fd)
         if (mnt->flags & NXT_FS_FLAGS_NOTIME) {
             flags |= MNT_NOATIME;
         }
-
-        if (mnt->flags & NXT_FS_FLAGS_RDONLY) {
-            flags |= MNT_RDONLY;
-        }
     }
 
     iov[0].iov_base = (void *) "fstype";

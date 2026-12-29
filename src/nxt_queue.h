@@ -151,31 +151,6 @@ typedef struct {
 
 
 /*
- * Split the queue "queue" starting at the element "link",
- * the "tail" is the new tail queue.
- */
-
-#define nxt_queue_split(queue, link, tail)                                    \
-    do {                                                                      \
-        (tail)->head.prev = (queue)->head.prev;                               \
-        (tail)->head.prev->next = &(tail)->head;                              \
-        (tail)->head.next = (link);                                           \
-        (queue)->head.prev = (link)->prev;                                    \
-        (queue)->head.prev->next = &(queue)->head;                            \
-        (link)->prev = &(tail)->head;                                         \
-    } while (0)
-
-
-/* Truncate the queue "queue" starting at element "link". */
-
-#define nxt_queue_truncate(queue, link)                                       \
-    do {                                                                      \
-        (queue)->head.prev = (link)->prev;                                    \
-        (queue)->head.prev->next = &(queue)->head;                            \
-    } while (0)
-
-
-/*
  * Add the queue "tail" to the queue "queue".
  * If the queue "tail" is intended to be reused again,
  * it must be initiated with nxt_queue_init(tail).

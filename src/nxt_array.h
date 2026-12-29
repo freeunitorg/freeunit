@@ -39,10 +39,6 @@ NXT_EXPORT nxt_array_t *nxt_array_copy(nxt_mp_t *mp, nxt_array_t *dst,
     nxt_pointer_to((array)->elts, (array)->size * ((array)->nelts - 1))
 
 
-#define nxt_array_reset(array)                                                \
-    (array)->nelts = 0;
-
-
 #define nxt_array_is_empty(array)                                             \
     ((array)->nelts == 0)
 

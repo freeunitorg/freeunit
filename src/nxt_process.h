@@ -292,8 +292,6 @@ nxt_int_t nxt_process_init_start(nxt_task_t *task, nxt_process_init_t init);
 nxt_int_t nxt_process_start(nxt_task_t *task, nxt_process_t *process);
 nxt_process_type_t nxt_process_type(nxt_process_t *process);
 
-void nxt_process_use(nxt_task_t *task, nxt_process_t *process, int i);
-
 void nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process);
 
 void nxt_process_quit(nxt_task_t *task, nxt_uint_t exit_status);

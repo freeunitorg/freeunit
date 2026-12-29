@@ -56,9 +56,6 @@ NXT_EXPORT void nxt_free(void *p);
 #define nxt_malloc_usable_size(p, size)                                       \
     size = malloc_usable_size(p)
 
-#define nxt_malloc_cutback(cutback, size)                                     \
-    size = ((cutback) && size > 127 * 1024) ? size - 32 : size
-
 #elif (NXT_FREEBSD)
 
 /*
@@ -81,8 +78,6 @@ NXT_EXPORT void nxt_free(void *p);
 #define nxt_malloc_usable_size(p, size)                                       \
     size = malloc_usable_size(p)
 
-#define nxt_malloc_cutback(cutback, size)
-
 #endif
 
 #elif (NXT_HAVE_MALLOC_GOOD_SIZE)
@@ -101,13 +96,9 @@ NXT_EXPORT void nxt_free(void *p);
 #define nxt_malloc_usable_size(p, size)                                       \
     size = malloc_good_size(size)
 
-#define nxt_malloc_cutback(cutback, size)
-
 #else
 
 #define nxt_malloc_usable_size(p, size)
-
-#define nxt_malloc_cutback(cutback, size)
 
 #endif
 
