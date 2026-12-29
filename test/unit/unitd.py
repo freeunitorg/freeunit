@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from unit.http import HTTP1
+from unit.log import Log
 from unit.option import option
 from unit.utils import public_dir
 
@@ -109,6 +110,7 @@ class Unitd:
             pytest.skip('could not find unitd')
 
         self.dir = tempfile.mkdtemp(prefix='unit-test-unitd-')
+        Log.temp_dirs.append(self.dir)
         public_dir(self.dir)
 
         self.log = f'{self.dir}/unit.log'
