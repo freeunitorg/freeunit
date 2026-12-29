@@ -35,7 +35,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 use std::{ptr, slice};
 
@@ -44,7 +44,19 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_QUEUE_SIZE: usize = 4096;
 const SERVICE_NAME: &str = "FreeUnit";
 const TRACER_NAME: &str = "FreeUnit";
-const SPAN_NAME: &str = "request";
+/// The span name until the request method is known, and the name for a
+/// method that is reported as "_OTHER".
+const SPAN_NAME: &str = "HTTP";
+
+/// The methods of RFC 9110, PATCH (RFC 5789) and QUERY (RFC 10008), which
+/// the semantic conventions name as known.
+const KNOWN_METHODS: [&str; 10] = [
+    "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE",
+    "PATCH", "QUERY",
+];
+
+/// Replaces KNOWN_METHODS with a comma-separated list, when it is set.
+const KNOWN_METHODS_ENV: &str = "OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS";
 
 const NXT_LOG_ERR: nxt_uint_t = 1;
 
@@ -76,7 +88,6 @@ const NXT_OTEL_SHUTDOWN_FAILED: u8 = 2;
 /// "network.protocol.version"/"user_agent.original". "unit.application.*" are
 /// FreeUnit-specific: a reverse proxy can't know the served app, but Unit can.
 static ATTR_KEYS: [Key; NXT_OTEL_ATTR_MAX] = [
-    Key::from_static_str("http.request.method"),
     Key::from_static_str("url.path"),
     Key::from_static_str("url.scheme"),
     Key::from_static_str("network.protocol.version"),
@@ -90,7 +101,7 @@ static ATTR_KEYS: [Key; NXT_OTEL_ATTR_MAX] = [
 ];
 
 /// Must equal `NXT_OTEL_ATTR_MAX` in `src/nxt_otel.h`.
-const NXT_OTEL_ATTR_MAX: usize = 11;
+const NXT_OTEL_ATTR_MAX: usize = 10;
 
 /// Attribute values Unit knows at compile time, interned as `&'static str`.
 ///
@@ -100,7 +111,7 @@ const NXT_OTEL_ATTR_MAX: usize = 11;
 /// `nxt_otel_attr_t::ival` with `NXT_OTEL_ATTR_TYPE_STATIC`, so the values that
 /// do not vary per request -- the scheme, the protocol version and the
 /// application type -- cost no allocation at all.  Values that do vary (path,
-/// method, user agent, addresses, application name) keep the owned path.
+/// user agent, addresses, application name) keep the owned path.
 ///
 /// The order is the contract with `nxt_otel_value_id_t` in `src/nxt_otel.h`,
 /// exactly as ATTR_KEYS is with `nxt_otel_attr_id_t`: add to the end, and add
@@ -424,6 +435,38 @@ pub unsafe extern "C" fn nxt_otel_rs_uninit() {
     nxt_otel_rs_shutdown_tracer();
 }
 
+/// The resource of the spans.  "service.name" is "FreeUnit" unless
+/// OTEL_SERVICE_NAME or OTEL_RESOURCE_ATTRIBUTES sets it.
+///
+/// The SDK reads both variables, but if both set "service.name" it takes the
+/// second one.  The specification gives OTEL_SERVICE_NAME precedence, so that
+/// name is set here.
+fn resource() -> Resource {
+    let builder = Resource::builder();
+
+    if let Some(name) = std::env::var("OTEL_SERVICE_NAME")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        return builder.with_service_name(name).build();
+    }
+
+    if std::env::var("OTEL_RESOURCE_ATTRIBUTES").is_ok_and(|v| names_service(&v)) {
+        return builder.build();
+    }
+
+    builder.with_service_name(SERVICE_NAME).build()
+}
+
+/// Whether an OTEL_RESOURCE_ATTRIBUTES value sets "service.name".
+fn names_service(attributes: &str) -> bool {
+    attributes.split(',').any(|pair| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            key.trim() == "service.name" && !value.trim().is_empty()
+        })
+    })
+}
+
 /// Initialise the global tracer provider for OTLP export.
 ///
 /// `protocol` selects the transport: `"http"` or `"grpc"`; anything else is
@@ -491,9 +534,7 @@ pub unsafe extern "C" fn nxt_otel_rs_init(
 
     let provider = SdkTracerProvider::builder()
         .with_span_processor(processor)
-        .with_resource(
-            Resource::builder().with_service_name(SERVICE_NAME).build(),
-        )
+        .with_resource(resource())
         // ParentBased honours an upstream sampling decision carried in
         // traceparent; falls back to ratio sampling for new roots.
         .with_sampler(Sampler::ParentBased(Box::new(
@@ -656,6 +697,165 @@ unsafe fn attr_key_value(
     Some((key, value))
 }
 
+/// The known methods, when the environment replaces the default list.
+fn known_methods_override() -> Option<&'static [String]> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+
+    LIST.get_or_init(|| {
+        std::env::var(KNOWN_METHODS_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.split(',')
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            })
+    })
+    .as_deref()
+}
+
+/// The method as a known one, or None.  Methods are case-sensitive.  The
+/// result is static, so it costs no allocation.
+fn known_method(
+    method: &str,
+    list: Option<&'static [String]>,
+) -> Option<&'static str> {
+    match list {
+        None => KNOWN_METHODS.iter().copied().find(|m| *m == method),
+        Some(list) => list.iter().map(String::as_str).find(|m| *m == method),
+    }
+}
+
+/// The query with every value replaced by "REDACTED".
+///
+/// A query often carries a secret: a signature, a token, a password, a
+/// one-time code.  No list of key names covers what applications call them,
+/// so only the keys are kept.  The text before "=" is kept only when it is
+/// surely a key:
+///
+/// - A parameter with nothing after "=", or with only more "=", can be a bare
+///   base64 secret with its padding.  All of it is replaced, as it is for a
+///   parameter without "=".
+/// - A key with a separator in it, raw or encoded, is not one key: it can hold
+///   the value of another parameter.
+fn redact_query(query: &str) -> String {
+    const REDACTED: &str = "REDACTED";
+    const SEPARATORS: [&str; 10] = [
+        ";", "?", "%26", "%3B", "%3b", "%3D", "%3d", "%3F", "%3f", "%23",
+    ];
+
+    let mut out = String::with_capacity(query.len());
+
+    for (i, param) in query.split('&').enumerate() {
+        if i != 0 {
+            out.push('&');
+        }
+
+        if param.is_empty() {
+            continue;
+        }
+
+        if let Some((key, value)) = param.split_once('=') {
+            if value.bytes().any(|b| b != b'=')
+                && !SEPARATORS.iter().any(|s| key.contains(s))
+            {
+                out.push_str(key);
+                out.push('=');
+            }
+        }
+
+        out.push_str(REDACTED);
+    }
+
+    out
+}
+
+/// The port that a Host header value names, `default` when it names none, or
+/// None when it is not a port number.
+fn host_port(host: &str, default: u16) -> Option<u16> {
+    // The colons of an IPv6 literal are inside the brackets.  Otherwise the
+    // host ends at the first colon, as in nxt_http_validate_host().
+    let rest = match host.rfind(']') {
+        Some(end) => &host[end + 1..],
+        None => host,
+    };
+
+    match rest.split_once(':') {
+        None | Some((_, "")) => Some(default),
+        // u16::from_str() accepts a leading "+".
+        Some((_, port)) if port.starts_with('+') => None,
+        Some((_, port)) => port.parse().ok(),
+    }
+}
+
+/// Set the attributes that come from the request line and the Host header,
+/// and name the span after the method.
+///
+/// `host` is the value of the Host header, or NULL when the request has no
+/// server address; then "server.port" is left out too.  It is also left out
+/// when the header has a port that is not a number.
+///
+/// # Safety
+///
+/// Each `nxt_str_t` pointer is NULL or points at a valid string.
+#[no_mangle]
+pub unsafe extern "C" fn nxt_otel_rs_set_request(
+    trace: *mut BoxedSpan,
+    method: *const nxt_str_t,
+    query: *const nxt_str_t,
+    host: *const nxt_str_t,
+    tls: u8,
+) {
+    if trace.is_null() {
+        return;
+    }
+
+    let span = &mut *trace;
+
+    let text = |s: *const nxt_str_t| {
+        if s.is_null() {
+            String::new()
+        } else {
+            nxt_str_to_string(&*s)
+        }
+    };
+
+    let method = text(method);
+
+    match known_method(&method, known_methods_override()) {
+        Some(known) => {
+            span.update_name(known);
+            span.set_attribute(KeyValue::new("http.request.method", known));
+        }
+        None => {
+            span.set_attribute(KeyValue::new("http.request.method", "_OTHER"));
+
+            // Empty when the request ended before a method was parsed.
+            if !method.is_empty() {
+                span.set_attribute(KeyValue::new(
+                    "http.request.method_original",
+                    method,
+                ));
+            }
+        }
+    }
+
+    let query = text(query);
+
+    if !query.is_empty() {
+        span.set_attribute(KeyValue::new("url.query", redact_query(&query)));
+    }
+
+    if !host.is_null() {
+        let default = if tls != 0 { 443 } else { 80 };
+
+        if let Some(port) = host_port(&text(host), default) {
+            span.set_attribute(KeyValue::new("server.port", i64::from(port)));
+        }
+    }
+}
+
 /// Whether the sampler kept this span.
 ///
 /// C asks once, right after the span is built, and skips the attribute work
@@ -672,14 +872,22 @@ pub unsafe extern "C" fn nxt_otel_rs_is_recording(trace: *mut BoxedSpan) -> u8 {
     (*trace).is_recording() as u8
 }
 
-/// Mark the span as errored. Called by C for 5xx responses so the trace is
-/// flagged `Status::Error` in the collector, matching nginx-otel/Caddy.
+/// Mark the span as errored: a 5xx response, or with `status` 0 a request
+/// that ended before a response.  "error.type" is the status code, or
+/// "aborted".
 #[no_mangle]
-pub unsafe extern "C" fn nxt_otel_rs_set_error(trace: *mut BoxedSpan) {
+pub unsafe extern "C" fn nxt_otel_rs_set_error(trace: *mut BoxedSpan, status: u16) {
     if trace.is_null() {
         return;
     }
 
+    let kind = if status == 0 {
+        Value::from("aborted")
+    } else {
+        Value::from(status.to_string())
+    };
+
+    (*trace).set_attribute(KeyValue::new("error.type", kind));
     (*trace).set_status(Status::error(""));
 }
 
@@ -1097,9 +1305,9 @@ mod tests {
 
     // Ids of nxt_otel_attr_id_t and nxt_otel_value_id_t in src/nxt_otel.h.
     // c_enum_ids_match() checks each one against the C header.
-    const ATTR_SCHEME: u32 = 2;
-    const ATTR_FLAVOR: u32 = 3;
-    const ATTR_APP_TYPE: u32 = 8;
+    const ATTR_SCHEME: u32 = 1;
+    const ATTR_FLAVOR: u32 = 2;
+    const ATTR_APP_TYPE: u32 = 7;
     const VAL_SCHEME_HTTP: i64 = 0;
     const VAL_VERSION_1_1: i64 = 3;
     const VAL_APP_PHP: i64 = 5;
@@ -1207,13 +1415,77 @@ mod tests {
     }
 
     #[test]
+    fn query_values_are_redacted() {
+        for (query, want) in [
+            ("a=1", "a=REDACTED"),
+            ("token=abc&page=2", "token=REDACTED&page=REDACTED"),
+            ("a=b=c;d=e", "a=REDACTED"),
+            ("a=&b", "REDACTED&REDACTED"),
+            // A bare base64 secret with its padding.
+            ("czNjcjN0cw==", "REDACTED"),
+            ("czNjcjN0MTI=&b=1", "REDACTED&b=REDACTED"),
+            // The value of another parameter inside the key.
+            ("s3cr3t;a=1", "REDACTED"),
+            ("s3cr3t?a=1", "REDACTED"),
+            ("a%3Ds3cr3t%26b=1", "REDACTED"),
+            ("a%3ds3cr3t=1", "REDACTED"),
+            ("a[0]=1&b%5B%5D=2", "a[0]=REDACTED&b%5B%5D=REDACTED"),
+            ("s3cr3t", "REDACTED"),
+            ("key%3Dvalue", "REDACTED"),
+            ("&&a=1&", "&&a=REDACTED&"),
+        ] {
+            assert_eq!(redact_query(query), want, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn known_methods_are_case_sensitive() {
+        assert_eq!(known_method("GET", None), Some("GET"));
+        assert_eq!(known_method("QUERY", None), Some("QUERY"));
+        assert_eq!(known_method("get", None), None);
+        assert_eq!(known_method("PROPFIND", None), None);
+        assert_eq!(known_method("", None), None);
+
+        // The list of the environment replaces the default one.
+        let list: &[String] = vec!["PROPFIND".to_string()].leak();
+        assert_eq!(known_method("PROPFIND", Some(list)), Some("PROPFIND"));
+        assert_eq!(known_method("GET", Some(list)), None);
+    }
+
+    #[test]
+    fn host_header_port() {
+        for (host, want) in [
+            ("example.com", Some(80)),
+            ("example.com:8080", Some(8080)),
+            ("example.com:", Some(80)),
+            ("127.0.0.1:81", Some(81)),
+            ("[::1]", Some(80)),
+            ("[::1]:8443", Some(8443)),
+            ("example.com:99999", None),
+            ("example.com:+81", None),
+            ("example.com:1:81", None),
+        ] {
+            assert_eq!(host_port(host, 80), want, "host {host:?}");
+        }
+    }
+
+    #[test]
+    fn resource_attributes_that_name_the_service() {
+        assert!(names_service("service.name=shop"));
+        assert!(names_service("a=b, service.name = shop"));
+        assert!(!names_service("a=b"));
+        assert!(!names_service("service.name="));
+        assert!(!names_service("service.namespace=x"));
+    }
+
+    #[test]
     fn owned_attribute_values_still_allocate() {
         // The positive control for the two tests above: a value that has to be
         // copied allocates, so a counter that quietly stopped working fails
         // here rather than passing there.
         let span = test_span();
         let attrs = [nxt_otel_attr_t {
-            key_id: 0, // http.request.method
+            key_id: 0, // url.path
             r#type: NXT_OTEL_ATTR_TYPE_STR,
             ival: 0,
             sval: nxt_str_t {

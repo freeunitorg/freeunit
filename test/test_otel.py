@@ -686,6 +686,7 @@ def test_otel_split_header_400_span(tmp_path):
         assert _has_keyed_int_attr(span, STATUS_CODE_KEY, 400), (
             'the 400 span must carry http.response.status_code 400'
         )
+        assert b'error.type' not in span
     finally:
         _kill(proc)
 
@@ -747,6 +748,91 @@ def test_otel_bad_chunk_400_span(tmp_path):
         assert _has_keyed_int_attr(span, STATUS_CODE_KEY, 400), (
             'the 400 span must carry http.response.status_code 400'
         )
+        assert b'error.type' not in span
+    finally:
+        _kill(proc)
+
+
+def _span_name(name):
+    """Encode Span.name, field 5 of Span, as it appears on the wire."""
+    return b'\x2a' + bytes([len(name)]) + name
+
+
+@_skipif_no_fake_otlp
+@pytest.mark.parametrize('protocol', ['http', 'grpc'])
+def test_otel_span_semconv_request(tmp_path, protocol):
+    """The span is named after the method, keeps only the keys of the query,
+    and takes "server.port" from the Host header."""
+    port = _get_free_port()
+    dump = str(tmp_path / 'otlp_dump.bin')
+    proc = _run_fake_otlp(port, dump=dump, protocol=protocol)
+    try:
+        _configure_or_skip(port, protocol=protocol)
+        assert _get_until_header('traceparent')['status'] == 200
+
+        resp = client.get(
+            url='/path?token=s3cr3t-value&page=2&s3cr3t==',
+            headers={
+                'Host': 'example.com:4443',
+                'traceparent': f'00-{TRACE_ID}-{PARENT_ID}-01',
+                'Connection': 'close',
+            },
+        )
+        assert resp['status'] == 200
+
+        want = bytes.fromhex(TRACE_ID)
+        body = _wait_for_trace(dump, want)
+        assert want in body, 'the span must be exported'
+        span = body[body.find(want):]
+
+        assert _has_keyed_str_attr(span, b'http.request.method', b'GET')
+        # Longer than the window that _has_keyed_str_attr() looks into.
+        assert b'url.query' in span
+        assert (
+            _otlp_str_value(b'token=REDACTED&page=REDACTED&REDACTED') in span
+        )
+        assert _has_keyed_int_attr(span, b'server.port', 4443)
+        assert _span_name(b'GET') in span
+        assert b's3cr3t' not in body, 'no query value may leave the server'
+        assert b'error.type' not in span
+    finally:
+        _kill(proc)
+
+
+@_skipif_no_fake_otlp
+def test_otel_span_unknown_method_and_error_type(tmp_path):
+    """An unknown method is "_OTHER" and keeps its text in
+    "http.request.method_original"; a 5xx sets "error.type"."""
+    port = _get_free_port()
+    dump = str(tmp_path / 'otlp_dump.bin')
+    proc = _run_fake_otlp(port, dump=dump)
+    try:
+        _configure_or_skip(port)
+        assert _get_until_header('traceparent')['status'] == 200
+        assert 'success' in client.conf('503', 'routes/0/action/return')
+
+        resp = client.http(
+            'PROPFIND',
+            headers={
+                'Host': 'localhost',
+                'traceparent': f'00-{TRACE_ID}-{PARENT_ID}-01',
+                'Connection': 'close',
+            },
+        )
+        assert resp['status'] == 503
+
+        want = bytes.fromhex(TRACE_ID)
+        body = _wait_for_trace(dump, want)
+        assert want in body, 'the span must be exported'
+        span = body[body.find(want):]
+
+        assert _has_keyed_str_attr(span, b'http.request.method', b'_OTHER')
+        assert _has_keyed_str_attr(
+            span, b'http.request.method_original', b'PROPFIND'
+        )
+        assert _has_keyed_str_attr(span, b'error.type', b'503')
+        assert _has_keyed_int_attr(span, b'server.port', 80)
+        assert _span_name(b'HTTP') in span
     finally:
         _kill(proc)
 
@@ -790,6 +876,7 @@ def test_otel_body_disconnect_span(tmp_path):
         assert b'http.request.method' in span, (
             'the span must carry the request attributes'
         )
+        assert _has_keyed_str_attr(span, b'error.type', b'aborted')
     finally:
         _kill(proc)
 
