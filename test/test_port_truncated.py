@@ -4,7 +4,9 @@ API must answer with an error, and work after the shortage."""
 import contextlib
 import json
 import os
+import re
 import resource
+import select
 import signal
 import socket
 import subprocess
@@ -445,10 +447,22 @@ def test_port_truncated_worker(unitd, module):
 # It sleeps before it starts the response: until then the worker has sent no
 # segment of shared memory to the router.
 BUSY_APP = """
+import os
+import sys
+import threading
 import time
 
 def application(environ, start_response):
-    time.sleep(int(environ.get('HTTP_X_DELAY', 0)))
+    if 'HTTP_X_MAIN' in environ:
+        # Only the main thread of a worker keeps such a request.
+        if threading.current_thread() is not threading.main_thread():
+            os._exit(0)
+        print('long request in', os.getpid(), file=sys.stderr, flush=True)
+        # Until the test creates the file, for a minute at most.
+        for _ in range(600):
+            if os.path.exists(environ['HTTP_X_MAIN']):
+                break
+            time.sleep(0.1)
     size = int(environ.get('CONTENT_LENGTH') or 0)
     body = environ['wsgi.input'].read(size)
     start_response('200', [('Content-Length', str(len(body)))])
@@ -458,10 +472,18 @@ def application(environ, start_response):
 # One thread: the long request holds the main thread of the worker.
 BUSY_ASGI_APP = """
 import asyncio
+import os
+import sys
 
 async def application(scope, receive, send):
     headers = dict(scope['headers'])
-    await asyncio.sleep(int(headers.get(b'x-delay', 0)))
+    if b'x-main' in headers:
+        print('long request in', os.getpid(), file=sys.stderr, flush=True)
+        # Until the test creates the file, for a minute at most.
+        for _ in range(600):
+            if os.path.exists(headers[b'x-main']):
+                break
+            await asyncio.sleep(0.1)
     body = b''
     more = True
     while more:
@@ -480,7 +502,7 @@ async def application(scope, receive, send):
 
 
 @pytest.mark.parametrize('module', ['wsgi', 'asgi'])
-def test_port_truncated_busy_worker(unitd, module):
+def test_port_truncated_busy_worker(unitd, module, request):
     """The lost worker still runs a long request.  Its slot is given back, so
     with "processes": 1 the replacement starts beside it."""
 
@@ -517,15 +539,65 @@ def test_port_truncated_busy_worker(unitd, module):
     )['body']
     assert 'success' in body, unitd.read_log()
 
-    unitd.wait_for(lambda: app_processes(unitd), 'a worker')
-    worker = app_processes(unitd)[0]
+    # The long request has to run on the main thread: a main thread that is
+    # idle reads the QUIT and passes it on to the others by itself.  A wsgi
+    # worker that gives it to the other thread exits, and the next one tries.
+    def taken():
+        log = unitd.read_log()
+        return (
+            re.search(r'long request in (\d+)', log)
+            or select.select([busy], [], [], 0)[0]
+        )
 
-    busy = http.get(
-        sock_type='unix',
-        addr=unitd.listener,
-        headers={'Host': 'x', 'X-Delay': '8', 'Connection': 'close'},
-        no_recv=True,
-    )
+    release = Path(f'{unitd.dir}/release')
+    # A failed test must not leave the long request waiting.
+    request.addfinalizer(release.touch)
+
+    for _ in range(50):
+        busy = http.get(
+            sock_type='unix',
+            addr=unitd.listener,
+            headers={
+                'Host': 'x',
+                'X-Main': str(release),
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+
+        unitd.wait_for(taken, 'the long request is taken')
+        found = re.search(r'long request in (\d+)', unitd.read_log())
+
+        if found:
+            break
+
+        busy.close()
+
+    else:
+        pytest.fail(f'no main thread\n{unitd.read_log()}')
+
+    worker = found[1]
+
+    def takes_requests():
+        """What the old worker loses when it stops taking requests."""
+        proc = f'/proc/{worker}'
+
+        try:
+            if module == 'wsgi':
+                # The idle thread exits.
+                return len(os.listdir(f'{proc}/task'))
+
+            # The event loop stops watching the port of the application.
+            watched = 0
+
+            for info in Path(f'{proc}/fdinfo').iterdir():
+                with contextlib.suppress(FileNotFoundError):
+                    watched += info.read_text().count('tfd:')
+
+            return watched
+
+        except (FileNotFoundError, ProcessLookupError):
+            pytest.fail(f'the old worker is gone\n{unitd.read_log()}')
 
     # The answer to this request takes the first segment of the worker.
     echo = socket.socket(socket.AF_UNIX)
@@ -536,23 +608,46 @@ def test_port_truncated_busy_worker(unitd, module):
     )
     time.sleep(1)
 
+    before = takes_requests()
+
     with NoFreeDescriptor(router):
         echo.sendall(b'x' * 8000)
         unitd.wait_for(
             lambda: 'is asked to exit' in unitd.read_log(), 'the worker is told'
         )
 
-    begin = time.monotonic()
-    # The old worker has an idle thread.  It must not take any of these.
+    # The worker reads the QUIT some time after that notice.  Until it does,
+    # it can take a request, and the router cannot read the answer, as it has
+    # not got the segment.
+    unitd.wait_for(
+        lambda: takes_requests() < before, 'the old worker stops taking requests'
+    )
+
+    # The replacement starts beside the shortage and can lose a descriptor too.
+    # wait_for() counts polls, not time, so keep a deadline of its own here,
+    # well inside the minute of the long request.
+    deadline = time.monotonic() + 10
+
+    while get_app(unitd, read_timeout=10).get('status') != 200:
+        assert time.monotonic() < deadline, 'the replacement answers'
+        time.sleep(0.1)
+
+    # The old worker takes no more requests, so the replacement serves these
+    # while the long request still runs.
     for _ in range(8):
         assert get_app(unitd, read_timeout=10)['status'] == 200
 
-    assert time.monotonic() - begin < 4, 'not after the long request'
     assert worker in app_processes(unitd), 'the long request still runs'
+    assert not select.select([busy], [], [], 0)[0], 'it is not answered yet'
+    release.touch()
 
     # It is answered, not cut.  The answer fails when it needs the segment that
     # the router has not got.
     assert http.recvall(busy, read_timeout=15).startswith(b'HTTP/1.1 ')
+
+    unitd.wait_for(
+        lambda: worker not in app_processes(unitd), 'the old worker exits'
+    )
 
     echo.close()
     busy.close()
