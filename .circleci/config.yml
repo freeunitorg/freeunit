@@ -169,6 +169,31 @@ jobs:
       - store_artifacts:
           path: /tmp/junit
 
+  repeat:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+    environment:
+      PHP_VERSION: "8.5.14"
+      PHP_SHA256: 1aa2b57cb65747377cb76c54c21780b6fb5b1906af431f8e2812e5ab3435e17e
+    steps:
+      - checkout
+      - run:
+          name: Install packages
+          command: |
+            brew update --quiet
+            brew install make openssl@3 pcre2 python@3.14 pkgconf zlib zstd brotli
+      - restore_cache:
+          keys:
+            - php-embed-v1-{{ arch }}-xcode16.4-8.5.14
+      - run:
+          name: PHP
+          command: sh .circleci/full-macos.sh php
+      - run:
+          name: Repeat some tests
+          command: sh .circleci/repeat.sh
+          no_output_timeout: 15m
+
 workflows:
   macos:
     when: >-
@@ -180,7 +205,6 @@ workflows:
 
   macos-full:
     when: >-
-      pipeline.parameters.run_macos
-      or pipeline.git.branch == "claude/project-thread-4187nz"
+      pipeline.git.branch == "claude/macos-1.37.4-1324"
     jobs:
-      - full-macos
+      - repeat
