@@ -14,90 +14,6 @@ parameters:
     type: boolean
     default: false
 
-# Steps which the jobs of macos-full share.
-commands:
-  # "brew update" first: the formulae in the image are older than PHP 8.5 and
-  # Python 3.14, and the image does not update them by itself.
-  install-packages:
-    parameters:
-      extra:
-        type: string
-        default: ""
-    steps:
-      - run:
-          name: Install packages
-          command: |
-            brew update --quiet
-            brew install make openssl@3 pcre2 python@3.14 << parameters.extra >>
-
-  install-rust:
-    steps:
-      - run:
-          name: Install Rust
-          command: |
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --component rustfmt
-            echo '. "$HOME/.cargo/env"' >> "$BASH_ENV"
-
-  build-unit:
-    parameters:
-      flags:
-        type: string
-        default: ""
-    steps:
-      - run:
-          name: Build unitd
-          command: |
-            OSSL="$(brew --prefix openssl@3)"
-            PCRE="$(brew --prefix pcre2)"
-            ./configure --openssl << parameters.flags >> \
-              --cc-opt="-I${OSSL}/include -I${PCRE}/include" \
-              --ld-opt="-L${OSSL}/lib -Wl,-rpath,${OSSL}/lib -L${PCRE}/lib -Wl,-rpath,${PCRE}/lib"
-            gmake -j6
-
-  build-python:
-    steps:
-      - run:
-          name: Build the Python module
-          command: |
-            PY="$(brew --prefix python@3.14)"
-            ./configure python --config="${PY}/bin/python3.14-config" \
-              --lib-path="${PY}/Frameworks/Python.framework/Versions/3.14/lib"
-            gmake -j6 python3.14
-
-  # As on Linux, the suite runs as root.  The unprivileged processes of
-  # unitd need to reach the build, under the home of the CircleCI user.
-  run-pytest:
-    parameters:
-      tests:
-        type: string
-    steps:
-      - run:
-          name: Install pytest
-          command: |
-            "$(brew --prefix python@3.14)/bin/python3.14" -m venv /tmp/venv
-            /tmp/venv/bin/pip install -r test/requirements.txt
-      - run:
-          name: Run pytest
-          command: |
-            chmod o+x "$HOME"
-            sudo env TMPDIR=/tmp /tmp/venv/bin/pytest -o addopts= -q -rfE \
-              --print-log --port 18080 --junitxml=/tmp/junit/pytest.xml \
-              << parameters.tests >>
-          no_output_timeout: 10m
-      - store_test_results:
-          path: /tmp/junit
-      - store_artifacts:
-          path: /tmp/junit
-
-executors:
-  macos:
-    macos:
-      xcode: 16.4.0
-    resource_class: m4pro.medium
-    environment:
-      TMPDIR: /tmp
-
 jobs:
   # The C test programs on arm64 macOS, which has 16 KiB pages (issue 595,
   # https://github.com/freeunitorg/freeunit/issues/595).  Xcode 16.4.0 is the
@@ -181,99 +97,77 @@ jobs:
           command: sh .github/scripts/macos-smoke.sh detached
           no_output_timeout: 5m
 
-  # The whole suite, as the Python legs of build-test.yml run it between
-  # them.  Tests of modules which are not built are skipped.
-  pytest-python:
-    executor: macos
-    steps:
-      - checkout
-      - install-packages
-      - build-unit
-      - build-python
-      - install-rust
-      - run:
-          name: Build fake_upstream
-          command: |
-            cargo build --release --manifest-path test/fake_upstream/Cargo.toml
-            sudo mkdir -p /usr/local/bin
-            sudo cp test/fake_upstream/target/release/fake_upstream /usr/local/bin/
-      - run-pytest:
-          tests: test
+  # The whole suite with the Python and PHP 8.5 modules, the OpenTelemetry
+  # test against a --otel build, and unitctl.  It is one job on one machine:
+  # the Free plan runs one macOS job at a time, so the shards run side by
+  # side inside it, each with its own copy of the tree and its own ports.
+  full-macos:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
 
-  pytest-php:
-    executor: macos
-    steps:
-      - checkout
-      - install-packages:
-          extra: php@8.5
-      - build-unit
-      - run:
-          name: Build the PHP module
-          command: |
-            PHP="$(brew --prefix php@8.5)"
-            "${PHP}/bin/php-config" --version --php-sapis
-            ./configure php --module=php --config="${PHP}/bin/php-config" \
-              --lib-path="${PHP}/lib"
-            gmake -j6 php
-      - run-pytest:
-          tests: test/test_php*.py
+    environment:
+      TMPDIR: /tmp
+      PHP_VERSION: 8.5.14
+      PHP_SHA256: 1aa2b57cb65747377cb76c54c21780b6fb5b1906af431f8e2812e5ab3435e17e
 
-  pytest-otel:
-    executor: macos
     steps:
       - checkout
-      - install-packages
-      - install-rust
-      - build-unit:
-          flags: --otel
-      - build-python
-      - run:
-          name: Build fake_otlp
-          command: |
-            cargo build --release --manifest-path test/fake_otlp/Cargo.toml
-            sudo mkdir -p /usr/local/bin
-            sudo cp test/fake_otlp/target/release/fake_otlp /usr/local/bin/
-      - run-pytest:
-          tests: test/test_otel.py
 
-  # The unitctl tests of unitctl.yml, then a few commands against a running
-  # unitd.
-  unitctl:
-    executor: macos
-    steps:
-      - checkout
+      - run:
+          name: Show the machine
+          command: |
+            uname -m
+            sysctl hw.ncpu hw.memsize hw.pagesize
+            sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu || true
+            df -h /tmp
+
+      # "brew update" first: the formulae in the image are older than Python
+      # 3.14, and the image does not update them by itself.
       - run:
           name: Install packages
           command: |
-            brew install make openssl@3 pcre2 gnu-sed grep gawk maven openjdk@21
+            brew update --quiet
+            brew install make openssl@3 pcre2 python@3.14 pkgconf \
+              gnu-sed grep gawk maven openjdk@21
             echo "export PATH=\"$(brew --prefix openjdk@21)/bin:\$PATH\"" >> "$BASH_ENV"
-      - install-rust
+
       - run:
-          name: Test unitctl
-          working_directory: tools/unitctl
+          name: Install Rust
           command: |
-            gmake test
-            cargo build --bin unitctl
-      - build-unit
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --component rustfmt
+            echo '. "$HOME/.cargo/env"' >> "$BASH_ENV"
+
+      # The Homebrew formulae have no embed SAPI, so PHP is built here once
+      # and kept in the cache.
+      - restore_cache:
+          keys:
+            - php-embed-v1-{{ arch }}-xcode16.4-8.5.14
+
       - run:
-          name: unitctl against a running unitd
-          command: |
-            dir=/tmp/unitctl-smoke
-            mkdir -p "$dir/state"
-            ./build/sbin/unitd --no-daemon --statedir "$dir/state" \
-              --pid "$dir/unit.pid" --log "$dir/unit.log" \
-              --control "unix:$dir/control.sock" --tmpdir "$dir" &
-            unitd_pid=$!
-            trap 'cat "$dir/unit.log"; kill $unitd_pid; wait $unitd_pid || true' EXIT
-            ctl() {
-              tools/unitctl/target/debug/unitctl -s "unix:$dir/control.sock" -w 5 "$@"
-            }
-            ctl status
-            echo '{"listeners":{"127.0.0.1:8393":{"pass":"routes"}},"routes":[{"action":{"return":204}}]}' > "$dir/config.json"
-            ctl execute -m PUT -p /config -f "$dir/config.json"
-            ctl listeners | grep 8393
-            tools/unitctl/target/debug/unitctl instances
-          no_output_timeout: 5m
+          name: Build PHP with the embed SAPI
+          command: sh .circleci/full-macos.sh php
+
+      - save_cache:
+          key: php-embed-v1-{{ arch }}-xcode16.4-8.5.14
+          paths:
+            - ~/php-embed
+
+      - run:
+          name: Build unitd, the modules and unitctl
+          command: sh .circleci/full-macos.sh build
+
+      - run:
+          name: Run the tests, all shards at once
+          command: sh .circleci/full-macos.sh test
+          no_output_timeout: 45m
+
+      - store_test_results:
+          path: /tmp/junit
+
+      - store_artifacts:
+          path: /tmp/junit
 
 workflows:
   macos:
@@ -289,7 +183,4 @@ workflows:
       pipeline.parameters.run_macos
       or pipeline.git.branch == "claude/project-thread-4187nz"
     jobs:
-      - pytest-python
-      - pytest-php
-      - pytest-otel
-      - unitctl
+      - full-macos
