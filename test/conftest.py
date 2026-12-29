@@ -1377,6 +1377,12 @@ def _count_fds(pid):
     if procfile.is_dir():
         return len(list(procfile.iterdir()))
 
+    # With procfs, a process which has no such directory is gone and holds
+    # nothing.  The tools below are for the systems without it: the lsof of
+    # busybox ignores "-p" and lists every process.
+    if Path('/proc/self/fd').is_dir():
+        return 0
+
     try:
         out = subprocess.check_output(
             ['procstat', '-f', pid],
