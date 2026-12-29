@@ -301,6 +301,7 @@ struct nxt_http_request_s {
 
     uint8_t                         log_route;    /* 1 bit */
     uint8_t                         uri_changed;  /* 1 bit */
+    uint8_t                         access_log_off;  /* 1 bit */
 
     uint8_t                         pass_count;   /* 8 bits */
     uint8_t                         app_target;
@@ -384,6 +385,7 @@ typedef struct nxt_http_route_addr_rule_s  nxt_http_route_addr_rule_t;
 typedef struct {
     nxt_conf_value_t                *rewrite;
     nxt_conf_value_t                *set_headers;
+    nxt_conf_value_t                *access_log;
     nxt_conf_value_t                *pass;
     nxt_conf_value_t                *ret;
     nxt_conf_value_t                *location;
@@ -396,6 +398,15 @@ typedef struct {
     nxt_conf_value_t                *types;
     nxt_conf_value_t                *fallback;
 } nxt_http_action_conf_t;
+
+
+/* The "access_log" option of an action. */
+
+typedef enum {
+    NXT_HTTP_ACTION_LOG_UNSET = 0,
+    NXT_HTTP_ACTION_LOG_OFF,
+    NXT_HTTP_ACTION_LOG_ON,
+} nxt_http_action_log_t;
 
 
 struct nxt_http_action_s {
@@ -418,7 +429,26 @@ struct nxt_http_action_s {
     /* Key names in "response_headers", set by nxt_http_set_headers_init(). */
     uint8_t                         set_headers_validators;  /* 1 bit */
     uint8_t                         set_headers_encoding;    /* 1 bit */
+
+    uint8_t                         access_log;  /* nxt_http_action_log_t */
 };
+
+
+/*
+ * A request can pass several actions: a "pass" to a route, a "fallback".
+ * The last one that has "access_log" decides, so an option on a "pass"
+ * is also valid for the actions behind it that do not have the option.
+ */
+
+nxt_inline void
+nxt_http_request_action_set(nxt_http_request_t *r, nxt_http_action_t *action)
+{
+    r->action = action;
+
+    if (nxt_slow_path(action->access_log != NXT_HTTP_ACTION_LOG_UNSET)) {
+        r->access_log_off = (action->access_log == NXT_HTTP_ACTION_LOG_OFF);
+    }
+}
 
 
 typedef struct {

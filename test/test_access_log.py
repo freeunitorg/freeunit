@@ -1,4 +1,5 @@
 import json
+import re
 import time
 
 import pytest
@@ -554,6 +555,239 @@ def test_access_log_if(search_in_file, wait_for_record):
 
     assert search_in_file(r'^/bar$', 'access.log') is None
     assert search_in_file(r'^/foo_empty$', 'access.log') is None
+
+
+def set_routes(routes):
+    assert 'success' in client.conf(routes, 'routes'), 'routes'
+    assert 'success' in client.conf(
+        {"*:8080": {"pass": "routes/main"}}, 'listeners'
+    ), 'listeners'
+
+
+def check_logged(expected, search_in_file, wait_for_record):
+    """The keys are targets in the order of the requests.
+
+    The log is written in the order of the requests, so with the record of
+    the last request in the file, a missing record will not come any more.
+    """
+
+    for target in expected:
+        client.get(url=target)
+
+    client.get(url='/last')
+    assert wait_for_record(r'^/last$', 'access.log') is not None, 'last'
+
+    for target, logged in expected.items():
+        found = search_in_file(rf'^{target}$', 'access.log') is not None
+        assert found == logged, target
+
+
+def test_access_log_action(search_in_file, wait_for_record):
+    load('empty')
+    set_format('$uri')
+
+    set_routes(
+        {
+            "main": [
+                {
+                    "match": {"uri": "/off"},
+                    "action": {"return": 200, "access_log": False},
+                },
+                {
+                    "match": {"uri": "/on"},
+                    "action": {"return": 200, "access_log": True},
+                },
+                {
+                    "match": {"uri": "/app_off"},
+                    "action": {
+                        "pass": "applications/empty",
+                        "access_log": False,
+                    },
+                },
+                {
+                    "match": {"uri": "/proxy_off"},
+                    "action": {
+                        "proxy": "http://127.0.0.1:8080",
+                        "rewrite": "/proxied",
+                        "access_log": False,
+                    },
+                },
+                {"action": {"return": 200}},
+            ]
+        }
+    )
+
+    check_logged(
+        {
+            '/off': False,
+            '/on': True,
+            '/app_off': False,
+            '/unset': True,
+        },
+        search_in_file,
+        wait_for_record,
+    )
+
+    # The proxied request is a request of its own.
+
+    assert client.get(url='/proxy_off')['status'] == 200, 'proxy'
+    assert wait_for_record(r'^/proxied$', 'access.log') is not None, 'peer'
+    client.get(url='/after_proxy')
+    assert wait_for_record(r'^/after_proxy$', 'access.log') is not None
+    assert len(search_all(r'^/proxied$')) == 1, 'proxy off'
+
+
+def search_all(pattern):
+    with open(
+        f'{option.temp_dir}/access.log', encoding='utf-8', errors='ignore'
+    ) as log:
+        return re.findall(pattern, log.read(), re.M)
+
+
+def test_access_log_action_pass(search_in_file, wait_for_record):
+    load('empty')
+    set_format('$uri')
+
+    inner = [
+        {
+            "match": {"uri": "*/on"},
+            "action": {"return": 200, "access_log": True},
+        },
+        {"action": {"return": 200}},
+    ]
+
+    set_routes(
+        {
+            "main": [
+                {
+                    "match": {"uri": "/off/*"},
+                    "action": {"pass": "routes/inner", "access_log": False},
+                },
+                {
+                    "match": {"uri": "/off_var/*"},
+                    "action": {
+                        "pass": "routes/$arg_route",
+                        "access_log": False,
+                    },
+                },
+                {
+                    "match": {"uri": "/no_match"},
+                    "action": {"pass": "routes/empty", "access_log": False},
+                },
+                {"action": {"pass": "routes/inner"}},
+            ],
+            "inner": inner,
+            "empty": [],
+        }
+    )
+
+    # The last action that has the option decides.
+
+    check_logged(
+        {'/off/unset': False, '/off/on': True, '/no_match': False},
+        search_in_file,
+        wait_for_record,
+    )
+
+    assert client.get(url='/off_var/unset?route=inner')['status'] == 200
+    assert client.get(url='/off_var/on?route=inner')['status'] == 200
+    assert wait_for_record(r'^/off_var/on$', 'access.log') is not None
+    assert search_in_file(r'^/off_var/unset$', 'access.log') is None
+
+
+def test_access_log_action_fallback(
+    search_in_file, temp_dir, wait_for_record
+):
+    load('empty')
+    set_format('$uri')
+
+    share = f'{temp_dir}/no_such_dir$uri'
+
+    set_routes(
+        {
+            "main": [
+                {
+                    "match": {"uri": "/share_off"},
+                    "action": {
+                        "share": share,
+                        "fallback": {"return": 200},
+                        "access_log": False,
+                    },
+                },
+                {
+                    "match": {"uri": "/fallback_off"},
+                    "action": {
+                        "share": share,
+                        "fallback": {"return": 200, "access_log": False},
+                    },
+                },
+                {
+                    "match": {"uri": "/fallback_on"},
+                    "action": {
+                        "share": share,
+                        "fallback": {"return": 200, "access_log": True},
+                        "access_log": False,
+                    },
+                },
+                {
+                    "match": {"uri": "/not_found"},
+                    "action": {"share": share, "access_log": False},
+                },
+                {"action": {"return": 200}},
+            ]
+        }
+    )
+
+    check_logged(
+        {
+            '/share_off': False,
+            '/fallback_off': False,
+            '/fallback_on': True,
+            '/not_found': False,
+        },
+        search_in_file,
+        wait_for_record,
+    )
+
+
+def test_access_log_action_keepalive(search_in_file, wait_for_record):
+    load('empty')
+    set_format('$uri')
+
+    set_routes(
+        {
+            "main": [
+                {
+                    "match": {"uri": "/off"},
+                    "action": {"return": 200, "access_log": False},
+                },
+                {"action": {"return": 200}},
+            ]
+        }
+    )
+
+    # The option of one request is not kept for the next one.
+
+    headers = {'Host': 'localhost', 'Connection': 'keep-alive'}
+
+    (resp, sock) = client.get(
+        url='/off', headers=headers, start=True, read_timeout=1
+    )
+    assert resp['status'] == 200, 'off'
+
+    assert client.get(url='/next', sock=sock)['status'] == 200, 'next'
+
+    assert wait_for_record(r'^/next$', 'access.log') is not None
+    assert search_in_file(r'^/off$', 'access.log') is None
+
+
+def test_access_log_action_invalid():
+    load('empty')
+
+    for value in ['false', 0, None, {}]:
+        assert 'error' in client.conf(
+            [{"action": {"return": 200, "access_log": value}}], 'routes'
+        ), f'{value!r}'
 
 
 def test_access_log_if_njs(require, search_in_file, wait_for_record):

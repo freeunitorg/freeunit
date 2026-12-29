@@ -7957,6 +7957,9 @@ components:
         response_headers:
           $ref: "#/components/schemas/configRouteStepActionResponseHeaders"
 
+        access_log:
+          $ref: "#/components/schemas/configRouteStepActionAccessLog"
+
     #/config/routes/{stepIndex}/action/proxy
     #/config/routes/{routeName}/{stepIndex}/action/proxy
     configRouteStepActionProxy:
@@ -7976,6 +7979,9 @@ components:
 
         response_headers:
           $ref: "#/components/schemas/configRouteStepActionResponseHeaders"
+
+        access_log:
+          $ref: "#/components/schemas/configRouteStepActionAccessLog"
 
     #/config/routes/{stepIndex}/action/return
     #/config/routes/{routeName}/{stepIndex}/action/return
@@ -8001,6 +8007,9 @@ components:
 
         response_headers:
           $ref: "#/components/schemas/configRouteStepActionResponseHeaders"
+
+        access_log:
+          $ref: "#/components/schemas/configRouteStepActionAccessLog"
 
     #/config/routes/{stepIndex}/action/share
     #/config/routes/{routeName}/{stepIndex}/action/share
@@ -8050,6 +8059,9 @@ components:
         response_headers:
           $ref: "#/components/schemas/configRouteStepActionResponseHeaders"
 
+        access_log:
+          $ref: "#/components/schemas/configRouteStepActionAccessLog"
+
     #/config/routes/{stepIndex}/action/rewrite
     #/config/routes/{routeName}/{stepIndex}/action/rewrite
     configRouteStepActionRewrite:
@@ -8065,6 +8077,14 @@ components:
         action is taken."
       additionalProperties:
         type: string
+
+    #/config/routes/{stepIndex}/action/access_log
+    #/config/routes/{routeName}/{stepIndex}/action/access_log
+    configRouteStepActionAccessLog:
+      type: boolean
+      description: "Switches the access log on or off for the requests of the
+        action. The last action of a request that has the option decides."
+      default: true
 
     # /config/listeners/
     configListeners:

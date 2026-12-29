@@ -47,6 +47,9 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Feature: the "access_log" option of a route action switches the
+       access log off or on for the requests of the action.
+
     *) Bugfix: a request with a body in a temporary file could get a 503
        response when the process that took it ended in another request
        before the body came. The application had not seen such a request,

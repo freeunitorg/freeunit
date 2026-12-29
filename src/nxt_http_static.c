@@ -436,7 +436,7 @@ fallback:
             nxt_log(task, NXT_LOG_NOTICE, "\"fallback\" taken");
         }
 
-        r->action = action->fallback;
+        nxt_http_request_action_set(r, action->fallback);
         return action->fallback;
     }
 
