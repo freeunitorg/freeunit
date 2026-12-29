@@ -95,6 +95,78 @@ jobs:
           command: sh .github/scripts/macos-smoke.sh detached
           no_output_timeout: 5m
 
+  # The pytest suite with the Python and PHP modules from Homebrew.  It is
+  # long and macOS minutes are expensive, so it runs only by hand.  Tests
+  # of modules which are not built are skipped.
+  pytest-macos:
+    macos:
+      xcode: 16.4.0
+    resource_class: m4pro.medium
+
+    environment:
+      TMPDIR: /tmp
+
+    steps:
+      - checkout
+
+      # No HOMEBREW_NO_AUTO_UPDATE: the formulae in the image are older than
+      # PHP 8.5.
+      - run:
+          name: Install packages
+          command: brew install make openssl@3 pcre2 php@8.5 python@3.14
+
+      - run:
+          name: Configure unit
+          command: |
+            OSSL="$(brew --prefix openssl@3)"
+            PCRE="$(brew --prefix pcre2)"
+            ./configure --openssl \
+              --cc-opt="-I${OSSL}/include -I${PCRE}/include" \
+              --ld-opt="-L${OSSL}/lib -Wl,-rpath,${OSSL}/lib -L${PCRE}/lib -Wl,-rpath,${PCRE}/lib"
+
+      - run:
+          name: Build unitd
+          command: gmake -j6
+
+      - run:
+          name: Build the Python module
+          command: |
+            PY="$(brew --prefix python@3.14)"
+            ./configure python --config="${PY}/bin/python3.14-config" \
+              --lib-path="${PY}/Frameworks/Python.framework/Versions/3.14/lib"
+            gmake -j6 python3.14
+
+      - run:
+          name: Build the PHP module
+          command: |
+            PHP="$(brew --prefix php@8.5)"
+            "${PHP}/bin/php-config" --version --php-sapis
+            ./configure php --module=php --config="${PHP}/bin/php-config" \
+              --lib-path="${PHP}/lib"
+            gmake -j6 php
+
+      - run:
+          name: Install pytest
+          command: |
+            "$(brew --prefix python@3.14)/bin/python3.14" -m venv /tmp/venv
+            /tmp/venv/bin/pip install -r test/requirements.txt
+
+      # As on Linux, the suite runs as root.  The unprivileged processes of
+      # unitd need to reach the build, under the home of the CircleCI user.
+      - run:
+          name: Run pytest
+          command: |
+            chmod o+x "$HOME"
+            sudo env TMPDIR=/tmp /tmp/venv/bin/pytest -o addopts= -q -rfE \
+              --print-log --port 18080 --junitxml=/tmp/junit/pytest.xml test
+          no_output_timeout: 10m
+
+      - store_test_results:
+          path: /tmp/junit
+
+      - store_artifacts:
+          path: /tmp/junit
+
 workflows:
   macos:
     when: >-
@@ -103,3 +175,10 @@ workflows:
       or pipeline.parameters.run_macos
     jobs:
       - c-tests-macos
+
+  macos-pytest:
+    when: >-
+      pipeline.parameters.run_macos
+      or pipeline.git.branch == "claude/project-thread-4187nz"
+    jobs:
+      - pytest-macos
