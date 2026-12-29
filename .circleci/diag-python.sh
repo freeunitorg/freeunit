@@ -42,10 +42,15 @@ for tree in "$PWD" /tmp/v1373; do
             fi
             "$@" &
             sleep 8
-            sudo kill "$(sudo cat "$dir/pid")"
-            wait
             echo "==================== RESULT $tree, $user, OBJC switch: $objc"
-            sudo grep -E 'module:|alert|emerg' "$dir/log" | cut -c 21-220
+            sudo grep -E 'module:|alert|emerg|started' "$dir/log" | cut -c 21-220
+            # Without a pid file, too: unitd may not get that far.
+            sudo pkill -TERM -f "$dir" || echo "no unitd left to stop"
+            sleep 2
+            echo "left running:"
+            sudo pgrep -lf unit || true
+            sudo pkill -KILL -f 'unit: ' || true
+            sudo pkill -KILL -f "$dir" || true
         done
     done
 done
