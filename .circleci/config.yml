@@ -5,11 +5,15 @@
 # workflow (pytest with Python, PHP and OpenTelemetry, and unitctl) is long
 # and macOS minutes are expensive, so it runs only by hand: trigger a
 # pipeline on any branch that has this file and set run_macos to true.
-# That runs the C tests too.  No pull request waits for any of it.
+# That runs the C tests too.  run_macos_modules builds and tests every
+# language module, as a user and as root.  No pull request waits for any of it.
 
 version: 2.1
 
 parameters:
+  run_macos_modules:
+    type: boolean
+    default: false
   run_macos:
     type: boolean
     default: false
@@ -169,7 +173,7 @@ jobs:
       - store_artifacts:
           path: /tmp/junit
 
-  repeat:
+  modules-macos:
     macos:
       xcode: 16.4.0
     resource_class: m4pro.medium
@@ -182,7 +186,17 @@ jobs:
           name: Install packages
           command: |
             brew update --quiet
-            brew install make openssl@3 pcre2 python@3.14 pkgconf zlib zstd brotli
+            brew install make openssl@3 pcre2 python@3.14 pkgconf perl ruby \
+              openjdk@21 node go cargo-component cmake
+            npm install -g node-gyp
+      - run:
+          name: Install Rust
+          command: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            rustup target add wasm32-wasip1 wasm32-wasip2 wasm32-unknown-unknown
+            echo '. "$HOME/.cargo/env"' >> "$BASH_ENV"
       - restore_cache:
           keys:
             - php-embed-v1-{{ arch }}-xcode16.4-8.5.14
@@ -190,9 +204,11 @@ jobs:
           name: PHP
           command: sh .circleci/full-macos.sh php
       - run:
-          name: Repeat some tests
-          command: sh .circleci/repeat.sh
-          no_output_timeout: 15m
+          name: Build and test the modules
+          command: sh .circleci/modules-macos.sh
+          no_output_timeout: 20m
+      - store_artifacts:
+          path: /tmp/modules
 
 workflows:
   macos:
@@ -204,7 +220,11 @@ workflows:
       - c-tests-macos
 
   macos-full:
-    when: >-
-      pipeline.git.branch == "claude/macos-1.37.4-1324"
+    when: pipeline.parameters.run_macos
     jobs:
-      - repeat
+      - full-macos
+
+  macos-modules:
+    when: pipeline.parameters.run_macos_modules
+    jobs:
+      - modules-macos

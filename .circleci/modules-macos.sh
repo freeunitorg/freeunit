@@ -1,0 +1,150 @@
+#!/bin/sh
+
+# The build_* functions are called by name.
+# shellcheck disable=SC2329
+
+# Every language module on macOS.  Each one is built on its own, so one
+# failure does not hide the others, then its application tests run as a normal
+# user and as root.  OBJC_DISABLE_INITIALIZE_FORK_SAFETY is left unset on
+# purpose: a module which unitd cannot load as root must show up here.
+# Run it from the top of the checkout.
+
+set -u
+
+PHP_PREFIX="$HOME/php-embed"
+OUT=/tmp/modules
+JOBS="$(sysctl -n hw.ncpu)"
+MODULES="python php perl ruby java nodejs go wasm wasm-wasi-component"
+
+mkdir -p "$OUT"
+
+cc_opt=""
+ld_opt=""
+for name in openssl@3 pcre2; do
+    dir="$(brew --prefix "$name")"
+    cc_opt="$cc_opt -I$dir/include"
+    ld_opt="$ld_opt -L$dir/lib -Wl,-rpath,$dir/lib"
+done
+
+JAVA_HOME="$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home"
+PATH="$JAVA_HOME/bin:$PATH"
+export JAVA_HOME PATH
+
+build_python() {
+    py="$(brew --prefix python@3.14)"
+    ./configure python --config="$py/bin/python3.14-config" \
+        --lib-path="$py/Frameworks/Python.framework/Versions/3.14/lib" &&
+        gmake -j"$JOBS" python3.14
+}
+
+build_php() {
+    ./configure php --module=php --config="$PHP_PREFIX/bin/php-config" \
+        --lib-path="$PHP_PREFIX/lib" && gmake -j"$JOBS" php
+}
+
+build_perl() {
+    ./configure perl --perl="$(brew --prefix perl)/bin/perl" &&
+        gmake -j"$JOBS" perl
+}
+
+build_ruby() {
+    ./configure ruby --ruby="$(brew --prefix ruby)/bin/ruby" \
+        --module=ruby && gmake -j"$JOBS" ruby
+}
+
+build_java() {
+    ./configure java --home="$JAVA_HOME" && gmake -j"$JOBS" java
+}
+
+build_nodejs() {
+    ./configure nodejs && gmake node-local-install DESTDIR=node
+}
+
+build_go() {
+    ./configure go --go-path= && gmake go && gmake go-install
+}
+
+build_wasm() {
+    # shellcheck disable=SC2016
+    gmake -C pkg/contrib .wasmtime \
+        WASMTIME_URL='https://github.com/bytecodealliance/wasmtime/releases/download/v$(WASMTIME_VERSION)/wasmtime-v$(WASMTIME_VERSION)-src.tar.gz' &&
+        ./configure wasm --rpath \
+            --include-path="$PWD/pkg/contrib/wasmtime/artifacts/include" \
+            --lib-path="$PWD/pkg/contrib/wasmtime/artifacts/lib" &&
+        gmake -j"$JOBS" wasm
+}
+
+build_wasm_wasi_component() {
+    ./configure wasm-wasi-component &&
+        CARGO_INCREMENTAL=0 gmake wasm-wasi-component
+}
+
+tests_of() {
+    case "$1" in
+        nodejs) echo test/test_node_application.py ;;
+        wasm) echo test/test_wasm.py ;;
+        wasm-wasi-component) echo test/test_wasm-wasi-component.py ;;
+        *) echo "test/test_${1}_application.py" ;;
+    esac
+}
+
+# $1: module, $2: "user" or "root".
+run_tests() {
+    log="$OUT/$1-$2.log"
+    sudo=""
+    [ "$2" = root ] && sudo="sudo"
+
+    # shellcheck disable=SC2016,SC2086
+    $sudo sh -c 'ulimit -n 10240
+        exec env PATH="$1" JAVA_HOME="$2" HOME="$HOME" TMPDIR=/tmp \
+            /tmp/venv/bin/pytest -o addopts= -q -rfEs --print-log "$3"' \
+        sh "$PATH" "$JAVA_HOME" "$(tests_of "$1")" > "$log" 2>&1
+    status=$?
+
+    echo "$1 as $2: exit $status: $(tail -n 1 "$log" | cut -c 1-150)" \
+        | tee -a "$OUT/summary"
+    grep -E '^(FAILED|ERROR|SKIPPED)|exited on signal|failed to (load|open)|dlopen' \
+        "$log" | cut -c 1-250 | sort | uniq -c | head -n 15
+
+    # What the next user must be able to remove.
+    sudo rm -rf /tmp/unit-test-*
+}
+
+if ! { ./configure --openssl --cc-opt="$cc_opt" --ld-opt="$ld_opt" &&
+    gmake -j"$JOBS"; } > "$OUT/core.log" 2>&1; then
+    tail -n 30 "$OUT/core.log"
+    exit 1
+fi
+
+"$(brew --prefix python@3.14)/bin/python3.14" -m venv /tmp/venv
+/tmp/venv/bin/pip install -q -r test/requirements.txt || exit 1
+chmod o+x "$HOME"
+
+built=""
+failed=0
+for module in $MODULES; do
+    fn="build_$(echo "$module" | tr '-' '_')"
+    echo "==================== build $module"
+    if "$fn" > "$OUT/build-$module.log" 2>&1; then
+        built="$built $module"
+        echo "$module: built" | tee -a "$OUT/summary"
+    else
+        failed=1
+        echo "$module: BUILD FAILED" | tee -a "$OUT/summary"
+        tail -n 25 "$OUT/build-$module.log" | cut -c 1-300
+    fi
+done
+
+# All the user runs first: a root run leaves root-owned files in the tree.
+for who in user root; do
+    for module in $built; do
+        echo "==================== $module as $who"
+        run_tests "$module" "$who"
+        [ "$status" -eq 0 ] || failed=1
+    done
+done
+
+echo "==================== summary"
+cat "$OUT/summary"
+
+exit "$failed"
