@@ -47,6 +47,10 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: a "wasm" application whose "module" is a directory crashed at
+       start; it is now refused with an error. An "access.filesystem"
+       directory that cannot be opened is now logged.
+
     *) Bugfix: the "access" "filesystem" array of a "wasm" or
        "wasm-wasi-component" application accepted entries that are not
        strings or have a NUL. The control API now rejects them. A stored
