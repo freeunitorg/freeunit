@@ -7868,8 +7868,9 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
              * nxt_router_app_redispatch() then sends it again.  The timer
              * below is the bound if no REMOVE_PID comes.
              */
-            held = (nxt_socket_error_level(app_port->socket.error)
-                    == NXT_LOG_INFO)
+            held = (nxt_port_is_closed(app_port)
+                    || nxt_socket_error_level(app_port->socket.error)
+                       == NXT_LOG_INFO)
                    && nxt_router_request_held(req_rpc_data);
 
             if (!held) {
