@@ -95,6 +95,13 @@ export fails.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+an application whose user is in more than 256 groups could get a wrong list of
+supplementary groups if the membership changed while it was starting.
+</para>
+</change>
+
 </changes>
 
 

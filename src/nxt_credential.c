@@ -116,6 +116,17 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
 #define NXT_NGROUPS nxt_min(256, NGROUPS_MAX)
 
 
+#if (NXT_TESTS)
+
+/* The C tests replace the lookup to change the list between two calls. */
+int (*nxt_credential_test_getgrouplist)(const char *user, gid_t group,
+    gid_t *groups, int *ngroups) = getgrouplist;
+
+#define getgrouplist  nxt_credential_test_getgrouplist
+
+#endif
+
+
 static nxt_int_t
 nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
     nxt_credential_t *uc)
@@ -139,8 +150,6 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
             ngroups = NGROUPS_MAX;
         }
 
-        uc->ngroups = ngroups;
-
         uc->gids = nxt_mp_alloc(mp, ngroups * sizeof(gid_t));
         if (nxt_slow_path(uc->gids == NULL)) {
             return NXT_ERROR;
@@ -154,6 +163,9 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
 
             return NXT_ERROR;
         }
+
+        /* The list may be shorter than at the first call. */
+        uc->ngroups = ngroups;
 
         return NXT_OK;
     }
