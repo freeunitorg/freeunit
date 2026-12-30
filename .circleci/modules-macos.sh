@@ -51,8 +51,9 @@ build_perl() {
 }
 
 build_ruby() {
-    ./configure ruby --ruby="$(brew --prefix ruby)/bin/ruby" \
-        --module=ruby && gmake -j"$JOBS" ruby
+    "$(brew --prefix ruby)/bin/gem" install --no-document rack &&
+        ./configure ruby --ruby="$(brew --prefix ruby)/bin/ruby" \
+            --module=ruby && gmake -j"$JOBS" ruby
 }
 
 build_java() {
@@ -82,6 +83,15 @@ build_wasm_wasi_component() {
         CARGO_INCREMENTAL=0 gmake wasm-wasi-component
 }
 
+# The tests of the wasm module compile their guests at test time, with a clang
+# which knows the wasm target (Apple's does not) and the sources in
+# pkg/contrib.
+WASM_PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin"
+
+wasm_guests() {
+    PATH="$WASM_PATH:$PATH" gmake -C pkg/contrib .wasi-sysroot libunit-wasm
+}
+
 tests_of() {
     case "$1" in
         nodejs) echo test/test_node_application.py ;;
@@ -95,7 +105,16 @@ tests_of() {
 run_tests() {
     log="$OUT/$1-$2.log"
     sudo=""
-    [ "$2" = root ] && sudo="sudo"
+    # A band of ports for each user: what root leaves in TIME_WAIT must not
+    # be in the way of the next run as a normal user.
+    port=8080
+    if [ "$2" = root ]; then
+        sudo="sudo"
+        port=9080
+    fi
+
+    path="$PATH"
+    [ "$1" = wasm ] && path="$WASM_PATH:$PATH"
 
     # A hung run is killed, so that the other modules still get theirs.
     (sleep 240 && echo "TIMEOUT after 240 s" >> "$log" &&
@@ -106,10 +125,15 @@ run_tests() {
     $sudo sh -c 'ulimit -n 10240
         exec env PATH="$1" JAVA_HOME="$2" HOME="$HOME" TMPDIR=/tmp \
             PYTHONDONTWRITEBYTECODE=1 \
-            /tmp/venv/bin/pytest -o addopts= -q -rfEs --print-log "$3"' \
-        sh "$PATH" "$JAVA_HOME" "$(tests_of "$1")" > "$log" 2>&1
+            /tmp/venv/bin/pytest -o addopts= -q -rfEs --print-log \
+            --port "$4" "$3"' \
+        sh "$path" "$JAVA_HOME" "$(tests_of "$1")" "$port" > "$log" 2>&1
     status=$?
     pkill -P "$watchdog" sleep
+    # Skipping every test is not a pass.
+    if [ "$status" -eq 0 ] && ! tail -n 1 "$log" | grep -q '[0-9] passed'; then
+        status=1
+    fi
 
     echo "$1 as $2: exit $status: $(tail -n 1 "$log" | cut -c 1-150)" \
         | tee -a "$OUT/report"
@@ -147,6 +171,17 @@ for module in $MODULES; do
             | tee -a "$OUT/report"
     fi
 done
+
+case " $built " in
+    *" wasm "*)
+        if ! wasm_guests > "$OUT/wasm-guests.log" 2>&1; then
+            failed=1
+            echo "wasm: GUESTS NOT BUILT" | tee -a "$OUT/report"
+            tail -n 15 "$OUT/wasm-guests.log" | cut -c 1-300 \
+                | tee -a "$OUT/report"
+        fi
+        ;;
+esac
 
 # Java last: it is the one which has hung.
 # shellcheck disable=SC2086

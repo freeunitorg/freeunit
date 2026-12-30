@@ -193,7 +193,8 @@ jobs:
           command: |
             brew update --quiet
             brew install make openssl@3 pcre2 python@3.14 pkgconf perl ruby \
-              openjdk@21 node go cargo-component cmake
+              openjdk@21 node go cargo-component cmake llvm lld wasi-libc \
+              wasi-runtimes
             npm install -g node-gyp
       - run:
           name: Install Rust
