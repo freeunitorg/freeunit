@@ -7,7 +7,7 @@
 
 <changes apply="unit"
          ver="1.37.4" rev="1"
-         date="2026-12-29" time="00:00:00 +0000"
+         date="2026-12-30" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
 <change type="feature">
@@ -798,6 +798,14 @@ child for that module.
 
 <change type="bugfix">
 <para>
+messages, including WebSocket data, that waited for an application process
+which had exited held open files and memory in the router; they are now
+dropped, and a request that had not started is sent to another process.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 on macOS, a trap in the guest code of a "wasm" application killed the
 application process.
 </para>
@@ -1246,7 +1254,7 @@ while other processes of unitd still run.
                 unit-jsc19 unit-jsc20 unit-jsc21
                 unit-wasm"
          ver="1.37.4" rev="1"
-         date="2026-12-29" time="00:00:00 +0000"
+         date="2026-12-30" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
 <change>
