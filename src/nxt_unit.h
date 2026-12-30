@@ -319,6 +319,14 @@ void nxt_unit_request_group_dup_fields(nxt_unit_request_info_t *req);
 int nxt_unit_response_init(nxt_unit_request_info_t *req,
     uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size);
 
+/*
+ * The same, but does not wait for shared memory: returns NXT_UNIT_AGAIN when
+ * there is not enough of it now.  The shm_ack_handler callback is called when
+ * the router frees some, but call again after a while in any case.
+ */
+int nxt_unit_response_init_nb(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size);
+
 int nxt_unit_response_realloc(nxt_unit_request_info_t *req,
     uint32_t max_fields_count, uint32_t max_fields_size);
 

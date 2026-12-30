@@ -794,7 +794,6 @@ nxt_script_store_put_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     size_t                size;
     u_char                *mem;
     nxt_str_t             name;
-    nxt_file_t            file;
     nxt_port_t            *port;
     nxt_span_t            span;
     nxt_runtime_t         *rt;
@@ -847,25 +846,13 @@ nxt_script_store_put_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto fail;
     }
 
-    /*
-     * Copy the module with pread() instead of mapping the segment: a
-     * sender can shrink a mapped segment, and a read past its end is
-     * SIGBUS in main.  A short pread() is only an error.
-     */
-
     mem = nxt_malloc(size);
     if (nxt_slow_path(mem == NULL)) {
         goto fail;
     }
 
-    nxt_memzero(&file, sizeof(nxt_file_t));
-    file.fd = msg->fd[0];
-
-    /* nxt_file_read() logs the name when pread() fails; it must not be NULL. */
-    file.name = name.start;
-
-    if (nxt_slow_path(nxt_file_read(&file, mem, size, 0) != (ssize_t) size)) {
-        nxt_alert(task, "script_store_handler: short script read");
+    if (nxt_slow_path(nxt_shm_read(task, msg->fd[0], mem, size) != NXT_OK)) {
+        nxt_alert(task, "script_store_handler: failed to read the script");
         goto fail;
     }
 

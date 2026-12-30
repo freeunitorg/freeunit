@@ -97,6 +97,22 @@ an exporter.
 
 <change type="bugfix">
 <para>
+on macOS, a TLS certificate bundle or an njs module could not be uploaded:
+the request failed with "Failed to store certificate." or a similar script
+error, because macOS has no pread() on shared memory.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+on macOS, unitd started as root could fail to load a language module, such as
+the Homebrew Python or Ruby: the Objective-C runtime aborted the discovery
+child for that module.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 a request with a body in a temporary file could get a 503 response when the
 process that took it ended in another request before the body came.  The
 application had not seen such a request, and on Linux the router now sends it
@@ -198,7 +214,16 @@ systems with musl, such as Alpine Linux.
 <para>
 with OpenTelemetry, spans for a collector on "localhost", 127.0.0.0/8 or [::1]
 were sent to the proxy of the "http_proxy" environment variable, which cannot
-reach it.  They now go directly.
+reach it.  They now go directly, and over OTLP/HTTP a redirect from such a
+collector is followed only to a loopback address.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
+with OpenTelemetry over OTLP/HTTP, a 301, 302 or 303 answer of the collector
+was followed without the spans, which were then counted as sent.  Now such an
+export fails.
 </para>
 </change>
 

@@ -63,7 +63,12 @@ class ApplicationWebsocket(ApplicationProto):
             if not rlist:
                 pytest.fail("Can't read response from server.")
 
-            resp += sock.recv(4096).decode()
+            chunk = sock.recv(4096)
+            if not chunk:
+                # select() reports a closed socket as readable for ever.
+                pytest.fail('The server closed the connection.')
+
+            resp += chunk.decode()
 
             if resp.startswith('HTTP/') and '\r\n\r\n' in resp:
                 resp = self._resp_to_dict(resp)

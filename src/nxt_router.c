@@ -462,6 +462,8 @@ static void nxt_router_app_port_ready(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_router_app_port_error(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
+static void nxt_router_app_start_again(nxt_task_t *task, nxt_app_t *app,
+    uint32_t count);
 static void nxt_router_app_start_failed(nxt_task_t *task, nxt_app_t *app,
     uint32_t count, nxt_bool_t unaccounted);
 static void nxt_router_app_start_expired(nxt_task_t *task, nxt_app_t *app,
@@ -3087,12 +3089,73 @@ nxt_router_test_conf_applying(void)
 #endif
 
 
+/*
+ * The queue readers that a detached process keeps busy: one for each request
+ * that the router gave up on and for each piece of work after a response,
+ * but no more than the process has.  A process whose slot was given back is
+ * not in port_hash_count for them.  Called with app->mutex held.
+ *
+ * A reader that still answers the request whose work goes on counts twice for
+ * a moment, as the edge of that work names no request: then one more process
+ * can start than is needed, up to "max".
+ */
+
+static uint32_t
+nxt_router_app_busy_readers(nxt_app_t *app)
+{
+    uint32_t    busy, readers;
+    uint64_t    work;
+    nxt_port_t  *port;
+
+    if (nxt_atomic_load(&app->detached_processes) == 0) {
+        return 0;
+    }
+
+    busy = 0;
+
+    nxt_queue_each(port, &app->ports, nxt_port_t, app_link) {
+
+        if (port->detached == 0 || nxt_router_port_slot_free(port)) {
+            continue;
+        }
+
+        /* ->detached_app can be UINT32_MAX. */
+        work = (uint64_t) port->detached_router + port->detached_app;
+
+        /* A process has at least one reader, so do not count them for one. */
+        if (work > 1) {
+            readers = nxt_port_hash_count_pid(&app->port_hash, port->pid);
+            work = nxt_min(work, readers);
+        }
+
+        busy += work;
+
+    } nxt_queue_loop;
+
+    return busy;
+}
+
+
+/*
+ * More requests than queue readers to take them, or too few spare processes.
+ * A busy reader of a detached process stands for one more request while there
+ * are requests.  A process with an event loop may go on serving; then one
+ * more process starts than is needed, up to "max".
+ */
+
 nxt_inline nxt_bool_t
 nxt_router_app_need_start(nxt_app_t *app)
 {
-    return (nxt_atomic_load(&app->active_requests)
-              > nxt_atomic_load(&app->port_hash_count)
-                + nxt_atomic_load(&app->pending_processes))
+    nxt_atomic_uint_t  requests;
+
+    requests = nxt_atomic_load(&app->active_requests);
+
+    if (requests != 0) {
+        requests += nxt_router_app_busy_readers(app);
+    }
+
+    return (requests > nxt_atomic_load(&app->port_hash_count)
+                       + nxt_atomic_load(&app->pending_processes))
            || (app->spare_processes
                 > nxt_atomic_load(&app->idle_processes)
                   + nxt_atomic_load(&app->pending_processes));
@@ -7453,6 +7516,28 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
             goto fail;
         }
 
+        if (r->websocket_handshake
+            && r->status == NXT_HTTP_SWITCHING_PROTOCOLS)
+        {
+            /*
+             * The session is counted below on the main port of the worker
+             * that holds the request.  No worker holds it before the
+             * acknowledgement, and the last message of a request has
+             * released it above.  Checked here, while "fail:" can still put
+             * r->last back.
+             */
+            app_port = req_rpc_data->app_port;
+
+            if (nxt_slow_path(app_port == NULL
+                              || app_port->id == NXT_SHARED_PORT_ID))
+            {
+                nxt_alert(task, "process %PI sent an upgrade before the "
+                          "acknowledgement of the request or in the last "
+                          "message of the response", msg->port_msg.pid);
+                goto fail;
+            }
+        }
+
         if (nxt_buf_mem_used_size(&b->mem) == 0) {
             next = b->next;
             b->next = NULL;
@@ -8355,7 +8440,65 @@ nxt_router_app_port_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
         return;
     }
 
+    if (nxt_slow_path(restarted)) {
+        nxt_router_app_start_again(task, app, n);
+        return;
+    }
+
     nxt_router_app_start_failed(task, app, n, 0);
+}
+
+
+/*
+ * A restart ended "count" starts: the old prototype went away and took the
+ * new workers with it.  Such a worker still counted as a pending process
+ * when the exits of the old workers were handled, so no replacement was
+ * started for it.  Start one now, as nxt_router_app_port_ready() does for a
+ * worker that did become ready.  A slot that is not needed is given back.
+ */
+
+static void
+nxt_router_app_start_again(nxt_task_t *task, nxt_app_t *app, uint32_t count)
+{
+    nxt_bool_t  start;
+
+    /* The start held no reference to the application. */
+
+    if (nxt_slow_path(!nxt_router_app_use_unless_zero(app))) {
+        nxt_router_app_start_failed(task, app, count, 0);
+        return;
+    }
+
+    for ( /* void */ ; count != 0; count--) {
+        start = 0;
+
+        nxt_thread_mutex_lock(&app->mutex);
+
+        if (!task->thread->engine->shutdown) {
+            /* The slots without a start do not count as pending. */
+            nxt_atomic_fetch_add(&app->pending_processes, -(int) count);
+
+            start = nxt_router_app_can_start(app)
+                    && nxt_router_app_need_start(app);
+
+            nxt_atomic_fetch_add(&app->pending_processes, count);
+        }
+
+        nxt_thread_mutex_unlock(&app->mutex);
+
+        if (!start) {
+            break;
+        }
+
+        /* The new start takes over the slot. */
+        nxt_router_start_app_process(task, app);
+    }
+
+    if (count != 0) {
+        nxt_router_app_start_failed(task, app, count, 0);
+    }
+
+    nxt_router_app_release_posted(task, app);
 }
 
 
@@ -8993,6 +9136,24 @@ nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
     port->detached_router++;
 
     nxt_port_inc_use(port);
+
+    /*
+     * From now on the reader is busy, so the request must not be counted as
+     * one that waits too.  Uncount it here, under the same lock, and leave
+     * nxt_request_rpc_data_unlink() only the port to release.
+     */
+    if (req_rpc_data->apr_action == NXT_APR_REQUEST_FAILED
+        || req_rpc_data->apr_action == NXT_APR_GOT_RESPONSE)
+    {
+        port->active_requests--;
+        nxt_atomic_fetch_add(&app->active_requests, -1);
+
+        if (nxt_slow_path(nxt_router_port_slot_free(port))) {
+            nxt_atomic_fetch_add(&app->port_hash_count, -1);
+        }
+
+        req_rpc_data->apr_action = NXT_APR_CLOSE;
+    }
 
     /*
      * Defensive, and symmetric with the detached START edge: a port with a
@@ -11997,6 +12158,21 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
 
                 start_process = nxt_router_app_port_busy(task, app, port,
                                                          "detached");
+            }
+
+            /*
+             * One more reader of this process is busy now, and a request may
+             * wait for it.  nxt_router_app_port_busy() looks only when it
+             * takes the port out of an idle queue, and nothing else looks
+             * again.
+             */
+
+            if (!start_process
+                && nxt_router_app_can_start(app)
+                && nxt_router_app_need_start(app))
+            {
+                nxt_atomic_fetch_add(&app->pending_processes, 1);
+                start_process = 1;
             }
         }
 

@@ -184,3 +184,20 @@ def test_fd_kinds_non_utf8_file_name(tmp_path):
 
     assert kind.endswith('leak-\\xff.bin')
     kind.encode('utf-8')
+
+
+@pytest.mark.skipif(
+    not os.path.isdir('/proc/self/fd'), reason='requires /proc/<pid>/fd'
+)
+def test_fd_kinds_count_of_a_process_which_is_gone(monkeypatch):
+    # With --restart unitd has exited before the descriptor check.  A tool
+    # which cannot select a process, such as the lsof of busybox, must not
+    # be asked about it.
+    monkeypatch.setattr(
+        conftest.subprocess, 'check_output', lambda *a, **k: b'fd\n' * 100
+    )
+
+    pid = os.posix_spawnp('true', ['true'], os.environ)
+    os.waitpid(pid, 0)
+
+    assert conftest._count_fds(str(pid)) == 0

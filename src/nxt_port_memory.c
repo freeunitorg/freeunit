@@ -569,6 +569,74 @@ nxt_shm_open(nxt_task_t *task, size_t size)
 
 
 /*
+ * Copies "size" bytes of a segment made by nxt_shm_open() to "dst".  The
+ * segment comes from another process, so it is read with pread() and not
+ * mapped: the sender can shrink a mapped segment, and a read past its end
+ * is SIGBUS.  A short pread() is only an error.
+ *
+ * macOS has no pread() on a shared memory object and fails it with ESPIPE,
+ * so the object is mapped there.  macOS lets an object be sized only once,
+ * so the sender cannot shrink it after the size check.
+ */
+
+nxt_int_t
+nxt_shm_read(nxt_task_t *task, nxt_fd_t fd, void *dst, size_t size)
+{
+    ssize_t      n;
+
+#if (NXT_MACOSX)
+    void         *mem;
+    struct stat  st;
+#endif
+
+    n = pread(fd, dst, size, 0);
+
+    if (nxt_fast_path(n == (ssize_t) size)) {
+        return NXT_OK;
+    }
+
+    if (n != -1) {
+        nxt_alert(task, "pread(%FD) read %z of %uz bytes", fd, n, size);
+        return NXT_ERROR;
+    }
+
+#if (NXT_MACOSX)
+
+    if (nxt_errno == ESPIPE) {
+
+        if (nxt_slow_path(fstat(fd, &st) != 0)) {
+            nxt_alert(task, "fstat(%FD) failed %E", fd, nxt_errno);
+            return NXT_ERROR;
+        }
+
+        /* A pipe or a socket gives ESPIPE too; mmap() refuses those. */
+
+        if (nxt_slow_path(st.st_size < (off_t) size)) {
+            nxt_alert(task, "shared memory %FD is smaller than %uz bytes",
+                      fd, size);
+            return NXT_ERROR;
+        }
+
+        mem = nxt_mem_mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (nxt_slow_path(mem == MAP_FAILED)) {
+            return NXT_ERROR;
+        }
+
+        nxt_memcpy(dst, mem, size);
+        nxt_mem_munmap(mem, size);
+
+        return NXT_OK;
+    }
+
+#endif
+
+    nxt_alert(task, "pread(%FD) failed %E", fd, nxt_errno);
+
+    return NXT_ERROR;
+}
+
+
+/*
  * Under the mutex of the segments, together with the allocation of the
  * chunks: nxt_port_mmaps_reclaim() must not see a chunk of a new buffer with
  * the holder that it had before.
