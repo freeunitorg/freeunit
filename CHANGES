@@ -47,6 +47,15 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: on macOS, a TLS certificate bundle or an njs module could not
+       be uploaded: the request failed with "Failed to store certificate."
+       or a similar script error, because macOS has no pread() on shared
+       memory.
+
+    *) Bugfix: on macOS, unitd started as root could fail to load a language
+       module, such as the Homebrew Python or Ruby: the Objective-C runtime
+       aborted the discovery child for that module.
+
     *) Bugfix: a request with a body in a temporary file could get a 503
        response when the process that took it ended in another request
        before the body came. The application had not seen such a request,
@@ -107,7 +116,13 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
     *) Bugfix: with OpenTelemetry, spans for a collector on "localhost",
        127.0.0.0/8 or [::1] were sent to the proxy of the "http_proxy"
-       environment variable, which cannot reach it. They now go directly.
+       environment variable, which cannot reach it. They now go directly,
+       and over OTLP/HTTP a redirect from such a collector is followed only
+       to a loopback address.
+
+    *) Bugfix: with OpenTelemetry over OTLP/HTTP, a 301, 302 or 303 answer
+       of the collector was followed without the spans, which were then
+       counted as sent. Now such an export fails.
 
     *) Bugfix: with OpenTelemetry, the span of an application response that
        came in one message, such as a redirect without a body, had no
