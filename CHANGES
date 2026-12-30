@@ -428,6 +428,9 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
        module, such as the Homebrew Python or Ruby: the Objective-C runtime
        aborted the discovery child for that module.
 
+    *) Bugfix: on macOS, a trap in the guest code of a "wasm" application
+       killed the application process.
+
     *) Bugfix: a request with a body in a temporary file could get a 503
        response when the process that took it ended in another request
        before the body came. The application had not seen such a request,
