@@ -71,6 +71,8 @@ nxt_runtime_create(nxt_task_t *task)
     rt->control_uid = (nxt_uid_t) -1;
     rt->control_gid = (nxt_gid_t) -1;
 
+    rt->app_log_fd = -1;
+
     nxt_thread_mutex_create(&rt->processes_mutex);
 
     rt->services = nxt_services_init(mp);
@@ -1559,6 +1561,8 @@ nxt_runtime_log_files_create(nxt_task_t *task, nxt_runtime_t *rt)
         return ret;
     }
 
+    rt->app_log_fd = nxt_runtime_app_log_open(task, file);
+
     /* Only now a notice about a refused size goes to the log. */
     nxt_list_each(file, rt->log_files) {
 
@@ -1567,6 +1571,86 @@ nxt_runtime_log_files_create(nxt_task_t *task, nxt_runtime_t *rt)
     } nxt_list_loop;
 
     return NXT_OK;
+}
+
+
+/*
+ * nxt_file_open() opens the log with O_NONBLOCK, so that a pipe with a slow
+ * reader never stops the router.  But a program does not expect EAGAIN from
+ * its stderr.  So if the log is a pipe, the processes of applications get an
+ * open file description of their own, without the flag.  The flag belongs to
+ * the description: fcntl() on an inherited descriptor would change it for
+ * the router too.
+ *
+ * Returns -1 if the log is not a pipe, or if it cannot be opened a second
+ * time.  Then the applications use the descriptor of the log, as before.
+ */
+
+nxt_fd_t
+nxt_runtime_app_log_open(nxt_task_t *task, nxt_file_t *log)
+{
+    int              flags;
+    struct stat      st, app_st;
+    nxt_file_t       file;
+
+    if (fstat(log->fd, &st) != 0 || !S_ISFIFO(st.st_mode)) {
+        return -1;
+    }
+
+    nxt_memzero(&file, sizeof(nxt_file_t));
+
+    file.fd = -1;
+    file.name = log->name;
+    file.log_level = NXT_LOG_WARN;
+
+    if (nxt_file_open(task, &file, O_WRONLY | O_APPEND, NXT_FILE_OPEN, 0)
+        != NXT_OK)
+    {
+        return -1;
+    }
+
+    /* The name can lead to something else by now. */
+
+    if (fstat(file.fd, &app_st) != 0
+        || app_st.st_dev != st.st_dev || app_st.st_ino != st.st_ino)
+    {
+        goto fail;
+    }
+
+    if (nxt_fd_blocking(task, file.fd) != NXT_OK) {
+        goto fail;
+    }
+
+    /*
+     * On some systems open() of "/dev/stderr" works as dup(), so both
+     * descriptors share the description.  The log must stay non-blocking.
+     */
+
+    flags = fcntl(log->fd, F_GETFL);
+
+    if (nxt_slow_path(flags == -1 || (flags & O_NONBLOCK) == 0)) {
+        (void) nxt_fd_nonblocking(task, log->fd);
+        goto fail;
+    }
+
+    return file.fd;
+
+fail:
+
+    nxt_fd_close(file.fd);
+
+    return -1;
+}
+
+
+void
+nxt_runtime_app_log_set(nxt_runtime_t *rt, nxt_fd_t fd)
+{
+    if (rt->app_log_fd != -1) {
+        nxt_fd_close(rt->app_log_fd);
+    }
+
+    rt->app_log_fd = fd;
 }
 
 

@@ -190,6 +190,7 @@ nxt_port_change_file_test(nxt_thread_t *thr)
     }
 
     rt->mem_pool = mp;
+    rt->app_log_fd = -1;
 
     /*
      * Two slots.  Slot 0 stays unopened, so a redirect onto it fails, and

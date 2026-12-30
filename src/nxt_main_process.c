@@ -1940,6 +1940,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
     if (ret == NXT_OK) {
         nxt_main_log_files_changed = 1;
 
+        nxt_runtime_app_log_set(rt, nxt_runtime_app_log_open(task,
+                                                             &new_file[0]));
         n = 0;
 
         nxt_list_each(file, rt->log_files) {

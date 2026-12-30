@@ -777,7 +777,7 @@ nxt_fd_blocking(nxt_task_t *task, nxt_fd_t fd)
         return NXT_ERROR;
     }
 
-    flags &= O_NONBLOCK;
+    flags &= ~O_NONBLOCK;
 
     if (nxt_slow_path(fcntl(fd, F_SETFL, flags) == -1)) {
         nxt_alert(task, "fcntl(%d, F_SETFL, !O_NONBLOCK) failed %E",

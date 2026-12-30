@@ -2131,6 +2131,28 @@ nxt_app_set_environment(nxt_conf_value_t *environment)
 }
 
 
+/*
+ * The stderr of an application process waits if the main log is a pipe that
+ * is full, see nxt_runtime_app_log_open().  The prototype keeps the
+ * non-blocking log: it must go on to stop its processes.
+ */
+
+void
+nxt_app_set_stderr(nxt_task_t *task, nxt_runtime_t *rt)
+{
+    if (rt->app_log_fd == -1) {
+        return;
+    }
+
+    if (nxt_slow_path(dup2(rt->app_log_fd, STDERR_FILENO) == -1)) {
+        nxt_alert(task, "dup2(%FD, %FD) failed %E",
+                  rt->app_log_fd, STDERR_FILENO, nxt_errno);
+    }
+
+    nxt_runtime_app_log_set(rt, -1);
+}
+
+
 nxt_int_t
 nxt_app_set_logs(nxt_process_t *worker)
 {

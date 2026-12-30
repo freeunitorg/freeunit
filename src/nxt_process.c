@@ -889,7 +889,12 @@ nxt_process_setup(nxt_task_t *task, nxt_process_t *process)
     rt     = thread->runtime;
 
     if (process->parent_port == rt->port_by_type[NXT_PROCESS_PROTOTYPE]) {
+        nxt_app_set_stderr(task, rt);
         nxt_app_set_logs(process);
+
+    } else if (init->type != NXT_PROCESS_PROTOTYPE) {
+        /* An open copy would keep the old pipe after a log rotation. */
+        nxt_runtime_app_log_set(rt, -1);
     }
 
     nxt_random_init(&thread->random);

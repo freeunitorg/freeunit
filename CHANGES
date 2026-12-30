@@ -77,6 +77,14 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        access control, and "--control-user" and "--control-group" only add
        to the peers that it accepts.
 
+    *) Bugfix: when the main log was a full pipe, as in a container whose
+       log is read late, a write of an application to its stderr failed with
+       EAGAIN; a Python application that used print() answered 503. The
+       write now waits for the reader. The router and the other processes of
+       unitd do not wait: they lose the record, as before. If the reader
+       does not read at all, the application waits too, and unitd does not
+       stop until the reader goes on or closes the pipe.
+
     *) Bugfix: with some hundreds of applications, or with very long names
        of applications, "GET /status" returned wrong names or the controller
        process crashed.
