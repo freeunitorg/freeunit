@@ -486,6 +486,32 @@ nxt_wasmtime_init_memory(nxt_wasm_ctx_t *ctx)
 }
 
 
+static wasm_engine_t *
+nxt_wasmtime_engine_new(void)
+{
+#if (NXT_MACOSX)
+    wasm_config_t  *config;
+
+    /*
+     * The application processes are forked from the prototype, which creates
+     * the engine.  By default Wasmtime handles traps on macOS with Mach ports
+     * and a thread of its own, neither of which a fork() copies: a guest trap
+     * then kills the process.  Unix signals work after fork().
+     */
+    config = wasm_config_new();
+    if (config == NULL) {
+        return NULL;
+    }
+
+    wasmtime_config_macos_use_mach_ports_set(config, false);
+
+    return wasm_engine_new_with_config(config);
+#else
+    return wasm_engine_new();
+#endif
+}
+
+
 static int
 nxt_wasmtime_init(nxt_wasm_ctx_t *ctx)
 {
@@ -496,7 +522,11 @@ nxt_wasmtime_init(nxt_wasm_ctx_t *ctx)
     wasmtime_error_t    *error;
     nxt_wasmtime_ctx_t  *rt_ctx = &nxt_wasmtime_ctx;
 
-    rt_ctx->engine = wasm_engine_new();
+    rt_ctx->engine = nxt_wasmtime_engine_new();
+    if (rt_ctx->engine == NULL) {
+        nxt_wasmtime_err_msg(NULL, NULL, "failed to create engine");
+        return -1;
+    }
     rt_ctx->store = wasmtime_store_new(rt_ctx->engine, NULL, NULL);
     rt_ctx->ctx = wasmtime_store_context(rt_ctx->store);
 
