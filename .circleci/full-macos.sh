@@ -143,6 +143,23 @@ show_crash() {
         | head -n 1 | while read -r f; do echo "$f"; head -c 6000 "$f"; done' || true
 }
 
+# What failed, on a few lines.  Uses the variables of run_tests.
+report() {
+    for name in $names; do
+        echo "==================== $name"
+        grep -E '^(FAILED|ERROR) |^test .*(ok|FAILED)$|^test result' \
+            "$JUNIT/$name.log" | cut -c 1-200
+        tail -n 8 "$JUNIT/$name.log" | cut -c 1-300
+    done
+
+    if [ "$status" -ne 0 ]; then
+        echo "==================== alerts left in the unit.log files"
+        sudo sh -c 'grep "\[alert\]" /tmp/unit-test-*/unit.log' | head -n 60 || true
+        show_crash
+        echo "failed:$failed"
+    fi
+}
+
 run_tests() {
     mkdir -p "$JUNIT"
     chmod o+x "$HOME"
@@ -193,19 +210,8 @@ run_tests() {
         shift
     done
 
-    for name in $names; do
-        echo "==================== $name"
-        grep -E '^(FAILED|ERROR) |^test .*(ok|FAILED)$|^test result' \
-            "$JUNIT/$name.log" | cut -c 1-200
-        tail -n 8 "$JUNIT/$name.log" | cut -c 1-300
-    done
-
-    if [ "$status" -ne 0 ]; then
-        echo "==================== alerts left in the unit.log files"
-        sudo sh -c 'grep "\[alert\]" /tmp/unit-test-*/unit.log' | head -n 60 || true
-        show_crash
-        echo "failed:$failed"
-    fi
+    # The short result, also kept as an artifact.
+    report | tee "$JUNIT/report.txt"
 
     return "$status"
 }

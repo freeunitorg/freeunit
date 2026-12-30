@@ -8,6 +8,9 @@
 # user and as root.  OBJC_DISABLE_INITIALIZE_FORK_SAFETY is left unset on
 # purpose: a module which unitd cannot load as root must show up here.
 # Run it from the top of the checkout.
+#
+# /tmp/modules/report.txt has the result of every run on a few lines.  It is
+# an artifact of the job: read that file instead of the output of the step.
 
 set -u
 
@@ -109,11 +112,11 @@ run_tests() {
     pkill -P "$watchdog" sleep
 
     echo "$1 as $2: exit $status: $(tail -n 1 "$log" | cut -c 1-150)" \
-        | tee -a "$OUT/summary"
+        | tee -a "$OUT/report"
     grep -E '^(FAILED|ERROR|SKIPPED)|exited on signal|failed to (load|open)|dlopen' \
-        "$log" | cut -c 1-250 | sort | uniq -c | head -n 15
+        "$log" | cut -c 1-250 | sort | uniq -c | head -n 15 | tee -a "$OUT/report"
     grep -E '\[alert\]|\[error\]|TIMEOUT' "$log" | cut -c 21-300 |
-        sed 's/[0-9]\{2,\}#[0-9]*/N/' | sort | uniq -c | sort -rn | head -n 8
+        sed 's/[0-9]\{2,\}#[0-9]*/N/' | sort | uniq -c | sort -rn | head -n 8 | tee -a "$OUT/report"
 
     # What the next user must be able to remove.
     sudo rm -rf /tmp/unit-test-*
@@ -136,15 +139,17 @@ for module in $MODULES; do
     echo "==================== build $module"
     if "$fn" > "$OUT/build-$module.log" 2>&1; then
         built="$built $module"
-        echo "$module: built" | tee -a "$OUT/summary"
+        echo "$module: built" | tee -a "$OUT/report"
     else
         failed=1
-        echo "$module: BUILD FAILED" | tee -a "$OUT/summary"
-        tail -n 25 "$OUT/build-$module.log" | cut -c 1-300
+        echo "$module: BUILD FAILED" | tee -a "$OUT/report"
+        tail -n 25 "$OUT/build-$module.log" | cut -c 1-300 \
+            | tee -a "$OUT/report"
     fi
 done
 
 # Java last: it is the one which has hung.
+# shellcheck disable=SC2086
 order="$(printf '%s\n' $built | grep -v '^java$')"
 echo " $built " | grep -q ' java ' && order="$order java"
 for module in $order; do
@@ -155,7 +160,7 @@ for module in $order; do
     done
 done
 
-echo "==================== summary"
-cat "$OUT/summary"
+echo "==================== report"
+cat "$OUT/report"
 
 exit "$failed"
