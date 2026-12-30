@@ -94,17 +94,26 @@ run_tests() {
     sudo=""
     [ "$2" = root ] && sudo="sudo"
 
+    # A hung run is killed, so that the other modules still get theirs.
+    (sleep 240 && echo "TIMEOUT after 240 s" >> "$log" &&
+        sudo pkill -9 -f /tmp/venv/bin/pytest && sudo pkill -9 unitd) &
+    watchdog=$!
+
     # shellcheck disable=SC2016,SC2086
     $sudo sh -c 'ulimit -n 10240
         exec env PATH="$1" JAVA_HOME="$2" HOME="$HOME" TMPDIR=/tmp \
+            PYTHONDONTWRITEBYTECODE=1 \
             /tmp/venv/bin/pytest -o addopts= -q -rfEs --print-log "$3"' \
         sh "$PATH" "$JAVA_HOME" "$(tests_of "$1")" > "$log" 2>&1
     status=$?
+    pkill -P "$watchdog" sleep
 
     echo "$1 as $2: exit $status: $(tail -n 1 "$log" | cut -c 1-150)" \
         | tee -a "$OUT/summary"
     grep -E '^(FAILED|ERROR|SKIPPED)|exited on signal|failed to (load|open)|dlopen' \
         "$log" | cut -c 1-250 | sort | uniq -c | head -n 15
+    grep -E '\[alert\]|\[error\]|TIMEOUT' "$log" | cut -c 21-300 |
+        sed 's/[0-9]\{2,\}#[0-9]*/N/' | sort | uniq -c | sort -rn | head -n 8
 
     # What the next user must be able to remove.
     sudo rm -rf /tmp/unit-test-*
@@ -135,9 +144,11 @@ for module in $MODULES; do
     fi
 done
 
-# All the user runs first: a root run leaves root-owned files in the tree.
-for who in user root; do
-    for module in $built; do
+# Java last: it is the one which has hung.
+order="$(printf '%s\n' $built | grep -v '^java$')"
+echo " $built " | grep -q ' java ' && order="$order java"
+for module in $order; do
+    for who in user root; do
         echo "==================== $module as $who"
         run_tests "$module" "$who"
         [ "$status" -eq 0 ] || failed=1
