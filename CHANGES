@@ -1,5 +1,5 @@
 
-Changes with FreeUnit 1.37.4                                     29 Dec 2026
+Changes with FreeUnit 1.37.4                                     30 Dec 2026
 
     *) Feature: "--pid none" starts unitd with no pid file.
 
@@ -427,6 +427,11 @@ Changes with FreeUnit 1.37.4                                     29 Dec 2026
     *) Bugfix: on macOS, unitd started as root could fail to load a language
        module, such as the Homebrew Python or Ruby: the Objective-C runtime
        aborted the discovery child for that module.
+
+    *) Bugfix: messages, including WebSocket data, that waited for an
+       application process which had exited held open files and memory in
+       the router; they are now dropped, and a request that had not started
+       is sent to another process.
 
     *) Bugfix: on macOS, a trap in the guest code of a "wasm" application
        killed the application process.
