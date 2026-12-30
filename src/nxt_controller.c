@@ -3619,6 +3619,7 @@ nxt_controller_process_control(nxt_task_t *task,
     }
 
     if (!nxt_str_start(path, "applications/", 13)
+        || path->length < 13 + 8
         || memcmp(path->start + path->length - 8, "/restart", 8) != 0)
     {
         goto not_found;
