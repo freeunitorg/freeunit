@@ -58,17 +58,26 @@ def _flood(stop, opened):
             time.sleep(0.01)
 
 
-def _wait_for_app():
+def _wait_for_app(unit_pid):
+    """
+    Return the application process of this unitd.  Another run of this test
+    on the same machine has a process of the same name.
+    """
     marker = f'unit: "{APP}" application'
 
     for _ in range(100):
-        output = subprocess.check_output(['ps', 'ax', '-o', 'pid=,args='])
+        output = subprocess.check_output(
+            ['ps', 'ax', '-o', 'pid=,ppid=,args=']
+        ).decode()
 
-        for line in output.decode().splitlines():
-            pid, args = line.split(None, 1)
+        procs = [line.split(None, 2) for line in output.splitlines()]
+        prototypes = {p[0] for p in procs if p[1] == str(unit_pid)}
 
-            if args.startswith(marker):
-                return int(pid)
+        for proc in procs:
+            if proc[1] in prototypes and proc[2:] and (
+                proc[2].startswith(marker)
+            ):
+                return int(proc[0])
 
         time.sleep(0.05)
 
@@ -88,7 +97,7 @@ def _restart(app):
 
 
 @pytest.mark.parametrize('stop_app', [_kill, _restart])
-def test_asgi_websockets_worker_exit(skip_alert, stop_app):
+def test_asgi_websockets_worker_exit(skip_alert, unit_pid, stop_app):
     """
     The router keeps working when an application process exits while its
     connections are in use.
@@ -129,7 +138,7 @@ def test_asgi_websockets_worker_exit(skip_alert, stop_app):
 
             time.sleep(0.1)
 
-            app = _wait_for_app()
+            app = _wait_for_app(unit_pid)
             count = len(opened)
             stop_app(app)
 
