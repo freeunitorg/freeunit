@@ -1778,14 +1778,14 @@ nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process)
             continue;
         }
 
-        nxt_port_close(task, port);
+        nxt_port_close_exited(task, port);
 
         nxt_runtime_port_remove(task, port);
 
     } nxt_process_port_loop;
 
     if (main_port != NULL) {
-        nxt_port_close(task, main_port);
+        nxt_port_close_exited(task, main_port);
         nxt_runtime_port_remove(task, main_port);
     }
 

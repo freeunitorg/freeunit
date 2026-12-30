@@ -193,8 +193,7 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
          */
 
         if (port->pair[1] != -1) {
-            port->pair[0] = port->pair[1];
-            port->pair[1] = -1;
+            nxt_port_close_app(task, port);
 
             if (port->app != NULL) {
                 nxt_router_app_port_close(task, port);

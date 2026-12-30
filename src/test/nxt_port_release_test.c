@@ -15,6 +15,14 @@
  * nxt_router_free_app(): the ports of the additional contexts of a process
  * leave rt->ports, and the exit of the process does not release them again.
  *
+ * nxt_port_close() of an application port in the router: no message is queued
+ * after it, and the messages that wait for a full socket stay.
+ * nxt_port_close_exited() drops them with their references, disables an armed
+ * write event first, and the last user of the port closes the descriptor.
+ * The write event is also off after a close and an exit, and after the last
+ * waiting message of a closed port is sent, and the port is released after
+ * the retry timer.
+ *
  * nxt_port_post_cancel(): works posted to an engine whose thread has ended
  * release the port, and their handler does not run.  The cancel handler runs
  * for each work of the handler that it is for, and for no other work.
@@ -343,6 +351,327 @@ nxt_port_release_test_post_cancel(void *data)
 }
 
 
+static void
+nxt_port_release_test_run(nxt_event_engine_t *engine)
+{
+    void                *obj, *data;
+    nxt_task_t          *task;
+    nxt_work_handler_t  handler;
+
+    while (engine->fast_work_queue.head != NULL) {
+        handler = nxt_work_queue_pop(&engine->fast_work_queue, &task, &obj,
+                                     &data);
+        handler(task, obj, data);
+    }
+}
+
+
+static int
+nxt_port_release_test_closed_app(void *data)
+{
+    nxt_fd_t      fd;
+    nxt_uint_t    i;
+    nxt_task_t    *task;
+    nxt_port_t    *port;
+    nxt_thread_t  *thr;
+
+    static nxt_event_engine_t  engine;
+
+    thr = nxt_thread();
+    task = thr->task;
+
+    thr->runtime = data;
+    thr->engine = &engine;
+
+    engine.task = *task;
+    nxt_work_queue_cache_create(&engine.work_queue_cache, 16);
+    engine.fast_work_queue.cache = &engine.work_queue_cache;
+
+    port = nxt_port_new(task, 0, nxt_pid + 55, NXT_PROCESS_APP);
+
+    if (port == NULL || nxt_port_socket_init(task, port, 0) != NXT_OK) {
+        return 2;
+    }
+
+    port->main_app_port = port;
+    nxt_port_write_enable(task, port);
+    fd = port->pair[1];
+
+    /* The router never has the read end. */
+    nxt_fd_close(port->pair[0]);
+    port->pair[0] = -1;
+
+    /* A request on another engine holds the port. */
+    nxt_port_inc_use(port);
+
+    /* The socket was full, as after a failed send.  Both messages wait. */
+    port->socket.write_ready = 0;
+
+    for (i = 0; i < 2; i++) {
+        if (nxt_port_socket_write(task, port, NXT_PORT_MSG_READ_QUEUE,
+                                  (i == 0) ? -1 : fd, 0, 0, NULL)
+            != NXT_OK)
+        {
+            return 2;
+        }
+    }
+
+    if (port->use_count != 4) {
+        return 3;
+    }
+
+    /* A close alone keeps what waits, the process can be alive. */
+
+    nxt_port_close(task, port);
+    nxt_port_release_test_run(&engine);
+
+    if (port->fd_messages != 1 || port->use_count != 4) {
+        return 10;
+    }
+
+    /* The process has exited, as in nxt_process_close_ports(). */
+
+    /*
+     * This engine has no timers, and eventport would arm the retry timer here,
+     * so mark it as armed already.
+     */
+    port->retry_timer.enabled = 1;
+
+    nxt_port_close_exited(task, port);
+    nxt_port_use(task, port, -1);
+
+    nxt_port_release_test_run(&engine);
+
+    if (!nxt_queue_is_empty(&port->messages) || port->fd_messages != 0
+        || port->use_count != 1)
+    {
+        return 4;
+    }
+
+    /* The request sends again: to a full socket, then in the inline send. */
+
+    if (nxt_port_socket_write(task, port, NXT_PORT_MSG_READ_QUEUE, -1, 0, 0,
+                              NULL)
+        != NXT_ERROR)
+    {
+        return 5;
+    }
+
+    port->socket.write_ready = 1;
+    nxt_socketpair_test_send_fail(NXT_ENOBUFS, 1);
+
+    if (nxt_port_socket_write(task, port, NXT_PORT_MSG_READ_QUEUE, -1, 0, 0,
+                              NULL)
+        != NXT_ERROR)
+    {
+        return 6;
+    }
+
+    nxt_port_release_test_run(&engine);
+
+    if (!nxt_queue_is_empty(&port->messages) || port->use_count != 1) {
+        return 7;
+    }
+
+    /* The descriptor is open until the request releases the port. */
+
+    if (fcntl(fd, F_GETFD) == -1) {
+        return 8;
+    }
+
+    nxt_port_use(task, port, -1);
+
+    return (fcntl(fd, F_GETFD) != -1) ? 9 : 0;
+}
+
+
+#if (NXT_HAVE_EPOLL_EDGE)
+
+static nxt_port_t *
+nxt_port_release_test_full(nxt_task_t *task, nxt_fd_t *peer)
+{
+    nxt_uint_t  i;
+    nxt_port_t  *port;
+
+    port = nxt_port_new(task, 1, nxt_pid + 55, NXT_PROCESS_APP);
+
+    if (port == NULL || nxt_port_socket_init(task, port, 0) != NXT_OK) {
+        return NULL;
+    }
+
+    port->main_app_port = port;
+    nxt_port_write_enable(task, port);
+
+    /* The router never has the read end. */
+    *peer = port->pair[0];
+    port->pair[0] = -1;
+
+    /* Nobody reads, so the socket fills and the write event is armed. */
+
+    for (i = 0; i < 100000 && nxt_queue_is_empty(&port->messages); i++) {
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_READ_QUEUE, -1,
+                                     0, 0, NULL);
+    }
+
+    return nxt_fd_event_is_active(port->socket.write) ? port : NULL;
+}
+
+
+/*
+ * Runs the engine until the port closes its descriptor, which it does when it
+ * is released.  Returns 0 if it did.
+ */
+
+static int
+nxt_port_release_test_released(nxt_event_engine_t *engine, nxt_fd_t fd)
+{
+    nxt_uint_t    i;
+    nxt_thread_t  *thr;
+
+    thr = nxt_thread();
+
+    for (i = 0; i < 100 && fcntl(fd, F_GETFD) != -1; i++) {
+        (void) nxt_timer_find(engine);
+
+        engine->event.poll(engine, 10);
+
+        nxt_thread_time_update(thr);
+        nxt_timer_expire(engine, nxt_thread_monotonic_time(thr) / 1000000);
+
+        nxt_port_release_test_run(engine);
+    }
+
+    return (fcntl(fd, F_GETFD) != -1);
+}
+
+
+static int
+nxt_port_release_test_armed(void *data)
+{
+    char                buf[256];
+    nxt_fd_t            fd, peer;
+    nxt_uint_t          i;
+    nxt_task_t          *task;
+    nxt_port_t          *port;
+    nxt_thread_t        *thr;
+    nxt_event_engine_t  *engine;
+
+    thr = nxt_thread();
+    task = thr->task;
+    task->thread = thr;
+    thr->runtime = data;
+
+    engine = nxt_event_engine_create(task, &nxt_epoll_edge_engine, NULL, 0, 0);
+    if (engine == NULL) {
+        return 2;
+    }
+
+    thr->engine = engine;
+
+    /*
+     * The process has exited: with an armed event, after an earlier close,
+     * after a disable that the poll has not applied yet, and with a write
+     * callback that is queued already.
+     */
+
+    for (i = 0; i < 4; i++) {
+        port = nxt_port_release_test_full(task, &peer);
+        if (port == NULL) {
+            return 3;
+        }
+
+        fd = port->pair[1];
+
+        if (i == 1) {
+            nxt_port_close(task, port);
+
+        } else if (i == 2) {
+            nxt_fd_event_disable_write(engine, &port->socket);
+
+        } else if (i == 3) {
+            if (nxt_fd_nonblocking(task, peer) != NXT_OK) {
+                return 11;
+            }
+
+            while (recv(peer, buf, sizeof(buf), 0) > 0) { /* void */ }
+
+            /* The poll queues the write callback, which does not run yet. */
+
+            engine->event.poll(engine, 100);
+
+            if (engine->fast_work_queue.head == NULL) {
+                return 12;
+            }
+        }
+
+        nxt_port_close_exited(task, port);
+
+        /* The event is off, and the retry timer holds the port. */
+
+        if (nxt_fd_event_is_active(port->socket.write)
+            || !port->retry_timer.enabled)
+        {
+            return 4;
+        }
+
+        nxt_port_use(task, port, -1);
+        nxt_port_release_test_run(engine);
+
+        if (!nxt_queue_is_empty(&port->messages) || port->use_count != 1) {
+            return 5;
+        }
+
+        if (nxt_port_release_test_released(engine, fd) != 0) {
+            return 9;
+        }
+
+        /* Nothing is left to run on the released port. */
+
+        if (engine->fast_work_queue.head != NULL) {
+            return 13;
+        }
+
+        nxt_fd_close(peer);
+    }
+
+    /* The process is alive: what waits is sent, then the event goes off. */
+
+    port = nxt_port_release_test_full(task, &peer);
+    if (port == NULL || nxt_fd_nonblocking(task, peer) != NXT_OK) {
+        return 6;
+    }
+
+    fd = port->pair[1];
+
+    nxt_port_close(task, port);
+
+    for (i = 0; i < 100 && !nxt_queue_is_empty(&port->messages); i++) {
+        while (recv(peer, buf, sizeof(buf), 0) > 0) { /* void */ }
+
+        engine->event.poll(engine, 0);
+        nxt_port_release_test_run(engine);
+    }
+
+    if (!nxt_queue_is_empty(&port->messages)) {
+        return 7;
+    }
+
+    if (nxt_fd_event_is_active(port->socket.write)) {
+        return 8;
+    }
+
+    nxt_port_use(task, port, -1);
+
+    if (nxt_port_release_test_released(engine, fd) != 0) {
+        return 10;
+    }
+
+    return 0;
+}
+
+#endif
+
+
 nxt_int_t
 nxt_port_release_test(nxt_thread_t *thr)
 {
@@ -380,6 +709,20 @@ nxt_port_release_test(nxt_thread_t *thr)
 
     NXT_TEST_CHECK(thr->log, rc == 0, "port release free app test failed at "
                    "step %d", rc);
+
+    rc = nxt_test_in_child(thr, "port release closed app port test",
+                           nxt_port_release_test_closed_app, rt);
+
+    NXT_TEST_CHECK(thr->log, rc == 0, "port release closed app port test "
+                   "failed at step %d", rc);
+
+#if (NXT_HAVE_EPOLL_EDGE)
+    rc = nxt_test_in_child(thr, "port release armed app port test",
+                           nxt_port_release_test_armed, rt);
+
+    NXT_TEST_CHECK(thr->log, rc == 0, "port release armed app port test "
+                   "failed at step %d", rc);
+#endif
 
     rc = nxt_test_in_child(thr, "port post cancel test",
                            nxt_port_release_test_post_cancel, rt);
