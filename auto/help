@@ -52,6 +52,7 @@ cat << END
   --openssl            enable OpenSSL library usage
   --tls-module         enable TLS with a loadable TLS module; unitd is not
                        linked with a TLS library
+  --http1-module       build HTTP/1 for the listeners as a loadable module
 
   --zlib               enable zlib compression
   --zstd               enable zstd compression
@@ -81,6 +82,8 @@ cat << END
 
   openssl OPTIONS      configure OpenSSL TLS module (needs --tls-module)
                        run "./configure openssl --help" to see available options
+
+  http1                configure the HTTP/1 module (needs --http1-module)
 
   python OPTIONS       configure Python module
                        run "./configure python --help" to see available options

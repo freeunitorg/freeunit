@@ -202,6 +202,18 @@ if [ $NXT_USDT != NO ]; then
     . auto/usdt
 fi
 
+# The HTTP/1 module is compiled with the flags of unitd, because its sources
+# include the same headers.  auto/njs adds to these flags after auto/save.
+
+nxt_http1_cflags="$NXT_OPENSSL_CFLAGS $NXT_PCRE_CFLAGS $NXT_ZLIB_CFLAGS"
+nxt_http1_cflags="$nxt_http1_cflags $NXT_ZSTD_CFLAGS $NXT_BROTLI_CFLAGS"
+nxt_http1_cflags="$nxt_http1_cflags ${NXT_NJS_CFLAGS:-}"
+
+cat << END >> $NXT_AUTOCONF_DATA
+
+NXT_HTTP1_CFLAGS='$nxt_http1_cflags'
+END
+
 . auto/make
 . auto/fuzzing
 . auto/summary

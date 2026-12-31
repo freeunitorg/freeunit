@@ -5,7 +5,6 @@
 
 #include <nxt_router.h>
 #include <nxt_http.h>
-#include <nxt_h1proto.h>
 
 
 static nxt_int_t nxt_http_var_dollar(nxt_task_t *task, nxt_str_t *str,
@@ -589,8 +588,6 @@ nxt_http_var_response_connection(nxt_task_t *task, nxt_str_t *str, void *ctx,
     void *data)
 {
     nxt_int_t           conn;
-    nxt_bool_t          http11;
-    nxt_h1proto_t       *h1p;
     nxt_http_request_t  *r;
 
     static const nxt_str_t  connection[3] = {
@@ -600,19 +597,12 @@ nxt_http_var_response_connection(nxt_task_t *task, nxt_str_t *str, void *ctx,
     };
 
     r = ctx;
-    h1p = r->proto.h1;
-
-    conn = -1;
 
     if (r->websocket_upgrade && r->status == NXT_HTTP_SWITCHING_PROTOCOLS) {
         conn = 2;
 
     } else {
-        http11 = nxt_h1p_is_http11(h1p);
-
-        if (http11 ^ h1p->keepalive) {
-            conn = h1p->keepalive;
-        }
+        conn = nxt_http_proto[r->protocol].resp_connection(task, r->proto);
     }
 
     if (conn >= 0) {
@@ -670,7 +660,7 @@ nxt_http_var_response_transfer_encoding(nxt_task_t *task, nxt_str_t *str,
 
     r = ctx;
 
-    if (r->proto.h1->chunked) {
+    if (nxt_http_proto[r->protocol].resp_chunked(task, r->proto)) {
         nxt_str_set(str, "chunked");
 
     } else {

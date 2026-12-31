@@ -92,16 +92,37 @@ nxt_time_string_t  nxt_http_date_cache = {
 };
 
 
+#if (NXT_HAVE_HTTP1_MODULE)
+nxt_http_proto_table_t  nxt_http_proto[3];
+#endif
+
+
 nxt_int_t
 nxt_http_init(nxt_task_t *task)
 {
-    nxt_int_t  ret;
+#if (NXT_HAVE_HTTP1_MODULE)
+    const nxt_http_proto_lib_t  *lib;
 
-    ret = nxt_h1p_init(task);
+    lib = nxt_http_module_load(task);
 
-    if (ret != NXT_OK) {
-        return ret;
+    if (lib != NULL && lib->init(task) == NXT_OK) {
+        nxt_http_proto[lib->protocol] = lib->table;
+
+    } else {
+        /* Without a module the router runs on and opens no listener. */
+
+        if (lib != NULL) {
+            nxt_alert(task, "the HTTP/1 module failed to initialize");
+        }
+
+        task->thread->runtime->http1_missing = 1;
     }
+
+#else
+    if (nxt_slow_path(nxt_h1p_init(task) != NXT_OK)) {
+        return NXT_ERROR;
+    }
+#endif
 
     return nxt_http_response_hash_init(task);
 }

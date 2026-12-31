@@ -5,6 +5,7 @@
  */
 
 #include <nxt_main.h>
+#include <nxt_http_parse.h>
 
 
 #define NXT_HTTP_CHUNK_MIDDLE         0

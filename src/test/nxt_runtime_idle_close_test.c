@@ -29,7 +29,7 @@
  * live listener configuration, so the protocol-owned conn below carries a
  * stand-in read_state whose close_handler does what nxt_h1p_conn_close()
  * ends up doing -- install a close state and nxt_conn_close() -- and whose
- * close state's ready_handler does exactly what nxt_h1p_conn_free() does:
+ * close state's ready_handler does exactly what nxt_http_conn_free() does:
  * nxt_sockaddr_cache_free(), nxt_conn_free() and the real
  * nxt_router_listen_event_release().  What the test asserts is the
  * dispatch contract of the idle-close pass: the protocol close handler is
@@ -84,7 +84,7 @@ nxt_runtime_idle_close_test_proto_free(nxt_task_t *task, void *obj,
 
     c = obj;
 
-    /* The body of nxt_h1p_conn_free(). */
+    /* The body of nxt_http_conn_free(). */
 
     nxt_runtime_idle_close_test_free_calls++;
 
@@ -115,7 +115,7 @@ nxt_runtime_idle_close_test_proto_close(nxt_task_t *task, void *obj,
 
     c = obj;
 
-    /* What nxt_h1p_conn_close() ends up doing (nxt_h1p_conn_closing()). */
+    /* nxt_h1p_conn_close() ends in this, in nxt_http_conn_close_start(). */
 
     nxt_runtime_idle_close_test_close_calls++;
     nxt_runtime_idle_close_test_closed_conn = c;

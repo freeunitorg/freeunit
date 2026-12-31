@@ -26,6 +26,7 @@ NXT_REGEX_JIT=NO
 NXT_TLS=NO
 NXT_OPENSSL=NO
 NXT_TLS_MODULE=NO
+NXT_HTTP1_MODULE=NO
 
 NXT_ZLIB=NO
 NXT_ZSTD=NO
@@ -118,6 +119,7 @@ do
 
         --openssl)                       NXT_OPENSSL=YES                     ;;
         --tls-module)                    NXT_TLS_MODULE=YES                  ;;
+        --http1-module)                  NXT_HTTP1_MODULE=YES                ;;
 
         --zlib)                          NXT_ZLIB=YES                        ;;
         --zstd)                          NXT_ZSTD=YES                        ;;
@@ -179,6 +181,11 @@ done
 
 if [ $NXT_OPENSSL = YES ] && [ $NXT_TLS_MODULE = YES ]; then
     $echo "$0: error: --openssl and --tls-module cannot be used together."
+    exit 1
+fi
+
+if [ -n "$NXT_FUZZ" ] && [ $NXT_HTTP1_MODULE = YES ]; then
+    $echo "$0: error: --fuzz and --http1-module cannot be used together."
     exit 1
 fi
 

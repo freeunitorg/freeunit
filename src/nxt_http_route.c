@@ -1236,7 +1236,7 @@ nxt_http_route_pattern_create(nxt_task_t *task, nxt_mp_t *mp,
  * symmetric.
  *
  * The request path is decoded by nxt_http_parse_complex_target() in
- * src/nxt_http_parse.c:
+ * src/nxt_http_target.c:
  *   - most decoded bytes go back through its state machine, so an encoded
  *     dot segment such as "/%2e%2e/" is normalized like "/../";
  *   - a decoded '%', '#' or '?' is copied as a plain byte;

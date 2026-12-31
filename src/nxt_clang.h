@@ -153,6 +153,25 @@
 #endif
 
 
+/*
+ * The functions that only the HTTP/1 module calls.  In a build that has
+ * HTTP/1 in unitd nothing outside unitd calls them.  And the objects are
+ * compiled with -fPIC, where an exported function can be replaced by one of
+ * the same name in another object, so a compiler neither inlines it nor
+ * changes its calls inside its own file.
+ */
+
+#if (NXT_HAVE_HTTP1_MODULE)
+
+#define NXT_H1_API         NXT_EXPORT
+
+#else
+
+#define NXT_H1_API
+
+#endif
+
+
 #if (NXT_HAVE_GCC_ATTRIBUTE_MALLOC)
 
 #define NXT_MALLOC_LIKE    __attribute__((__malloc__))

@@ -5,6 +5,7 @@
  */
 
 #include <nxt_main.h>
+#include <nxt_http_parse.h>
 #include "nxt_tests.h"
 
 

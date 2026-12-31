@@ -9,6 +9,12 @@ if [ $NXT_TLS_MODULE = YES ]; then
     NXT_TLS_SUMMARY="YES (TLS module)"
 fi
 
+NXT_HTTP1_SUMMARY="built in"
+
+if [ $NXT_HTTP1_MODULE = YES ]; then
+    NXT_HTTP1_SUMMARY="module"
+fi
+
 cat << END
 
 Unit configuration summary:
@@ -34,6 +40,7 @@ Unit configuration summary:
   IPv6 support: .............. $NXT_INET6
   Unix domain sockets support: $NXT_UNIX_DOMAIN
   TLS support: ............... $NXT_TLS_SUMMARY
+  HTTP/1 support: ............ $NXT_HTTP1_SUMMARY
   zlib support: .............. $NXT_ZLIB
   zstd support: .............. $NXT_ZSTD
   brotli support: ............ $NXT_BROTLI
