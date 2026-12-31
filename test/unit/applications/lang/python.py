@@ -45,6 +45,7 @@ class ApplicationPython(ApplicationProto):
             'callable',
             'environment',
             'home',
+            'ignore_client_abort',
             'limits',
             'path',
             'protocol',

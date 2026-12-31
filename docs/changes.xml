@@ -81,7 +81,29 @@ the application has begun to read.  In PHP, connection_aborted() returns 1
 after the next output or flush(); the script runs on, as before, also with
 "ignore_user_abort" off.  The same happens when "limits": {"timeout"} ends a
 response that has begun.  A client that closes only its sending side still gets
-the whole response.  Other languages are not told yet.
+the whole response.  WSGI and Go have entries of their own.  Java,
+Perl, Ruby and WebAssembly are not told yet.
+</para>
+</change>
+
+<change type="feature">
+<para>
+the "ignore_client_abort" option of Python applications says what a WSGI
+application does when the client leaves a streamed response.  If it is false,
+Unit takes no more items from the iterable and calls its close(), at the latest
+after the next item.  If it is true, the iterable runs to its end, as before.
+Without the option it does so too, with a warning in the log; this default is
+deprecated, and a later release will close the iterable.  write() does not
+raise.
+</para>
+</change>
+
+<change type="feature">
+<para>
+in Go, the context of a request is cancelled when the client leaves a response
+that has begun, as in net/http, or when "limits": {"timeout"} ends it.  Work
+that must go on without the client needs context.WithoutCancel() of Go 1.21.  The context
+is not cancelled when the handler returns.
 </para>
 </change>
 

@@ -4700,7 +4700,9 @@ nxt_unit_msg_test_aborted(nxt_unit_request_info_t *req)
 static void
 nxt_unit_msg_test_abort(nxt_unit_request_info_t *req)
 {
-    if (req == nxt_unit_msg_test_abort_req) {
+    if (req == nxt_unit_msg_test_abort_req
+        && nxt_unit_request_abort_seen(req))
+    {
         nxt_unit_msg_test_abort_calls++;
     }
 }

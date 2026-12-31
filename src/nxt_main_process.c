@@ -350,6 +350,12 @@ static nxt_conf_map_t  nxt_python_app_conf[] = {
         NXT_CONF_MAP_INT32,
         offsetof(nxt_common_app_conf_t, u.python.thread_stack_size),
     },
+
+    {
+        nxt_string("ignore_client_abort"),
+        NXT_CONF_MAP_PTR,
+        offsetof(nxt_common_app_conf_t, u.python.ignore_client_abort),
+    },
 };
 
 

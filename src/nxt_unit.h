@@ -427,8 +427,14 @@ void nxt_unit_request_done_detached(nxt_unit_request_info_t *req, int rc);
  * which can write to it (the data is dropped) and must still end it with
  * nxt_unit_request_done(), in the handler or later.  The call can come more
  * than once for a request, and only after the response has begun.  It runs
- * in the thread that reads the port of the context, so an application that
- * ends its requests in other threads must not set the function.
+ * in the thread that reads the port of the context.
+ *
+ * If other threads end requests, the request can end while the function
+ * starts, and "req" can then hold another request.  Such an application must
+ * keep its own list of requests under a lock, and take a request off the list
+ * before nxt_unit_request_done().  A request that the function finds in the
+ * list cannot end while the lock is held, and nxt_unit_request_abort_seen()
+ * tells whether it is the right one.
  */
 void nxt_unit_set_abort_handler(nxt_unit_t *unit,
     void (*handler)(nxt_unit_request_info_t *req));
@@ -439,6 +445,12 @@ void nxt_unit_set_abort_handler(nxt_unit_t *unit,
  * context.  It does not wait.  Call it in the thread that runs the context.
  */
 int nxt_unit_request_is_aborted(nxt_unit_request_info_t *req);
+
+/*
+ * The same without a look into the port: whether the news has been read.  For
+ * the abort handler of an application that ends requests in other threads.
+ */
+int nxt_unit_request_abort_seen(nxt_unit_request_info_t *req);
 
 
 int nxt_unit_websocket_send(nxt_unit_request_info_t *req, uint8_t opcode,

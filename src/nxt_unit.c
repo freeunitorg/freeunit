@@ -1552,7 +1552,8 @@ nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
         req = nxt_unit_request_abort(ctx, port_msg->stream);
 
         if (req != NULL && lib->abort_handler != NULL) {
-            nxt_unit_req_debug(req, "abort_handler");
+            /* Another thread can end the request now; do not look into it. */
+            nxt_unit_debug(ctx, "#%"PRIu32": abort_handler", port_msg->stream);
 
             lib->abort_handler(req);
         }
@@ -2853,6 +2854,17 @@ nxt_unit_set_abort_handler(nxt_unit_t *unit,
     lib = nxt_container_of(unit, nxt_unit_impl_t, unit);
 
     lib->abort_handler = handler;
+}
+
+
+int
+nxt_unit_request_abort_seen(nxt_unit_request_info_t *req)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
+
+    return req_impl->aborted;
 }
 
 

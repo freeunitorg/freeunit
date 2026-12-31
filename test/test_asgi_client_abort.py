@@ -138,3 +138,10 @@ def test_asgi_client_abort_threads(findall):
 
     for sock in socks[1::2]:
         leave(sock)
+
+
+def test_asgi_client_abort_wsgi_option(wait_for_record):
+    client.load('client_abort', module='asgi', ignore_client_abort=True)
+
+    assert client.get()['status'] == 200, 'the process starts'
+    assert wait_for_record(r'\[warn\].*"ignore_client_abort" has no effect')
