@@ -30,6 +30,7 @@ static void nxt_py_asgi_request_fail(nxt_unit_request_info_t *req,
     PyObject *asgi);
 static void nxt_py_asgi_request_handler(nxt_unit_request_info_t *req);
 static void nxt_py_asgi_close_handler(nxt_unit_request_info_t *req);
+static void nxt_py_asgi_abort_handler(nxt_unit_request_info_t *req);
 
 static PyObject *nxt_py_asgi_create_http_scope(nxt_unit_request_info_t *req,
     nxt_python_target_t *app_target);
@@ -63,6 +64,7 @@ static nxt_python_proto_t  nxt_py_asgi_proto = {
     .startup        = nxt_python_asgi_startup,
     .run            = nxt_python_asgi_run,
     .done           = nxt_python_asgi_done,
+    .abort_handler  = nxt_py_asgi_abort_handler,
 };
 
 #define NXT_UNIT_HASH_WS_PROTOCOL  0xED0A
@@ -687,6 +689,17 @@ nxt_py_asgi_close_handler(nxt_unit_request_info_t *req)
 
     } else {
         nxt_py_asgi_http_close_handler(req);
+    }
+}
+
+
+static void
+nxt_py_asgi_abort_handler(nxt_unit_request_info_t *req)
+{
+    /* A refused WebSocket handshake has its own disconnect event. */
+
+    if (!req->request->websocket_handshake) {
+        nxt_py_asgi_http_abort_handler(req);
     }
 }
 

@@ -28,6 +28,7 @@ typedef struct {
     uint8_t                  send_body_last;
     uint8_t                  complete;
     uint8_t                  closed;
+    uint8_t                  aborted;
     uint8_t                  request_received;
 } nxt_py_asgi_http_t;
 
@@ -108,6 +109,7 @@ nxt_py_asgi_http_create(nxt_unit_request_info_t *req)
         http->send_body_last = 0;
         http->complete = 0;
         http->closed = 0;
+        http->aborted = 0;
         http->request_received = 0;
     }
 
@@ -148,6 +150,11 @@ nxt_py_asgi_http_receive(PyObject *self, PyObject *none)
 
     } else {
         msg = nxt_py_asgi_http_read_msg(http);
+
+        if (nxt_slow_path(msg == Py_None && http->aborted)) {
+            Py_DECREF(msg);
+            msg = nxt_py_asgi_new_msg(req, nxt_py_http_disconnect_str);
+        }
     }
 
     if (nxt_slow_path(msg == NULL)) {
@@ -833,6 +840,29 @@ nxt_py_asgi_http_close_handler(nxt_unit_request_info_t *req)
 
     if (nxt_fast_path(http != NULL)) {
         http->closed = 1;
+
+        nxt_py_asgi_http_emit_disconnect(http);
+    }
+}
+
+
+/*
+ * The client left while the application produces the response.  The request
+ * goes on until the coroutine ends.  A body that the client sent in full is
+ * still there to read: http.disconnect comes after its last part.
+ */
+
+void
+nxt_py_asgi_http_abort_handler(nxt_unit_request_info_t *req)
+{
+    nxt_py_asgi_http_t  *http;
+
+    http = req->data;
+
+    nxt_unit_req_debug(req, "asgi_http_abort_handler");
+
+    if (nxt_fast_path(http != NULL)) {
+        http->aborted = 1;
 
         nxt_py_asgi_http_emit_disconnect(http);
     }

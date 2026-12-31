@@ -47,6 +47,19 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Feature: an application learns that the client left before the end of
+       a streamed response, for example Server-Sent Events. With the epoll
+       and kqueue engines this needs no further output from the application,
+       once the first part of a chunked response has been sent. In Python,
+       ASGI receive() returns "http.disconnect". In Node.js, the response
+       and the request emit "close", and the request ends if the application
+       does not end it, after a request body that the application has begun
+       to read. In PHP, connection_aborted() returns 1 after the next output
+       or flush(); the script runs on, as before, also with
+       "ignore_user_abort" off. The same happens when "limits": {"timeout"}
+       ends a response that has begun. A client that closes only its sending
+       side still gets the whole response. Other languages are not told yet.
+
     *) Bugfix: the "access" "filesystem" array of a "wasm" or
        "wasm-wasi-component" application accepted entries that are not
        strings or have a NUL. The control API now rejects them. A stored

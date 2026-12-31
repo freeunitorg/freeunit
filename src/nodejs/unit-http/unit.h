@@ -42,6 +42,9 @@ private:
     static void close_handler_cb(nxt_unit_request_info_t *req);
     void close_handler(nxt_unit_request_info_t *req);
 
+    static void abort_handler_cb(nxt_unit_request_info_t *req);
+    void abort_handler(nxt_unit_request_info_t *req);
+
     static void shm_ack_handler_cb(nxt_unit_ctx_t *ctx);
     void shm_ack_handler(nxt_unit_ctx_t *ctx);
 

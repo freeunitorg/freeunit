@@ -86,6 +86,9 @@ struct nxt_port_handlers_s {
 
     /* The router refuses a port that main or a prototype sent.  Appended. */
     nxt_port_handler_t  new_port_refused;
+
+    /* The client of a request that a worker still runs is gone.  Appended. */
+    nxt_port_handler_t  req_aborted;
 };
 
 
@@ -152,6 +155,7 @@ typedef enum {
     _NXT_PORT_MSG_SCRIPT_STORE    = nxt_port_handler_idx(script_store),
     _NXT_PORT_MSG_NEW_PORT_REFUSED
                                   = nxt_port_handler_idx(new_port_refused),
+    _NXT_PORT_MSG_REQ_ABORTED     = nxt_port_handler_idx(req_aborted),
 
     NXT_PORT_MSG_MAX              = sizeof(nxt_port_handlers_t)
                                     / sizeof(nxt_port_handler_t),
@@ -204,6 +208,7 @@ typedef enum {
     NXT_PORT_MSG_SCRIPT_STORE     = nxt_msg_last(_NXT_PORT_MSG_SCRIPT_STORE),
     NXT_PORT_MSG_NEW_PORT_REFUSED
                               = nxt_msg_last(_NXT_PORT_MSG_NEW_PORT_REFUSED),
+    NXT_PORT_MSG_REQ_ABORTED      = nxt_msg_last(_NXT_PORT_MSG_REQ_ABORTED),
 } nxt_port_msg_type_t;
 
 
@@ -213,7 +218,7 @@ typedef enum {
  * inserted before it fails the build.  Add new slots after it and move the
  * pin to the new last slot.
  */
-nxt_static_assert(_NXT_PORT_MSG_NEW_PORT_REFUSED == 38,
+nxt_static_assert(_NXT_PORT_MSG_REQ_ABORTED == 39,
                   "a port message slot was inserted, not appended");
 
 

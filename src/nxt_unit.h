@@ -418,6 +418,28 @@ void nxt_unit_request_done(nxt_unit_request_info_t *req, int rc);
  */
 void nxt_unit_request_done_detached(nxt_unit_request_info_t *req, int rc);
 
+/*
+ * Set the function that libunit calls when the client of a request is gone
+ * before the end of the response.  Set it after nxt_unit_init(), before the
+ * application gets a request.
+ *
+ * This is not close_handler.  The request still belongs to the application,
+ * which can write to it (the data is dropped) and must still end it with
+ * nxt_unit_request_done(), in the handler or later.  The call can come more
+ * than once for a request, and only after the response has begun.  It runs
+ * in the thread that reads the port of the context, so an application that
+ * ends its requests in other threads must not set the function.
+ */
+void nxt_unit_set_abort_handler(nxt_unit_t *unit,
+    void (*handler)(nxt_unit_request_info_t *req));
+
+/*
+ * Whether the client of the request is gone.  For a request handler that
+ * blocks: the call also looks for the news that waits in the port of the
+ * context.  It does not wait.  Call it in the thread that runs the context.
+ */
+int nxt_unit_request_is_aborted(nxt_unit_request_info_t *req);
+
 
 int nxt_unit_websocket_send(nxt_unit_request_info_t *req, uint8_t opcode,
     uint8_t last, const void *start, size_t size);

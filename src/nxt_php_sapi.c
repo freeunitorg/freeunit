@@ -147,6 +147,7 @@ static int nxt_php_unbuffered_write(const char *str, uint str_length TSRMLS_DC);
 static int nxt_php_read_post(char *buffer, uint count_bytes TSRMLS_DC);
 #endif
 static void nxt_php_flush(void *server_context);
+static void nxt_php_check_client(nxt_unit_request_info_t *req TSRMLS_DC);
 
 
 #ifdef NXT_PHP7
@@ -1998,6 +1999,8 @@ nxt_php_unbuffered_write(const char *str, uint str_length TSRMLS_DC)
 
     rc = nxt_unit_response_write(ctx->req, str, str_length);
     if (nxt_fast_path(rc == NXT_UNIT_OK)) {
+        nxt_php_check_client(ctx->req TSRMLS_CC);
+
         return str_length;
     }
 
@@ -2040,6 +2043,23 @@ nxt_php_flush(void *server_context)
         && !nxt_unit_response_is_sent(ctx->req))
     {
         (void) nxt_unit_response_send(ctx->req);
+    }
+
+    nxt_php_check_client(ctx->req TSRMLS_CC);
+}
+
+
+/*
+ * Let connection_aborted() and connection_status() tell the script that its
+ * client is gone.  The script runs on, also with ignore_user_abort off: until
+ * now it did, and php_handle_aborted_connection() would stop it here.
+ */
+
+static void
+nxt_php_check_client(nxt_unit_request_info_t *req TSRMLS_DC)
+{
+    if (nxt_slow_path(nxt_unit_request_is_aborted(req))) {
+        PG(connection_status) |= PHP_CONNECTION_ABORTED;
     }
 }
 

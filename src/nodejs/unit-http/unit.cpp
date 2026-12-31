@@ -371,6 +371,8 @@ Unit::create_server(napi_env env, napi_callback_info info)
         goto failed;
     }
 
+    nxt_unit_set_abort_handler(obj->unit_ctx_->unit, abort_handler_cb);
+
     return nullptr;
 
 failed:
@@ -521,6 +523,43 @@ Unit::close_handler(nxt_unit_request_info_t *req)
     }
 
     nxt_unit_request_done(req, NXT_UNIT_OK);
+}
+
+
+void
+Unit::abort_handler_cb(nxt_unit_request_info_t *req)
+{
+    Unit  *obj;
+
+    obj = reinterpret_cast<Unit *>(req->unit->data);
+
+    obj->abort_handler(req);
+}
+
+
+void
+Unit::abort_handler(nxt_unit_request_info_t *req)
+{
+    napi_value  resp, resp_abort;
+    req_data_t  *req_data;
+
+    req_data = (req_data_t *) req->data;
+
+    try {
+        nxt_handle_scope  scope(env());
+
+        resp = get_reference_value(req_data->resp_ref);
+
+        resp_abort = get_named_property(resp, "_abort");
+
+        nxt_async_context   async_context(env(), "abort_handler");
+        nxt_callback_scope  async_scope(async_context);
+
+        make_callback(async_context, resp, resp_abort);
+
+    } catch (exception &e) {
+        nxt_unit_warn(req->ctx, "abort_handler: %s", e.str);
+    }
 }
 
 

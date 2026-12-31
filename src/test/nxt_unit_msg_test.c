@@ -55,6 +55,7 @@ typedef enum {
     NXT_UNIT_MSG_TEST_NO_CHUNK,
     NXT_UNIT_MSG_TEST_WRITE_FIRST,
     NXT_UNIT_MSG_TEST_DEAD_SEGMENT,
+    NXT_UNIT_MSG_TEST_ABORT,
     NXT_UNIT_MSG_TEST_NB_HEADERS,
 } nxt_unit_msg_test_mode_t;
 
@@ -87,6 +88,8 @@ static int                      nxt_unit_msg_test_handler_ok;
 static int                      nxt_unit_msg_test_ws_calls;
 static int                      nxt_unit_msg_test_ws_ok;
 static int                      nxt_unit_msg_test_close_calls;
+static int                      nxt_unit_msg_test_abort_calls;
+static nxt_unit_request_info_t  *nxt_unit_msg_test_abort_req;
 static int                      nxt_unit_msg_test_get_mmaps;
 static int                      nxt_unit_msg_test_rpc_errors;
 static int                      nxt_unit_msg_test_get_ports;
@@ -132,6 +135,7 @@ static int nxt_unit_msg_test_respond_no_chunk(nxt_unit_request_info_t *req);
 static int nxt_unit_msg_test_respond_write_first(
     nxt_unit_request_info_t *req);
 static int nxt_unit_msg_test_dead_segment(nxt_unit_request_info_t *req);
+static int nxt_unit_msg_test_aborted(nxt_unit_request_info_t *req);
 
 static void nxt_unit_msg_test_stall_step(const nxt_port_msg_t *msg);
 
@@ -368,6 +372,15 @@ nxt_unit_msg_test_handler(nxt_unit_request_info_t *req)
             nxt_unit_msg_test_dead_segment(req) == NXT_UNIT_OK;
 
         break;
+
+    case NXT_UNIT_MSG_TEST_ABORT:
+        nxt_unit_msg_test_handler_ok =
+            nxt_unit_msg_test_aborted(req) == NXT_UNIT_OK;
+
+        /* The case ends the request. */
+        nxt_unit_msg_test_abort_req = req;
+
+        return;
 
     case NXT_UNIT_MSG_TEST_NB_HEADERS:
         nxt_unit_msg_test_handler_ok =
@@ -4594,6 +4607,179 @@ nxt_unit_msg_test_shm_ack_case(void *data)
 }
 
 
+static int
+nxt_unit_msg_test_queue_msg(uint8_t type, uint32_t stream)
+{
+    int             notify;
+    void            *queue;
+    nxt_port_msg_t  msg;
+
+    queue = nxt_unit_test_port_queue(
+                nxt_unit_test_ctx_read_port(nxt_unit_msg_test_ctx));
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = stream;
+    msg.pid = getpid();
+    msg.type = type;
+    msg.last = 1;
+
+    return nxt_port_queue_send(queue, &msg, sizeof(msg), &notify) == NXT_OK
+           ? NXT_UNIT_OK : NXT_UNIT_ERROR;
+}
+
+
+/*
+ * A QUIT ends the wait for SHM_ACK, also when an earlier look into the queue
+ * has deferred it.  Without that, the second wait here never ends.
+ */
+
+static int
+nxt_unit_msg_test_shm_ack_quit_case(void *data)
+{
+    int     i;
+    size_t  held;
+
+    if (nxt_unit_msg_test_queue_msg(_NXT_PORT_MSG_QUIT, 0) != NXT_UNIT_OK) {
+        return 1;
+    }
+
+    alarm(5);
+
+    for (i = 0; i < 2; i++) {
+        if (nxt_unit_test_wait_shm_ack(nxt_unit_msg_test_ctx, &held)
+            != NXT_UNIT_ERROR)
+        {
+            return 2;
+        }
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
+/*
+ * A blocking handler asks about its client: the answer is in the queue of
+ * the port, behind other messages, which must wait for the handler to end.
+ */
+
+static int
+nxt_unit_msg_test_aborted(nxt_unit_request_info_t *req)
+{
+    if (nxt_unit_request_is_aborted(req)) {
+        return NXT_UNIT_ERROR;
+    }
+
+    /* The news about another request. */
+
+    if (nxt_unit_msg_test_queue_msg(_NXT_PORT_MSG_REQ_ABORTED,
+                                    nxt_unit_msg_test_stream + 1)
+        != NXT_UNIT_OK
+        || nxt_unit_request_is_aborted(req))
+    {
+        return NXT_UNIT_ERROR;
+    }
+
+    if (nxt_unit_msg_test_queue_msg(_NXT_PORT_MSG_SHM_ACK, 0) != NXT_UNIT_OK
+        || nxt_unit_msg_test_queue_msg(_NXT_PORT_MSG_REQ_ABORTED,
+                                       nxt_unit_msg_test_stream)
+           != NXT_UNIT_OK)
+    {
+        return NXT_UNIT_ERROR;
+    }
+
+    /* The abort handler does not run under the request handler. */
+
+    return nxt_unit_request_is_aborted(req)
+           && nxt_unit_request_is_aborted(req)
+           && nxt_unit_msg_test_abort_calls == 0
+           ? NXT_UNIT_OK : NXT_UNIT_ERROR;
+}
+
+
+static void
+nxt_unit_msg_test_abort(nxt_unit_request_info_t *req)
+{
+    if (req == nxt_unit_msg_test_abort_req) {
+        nxt_unit_msg_test_abort_calls++;
+    }
+}
+
+
+static int
+nxt_unit_msg_test_abort_case(void *data)
+{
+    int                  i, rc;
+    nxt_port_msg_t       msg;
+    nxt_port_mmap_msg_t  rec;
+
+    nxt_unit_set_abort_handler(nxt_unit_msg_test_ctx->unit,
+                               nxt_unit_msg_test_abort);
+
+    nxt_unit_msg_test_abort_calls = 0;
+    nxt_unit_msg_test_close_calls = 0;
+    nxt_unit_msg_test_mode = NXT_UNIT_MSG_TEST_ABORT;
+
+    /* The messages that waited come after the request handler. */
+
+    rc = nxt_unit_msg_test_send_request(2, NULL);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_handler_calls != 1
+        || !nxt_unit_msg_test_handler_ok
+        || nxt_unit_msg_test_abort_calls != 1)
+    {
+        return 1;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+
+    msg.stream = nxt_unit_msg_test_stream;
+    msg.pid = getpid();
+    msg.type = _NXT_PORT_MSG_REQ_ABORTED;
+    msg.last = 1;
+
+    /* It waits, as the body does, behind a buffer that waits for a segment. */
+
+    rec.mmap_id = 9;
+    rec.chunk_id = 0;
+    rec.size = 100;
+
+    (void) nxt_unit_msg_test_send_records(&rec, 1, 0);
+
+    rc = nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, &msg,
+                                   sizeof(msg), -1);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_abort_calls != 1) {
+        return 3;
+    }
+
+    rc = nxt_unit_msg_test_send_segment(PORT_MMAP_SIZE, 9);
+
+    if (rc != NXT_UNIT_OK || nxt_unit_msg_test_abort_calls != 2) {
+        return 4;
+    }
+
+    /* The last message comes after the end of the request. */
+
+    for (i = 0; i < 2; i++) {
+        rc = nxt_unit_test_process_msg(nxt_unit_msg_test_ctx, &msg,
+                                       sizeof(msg), -1);
+
+        if (rc != NXT_UNIT_OK || nxt_unit_msg_test_abort_calls != 3
+            || nxt_unit_msg_test_close_calls != 0)
+        {
+            return 2;
+        }
+
+        if (i == 0) {
+            nxt_unit_request_done(nxt_unit_msg_test_abort_req, NXT_UNIT_OK);
+        }
+    }
+
+    return NXT_UNIT_MSG_TEST_RC(NXT_UNIT_OK);
+}
+
+
 /*
  * The router's segment is lost while nxt_unit_wait_shm_ack() reads on, which
  * it does under a request handler.  The process must not quit there: a quit
@@ -5295,6 +5481,14 @@ main(void)
     nxt_unit_msg_test_in_child("messages read while waiting for SHM_ACK "
                                "wait shrunk",
                                nxt_unit_msg_test_shm_ack_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("a deferred QUIT ends the wait for SHM_ACK",
+                               nxt_unit_msg_test_shm_ack_quit_case, NULL,
+                               NXT_UNIT_OK);
+
+    nxt_unit_msg_test_in_child("the client of a request is gone",
+                               nxt_unit_msg_test_abort_case, NULL,
                                NXT_UNIT_OK);
 
     nxt_unit_msg_test_in_child("a segment lost under a request handler "
