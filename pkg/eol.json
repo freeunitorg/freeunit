@@ -93,7 +93,7 @@
       {"version": null, "eol": null, "supported_until": null}
     ]
   },
-  "_comment_dependencies": "Build-time and bundled library floors/ceilings. NOT a matrix: only .os and .runtimes feed the Docker/CI variant lists (build-test.yml, release-docker.yml, pkg/docker/Makefile, pkg/docker/build-local.sh), and pkg/eol/src/main.rs reads only _grace_*, .os and .runtimes — unknown top-level keys are ignored. Entries here are documentation for humans; the EOL + grace policy does not apply to them, so they carry no supported_until.",
+  "_comment_dependencies": "Build-time and bundled library floors/ceilings. NOT a matrix: only .os and .runtimes feed the Docker/CI variant lists (build-test.yml, release-docker.yml, pkg/docker/Makefile, pkg/docker/build-local.sh), and pkg/eol/src/main.rs reads only _grace_*, .os and .runtimes — unknown top-level keys are ignored. .github/scripts/check-rust-policy.py reads .dependencies.rust. Entries here are documentation for humans; the EOL + grace policy does not apply to them, so they carry no supported_until.",
   "dependencies": {
     "openssl": {
       "role": "TLS backend (./configure --openssl)",
@@ -145,6 +145,31 @@
       "eol": "2028-08",
       "eol_note": "Audited by the Audit (cargo) workflow, which checks every tracked Cargo.lock against the RustSec database, so an advisory here arrives as a red job rather than silence. Bumped with the advisories it closes. Wasmtime 48 is an LTS line with 24 months of upstream support (https://docs.wasmtime.dev/stability-release.html); the published EOL date is August 20, 2028.",
       "source": "https://github.com/bytecodealliance/wasmtime/releases"
+    },
+    "rust": {
+      "role": "Rust toolchain for the Rust crates that FreeUnit ships: src/otel (linked into unitd by --otel) and src/wasm-wasi-component (the wasm-wasi-component module). tools/unitctl moves to its own repository (#1168) and has its own policy there.",
+      "floor_core": "1.88",
+      "floor_core_crates": [
+        "src/otel"
+      ],
+      "floor_core_note": "The floor of the crates in unitd stays at or below the Rust of the oldest supported enterprise distribution, so that its own toolchain builds the core packages. In 2026-12 that is the Rust Toolset 1.92 of RHEL 9.8 and 10.2. Debian 13 ships 1.85, so the deb build uses rustup (rust-toolchain.toml).",
+      "floor_wasmtime": "1.95",
+      "floor_wasmtime_crates": [
+        "src/wasm-wasi-component"
+      ],
+      "floor_wasmtime_note": "The floor of the crates that use the wasmtime crate follows the Rust that the wasmtime release needs (see wasmtime_crate). It is above the Rust of several supported distributions, so packages build these crates with rustup.",
+      "policy": "Rust has no EOL date and no LTS; only the latest stable gets fixes. FreeUnit builds with the release in rust-toolchain.toml, and rust-version.yml builds each crate with its rust-version. A floor goes up only in a minor release (for example 1.38), never in a patch release, and the change is in docs/changes.xml. .github/scripts/check-rust-policy.py checks that the rust-version of each crate agrees with this entry, and that no floor is above rust-toolchain.toml.",
+      "distributions_checked": "2026-12",
+      "distributions": {
+        "alpine_3.24": "1.96",
+        "alpine_3.25": "1.100",
+        "debian_13": "1.85.1 (stable-backports: 1.99.1)",
+        "debian_12": "1.63.0",
+        "ubuntu_26.04": "1.93.1 (rustc-1.97 in updates)",
+        "rhel_9_10": "1.92.0 (Rust Toolset, rolling)",
+        "amazonlinux_2023": "1.96.0"
+      },
+      "source": "https://releases.rs/"
     }
   }
 }

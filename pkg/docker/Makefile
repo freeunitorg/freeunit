@@ -7,6 +7,7 @@ DEFAULT_VERSION := $(NXT_VERSION)
 
 VERSION ?= $(DEFAULT_VERSION)
 PATCHLEVEL ?= 1
+RUST_VERSION ?= $(shell sed -n 's/^channel = "\(.*\)"$$/\1/p' ../../rust-toolchain.toml)
 
 # Runtime versions are sourced from pkg/eol.json (single source of truth, same
 # list release-docker.yml and build-local.sh build). Each VERSIONS_<module> and
@@ -125,10 +126,11 @@ modname = $(shell echo $1 | /usr/bin/tr -d '.01234567890-' | sed 's/slim//; s/zt
 dockerfiles: $(addprefix Dockerfile., $(MODVERSIONS))
 build: $(addprefix build-, $(MODVERSIONS))
 
-Dockerfile.%: ../../version template.Dockerfile Makefile
+Dockerfile.%: ../../version ../../rust-toolchain.toml template.Dockerfile Makefile
 	@echo "===> Building $@"
 	cat template.Dockerfile | sed \
 			-e 's,@@VERSION@@,$(VERSION),g' \
+			-e 's,@@RUST_VERSION@@,$(RUST_VERSION),g' \
 			-e 's,@@PATCHLEVEL@@,$(PATCHLEVEL),g' \
 			-e 's,@@CONTAINER@@,$(CONTAINER_$*),g' \
 			-e 's,@@CONFIGURE@@,$(CONFIGURE_$(call modname, $*)),g' \

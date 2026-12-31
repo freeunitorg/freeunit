@@ -57,7 +57,7 @@
 #   RUSTUP_UPDATE_ROOT  rustup self-update root.
 #   RUSTUP_INIT_URL     rustup installer URL (default https://sh.rustup.rs).
 #   CARGO_MIRROR        crates.io registry replacement (e.g. sparse+https://host/index/).
-#   Plus BRAND / RUNTIME (package identity) and RUST_TOOLCHAIN / RUSTUP_INIT_SHA256.
+#   Plus BRAND / RUNTIME (package identity) and RUSTUP_INIT_SHA256.
 #
 # Requirements: docker, network access (apt + Rust crates for otel, plus the
 # sury repo when it is enabled — see -S), unless a local mirror is configured for
@@ -101,13 +101,13 @@ BRAND="${BRAND:-freeunit}"
 RUNTIME="${RUNTIME:-freeunit}"
 RUNDIR="${RUNDIR:-/var/run}"
 
-# Rust toolchain for the otel/wasi crate compile. Pinned (not "stable") for
-# reproducibility: the merged 1.35.6 otel stack needs rustc >= 1.88 while Debian
-# trixie ships 1.85, so rustup installs this exact version. 1.88.0 is the stated
-# floor; bump deliberately when a dependency needs newer. Set RUSTUP_INIT_SHA256
-# to the known-good sha256 of sh.rustup.rs to verify the installer before it runs
-# (empty = skip verification).
-RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.88.0}"
+# Rust toolchain for the otel/wasi crate compile: the release of
+# rust-toolchain.toml, because Debian trixie's rustc is below the floors of our
+# crates.  rustup in the source tree obeys that file, so there is no override.
+# Set RUSTUP_INIT_SHA256 to the known-good sha256 of sh.rustup.rs to verify the
+# installer before it runs (empty = skip verification).
+RUST_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "${REPO_ROOT}/rust-toolchain.toml")"
+[ -n "${RUST_TOOLCHAIN}" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
 RUSTUP_INIT_SHA256="${RUSTUP_INIT_SHA256:-}"
 
 # Optional local mirrors for apt + the Rust toolchain/crates, for reproducible
@@ -344,9 +344,8 @@ apt_retry apt-get install -y --no-install-recommends \
 
 echo 'DEBUILD_LINTIAN=no' > "$HOME/.devscripts"
 
-# The merged 1.35.6 otel stack (opentelemetry 0.32 -> tonic 0.14 / icu 2.2)
-# needs rustc >= 1.88, but Debian trixie's apt rust is 1.85. Install a current
-# stable toolchain via rustup and prepend it to PATH so it shadows the apt rustc
+# Debian trixie's apt rust is below the floors of our crates. Install the pinned
+# toolchain via rustup and prepend it to PATH so it shadows the apt rustc
 # during the build; the apt cargo/rustc above stay only to satisfy the dpkg
 # build-dep checks (debian/control Build-Depends, check-build-depends-unit).
 # debuild preserves PATH and RUSTUP_HOME (see pkg/deb/Makefile), so the newer
