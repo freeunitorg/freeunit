@@ -57,7 +57,7 @@ static nxt_int_t nxt_poll_commit_changes(nxt_event_engine_t *engine);
 static nxt_int_t nxt_poll_set_add(nxt_event_engine_t *engine,
     nxt_fd_event_t *ev, int events);
 static nxt_int_t nxt_poll_set_change(nxt_event_engine_t *engine,
-    nxt_fd_t fd, int events);
+    nxt_fd_event_t *ev, int events);
 static nxt_int_t nxt_poll_set_delete(nxt_event_engine_t *engine, nxt_fd_t fd);
 static void nxt_poll(nxt_event_engine_t *engine, nxt_msec_t timeout);
 static nxt_poll_hash_entry_t *nxt_poll_fd_hash_get(nxt_event_engine_t *engine,
@@ -378,6 +378,32 @@ nxt_poll_cancel_changes(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
 }
 
 
+/*
+ * Removes the entry of this event only.  An entry which poll() has refused is
+ * removed while the event still has its state, so there can be nothing to
+ * remove, or the number can be another event's by now.
+ */
+
+void
+nxt_poll_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
+{
+    nxt_lvlhsh_query_t     lhq;
+    nxt_poll_hash_entry_t  *phe;
+
+    lhq.key_hash = nxt_murmur_hash2(&ev->fd, sizeof(nxt_fd_t));
+    lhq.proto = &nxt_poll_fd_hash_proto;
+    lhq.data = engine;
+
+    if (nxt_lvlhsh_find(&engine->u.poll.fd_hash, &lhq) == NXT_OK) {
+        phe = lhq.value;
+
+        if (phe->event == ev) {
+            (void) nxt_poll_set_delete(engine, ev->fd);
+        }
+    }
+}
+
+
 static nxt_int_t
 nxt_poll_commit_changes(nxt_event_engine_t *engine)
 {
@@ -407,7 +433,7 @@ nxt_poll_commit_changes(nxt_event_engine_t *engine)
             break;
 
         case NXT_POLL_CHANGE:
-            ret = nxt_poll_set_change(engine, ev->fd, change->events);
+            ret = nxt_poll_set_change(engine, ev, change->events);
 
             if (nxt_fast_path(ret == NXT_OK)) {
                 goto next;
@@ -416,13 +442,8 @@ nxt_poll_commit_changes(nxt_event_engine_t *engine)
             break;
 
         case NXT_POLL_DELETE:
-            ret = nxt_poll_set_delete(engine, ev->fd);
-
-            if (nxt_fast_path(ret == NXT_OK)) {
-                goto next;
-            }
-
-            break;
+            nxt_poll_fd_delete(engine, ev);
+            goto next;
         }
 
         nxt_work_queue_add(&engine->fast_work_queue, ev->error_handler,
@@ -491,23 +512,27 @@ nxt_poll_set_add(nxt_event_engine_t *engine, nxt_fd_event_t *ev, int events)
         return NXT_OK;
     }
 
+    /* The array and the hash stay in step. */
+    engine->u.poll.nfds--;
     nxt_free(phe);
 
     return NXT_ERROR;
 }
 
 
+/* As nxt_poll_fd_delete(), it changes the entry of its own event only. */
+
 static nxt_int_t
-nxt_poll_set_change(nxt_event_engine_t *engine, nxt_fd_t fd, int events)
+nxt_poll_set_change(nxt_event_engine_t *engine, nxt_fd_event_t *ev, int events)
 {
     nxt_poll_hash_entry_t  *phe;
 
     nxt_debug(&engine->task, "poll change event: fd:%d ev:%04Xi",
-              fd, events);
+              ev->fd, events);
 
-    phe = nxt_poll_fd_hash_get(engine, fd);
+    phe = nxt_poll_fd_hash_get(engine, ev->fd);
 
-    if (nxt_fast_path(phe != NULL)) {
+    if (nxt_fast_path(phe != NULL && phe->event == ev)) {
         engine->u.poll.set[phe->index].events = events;
         return NXT_OK;
     }
@@ -547,7 +572,11 @@ nxt_poll_set_delete(nxt_event_engine_t *engine, nxt_fd_t fd)
 
         phe = nxt_poll_fd_hash_get(engine, engine->u.poll.set[nfds].fd);
 
-        phe->index = index;
+        /* nxt_poll() marks an entry which the hash does not have with -1. */
+
+        if (nxt_fast_path(phe != NULL)) {
+            phe->index = index;
+        }
     }
 
     nxt_free(lhq.value);
@@ -624,8 +653,9 @@ nxt_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
             nxt_alert(ev->task, "poll() error fd:%d ev:%04Xd rev:%04uXi",
                       fd, pfd->events, events);
 
-            /* Mark the poll entry to ignore it by the kernel. */
-            pfd->fd = -1;
+            /* The last entry takes the slot, so the slot is read again. */
+            (void) nxt_poll_set_delete(engine, fd);
+            i--;
 
             nxt_work_queue_add(&engine->fast_work_queue,
                                ev->error_handler, ev->task, ev, ev->data);

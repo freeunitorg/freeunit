@@ -2579,7 +2579,11 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     } nxt_queue_loop;
 
-    b = nxt_buf_mem_alloc(port->mem_pool, alloc, 0);
+    /*
+     * Not the pool of the reply port: the port can be released before the
+     * completion of a dropped message runs.
+     */
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, alloc, 0);
     if (nxt_slow_path(b == NULL)) {
         type = NXT_PORT_MSG_RPC_ERROR;
         goto fail;
@@ -2680,8 +2684,7 @@ fail:
     {
         /*
          * Still ours: the port layer takes the buffer only on NXT_OK, and
-         * this one lives in the reply port's pool, so it would sit there
-         * until the controller's port is released.
+         * this one lives in the engine's pool.
          */
 
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,

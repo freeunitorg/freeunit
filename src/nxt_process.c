@@ -382,6 +382,7 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
     nxt_port_reset_next_id();
 
     nxt_event_engine_thread_adopt(task->thread->engine);
+    task->thread->engine->inherited = 1;
 
     rt = task->thread->runtime;
 
