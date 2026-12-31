@@ -7,6 +7,8 @@
 #include <nxt_main.h>
 
 
+static nxt_bool_t nxt_fd_event_remove(nxt_event_engine_t *engine,
+    nxt_fd_event_t *ev);
 static nxt_int_t nxt_fd_event_hash_test(nxt_lvlhsh_query_t *lhq, void *data);
 static void nxt_fd_event_hash_error(nxt_task_t *task, nxt_fd_t fd);
 
@@ -18,6 +20,68 @@ static const nxt_lvlhsh_proto_t  nxt_event_set_fd_hash_proto  nxt_aligned(64) =
     nxt_lvlhsh_alloc,
     nxt_lvlhsh_free,
 };
+
+
+nxt_bool_t
+nxt_fd_event_forget(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
+{
+    nxt_bool_t  gone;
+
+    if (ev->changing) {
+        nxt_fd_event_cancel_changes(engine, ev);
+    }
+
+    gone = !engine->inherited && nxt_fd_event_remove(engine, ev);
+
+    ev->read = NXT_EVENT_INACTIVE;
+    ev->write = NXT_EVENT_INACTIVE;
+
+    /*
+     * The caller closes the descriptor in any case.  Nothing can use the
+     * number after it is given to others: not a handler which waits here, not
+     * one which a forked child has copied, and not a send.
+     */
+    ev->fd = -1;
+    ev->write_ready = 0;
+
+    return gone;
+}
+
+
+static nxt_bool_t
+nxt_fd_event_remove(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
+{
+#if (NXT_HAVE_EPOLL)
+    /* The edge-triggered engine has the same function. */
+    if (engine->event.poll == nxt_epoll_level_engine.poll) {
+        return nxt_epoll_fd_delete(engine, ev, 1);
+    }
+#endif
+
+#if (NXT_HAVE_DEVPOLL)
+    if (engine->event.poll == nxt_devpoll_engine.poll) {
+        nxt_devpoll_fd_delete(engine, ev);
+    }
+#endif
+
+#if (NXT_HAVE_POLLSET)
+    if (engine->event.poll == nxt_pollset_engine.poll) {
+        nxt_pollset_fd_delete(engine, ev);
+    }
+#endif
+
+    if (engine->event.poll == nxt_poll_engine.poll) {
+        nxt_poll_fd_delete(engine, ev);
+    }
+
+    if (engine->event.poll == nxt_select_engine.poll) {
+        nxt_fd_event_disable(engine, ev);
+    }
+
+    /* The close removes the descriptor from a kqueue and an event port. */
+
+    return 1;
+}
 
 
 /* nxt_murmur_hash2() is unique for 4 bytes. */
