@@ -842,3 +842,22 @@ def test_json_too_many_object_members():
     assert 'success' in client.conf(
         {"listeners": {}, "routes": [], "applications": {}}
     ), 'controller alive after large object'
+
+
+def test_unknown_variable_long_name():
+    # The name does not fit in the 2048-byte error buffer.  The validator
+    # read past the end of the buffer.
+    resp = client.conf(
+        {
+            "listeners": {},
+            "routes": [
+                {"action": {"return": 302, "location": f"${{{'b' * 3000}}}"}}
+            ],
+        }
+    )
+
+    prefix = 'Unknown variable "'
+
+    # A NUL ends the text in the first buffer, so its last byte in the second
+    # buffer is the space of ' in the "location" value.'.
+    assert resp['detail'] == prefix + 'b' * (2047 - len(prefix)) + ' '

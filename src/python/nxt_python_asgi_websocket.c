@@ -1358,6 +1358,8 @@ nxt_py_asgi_websocket_done(PyObject *self, PyObject *future)
 
     nxt_unit_req_debug(ws->req, "asgi_websocket_done: %p", self);
 
+    nxt_py_asgi_task_done(ws->req->ctx->data, future);
+
     /*
      * Get Future.result() and it raises an exception, if coroutine exited
      * with exception.

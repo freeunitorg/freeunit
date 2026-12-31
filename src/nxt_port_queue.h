@@ -47,6 +47,21 @@ nxt_port_queue_init(nxt_port_queue_t volatile *q)
 
 
 /*
+ * The reader goes to sleep.  "nitems" is set to 0 rather than decremented,
+ * so a drift does not outlast the call, and the next writer wakes the reader.
+ * The reader must check the queue once more after the call.  A writer that
+ * adds an item right before the call can leave the count one low until the
+ * next call.
+ */
+nxt_inline void
+nxt_port_queue_idle(nxt_port_queue_t volatile *q)
+{
+    /* Not a compare-and-set loop: a writer must not keep the reader in it. */
+    (void) nxt_atomic_fetch_and(&q->nitems, 0);
+}
+
+
+/*
  * Stores in "*pos" the position of the item in the queue; the queue head
  * passes it when the reader takes the item.
  */

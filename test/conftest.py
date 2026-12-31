@@ -89,8 +89,8 @@ def pytest_addoption(parser):
     # does not stretch.  It is also above faulthandler_timeout in
     # pytest.ini, so the stack dump at 150 s comes first.  Above it, the
     # step that runs pytest in
-    # .github/workflows/build-test.yml, with timeout-minutes 12, that is
-    # 720 s.  That cap covers the whole run, so a hang costs a step its
+    # .github/workflows/build-test.yml, with timeout-minutes 20, that is
+    # 1200 s.  That cap covers the whole run, so a hang costs a step its
     # normal time plus this limit, and the step has to finish before the
     # cap kills the report.
     parser.addoption(
@@ -239,10 +239,10 @@ def pytest_sessionstart():
 
     Log.check_alerts()
 
-    if option.restart:
-        shutil.rmtree(unit['temp_dir'])
-    else:
+    if not option.restart:
         _clear_temp_dir()
+    elif not option.save_log:
+        shutil.rmtree(unit['temp_dir'])
 
 
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)
@@ -400,13 +400,12 @@ def run(request, deadline):
 
     # prepare log
 
-    with Log.open() as f:
-        log = f.read()
-        Log.set_pos(f.tell())
+    log = Log.read_new(last=option.restart)
 
     if not option.save_log and option.restart:
         shutil.rmtree(unit['temp_dir'])
         Log.set_pos(0)
+        Log.earlier.clear()
 
     # The checks below are the ones that see unitd itself.  When one of
     # them fails or is interrupted (a leftover process, an fd leak, the
@@ -440,15 +439,41 @@ def run(request, deadline):
 
         _check_processes()
 
-    except BaseException:
+    except BaseException as failure:
         # The failure above is the report.  A recovery that fails too must
-        # not replace it.
+        # not replace it.  It may remove the logs, so read them first, and
+        # print them after it, when nothing is left to clean up.  The
+        # deadline must not interrupt this, see _recover_unit().
+        if _deadline_alarm:
+            signal.alarm(0)
+
+        # Under --restart without --save-log the files are gone already:
+        # print what was read.
+        read_before = len(log)
+        if option.save_log or not option.restart:
+            try:
+                log += Log.read_new(last=option.restart)
+            except Exception as err:
+                print(f'\nlog not read: {err!r}', file=sys.stderr)
+
         try:
-            _recover_unit()
+            log += _recover_unit()
         except Exception as err:
             print(
                 f'\nrecovery after teardown failed: {err!r}', file=sys.stderr
             )
+
+        # print_log_on_assert has printed, for a check which it wraps, what
+        # was read before: then only the lines since are left.
+        if getattr(failure, 'log_printed', False):
+            log = log[read_before:]
+
+        if log:
+            try:
+                Log.print_log(log)
+            except Exception as err:
+                print(f'\nlog not printed: {err!r}', file=sys.stderr)
+
         raise
 
     # Teardown logs too, after the snapshot at the top of this fixture, so
@@ -456,9 +481,7 @@ def run(request, deadline):
     # --restart: it stops unitd and may have deleted the log with temp_dir.
 
     if not option.restart:
-        with Log.open() as f:
-            log += f.read()
-            Log.set_pos(f.tell())
+        log += Log.read_new(last=True)
 
     # print unit.log in case of error
 
@@ -671,6 +694,7 @@ def unit_run(state_dir=None):
 
     temporary_dir = tempfile.mkdtemp(prefix='unit-test-')
     option.temp_dir = temporary_dir
+    Log.temp_dirs.append(temporary_dir)
     public_dir(temporary_dir)
 
     # Every start gets a fresh temp dir and therefore a fresh, empty
@@ -683,6 +707,7 @@ def unit_run(state_dir=None):
     # that are present, and, worse silently, the teardown Log.check_alerts()
     # and _check_fds() stop examining most of what they are given.
     Log.pos.clear()
+    Log.earlier.clear()
 
     if oct(stat.S_IMODE(Path(builddir).stat().st_mode)) != '0o777':
         public_dir(builddir)
@@ -953,7 +978,9 @@ def _clear_temp_dir():
             # the on-disk pgid contract for external sweepers; deleting it
             # would leave a hard-killed runner's orphan tree unidentifiable
             'unitd.pgid',
-        ]:
+        ] and not item.name.startswith(
+            'unit.log.'  # the earlier parts of a log which a test reopened
+        ):
 
             public_dir(item)
 
@@ -1069,10 +1096,17 @@ def _recover_unit():
     pgid = unit_instance.get('pgid')
 
     if p is None or option.restart:
-        return
+        return ''
 
     _reap_group(p, pgid, timeout=1)
     _forget_pgid(p, pgid)
+
+    # What unitd logged while it was stopped.  Read it now: the files go.
+    try:
+        late = Log.read_new(last=True)
+    except Exception as err:
+        late = ''
+        print(f'\nlog not read: {err!r}', file=sys.stderr)
 
     temp_dir = unit_instance.get('temp_dir')
     unit_instance.clear()
@@ -1086,7 +1120,7 @@ def _recover_unit():
             file=sys.stderr,
         )
         _retained_temp_dirs.add(temp_dir)
-        return
+        return late
 
     print(
         f'\nteardown failed: unitd {pgid} killed, the next test starts '
@@ -1095,14 +1129,14 @@ def _recover_unit():
     )
 
     if temp_dir is None or option.save_log:
-        return
+        return late
 
     # A mount that is still there would let rmtree() reach outside the
     # temp dir.  Leave the dir behind then.
     if is_findmnt and not waitforunmount(temp_dir, timeout=50):
         print(f'kept {temp_dir}: still mounted', file=sys.stderr)
         _retained_temp_dirs.add(temp_dir)
-        return
+        return late
 
     try:
         public_dir(temp_dir)
@@ -1110,6 +1144,8 @@ def _recover_unit():
         pass
 
     shutil.rmtree(temp_dir, ignore_errors=True)
+
+    return late
 
 
 @print_log_on_assert
@@ -1341,6 +1377,12 @@ def _count_fds(pid):
     if procfile.is_dir():
         return len(list(procfile.iterdir()))
 
+    # With procfs, a process which has no such directory is gone and holds
+    # nothing.  The tools below are for the systems without it: the lsof of
+    # busybox ignores "-p" and lists every process.
+    if Path('/proc/self/fd').is_dir():
+        return 0
+
     try:
         out = subprocess.check_output(
             ['procstat', '-f', pid],
@@ -1401,8 +1443,9 @@ def find_proc(name, ps_output):
 
 
 def pytest_sessionfinish():
-    if not option.restart and option.save_log:
-        Log.print_path()
+    # --save-log keeps every temp directory, also under --restart.
+    if option.save_log:
+        Log.print_path(Log.temp_dirs)
 
     option.restart = True
 

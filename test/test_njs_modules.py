@@ -116,6 +116,18 @@ def test_njs_modules_invalid(skip_alert):
     njs_script_load('invalid', expect='error')
 
 
+def test_njs_modules_invalid_long_error(skip_alert):
+    # The error text quotes the token, so it does not fit in the 2048-byte
+    # buffer.  The controller read past the end of the buffer.
+    skip_alert(r'.*JS compile module.*failed.*')
+
+    resp = client.conf('a ' + 'b' * 3000, '/js_modules/long')
+
+    assert resp['error'] == 'Invalid JS module.'
+    assert resp['detail'].startswith('"SyntaxError: Unexpected token "bbb')
+    assert len(resp['detail']) == 2047
+
+
 def test_njs_settings_js_module_nul():
     # A "settings.js_module" reference is used as a NUL-terminated C-string
     # store name; an embedded NUL (which survives JSON parsing in a
@@ -240,7 +252,9 @@ def test_njs_modules_replace_torn_file(requires_restart, skip_alert):
     not loaded at startup.  Uploading the module again must replace the
     whole file, not overwrite its head and keep the old tail."""
 
-    skip_alert(r'.*JS compile module.*failed.*')
+    skip_alert(
+        r'.*JS compile module.*failed.*', r'the stored script .* is not loaded'
+    )
 
     unit_stop()
 
@@ -275,7 +289,9 @@ def test_njs_modules_load_after_broken(requires_restart, skip_alert):
     """One stored module that does not compile must not hide the modules
     read after it at startup."""
 
-    skip_alert(r'.*JS compile module.*failed.*')
+    skip_alert(
+        r'.*JS compile module.*failed.*', r'the stored script .* is not loaded'
+    )
 
     unit_stop()
 

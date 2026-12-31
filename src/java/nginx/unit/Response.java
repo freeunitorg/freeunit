@@ -15,11 +15,14 @@ import java.nio.charset.StandardCharsets;
 
 import java.text.SimpleDateFormat;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
 import java.util.Vector;
 
@@ -287,7 +290,7 @@ public class Response implements HttpServletResponse {
     @Override
     public String encodeRedirectURL(String url)
     {
-        log("encodeRedirectURL: " + url);
+        trace("encodeRedirectURL: " + url);
 
         return url;
     }
@@ -302,7 +305,7 @@ public class Response implements HttpServletResponse {
     @Override
     public String encodeURL(String url)
     {
-        log("encodeURL: " + url);
+        trace("encodeURL: " + url);
 
         return url;
     }
@@ -328,7 +331,16 @@ public class Response implements HttpServletResponse {
             return Collections.emptyList();
         }
 
-        return Collections.list(e);
+        /* A name is given once, also when its headers are not adjacent. */
+
+        Map<String, String> names = new LinkedHashMap<>();
+
+        while (e.hasMoreElements()) {
+            String name = e.nextElement();
+            names.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
+        }
+
+        return new ArrayList<>(names.values());
     }
 
     private static native Enumeration<String> getHeaderNames(long req_info_ptr);
@@ -440,7 +452,9 @@ public class Response implements HttpServletResponse {
                 location = uri.toString();
             }
         } catch (URISyntaxException e) {
-            log("sendRedirect: failed to send redirect: " + e);
+            /* The text of the exception holds the whole link. */
+            log("sendRedirect: failed to send redirect: " + e.getReason()
+                + " at index " + e.getIndex());
             return;
         }
 

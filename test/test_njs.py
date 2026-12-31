@@ -263,3 +263,17 @@ def test_njs_invalid(skip_alert):
     check_invalid_resolve('"`${a}`"')
     check_invalid_resolve('"`${uri.a.a}`"')
     check_invalid_resolve('"`${vars.a.a}`"')
+
+
+def test_njs_invalid_long_error():
+    # The error text quotes the token, so it does not fit in the 2048-byte
+    # buffer.  The validator read past the end of the buffer.
+    resp = client.conf(
+        '"`${(a ' + 'b' * 3000 + ')}`"', 'routes/0/action/share'
+    )
+
+    prefix = '"SyntaxError: Unexpected token "'
+
+    # A NUL ends the text in the first buffer, so its last byte in the second
+    # buffer is the space of ' in the "share" value.'.
+    assert resp['detail'] == prefix + 'b' * (2047 - len(prefix)) + ' '

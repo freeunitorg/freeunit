@@ -69,6 +69,7 @@ static void nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj,
 static void nxt_main_process_signal_handler(nxt_task_t *task, void *obj,
     void *data);
 static void nxt_main_process_cleanup(nxt_task_t *task, nxt_process_t *process);
+static void nxt_main_send_log_files(nxt_task_t *task, nxt_port_t *port);
 static void nxt_main_port_socket_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_main_port_socket_unlink_handler(nxt_task_t *task,
@@ -179,12 +180,16 @@ const nxt_sig_event_t  nxt_main_process_signals[] = {
 nxt_uint_t  nxt_conf_ver;
 
 static nxt_bool_t  nxt_exiting;
+static nxt_bool_t  nxt_main_modules_reported;
 
 static nxt_main_store_t  nxt_main_store;
 
 #if (NXT_LINUX)
 static struct timespec  nxt_main_start_time;
 #endif
+
+/* SIGUSR1 has opened the log files again since main started. */
+static nxt_bool_t        nxt_main_log_files_changed;
 
 
 nxt_int_t
@@ -550,6 +555,10 @@ nxt_main_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         if (nxt_fast_path(mem != NULL)) {
             port->queue = mem;
 
+            if (nxt_main_log_files_changed && !port->process->own_stderr) {
+                nxt_main_send_log_files(task, port);
+            }
+
         } else {
             /*
              * Not a fallback to the socket: a libunit process delivers a
@@ -573,6 +582,31 @@ nxt_main_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * in the most privileged process of all.
      */
     nxt_port_recv_msg_close_fds(msg);
+}
+
+
+/*
+ * Gives the current log files to an application process that has just become
+ * ready.  nxt_port_change_log_file() left it out if SIGUSR1 came while it was
+ * starting, or did not see it if main had no WHOAMI from it yet.  Main cannot
+ * tell the second case, so after a SIGUSR1 every new process gets them.
+ */
+
+static void
+nxt_main_send_log_files(nxt_task_t *task, nxt_port_t *port)
+{
+    nxt_uint_t  n;
+    nxt_file_t  *file;
+
+    n = 0;
+
+    nxt_list_each(file, task->thread->runtime->log_files) {
+
+        nxt_port_send_log_file(task, port, n, file->fd);
+
+        n++;
+
+    } nxt_list_loop;
 }
 
 
@@ -1158,9 +1192,18 @@ nxt_main_gate_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     }
 
     if (nxt_slow_path(!nxt_main_process_is_child(pprocess, pid))) {
-        if (nxt_main_process_live(rt, pid) == NULL) {
+        /*
+         * A prototype reports a worker and can exit before main reads the
+         * report.  Its SIGCHLD has then emptied its list of workers, so a
+         * name that is not in the list is not wrong.  A name that is in the
+         * list is still handled: the WHOAMI of a worker can be read after
+         * the SIGCHLD too, and the worker is then added to the list.
+         * A report of a reaped prototype that names a process which was
+         * never its worker is dropped here too.  It changes no record.
+         */
+        if (pprocess->reaped || nxt_main_process_live(rt, pid) == NULL) {
             nxt_debug(task, "message type %uD from process %PI names process "
-                      "%PI, which main has no record of; dropped",
+                      "%PI, which is not its child; dropped",
                       (uint32_t) msg->port_msg.type, sender, pid);
 #if (NXT_TESTS)
             nxt_main_test_port_msgs_dropped++;
@@ -1220,6 +1263,7 @@ static nxt_port_handlers_t  nxt_main_process_port_handlers = {
     .remove_pid       = nxt_main_gate_handler,
 #if (NXT_USE_CMSG_PID)
     .remove_child_pid = nxt_main_remove_child_pid_handler,
+    .new_port_refused = nxt_port_new_port_refused_handler,
 #endif
     .start_process    = nxt_main_start_process_handler,
     .socket           = nxt_main_port_socket_handler,
@@ -1271,6 +1315,14 @@ nxt_uint_t
 nxt_main_test_port_alerted(void)
 {
     return nxt_main_test_port_msgs_alerted;
+}
+
+
+void
+nxt_main_test_run_sigchld_handler(nxt_task_t *task)
+{
+    nxt_main_process_sigchld_handler(task, (void *) (uintptr_t) SIGCHLD,
+                                     (void *) "SIGCHLD");
 }
 
 #endif
@@ -1497,8 +1549,14 @@ nxt_main_process_whoami_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * The worker waits for a reply on the port that main took.  If no
      * RPC_READY went out, send it RPC_ERROR there, as for a refusal.
      */
-    if (nxt_slow_path(!replied && taken)) {
-        nxt_main_process_whoami_refuse(task, port->pair[1], msg, pprocess);
+    if (nxt_slow_path(!replied)) {
+        if (taken) {
+            nxt_main_process_whoami_refuse(task, port->pair[1], msg,
+                                           pprocess);
+        } else {
+            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                         -1, msg->port_msg.stream, 0, NULL);
+        }
     }
 
 fail:
@@ -1550,8 +1608,9 @@ nxt_main_process_whoami_ready(nxt_task_t *task, nxt_port_t *port,
  * was created by the prototype that the message names, as a worker's port
  * is (nxt_process_start()).  Elsewhere the sender is not told.
  *
- * The message is one header with no payload, sent once and not queued: the
- * descriptor is not a port of main, and it is closed right after this call.
+ * The message is one header with no payload, sent once and not queued.  A
+ * socket that came with the WHOAMI is not a port of main, and it is closed
+ * right after this call.  A port that main has just taken is still empty.
  * The send does not block, so that a sender cannot stall main.  If the send
  * fails, the sender is not told; main logs that.
  */
@@ -1862,7 +1921,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
 
         new_file->name = file->name;
         new_file->fd = NXT_FILE_INVALID;
-        new_file->log_level = NXT_LOG_ALERT;
+        /* NXT_LOG_ALERT is zero, and zero means "do not log". */
+        new_file->log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, new_file, O_WRONLY | O_APPEND, O_CREAT,
                             NXT_FILE_OWNER_ACCESS);
@@ -1878,6 +1938,8 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
     ret = nxt_file_stderr(&new_file[0]);
 
     if (ret == NXT_OK) {
+        nxt_main_log_files_changed = 1;
+
         n = 0;
 
         nxt_list_each(file, rt->log_files) {
@@ -1890,6 +1952,9 @@ nxt_main_process_sigusr1_handler(nxt_task_t *task, void *obj, void *data)
              * performed atomically in the kernel.
              */
             (void) nxt_file_redirect(file, new_file[n].fd);
+
+            /* After the redirect a notice goes to the new main log. */
+            nxt_file_pipe_grow(task, file);
 
             n++;
 
@@ -2009,6 +2074,8 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
 
             nxt_main_process_cleanup(task, process);
 
+            process->reaped = 1;
+
             /*
              * ->stream is no longer cleared here.  It is cleared where the
              * start RPC is actually answered -- on a successful NEW_PORT
@@ -2057,6 +2124,32 @@ nxt_main_process_sigchld_handler(nxt_task_t *task, void *obj, void *data)
                 init = *(nxt_process_init_t *) nxt_process_init(process);
 
                 nxt_process_close_ports(task, process);
+
+                if (init.type == NXT_PROCESS_DISCOVERY
+                    && !nxt_main_modules_reported)
+                {
+                    /*
+                     * Main starts the controller and the router only when
+                     * discovery reports the modules, see
+                     * nxt_main_port_modules_handler(), and discovery is
+                     * not restarted.  Without this exit, main would stay
+                     * up with a control socket that no process accepts
+                     * on.  A unitd that runs as root without CAP_SETUID
+                     * or CAP_SETGID ends here: discovery cannot switch
+                     * to the unprivileged user.  The exit code does not
+                     * matter: a discovery that is stopped by SIGTERM
+                     * exits with 0, and one that did its work exits only
+                     * after main got the report.
+                     */
+                    nxt_alert(task, "discovery process %PI ended before "
+                              "it reported the modules, exiting", pid);
+
+                    nxt_main_start_exit(task);
+
+                    nxt_runtime_quit(task, 1);
+
+                    continue;
+                }
 
                 if (init.type == NXT_PROCESS_CONTROLLER
                     && rt->config_file != NULL
@@ -2149,6 +2242,7 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_buf_t               *b, *out;
     nxt_port_t              *port;
     nxt_sockaddr_t          *sa;
+    nxt_port_id_t           no_socket;
     nxt_port_msg_type_t     type;
     nxt_listening_socket_t  ls;
     u_char                  message[2048];
@@ -2214,8 +2308,15 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         type = NXT_PORT_MSG_RPC_ERROR;
     }
 
+    /*
+     * An error may have to go without a message.  No reply is expected to it,
+     * so its reply port tells the router if there is no socket: 1.  With 0 the
+     * router asks to remove the file of the socket.
+     */
+    no_socket = (ls.socket == -1);
+
     if (nxt_port_socket_write(task, port, type, ls.socket, msg->port_msg.stream,
-                              0, out)
+                              no_socket, out)
         != NXT_OK)
     {
         /*
@@ -2237,6 +2338,9 @@ nxt_main_port_socket_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
                                out->completion_handler, task, out,
                                out->parent);
         }
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, no_socket, NULL);
     }
 }
 
@@ -2758,6 +2862,8 @@ nxt_main_port_modules_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 fail:
 
     nxt_mp_destroy(mp);
+
+    nxt_main_modules_reported = 1;
 
     ret = nxt_process_init_start(task, nxt_controller_process);
     if (ret == NXT_OK) {
@@ -3907,6 +4013,10 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         ret = nxt_file_open(task, &file, O_WRONLY | O_APPEND, O_CREAT,
                             NXT_FILE_OWNER_ACCESS);
 
+        if (ret == NXT_OK) {
+            nxt_file_pipe_grow(task, &file);
+        }
+
     } else {
         nxt_alert(task, "incorrect message to open an access log");
         ret = NXT_ERROR;
@@ -3922,15 +4032,19 @@ nxt_main_port_access_log_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_fast_path(port != NULL)) {
         if (nxt_port_socket_write(task, port, type, file.fd,
                                   msg->port_msg.stream, 0, NULL)
-            != NXT_OK
-            && file.fd != -1)
+            != NXT_OK)
         {
             /*
              * Port layer never took ownership of the fd (e.g. malloc
              * failure inside nxt_port_msg_alloc); close it explicitly to
              * avoid leaking the open file in the main process.
              */
-            nxt_file_close(task, &file);
+            if (file.fd != -1) {
+                nxt_file_close(task, &file);
+            }
+
+            (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
+                                         -1, msg->port_msg.stream, 0, NULL);
         }
 
     } else if (file.fd != -1) {

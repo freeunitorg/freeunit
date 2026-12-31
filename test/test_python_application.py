@@ -4,6 +4,7 @@ import os
 import pwd
 import re
 import subprocess
+import sys
 import threading
 import time
 import venv
@@ -1474,3 +1475,70 @@ def test_python_prototype_killed_mid_start(skip_alert, findall):
     assert client.get(read_timeout=30)['status'] == 200, 'recovered'
     assert _proto_pid('slow_start') not in (None, pid), 'fresh prototype'
     assert findall(fr'process {pid} exited on signal 9'), 'kill logged'
+
+
+def test_python_application_threads_daemon(wait_for_record, findall):
+    # At exit, a dummy thread must not stop the wait for the daemon threads.
+    # Before Python 3.13 the dummy threads stay until the process exits, so
+    # only an older module shows the error.
+
+    old = [
+        v
+        for v in option.available['modules']['python']
+        if version.parse('3') <= version.parse(v) < version.parse('3.13')
+    ]
+    if not old:
+        pytest.skip('needs a Python 3 older than 3.13')
+
+    client.load('threads_daemon', threads=4)
+
+    assert 'success' in client.conf(
+        f'"python {old[0]}"', 'applications/threads_daemon/type'
+    )
+
+    socks = [client.get(no_recv=True) for _ in range(8)]
+
+    for sock in socks:
+        client.recvall(sock)
+        sock.close()
+
+    assert client.get(url='/daemon')['status'] == 200, 'status'
+
+    assert 'success' in client.conf({"listeners": {}, "applications": {}})
+
+    assert (
+        wait_for_record(r'daemon thread finished') is not None
+    ), 'daemon thread'
+    assert findall(r'cannot join a dummy thread') == [], 'dummy thread'
+
+
+@pytest.mark.skipif(sys.maxsize < 2**33, reason='needs 64-bit sizes')
+def test_python_application_body_4g(findall):
+    # The size of one part of the body was cut to 32 bits.
+
+    if any(
+        version.parse(v) < version.parse('3')
+        for v in option.available['modules']['python']
+    ):
+        pytest.skip('bytes(size) needs Python 3')
+
+    client.load('body_4g')
+
+    if findall(r'\[debug\]'):
+        pytest.skip('a --debug build fills the 4 GiB, they take real memory')
+
+    sock = client.get(no_recv=True)
+    sock.settimeout(10)
+
+    size = 0
+
+    while size < 1024 * 1024:
+        data = sock.recv(65536)
+        if not data:
+            break
+
+        size += len(data)
+
+    sock.close()
+
+    assert size >= 1024 * 1024, 'body is not cut'

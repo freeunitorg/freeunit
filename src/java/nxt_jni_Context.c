@@ -136,7 +136,10 @@ nxt_java_Context_log(JNIEnv *env, jclass cls, jlong ctx_ptr, jstring msg,
         return;
     }
 
-    nxt_unit_log(ctx, NXT_UNIT_LOG_INFO, "%.*s", msg_len, msg_str);
+    /* "msg_len" is in UTF-16 units, and "msg_str" can be longer. */
+    msg_len = (*env)->GetStringUTFLength(env, msg);
+
+    nxt_unit_log(ctx, NXT_UNIT_LOG_INFO, "%.*s", (int) msg_len, msg_str);
 
     (*env)->ReleaseStringUTFChars(env, msg, msg_str);
 }
@@ -157,7 +160,10 @@ nxt_java_Context_trace(JNIEnv *env, jclass cls, jlong ctx_ptr, jstring msg,
         return;
     }
 
-    nxt_unit_debug(ctx, "%.*s", msg_len, msg_str);
+    /* "msg_len" is in UTF-16 units, and "msg_str" can be longer. */
+    msg_len = (*env)->GetStringUTFLength(env, msg);
+
+    nxt_unit_debug(ctx, "%.*s", (int) msg_len, msg_str);
 
     (*env)->ReleaseStringUTFChars(env, msg, msg_str);
 #endif
