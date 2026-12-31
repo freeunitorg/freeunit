@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The generated OpenAPI client is gone, and with it the unit-openapi crate and
+  the Java and Maven build step. `status`, `listeners` and `apps restart` send a
+  plain GET, the way `apps list` already did.
+- `status`, `listeners` and `apps restart` print the object the control API
+  returned, with its members in the server's order. Before, they printed it
+  through generated models: the members came in the model's order, the
+  applications in `status` and the listeners came in a random order, and a
+  member the model did not name was dropped.
+- An application name in `apps restart` is percent-encoded. A name with a space
+  or a slash no longer makes the request fail before it is sent.
+
 ### Fixed
 - A control socket in the abstract namespace (`unix:@name`) is reached.
   unitctl used to look for a file named `@name` and reported that the socket

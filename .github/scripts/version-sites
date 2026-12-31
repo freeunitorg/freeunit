@@ -47,25 +47,18 @@
 version	line	NXT_VERSION=
 version	vernum	NXT_VERNUM=
 
-# The title of the control API spec.  unitctl generates its client from it.
+# The title of the control API spec.
 docs/unit-openapi.yaml	line	  title: "FreeUnit[ ]	 (ex NGINX Unit)"
 
-# unitctl and its two library crates are versioned with FreeUnit.  The
+# unitctl and its library crate are versioned with FreeUnit.  The
 # unitctl/X.Y.Z tag and the release binaries take this number.
 tools/unitctl/unitctl/Cargo.toml	cargo-package
 tools/unitctl/unit-client-rs/Cargo.toml	cargo-package
-tools/unitctl/unit-openapi/Cargo.toml	cargo-package
 
 # Cargo rewrites a stale entry when it builds, and "cargo build --locked"
 # fails on it.
 tools/unitctl/Cargo.lock	cargo-lock	unitctl
 tools/unitctl/Cargo.lock	cargo-lock	unit-client-rs
-tools/unitctl/Cargo.lock	cargo-lock	unit-openapi
-
-# openapi-generator writes packageVersion into the generated crate, and
-# writes the README line from it.  The README is committed.
-tools/unitctl/openapi-config.json	line	  "packageVersion": "	",
-tools/unitctl/unit-openapi/README.md	line	- Package version:[ ]
 
 # The Dockerfiles clone the release and label the image with it.
 pkg/docker	dockerfiles

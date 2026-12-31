@@ -27,10 +27,6 @@ version-update: ## Prompts for a new version
 		$(CURDIR)/unit-client-rs/Cargo.toml
 	$(SED) -i "s/^version\s*=.*$$/version = \"$$version\"/" \
 		$(CURDIR)/unitctl/Cargo.toml
-	$(SED) -i "s/^version\s*=.*$$/version = \"$$version\"/" \
-		$(CURDIR)/unit-openapi/Cargo.toml
-	$(SED) -i "s/^\s*\"packageVersion\":\s*.*$$/  \"packageVersion\": \"$$version\",/" \
-		$(CURDIR)/openapi-config.json
 	@ VERSION=$(shell $(GREP) -Po '^version\s+=\s+"\K.*?(?=")' \
 		$(CURDIR)/unitctl/Cargo.toml)
 
@@ -44,10 +40,6 @@ version-release: ## Change from a pre-release to full release version
 		$(CURDIR)/unit-client-rs/Cargo.toml
 	$(SED) -i "s/^version\s*=.*$$/version = \"$$NEW_VERSION\"/" \
 		$(CURDIR)/unitctl/Cargo.toml
-	$(SED) -i "s/^version\s*=.*$$/version = \"$$NEW_VERSION\"/" \
-		$(CURDIR)/unit-openapi/Cargo.toml
-	$(SED) -i "s/^\s*\"packageVersion\":\s*.*$$/  \"packageVersion\": \"$$NEW_VERSION\",/" \
-		$(CURDIR)/openapi-config.json
 	@ VERSION=$(shell $(GREP) -Po '^version\s+=\s+"\K.*?(?=")' \
 		$(CURDIR)/unitctl/Cargo.toml)
 

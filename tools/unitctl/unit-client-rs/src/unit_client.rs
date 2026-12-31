@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt::Debug;
-use std::rc::Rc;
 use std::{fmt, io};
 
 use bytes::Bytes;
@@ -18,17 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::control_socket_address::ControlSocket;
 use crate::json_body::{self, Fidelity};
-use unit_openapi::apis::configuration::Configuration;
-use unit_openapi::apis::{
-    ApplicationsApi, ApplicationsApiClient, AppsApi, AppsApiClient, Error as OpenAPIError, ListenersApi,
-    ListenersApiClient, StatusApi, StatusApiClient,
-};
-use unit_openapi::models::{ConfigApplication, ConfigListener, Status};
 
 const USER_AGENT: &str = concat!("Unit CLI/", env!("CARGO_PKG_VERSION"), "/rust");
 
 custom_error! {pub UnitClientError
-    OpenAPIError { source: OpenAPIError } = "OpenAPI error",
     JsonError { source: serde_json::Error,
                 path: String} = "JSON error [path={path}]: {source}",
     UnparseableBodyError { source: serde_json::Error,
@@ -105,34 +97,6 @@ impl UnitClientError {
     }
 }
 
-macro_rules! new_openapi_client_from_hyper_client {
-    ($unit_client:expr, $hyper_client: ident, $api_client:ident, $api_trait:ident) => {{
-        let config = Configuration {
-            base_path: $unit_client.control_socket.create_uri_with_path("/").to_string(),
-            user_agent: Some(format!("{}/OpenAPI-Generator", USER_AGENT).to_owned()),
-            client: $hyper_client.clone(),
-            basic_auth: None,
-            oauth_access_token: None,
-            api_key: None,
-        };
-        let rc_config = Rc::new(config);
-        Box::new($api_client::new(rc_config)) as Box<dyn $api_trait>
-    }};
-}
-
-macro_rules! new_openapi_client {
-    ($unit_client:expr, $api_client:ident, $api_trait:ident) => {
-        match &*$unit_client.client {
-            RemoteClient::Tcp { client } => {
-                new_openapi_client_from_hyper_client!($unit_client, client, $api_client, $api_trait)
-            }
-            RemoteClient::Unix { client } => {
-                new_openapi_client_from_hyper_client!($unit_client, client, $api_client, $api_trait)
-            }
-        }
-    };
-}
-
 /// Connector for a TCP control socket.  Without the "tls" feature there is no
 /// HTTPS connector, and an "https://" address is refused while it is parsed.
 #[cfg(feature = "tls")]
@@ -178,6 +142,24 @@ pub struct UnitClient {
     pub control_socket: ControlSocket,
     /// Client for communicating with the control API over the UNIX domain socket
     client: Box<RemoteClient>,
+}
+
+/// Percent-encodes one path segment.  Every byte but the RFC 3986
+/// unreserved characters is encoded, so an application name with a space,
+/// a slash or a byte that is not ASCII still makes a valid URI, and it stays
+/// one segment.  Unit decodes the path before it looks the name up.
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+
+    encoded
 }
 
 /// Say out loud when a body had to be decoded with bytes replaced, so that
@@ -377,80 +359,38 @@ impl UnitClient {
         Ok(response)
     }
 
-    pub fn listeners_api(&self) -> Box<dyn ListenersApi + 'static> {
-        new_openapi_client!(self, ListenersApiClient, ListenersApi)
-    }
+    /// Sends a GET with no body and decodes the JSON object it returns.
+    ///
+    /// The object is returned as the server wrote it: its members, their
+    /// order and their values.  A 200 that carries anything but an object is
+    /// an error that shows the body.
+    async fn get_object(&self, path: &str) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        let request = Request::builder()
+            .method("GET")
+            .header("Content-Length", 0)
+            .uri(self.control_socket.create_uri_with_path(path))
+            .body(Full::new(Bytes::new()))
+            .map_err(|source| UnitClientError::HttpRequestError {
+                source,
+                path: path.to_string(),
+            })?;
 
-    pub async fn listeners(&self) -> Result<HashMap<String, ConfigListener>, Box<UnitClientError>> {
-        self.listeners_api().get_listeners().await.or_else(|err| {
-            if let OpenAPIError::LegacyClient(client_error) = err {
-                Err(Box::new(UnitClientError::new(
-                    client_error,
-                    self.control_socket.to_string(),
-                    "/listeners".to_string(),
-                )))
-            } else {
-                Err(Box::new(UnitClientError::OpenAPIError { source: err }))
-            }
-        })
-    }
-
-    pub fn status_api(&self) -> Box<dyn StatusApi + 'static> {
-        new_openapi_client!(self, StatusApiClient, StatusApi)
-    }
-
-    pub async fn status(&self) -> Result<Status, Box<UnitClientError>> {
-        self.status_api().get_status().await.or_else(|err| {
-            if let OpenAPIError::LegacyClient(client_error) = err {
-                Err(Box::new(UnitClientError::new(
-                    client_error,
-                    self.control_socket.to_string(),
-                    "/status".to_string(),
-                )))
-            } else {
-                Err(Box::new(UnitClientError::OpenAPIError { source: err }))
-            }
-        })
-    }
-
-    pub fn applications_api(&self) -> Box<dyn ApplicationsApi + 'static> {
-        new_openapi_client!(self, ApplicationsApiClient, ApplicationsApi)
-    }
-
-    pub async fn applications(&self) -> Result<HashMap<String, ConfigApplication>, Box<UnitClientError>> {
-        self.applications_api().get_applications().await.or_else(|err| {
-            if let OpenAPIError::LegacyClient(client_error) = err {
-                Err(Box::new(UnitClientError::new(
-                    client_error,
-                    self.control_socket.to_string(),
-                    "/applications".to_string(),
-                )))
-            } else {
-                Err(Box::new(UnitClientError::OpenAPIError { source: err }))
-            }
-        })
-    }
-
-    pub async fn per_application_api(&self) -> Box<dyn AppsApi + 'static> {
-        new_openapi_client!(self, AppsApiClient, AppsApi)
-    }
-
-    pub async fn restart_application(&self, name: &String) -> Result<HashMap<String, String>, Box<UnitClientError>> {
-        self.per_application_api()
+        self.send_request_and_deserialize_response(request)
             .await
-            .get_app_restart(name.as_str())
+            .map_err(Box::new)
+    }
+
+    pub async fn listeners(&self) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        self.get_object("/config/listeners").await
+    }
+
+    pub async fn status(&self) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        self.get_object("/status").await
+    }
+
+    pub async fn restart_application(&self, name: &str) -> Result<UnitSerializableMap, Box<UnitClientError>> {
+        self.get_object(&format!("/control/applications/{}/restart", encode_path_segment(name)))
             .await
-            .or_else(|err| {
-                if let OpenAPIError::LegacyClient(client_error) = err {
-                    Err(Box::new(UnitClientError::new(
-                        client_error,
-                        self.control_socket.to_string(),
-                        format!("/control/applications/{}/restart", name),
-                    )))
-                } else {
-                    Err(Box::new(UnitClientError::OpenAPIError { source: err }))
-                }
-            })
     }
 
     pub async fn is_running(&self) -> bool {
@@ -704,6 +644,21 @@ mod tests {
 
         let request = server.join().expect("server thread");
         assert!(request.starts_with("GET /status "), "unexpected request: {:?}", request);
+    }
+
+    #[test]
+    fn an_application_name_is_one_encoded_path_segment() {
+        assert_eq!(encode_path_segment("wp_emea-dev.1~"), "wp_emea-dev.1~");
+        assert_eq!(encode_path_segment("a b/c%d"), "a%20b%2Fc%25d");
+        assert_eq!(encode_path_segment("\u{e9}"), "%C3%A9");
+
+        // The result must make a URI for both kinds of control socket.
+        for address in ["unix:/tmp/control.unit.sock", "http://127.0.0.1:8080"] {
+            let socket = ControlSocket::try_from(address).expect("a valid address");
+            let path = format!("/control/applications/{}/restart", encode_path_segment("a b/\u{e9}"));
+            let uri = socket.create_uri_with_path(&path);
+            assert_eq!(uri.path(), "/control/applications/a%20b%2F%C3%A9/restart");
+        }
     }
 
     // Integration tests

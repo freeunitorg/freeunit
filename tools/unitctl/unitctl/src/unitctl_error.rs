@@ -92,9 +92,6 @@ pub fn eprint_error(error: &UnitctlError) {
                 eprintln!("{}", source);
                 eprintln!("Try running again with the same permissions as the unit control socket");
             }
-            UnitClientError::OpenAPIError { source } => {
-                eprintln!("OpenAPI Error: {}", source);
-            }
             _ => {
                 eprintln!("Unit client error: {}", source);
             }
