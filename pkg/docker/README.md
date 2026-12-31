@@ -532,7 +532,9 @@ with "cannot read spec file". With `-fPIC` and `-pie` set, the specs did nothing
 The GitHub Actions workflow (`.github/workflows/release-docker.yml`) builds and pushes
 multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR (`ghcr.io/freeunitorg/freeunit`)
 and Docker Hub (`docker.io/freeunitorg/freeunit`) on every release tag or via
-`workflow_dispatch`.
+`workflow_dispatch`. The images are built and merged on GHCR, then the finished
+multi-arch index is copied to Docker Hub, so both registries have the same digest.
+Only that copy uses the Docker Hub account, which has a pull limit.
 
 `.github/workflows/docker-nightly.yml` builds FreeUnit master on a schedule for PHP
 versions without a release image: `nightly-php-8.6` every night (from
@@ -567,8 +569,8 @@ When an upstream runtime base image (for example `php:8.5-cli-trixie` or
   require an immutable tag reference can pin a specific rebuild date (or pin by
   `@sha256:<digest>`).
 - **Temporary per-arch tags** (`<version>-<variant>-amd64`,
-  `<version>-<variant>-arm64`): merged into the multi-arch index and deleted in the
-  `cleanup` job.
+  `<version>-<variant>-arm64`): on GHCR only; merged into the multi-arch index and
+  deleted in the `cleanup` job.
 - **OCI annotations and labels**:
   - `org.opencontainers.image.version` — FreeUnit core release version (`1.37.1`)
   - `org.opencontainers.image.revision` — exact git commit SHA of the FreeUnit tag
