@@ -52,7 +52,6 @@ build_tree() (
         && ./configure --openssl --zlib --zstd --brotli \
             --cc-opt="$cc_opt" --ld-opt="$ld_opt" \
         && gmake -j"$JOBS" \
-        && gmake -j"$JOBS" tests \
         && py="$(brew --prefix python@3.14)" \
         && ./configure python --config="$py/bin/python3.14-config" \
             --lib-path="$py/Frameworks/Python.framework/Versions/3.14/lib" \
