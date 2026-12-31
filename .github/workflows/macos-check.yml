@@ -1,0 +1,28 @@
+# Temporary: chosen pytest files on arm64 macOS, 1.37.3 against the 1.37.4
+# candidate, and one full run as a normal user.  The branch holds no source.
+name: macos-check
+
+on:
+  push:
+    branches:
+      - claude/project-thread-z0w82x
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [compare, user]
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      TMPDIR: /tmp
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: sh ci/macos-check.sh ${{ matrix.mode }}
