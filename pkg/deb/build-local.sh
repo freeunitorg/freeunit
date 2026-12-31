@@ -327,9 +327,6 @@ apt_retry apt-get update
 # are also needed for the otel Rust crate fetch over https. curl must not depend
 # on sury being enabled (sury-off skips its setup), so install it here.
 apt_retry apt-get install -y --no-install-recommends ca-certificates curl
-# Enable sury only when the requested PHP runtimes are missing from base apt.
-# NEED_PHP is always passed by the host; the fallback matches the PHP_PKGS one.
-setup_sury_if_needed "${NEED_PHP:-8.4}"
 # PHP dev/runtime packages for exactly the requested versions, so a narrowed set
 # (sury off) never asks apt for an unavailable php line.
 PHP_PKGS=""
@@ -343,9 +340,7 @@ done
 apt_retry apt-get install -y --no-install-recommends \
     build-essential debhelper devscripts fakeroot lintian lsb-release \
     libxml2-utils xsltproc pkg-config git \
-    libssl-dev libpcre2-dev clang llvm cargo rustc \
-    $PHP_PKGS \
-    python3.13-dev
+    libssl-dev libpcre2-dev clang llvm cargo rustc
 
 echo 'DEBUILD_LINTIAN=no' > "$HOME/.devscripts"
 
@@ -399,7 +394,23 @@ rm -f "$rustup_init"
 export PATH="$CARGO_HOME/bin:$PATH"
 rustc --version
 
-make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" $TARGETS
+# The core is built before deb.sury.org is enabled: sury ships a newer libpcre2
+# than trixie, and a core linked against it cannot be installed on plain trixie.
+MODULE_TARGETS=""
+for t in $TARGETS; do
+    if [ "$t" = unit ]; then
+        make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" unit
+        apt-get install --simulate --no-install-recommends \
+            ./pkg/deb/debs/"${BRAND}"_*.deb
+    else
+        MODULE_TARGETS="$MODULE_TARGETS $t"
+    fi
+done
+# Enable sury only when the requested PHP runtimes are missing from base apt.
+# NEED_PHP is always passed by the host; the fallback matches the PHP_PKGS one.
+setup_sury_if_needed "${NEED_PHP:-8.4}"
+apt_retry apt-get install -y --no-install-recommends $PHP_PKGS python3.13-dev
+make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" $MODULE_TARGETS
 echo "=== produced debs ==="
 ls -la pkg/deb/debs/
 EOS
