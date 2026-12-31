@@ -58,6 +58,12 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        skipped; this is deprecated, and 1.38 will not load it. Thanks to
        theraw.
 
+    *) Bugfix: builds depended on the build directory: the njs library that
+       unitd links and libunit-wasm.a held its path, and so did "unit.pc" in
+       the development package. "unit.pc" also asked to link the libraries
+       of the daemon, njs included, which libunit does not use. The Debian
+       packages of a release had files dated 1970.
+
     *) Bugfix: with OpenTelemetry over OTLP/HTTP, a 301, 302 or 303 answer
        of the collector was followed without the spans, which were then
        counted as sent. Now such an export fails.

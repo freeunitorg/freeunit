@@ -119,6 +119,10 @@ jobs:
           # debuild would otherwise gate the build on lintian findings
           echo 'DEBUILD_LINTIAN=no' > "$HOME/.devscripts"
 
+          # The workspace has another owner than the container user.  Without
+          # this git cannot read the commit time for the source tarball.
+          git config --global --add safe.directory "$PWD"
+
           # Install the Rust release of rust-toolchain.toml, which Debian
           # trixie's apt rust is too old for, and prepend it to PATH, exactly
           # as pkg/deb/build-local.sh does.  The apt cargo/rustc stay only to
