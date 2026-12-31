@@ -57,6 +57,7 @@ static int nxt_python_wsgi_run(nxt_unit_ctx_t *ctx);
 static void nxt_python_wsgi_done(void);
 
 static void nxt_python_request_handler(nxt_unit_request_info_t *req);
+static nxt_bool_t nxt_python_wsgi_stop(nxt_unit_request_info_t *req);
 
 static PyObject *nxt_python_create_environ(nxt_python_app_conf_t *c);
 static PyObject *nxt_python_copy_environ(nxt_unit_request_info_t *req);
@@ -129,6 +130,15 @@ static PyTypeObject nxt_py_input_type = {
 };
 
 
+/* What to do with a response whose client is gone. */
+typedef enum {
+    NXT_PY_ABORT_WARN = 0,  /* Go on, and warn once that this will change. */
+    NXT_PY_ABORT_IGNORE,
+    NXT_PY_ABORT_CLOSE,
+} nxt_py_abort_t;
+
+static nxt_py_abort_t  nxt_py_abort;
+
 static PyObject  *nxt_py_environ_ptyp;
 
 static PyObject  *nxt_py_close_str;
@@ -181,9 +191,16 @@ static nxt_python_proto_t  nxt_py_wsgi_proto = {
 int
 nxt_python_wsgi_init(nxt_unit_init_t *init, nxt_python_proto_t *proto)
 {
-    PyObject  *obj;
+    PyObject               *obj;
+    nxt_python_app_conf_t  *c;
 
     obj = NULL;
+    c = init->data;
+
+    if (c->ignore_client_abort != NULL) {
+        nxt_py_abort = nxt_conf_get_boolean(c->ignore_client_abort)
+                       ? NXT_PY_ABORT_IGNORE : NXT_PY_ABORT_CLOSE;
+    }
 
     if (nxt_slow_path(nxt_python_init_strings(nxt_python_strings)
                       != NXT_UNIT_OK))
@@ -192,7 +209,7 @@ nxt_python_wsgi_init(nxt_unit_init_t *init, nxt_python_proto_t *proto)
         goto fail;
     }
 
-    obj = nxt_python_create_environ(init->data);
+    obj = nxt_python_create_environ(c);
     if (nxt_slow_path(obj == NULL)) {
         goto fail;
     }
@@ -412,6 +429,10 @@ nxt_python_request_handler(nxt_unit_request_info_t *req)
                 if (nxt_slow_path(rc != NXT_UNIT_OK)) {
                     break;
                 }
+
+                if (nxt_slow_path(nxt_python_wsgi_stop(req))) {
+                    break;
+                }
             }
 
             Py_DECREF(iterator);
@@ -472,6 +493,45 @@ done:
 
         pctx->thread_state = PyEval_SaveThread();
     }
+}
+
+
+/*
+ * Whether to take no more items from the response, because the client is gone.
+ *
+ * PEP 3333 lets a server close the iterable at "an early disconnect of the
+ * browser".  Until now the response always ran to its end, and an application
+ * can do work there which must not be lost.  So it still does by default.
+ *
+ * write() does not ask: only an exception could stop its caller, and other
+ * threads can call it, but nxt_unit_request_is_aborted() is for this thread.
+ */
+
+static nxt_bool_t
+nxt_python_wsgi_stop(nxt_unit_request_info_t *req)
+{
+    if (nxt_py_abort == NXT_PY_ABORT_IGNORE
+        || nxt_fast_path(!nxt_unit_request_is_aborted(req)))
+    {
+        return 0;
+    }
+
+    if (nxt_py_abort == NXT_PY_ABORT_CLOSE) {
+        nxt_unit_req_debug(req, "the client is gone, close the response");
+
+        return 1;
+    }
+
+    /* The GIL is held. */
+    nxt_py_abort = NXT_PY_ABORT_IGNORE;
+
+    nxt_unit_req_warn(req, "the client left before the end of the response, "
+                      "and the WSGI application still runs to the end of its "
+                      "iterable.  This default is deprecated: a later release "
+                      "will close the iterable.  Set \"ignore_client_abort\" "
+                      "to false to close it now, or to true to keep this.");
+
+    return 0;
 }
 
 

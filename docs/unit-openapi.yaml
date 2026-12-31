@@ -7730,6 +7730,15 @@ components:
               description: "Path to the app’s virtual environment, absolute or
                 relative to `working_directory`."
 
+            ignore_client_abort:
+              type: boolean
+              description: "WSGI only.  Whether the app's iterable runs to its
+                end when the client leaves a streamed response.  If `false`,
+                Unit takes no more items and calls the iterable's `close()`.
+                If unset, it runs on with a warning; a later release will
+                change this default to `false`.  An ASGI app logs a warning
+                and ignores it."
+
             path:
               description: "Additional Python module lookup paths."
               anyOf:

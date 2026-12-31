@@ -39,6 +39,9 @@ nxt_cgo_run(uintptr_t handler)
         return NXT_UNIT_ERROR;
     }
 
+    /* Before nxt_unit_run_ctx(): only that call reads the news. */
+    nxt_unit_set_abort_handler(ctx->unit, nxt_go_abort_handler);
+
     rc = nxt_unit_run_ctx(ctx);
 
     /*

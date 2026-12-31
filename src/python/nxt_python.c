@@ -508,6 +508,12 @@ nxt_python_start(nxt_task_t *task, nxt_process_data_t *data)
     }
 
     if (nxt_strstr_eq(&proto, &asgi)) {
+        if (c->ignore_client_abort != NULL) {
+            nxt_log(task, NXT_LOG_WARN, "\"ignore_client_abort\" has no "
+                    "effect on an ASGI application, it gets "
+                    "\"http.disconnect\"");
+        }
+
         rc = nxt_python_asgi_init(&python_init, &nxt_py_proto);
 
     } else {
