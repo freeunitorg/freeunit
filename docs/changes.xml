@@ -7,7 +7,7 @@
 
 <changes apply="unit"
          ver="1.37.4" rev="1"
-         date="2026-12-30" time="00:00:00 +0000"
+         date="2026-12-31" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
 <change type="feature">
@@ -881,6 +881,14 @@ such a collector is followed only to a loopback address.
 </para>
 </change>
 
+<change type="bugfix">
+<para>
+the event of a closed connection between unitd processes could stay
+registered with the kernel; it is now removed before the descriptor is
+closed.
+</para>
+</change>
+
 <change type="change">
 <para>
 on Linux, unitd now logs a warning when it attempts to change the mode or the owner of a
@@ -1254,7 +1262,7 @@ while other processes of unitd still run.
                 unit-jsc19 unit-jsc20 unit-jsc21
                 unit-wasm"
          ver="1.37.4" rev="1"
-         date="2026-12-30" time="00:00:00 +0000"
+         date="2026-12-31" time="00:00:00 +0000"
          packager="FreeUnit Packaging &lt;team@freeunit.org&gt;">
 
 <change>
