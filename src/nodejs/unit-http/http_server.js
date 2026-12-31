@@ -35,6 +35,9 @@ ServerResponse.prototype.headers_count = 0;
 ServerResponse.prototype.headersSent = false;
 ServerResponse.prototype.destroyed = false;
 ServerResponse.prototype.finished = false;
+ServerResponse.prototype._closed = false;
+ServerResponse.prototype._ended = false;
+ServerResponse.prototype._upgraded = false;
 
 ServerResponse.prototype.destroy = function destroy(error) {
     if (!this.destroyed) {
@@ -265,6 +268,15 @@ ServerResponse.prototype._sendHeaders = function _sendHeaders() {
                            this.headers_len);
 
         this.headersSent = true;
+
+        /*
+         * libunit holds no reference to the response.  Without this one, the
+         * garbage collector can take it together with its "close" listener.
+         * A response given to an "upgrade" listener ends without this object.
+         */
+        if (!this._upgraded) {
+            this.server._streams.add(this);
+        }
     }
 };
 
@@ -380,10 +392,32 @@ ServerResponse.prototype.write = function write(chunk, encoding, callback) {
         return false;
     }
 
+    if (this._closed) {
+        /* The client is gone.  Drop the data, as the router did before. */
+        callback = [chunk, encoding, callback].find(
+            (arg) => typeof arg === 'function');
+
+        if (callback) {
+            process.nextTick(callback);
+        }
+
+        return true;
+    }
+
     return this._writeBody(chunk, encoding, callback);
 };
 
-ServerResponse.prototype._end = unit_lib.response_end;
+ServerResponse.prototype._response_end = unit_lib.response_end;
+
+ServerResponse.prototype._end = function _end() {
+    if (this._ended) {
+        return;
+    }
+
+    this._ended = true;
+    this.server._streams.delete(this);
+    this._response_end();
+};
 
 ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (!this.finished) {
@@ -392,7 +426,9 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
             encoding = null;
         }
 
-        this._writeBody(chunk, encoding, () => {
+        const closed = this._closed;
+
+        const finish = () => {
             this._end();
 
             if (typeof callback === 'function') {
@@ -400,12 +436,84 @@ ServerResponse.prototype.end = function end(chunk, encoding, callback) {
             }
 
             this.emit("finish");
-        });
+        };
+
+        /* The client of a closed response is gone: drop the data. */
+        if (closed) {
+            this._writeBody(null, null, finish);
+
+        } else {
+            this._writeBody(chunk, encoding, finish);
+        }
 
         this.finished = true;
     }
 
     return this;
+};
+
+/*
+ * The client left before the end of the response.  As in Node.js, the
+ * response and the request emit "close".  An application that only stops its
+ * timer then never calls end(), so end the request for it.
+ */
+ServerResponse.prototype._abort = function _abort() {
+    /* An "upgrade" listener holds the socket, not this response. */
+    if (this._upgraded) {
+        return;
+    }
+
+    this.destroyed = true;
+
+    /*
+     * pipe() stops on "close" and leaves its source paused, with its file
+     * open.  Let the source run to its end, as it did before this event.
+     */
+    const resume = (src) => {
+        if (src.listenerCount('data') === 0) {
+            src.resume();
+        }
+    };
+
+    this.on('unpipe', resume);
+
+    try {
+        this.emit('close');
+
+    } finally {
+        this.removeListener('unpipe', resume);
+        this._abortRequest();
+    }
+};
+
+ServerResponse.prototype._abortRequest = function _abortRequest() {
+    const req = this._request;
+
+    /*
+     * A request body that is being read ends with "close" by itself.  A paused
+     * one that nobody reads again keeps the request until end() is called.
+     */
+    const reading = req.readableFlowing !== null && !req.destroyed;
+
+    if (!reading) {
+        req.destroy();
+    }
+
+    if (this.finished) {
+        return;
+    }
+
+    /* After the output that still waits for shared memory. */
+    this._writeBody(null, null, () => {
+        if (reading && !req.destroyed) {
+            req.once('close', () => this._end());
+
+        } else {
+            this._end();
+        }
+    });
+
+    this._closed = true;
 };
 
 function ServerRequest(server, socket) {
@@ -501,6 +609,7 @@ function Server(options, requestListener) {
 
     this._output = [];
     this._drain_resp = new Set();
+    this._streams = new Set();
 }
 
 util.inherits(Server, EventEmitter);
@@ -544,6 +653,7 @@ Server.prototype.address = function () {
 
 Server.prototype.emit_request = function (req, res) {
     if (req._websocket_handshake && this._upgradeListenerCount > 0) {
+        res._upgraded = true;
         this.emit('upgrade', req, req.socket);
 
     } else {

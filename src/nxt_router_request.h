@@ -106,6 +106,9 @@ typedef struct {
      */
     uint8_t                 requeued;
 
+    /* The worker was told that the client is gone. */
+    uint8_t                 aborted_sent;
+
     /*
      * How many times nxt_router_app_resend() found the shared queue full
      * while it sent a retracted request again.

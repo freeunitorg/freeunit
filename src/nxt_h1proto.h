@@ -50,6 +50,7 @@ struct nxt_h1proto_s {
     uint8_t                   websocket_text;           /* 1 bit */
     uint8_t                   websocket_pong_queued;    /* 1 bit */
     uint8_t                   continue_pending;         /* 1 bit */
+    uint8_t                   client_watch;             /* 1 bit */
 
     nxt_h1p_ws_utf8_t         websocket_utf8;
 

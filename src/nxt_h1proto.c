@@ -65,6 +65,9 @@ static nxt_off_t nxt_h1p_request_body_bytes_sent(nxt_task_t *task,
     nxt_http_proto_t proto);
 static void nxt_h1p_request_discard(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *last);
+#if (NXT_HAVE_EPOLL_EDGE || NXT_HAVE_KQUEUE)
+static void nxt_h1p_client_event(nxt_task_t *task, void *obj, void *data);
+#endif
 static void nxt_h1p_conn_request_error(nxt_task_t *task, void *obj, void *data);
 static nxt_bool_t nxt_h1p_rate_too_low(uint64_t bytes, uint64_t msec,
     nxt_msec_t grace, int32_t rate);
@@ -2307,6 +2310,117 @@ fail:
 }
 
 
+/*
+ * Watch the client while an application produces a response in parts.  With
+ * no watch, the router learns that the client is gone only from a failed
+ * write, and a quiet response has none.
+ */
+
+void
+nxt_h1p_client_watch(nxt_task_t *task, nxt_http_request_t *r)
+{
+#if (NXT_HAVE_EPOLL_EDGE || NXT_HAVE_KQUEUE)
+    nxt_conn_t          *c;
+    nxt_h1proto_t       *h1p;
+    nxt_event_engine_t  *engine;
+
+    h1p = r->proto.h1;
+
+    if (h1p == NULL || h1p->request != r) {
+        return;
+    }
+
+    c = h1p->conn;
+    engine = task->thread->engine;
+
+    h1p->client_watch = 1;
+
+    c->socket.read_work_queue = &engine->read_work_queue;
+    c->socket.read_handler = nxt_h1p_client_event;
+
+    nxt_fd_event_enable_read(engine, &c->socket);
+#endif
+}
+
+
+#if (NXT_HAVE_EPOLL_EDGE || NXT_HAVE_KQUEUE)
+
+/*
+ * The handler does not read: the bytes can be a pipelined request, and the
+ * state of the socket is in the event.
+ *
+ * An error, as after RST, means that the client is gone.  A FIN alone does
+ * not: a client can close only its sending side and wait for the response.
+ * The next write shows the difference, because a client that has closed the
+ * socket answers it with RST.  If no write is on the way, and a chunk was
+ * sent, the CRLF that ends this chunk is sent now and not with the next
+ * chunk.  A client that still reads sees nothing but a correct chunk.
+ */
+
+static void
+nxt_h1p_client_event(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_buf_t           *b;
+    nxt_conn_t          *c;
+    nxt_bool_t          eof, gone;
+    nxt_h1proto_t       *h1p;
+    nxt_http_request_t  *r;
+
+    c = obj;
+    h1p = nxt_h1p_from_conn(c);
+
+    /* The event can be queued before the request or the connection ends. */
+
+    if (h1p == NULL || !h1p->client_watch) {
+        return;
+    }
+
+    r = h1p->request;
+
+    if (r == NULL || r->error) {
+        return;
+    }
+
+#if (NXT_HAVE_EPOLL_EDGE)
+    eof = c->socket.epoll_eof;
+    gone = c->socket.epoll_error;
+#else
+    eof = c->socket.kq_eof;
+    gone = (eof && c->socket.kq_errno != 0);
+#endif
+
+    nxt_debug(task, "h1p client event eof:%d gone:%d", (int) eof, (int) gone);
+
+    if (gone) {
+        nxt_router_request_aborted(task, r);
+        return;
+    }
+
+    if (!eof || c->write != NULL || !h1p->chunk_sent) {
+        return;
+    }
+
+    b = nxt_http_buf_mem(task, r, nxt_length("\r\n"));
+    if (nxt_slow_path(b == NULL)) {
+        return;
+    }
+
+    b->mem.free = nxt_cpymem(b->mem.free, "\r\n", nxt_length("\r\n"));
+
+    h1p->chunk_sent = 0;
+
+    c->write = b;
+    c->write_state = &nxt_h1p_request_send_state;
+    h1p->conn_write_tail = &b->next;
+
+    nxt_h1p_send_rate_start(task, h1p, r);
+
+    nxt_conn_write(task->thread->engine, c);
+}
+
+#endif
+
+
 static nxt_off_t
 nxt_h1p_request_body_bytes_sent(nxt_task_t *task, nxt_http_proto_t proto)
 {
@@ -2688,6 +2802,11 @@ nxt_h1p_request_close(nxt_task_t *task, nxt_http_proto_t proto,
     nxt_router_conf_release(task, joint);
 
     c = h1p->conn;
+
+    if (h1p->client_watch) {
+        h1p->client_watch = 0;
+        nxt_fd_event_block_read(task->thread->engine, &c->socket);
+    }
 
     nxt_assert(c->socket.task == &c->task);
     nxt_assert(c->read_timer.task == &c->task);

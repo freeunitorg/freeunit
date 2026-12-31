@@ -67,6 +67,8 @@ typedef struct {
     int   (*startup)(void *data);
     int   (*run)(nxt_unit_ctx_t *ctx);
     void  (*done)(void);
+    /* See nxt_unit_set_abort_handler().  Optional. */
+    void  (*abort_handler)(nxt_unit_request_info_t *req);
 } nxt_python_proto_t;
 
 

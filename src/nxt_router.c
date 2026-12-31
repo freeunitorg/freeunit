@@ -7376,6 +7376,10 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     }
 
     if (r->error) {
+        if (msg->port_msg.last == 0) {
+            nxt_router_request_aborted(task, r);
+        }
+
         nxt_request_rpc_data_unlink(task, req_rpc_data);
         return;
     }
@@ -7663,12 +7667,18 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
 
         } else {
             r->state = &nxt_http_request_send_state;
+
+            if (msg->port_msg.last == 0) {
+                nxt_h1p_client_watch(task, r);
+            }
         }
     }
 
     return;
 
 fail:
+
+    nxt_router_request_aborted(task, r);
 
     /*
      * nxt_http_buf_last() above cleared r->last as a side effect.  Put it
@@ -11200,10 +11210,73 @@ nxt_router_http_request_done(nxt_task_t *task, void *obj, void *data)
     nxt_debug(task, "router http request done (rpc_data %p)", r->req_rpc_data);
 
     if (r->req_rpc_data != NULL) {
+        /* The response ends before the last message of the worker. */
+        nxt_router_request_aborted(task, r);
+
         nxt_request_rpc_data_unlink(task, r->req_rpc_data);
     }
 
     nxt_http_request_close_handler(task, r, r->proto.any);
+}
+
+
+/*
+ * Tell the worker that the client of a request it still runs is gone.  This
+ * is news only: the request and its accounting stay as they are, and the
+ * worker still ends the request itself.  Thus it is safe to call it when the
+ * client has just left, before a write to the client fails.
+ *
+ * Only a response that has begun is reported.  A request without a response
+ * can still be answered, for example with 503 at "limits": {"timeout"}.  The
+ * header of the response also proves that a worker has acknowledged the
+ * request, so ->app_port is the port of the context that runs it.
+ *
+ * NXT_APR_REQUEST_FAILED means that the last message has not come and that
+ * the request is not an upgraded WebSocket, which has a close of its own.
+ */
+
+void
+nxt_router_request_aborted(nxt_task_t *task, nxt_http_request_t *r)
+{
+    nxt_int_t               ret;
+    nxt_port_t              *port;
+    nxt_request_rpc_data_t  *req_rpc_data;
+
+    req_rpc_data = r->req_rpc_data;
+
+    if (req_rpc_data == NULL
+        || req_rpc_data->aborted_sent
+        || !r->header_sent
+        || req_rpc_data->apr_action != NXT_APR_REQUEST_FAILED)
+    {
+        return;
+    }
+
+    port = req_rpc_data->app_port;
+
+    if (port == NULL || port->id == NXT_SHARED_PORT_ID) {
+        return;
+    }
+
+    nxt_debug(task, "stream #%uD: the client is gone, tell process %PI",
+              req_rpc_data->stream, port->pid);
+
+    ret = nxt_port_socket_write(task, port, NXT_PORT_MSG_REQ_ABORTED, -1,
+                                req_rpc_data->stream, 0, NULL);
+
+    if (nxt_fast_path(ret == NXT_OK)) {
+        req_rpc_data->aborted_sent = 1;
+        return;
+    }
+
+    /*
+     * The queue of the port is full, or the process is gone.  If the worker
+     * lives, its next message fails to reach the client and brings this
+     * function back.
+     */
+    nxt_log(task, NXT_LOG_INFO, "app \"%V\": could not tell process %PI that "
+            "the client of stream #%uD is gone", &req_rpc_data->app->name,
+            port->pid, req_rpc_data->stream);
 }
 
 
@@ -11946,6 +12019,12 @@ nxt_router_app_timeout(nxt_task_t *task, void *obj, void *data)
                 "acknowledged, answering 503", &req_rpc_data->app->name,
                 req_rpc_data->stream);
     }
+
+    /*
+     * If the response has begun, the error below only closes the client, so
+     * tell the worker.  Before the abandon, which changes "apr_action".
+     */
+    nxt_router_request_aborted(task, r);
 
     /*
      * The acknowledgement moves the request's port off the shared queue and

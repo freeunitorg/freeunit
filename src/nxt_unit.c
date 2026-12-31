@@ -132,6 +132,11 @@ static void nxt_unit_req_headers_fail(nxt_unit_ctx_t *ctx,
 static int nxt_unit_process_websocket(nxt_unit_ctx_t *ctx,
     nxt_unit_recv_msg_t *recv_msg);
 static int nxt_unit_process_shm_ack(nxt_unit_ctx_t *ctx);
+static nxt_unit_request_info_t *nxt_unit_request_abort(nxt_unit_ctx_t *ctx,
+    uint32_t stream);
+static void nxt_unit_read_buf_defer(nxt_unit_ctx_t *ctx,
+    nxt_unit_read_buf_t *rbuf);
+static nxt_bool_t nxt_unit_quit_deferred(nxt_unit_ctx_t *ctx);
 static nxt_unit_request_info_impl_t *nxt_unit_request_info_get(
     nxt_unit_ctx_t *ctx);
 static void nxt_unit_request_info_release(nxt_unit_request_info_t *req);
@@ -431,6 +436,9 @@ struct nxt_unit_request_info_impl_s {
     /* In the awaiting_req list of a port.  lib->mutex protects it. */
     uint8_t                  port_wait;
 
+    /* The client is gone.  See nxt_unit_request_is_aborted(). */
+    uint8_t                  aborted;
+
     /* NXT_UNIT_REQ_*, and the queue position of its last queue message. */
     uint8_t                  queue_state;
     nxt_nncq_atomic_t        queue_pos;
@@ -610,6 +618,9 @@ struct nxt_unit_mmaps_s {
 struct nxt_unit_impl_s {
     nxt_unit_t               unit;
     nxt_unit_callbacks_t     callbacks;
+
+    /* See nxt_unit_set_abort_handler(). */
+    void                     (*abort_handler)(nxt_unit_request_info_t *req);
 
     nxt_atomic_t             use_count;
     nxt_atomic_t             request_count;
@@ -896,6 +907,7 @@ nxt_unit_create(nxt_unit_init_t *init)
 
     lib->unit.data = init->data;
     lib->callbacks = init->callbacks;
+    lib->abort_handler = NULL;
 
     lib->request_data_size = init->request_data_size;
     lib->shm_mmap_limit = nxt_unit_shm_mmap_limit(init->shm_limit);
@@ -1319,13 +1331,7 @@ nxt_unit_process_read_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
      * puts buffers at the head.  So the tail is still the place of rbuf.
      */
 
-    rbuf = nxt_unit_read_buf_shrink(ctx, rbuf);
-
-    pthread_mutex_lock(&ctx_impl->mutex);
-
-    nxt_queue_insert_tail(&ctx_impl->pending_rbuf, &rbuf->link);
-
-    pthread_mutex_unlock(&ctx_impl->mutex);
+    nxt_unit_read_buf_defer(ctx, rbuf);
 
     return NXT_UNIT_AGAIN;
 }
@@ -1335,12 +1341,13 @@ static int
 nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
     nxt_unit_request_info_t **preq, nxt_bool_t *lost)
 {
-    int                  rc;
-    pid_t                pid;
-    uint8_t              quit_param;
-    nxt_port_msg_t       *port_msg;
-    nxt_unit_impl_t      *lib;
-    nxt_unit_recv_msg_t  recv_msg;
+    int                      rc;
+    pid_t                    pid;
+    uint8_t                  quit_param;
+    nxt_port_msg_t           *port_msg;
+    nxt_unit_impl_t          *lib;
+    nxt_unit_recv_msg_t      recv_msg;
+    nxt_unit_request_info_t  *req;
 
     lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
 
@@ -1539,6 +1546,18 @@ nxt_unit_process_msg(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf,
 
     case _NXT_PORT_MSG_SHM_ACK:
         rc = nxt_unit_process_shm_ack(ctx);
+        break;
+
+    case _NXT_PORT_MSG_REQ_ABORTED:
+        req = nxt_unit_request_abort(ctx, port_msg->stream);
+
+        if (req != NULL && lib->abort_handler != NULL) {
+            nxt_unit_req_debug(req, "abort_handler");
+
+            lib->abort_handler(req);
+        }
+
+        rc = NXT_UNIT_OK;
         break;
 
     case _NXT_PORT_MSG_RPC_ERROR:
@@ -2783,6 +2802,125 @@ nxt_unit_process_shm_ack(nxt_unit_ctx_t *ctx)
 }
 
 
+/*
+ * Mark a request whose client is gone.  Answers NULL if the request has
+ * ended, or if it is an upgraded WebSocket, which has a close of its own.
+ *
+ * Most requests are in no hash, so this walks the active ones: the message is
+ * rare, and a normal request pays nothing for it.
+ */
+
+static nxt_unit_request_info_t *
+nxt_unit_request_abort(nxt_unit_ctx_t *ctx, uint32_t stream)
+{
+    nxt_unit_ctx_impl_t           *ctx_impl;
+    nxt_unit_request_info_t       *req;
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+    req = NULL;
+
+    pthread_mutex_lock(&ctx_impl->mutex);
+
+    nxt_queue_each(req_impl, &ctx_impl->active_req,
+                   nxt_unit_request_info_impl_t, link)
+    {
+        if (req_impl->stream == stream && !req_impl->websocket) {
+            req_impl->aborted = 1;
+            req = &req_impl->req;
+            break;
+        }
+
+    } nxt_queue_loop;
+
+    pthread_mutex_unlock(&ctx_impl->mutex);
+
+    if (req == NULL) {
+        nxt_unit_debug(ctx, "#%"PRIu32": the client is gone, no such request",
+                       stream);
+    }
+
+    return req;
+}
+
+
+void
+nxt_unit_set_abort_handler(nxt_unit_t *unit,
+    void (*handler)(nxt_unit_request_info_t *req))
+{
+    nxt_unit_impl_t  *lib;
+
+    lib = nxt_container_of(unit, nxt_unit_impl_t, unit);
+
+    lib->abort_handler = handler;
+}
+
+
+int
+nxt_unit_request_is_aborted(nxt_unit_request_info_t *req)
+{
+    nxt_unit_ctx_t                *ctx;
+    nxt_port_queue_t              *queue;
+    nxt_unit_read_buf_t           *rbuf;
+    nxt_unit_ctx_impl_t           *ctx_impl;
+    nxt_unit_port_impl_t          *port_impl;
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    ctx = req->ctx;
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+    req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
+
+    if (req_impl->aborted || ctx_impl->read_port == NULL) {
+        return req_impl->aborted;
+    }
+
+    port_impl = nxt_container_of(ctx_impl->read_port, nxt_unit_port_impl_t,
+                                 port);
+    queue = port_impl->queue;
+
+    if (queue == NULL) {
+        return 0;
+    }
+
+    /*
+     * A blocking request handler keeps the context from its port, so look
+     * into the queue here.  The other messages wait until the handler
+     * returns, as in nxt_unit_wait_shm_ack().  The queue has none that this
+     * thread waits for: that wait starts only after the shared memory is
+     * found full.  Behind a READ_SOCKET mark the next message is in the
+     * socket; leave it, and what follows it, to nxt_unit_ctx_port_recv().
+     */
+
+    while (!req_impl->aborted
+           && port_impl->from_socket == 0
+           && nxt_atomic_load(&queue->nitems) != 0)
+    {
+        rbuf = nxt_unit_read_buf_get(ctx);
+        if (nxt_slow_path(rbuf == NULL)) {
+            break;
+        }
+
+        if (nxt_unit_port_queue_recv(ctx_impl->read_port, rbuf)
+            != NXT_UNIT_OK)
+        {
+            nxt_unit_read_buf_release(ctx, rbuf);
+            break;
+        }
+
+        if (nxt_unit_is_read_socket(rbuf)) {
+            port_impl->from_socket++;
+
+            nxt_unit_read_buf_release(ctx, rbuf);
+            break;
+        }
+
+        nxt_unit_read_buf_defer(ctx, rbuf);
+    }
+
+    return req_impl->aborted;
+}
+
+
 #if (NXT_TESTS)
 static unsigned int  nxt_unit_test_request_info_failure_count;
 
@@ -2839,6 +2977,7 @@ nxt_unit_request_info_get(nxt_unit_ctx_t *ctx)
 
     /* Before the request is in active_req: nxt_unit_ctx_unpark_req(). */
     req_impl->port_wait = 0;
+    req_impl->aborted = 0;
 
     nxt_queue_insert_tail(&ctx_impl->active_req, &req_impl->link);
 
@@ -4131,6 +4270,67 @@ nxt_unit_read_buf_shrink(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
     nxt_unit_read_buf_release(ctx, rbuf);
 
     return copy;
+}
+
+
+/*
+ * Keep a message in pending_rbuf, for nxt_unit_process_pending_rbuf(): one read
+ * under a request handler, or one that must not pass a parked buffer.  The
+ * handler can ask about its client before that, so mark an aborted request now.
+ */
+
+static void
+nxt_unit_read_buf_defer(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf)
+{
+    nxt_port_msg_t       *port_msg;
+    nxt_unit_ctx_impl_t  *ctx_impl;
+
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+    if (rbuf->size == (ssize_t) sizeof(nxt_port_msg_t)) {
+        port_msg = (nxt_port_msg_t *) rbuf->buf;
+
+        if (port_msg->type == _NXT_PORT_MSG_REQ_ABORTED) {
+            (void) nxt_unit_request_abort(ctx, port_msg->stream);
+        }
+    }
+
+    rbuf = nxt_unit_read_buf_shrink(ctx, rbuf);
+
+    pthread_mutex_lock(&ctx_impl->mutex);
+
+    nxt_queue_insert_tail(&ctx_impl->pending_rbuf, &rbuf->link);
+
+    pthread_mutex_unlock(&ctx_impl->mutex);
+}
+
+
+/* Whether a QUIT without a parameter waits among the deferred messages. */
+
+static nxt_bool_t
+nxt_unit_quit_deferred(nxt_unit_ctx_t *ctx)
+{
+    nxt_bool_t           quit;
+    nxt_unit_ctx_impl_t  *ctx_impl;
+    nxt_unit_read_buf_t  *rbuf;
+
+    ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+    quit = 0;
+
+    pthread_mutex_lock(&ctx_impl->mutex);
+
+    nxt_queue_each(rbuf, &ctx_impl->pending_rbuf, nxt_unit_read_buf_t, link) {
+
+        if (nxt_unit_is_quit(rbuf)) {
+            quit = 1;
+            break;
+        }
+
+    } nxt_queue_loop;
+
+    pthread_mutex_unlock(&ctx_impl->mutex);
+
+    return quit;
 }
 
 
@@ -5823,13 +6023,23 @@ static int
 nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
 {
     int                  rc, res;
-    nxt_bool_t           lost;
+    nxt_bool_t           lost, quit;
     nxt_unit_impl_t      *lib;
     nxt_unit_ctx_impl_t  *ctx_impl;
     nxt_unit_read_buf_t  *rbuf;
 
     lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
+
+    /*
+     * A QUIT ends the wait below.  nxt_unit_request_is_aborted() can have
+     * taken it from the port already, and then the ack may never come.
+     */
+    if (nxt_slow_path(nxt_unit_quit_deferred(ctx))) {
+        nxt_unit_debug(ctx, "oosm: quit was received before");
+
+        return NXT_UNIT_ERROR;
+    }
 
     /*
      * Unlike the parked buffer above, this wait blocks the thread in
@@ -5893,15 +6103,11 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
             continue;
         }
 
-        rbuf = nxt_unit_read_buf_shrink(ctx, rbuf);
+        quit = nxt_unit_is_quit(rbuf);
 
-        pthread_mutex_lock(&ctx_impl->mutex);
+        nxt_unit_read_buf_defer(ctx, rbuf);
 
-        nxt_queue_insert_tail(&ctx_impl->pending_rbuf, &rbuf->link);
-
-        pthread_mutex_unlock(&ctx_impl->mutex);
-
-        if (nxt_unit_is_quit(rbuf)) {
+        if (quit) {
             nxt_unit_debug(ctx, "oosm: quit received");
 
             rc = NXT_UNIT_ERROR;
@@ -7822,6 +8028,7 @@ nxt_unit_is_ordered(nxt_unit_read_buf_t *rbuf)
     return port_msg->mmap
            || port_msg->type == _NXT_PORT_MSG_REQ_HEADERS
            || port_msg->type == _NXT_PORT_MSG_REQ_BODY
+           || port_msg->type == _NXT_PORT_MSG_REQ_ABORTED
            || port_msg->type == _NXT_PORT_MSG_WEBSOCKET;
 }
 

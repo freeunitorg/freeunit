@@ -539,6 +539,8 @@ nxt_python_start(nxt_task_t *task, nxt_process_data_t *data)
         goto fail;
     }
 
+    nxt_unit_set_abort_handler(unit_ctx->unit, nxt_py_proto.abort_handler);
+
     rc = nxt_py_proto.run(unit_ctx);
 
     nxt_python_join_threads(unit_ctx, c);
