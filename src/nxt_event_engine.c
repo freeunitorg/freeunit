@@ -409,6 +409,7 @@ nxt_event_engine_change(nxt_event_engine_t *engine,
     }
 
     engine->event = *interface;
+    engine->inherited = 0;
 
     if (nxt_event_engine_post_init(engine) != NXT_OK) {
         return NXT_ERROR;

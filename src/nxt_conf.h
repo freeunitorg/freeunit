@@ -195,4 +195,10 @@ void nxt_conf_array_qsort(const nxt_conf_value_t *value,
     int (*compare)(const void *, const void *));
 
 
+#if (NXT_TESTS)
+NXT_EXPORT nxt_int_t nxt_controller_conf_send_test(nxt_task_t *task,
+    nxt_conf_value_t *conf);
+#endif
+
+
 #endif /* _NXT_CONF_INCLUDED_ */
