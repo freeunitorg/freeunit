@@ -93,6 +93,17 @@ typedef struct {
 } nxt_router_engine_conf_t;
 
 
+/* The message NXT_PORT_MSG_DATA_LAST from the controller. */
+typedef struct {
+    size_t                 size;       /* Of the configuration. */
+    nxt_bool_t             restored;   /* Not a change that a client waits. */
+    size_t                 cert_size;  /*
+                                        * Of the name of a new certificate,
+                                        * which follows the configuration.
+                                        */
+} nxt_router_conf_msg_t;
+
+
 typedef struct {
 #if (NXT_TLS)
     nxt_queue_t            tls;        /* of nxt_router_tlssock_t */
@@ -108,6 +119,13 @@ typedef struct {
     uint32_t               new_threads;
     uint32_t               stream;
     uint32_t               count;
+
+    nxt_bool_t             restored;   /* See nxt_router_conf_msg_t. */
+#if (NXT_TLS)
+    /* A listener is not opened, because the new certificate was refused. */
+    nxt_bool_t             cert_refused;
+    nxt_str_t              new_cert;
+#endif
 
     nxt_event_engine_t     *engine;
     nxt_port_t             *port;
@@ -506,6 +524,7 @@ typedef struct {
 
 #if (NXT_TLS)
     nxt_tls_conf_t         *tls;
+    nxt_bool_t             new_cert;  /* Uses the certificate just uploaded. */
 #endif
 } nxt_socket_conf_t;
 

@@ -42,6 +42,9 @@
  *     exits.  A DELETE that follows a PUT of the same bundle runs after
  *     it, so the bundle is gone at the end, and it answers the controller
  *     only when its child has removed the file.
+ *   - A conf.json store that fails leaves no version file beside a
+ *     conf.json that had none, and a version file that cannot be replaced
+ *     leaves conf.json as it is.
  *   - When fork() fails, main stores conf.json itself and answers the
  *     controller at once.
  */
@@ -564,6 +567,145 @@ nxt_main_store_test_finished(nxt_thread_t *thr, nxt_task_t *task,
 done:
 
     nxt_main_store_test_reap_all(task);
+
+    return ret;
+}
+
+
+/*
+ * A conf.json without a version file is a foreign file.  A store that fails
+ * must not leave a version file beside it.  Each fork() fails here, so main
+ * runs the store itself, before nxt_main_store_test_schedule() returns.
+ */
+static nxt_int_t
+nxt_main_store_test_version(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_main_store_test_paths_t *paths)
+{
+    char         ver[NXT_INT_T_LEN + 1];
+    int          status;
+    nxt_int_t    ret;
+    nxt_pid_t    pid;
+    struct stat  st;
+
+    ret = NXT_ERROR;
+
+    nxt_conf_ver = 0;
+
+    nxt_main_test_store_fork_failures(2);
+
+    /* The store before this case left "{"d":4}" in conf.json. */
+
+    if (unlink(paths->ver) != 0) {
+        nxt_main_store_test_fail(thr, "unlink(\"%s\") failed %E", paths->ver,
+                                 nxt_errno);
+    }
+
+    /* The temporary of conf.json cannot be created over a directory. */
+
+    if (mkdir(paths->conf_tmp, 0700) != 0) {
+        nxt_main_store_test_fail(thr, "mkdir(\"%s\") failed %E",
+                                 paths->conf_tmp, nxt_errno);
+    }
+
+    if (nxt_main_store_test_schedule(task, "{\"v\":1}") != NXT_OK) {
+        nxt_main_store_test_fail(thr, "cannot map the failing store");
+    }
+
+    if (!nxt_main_store_test_holds(paths->conf, "{\"d\":4}")) {
+        nxt_main_store_test_fail(thr, "the failed store changed \"%s\"",
+                                 paths->conf);
+    }
+
+    if (lstat(paths->ver, &st) == 0 || lstat(paths->ver_tmp, &st) == 0) {
+        nxt_main_store_test_fail(thr, "the failed store left a version file "
+                                 "beside a foreign conf.json");
+    }
+
+    if (nxt_conf_ver != 0) {
+        nxt_main_store_test_fail(thr, "the failed store set nxt_conf_ver");
+    }
+
+    (void) rmdir(paths->conf_tmp);
+
+    /* A version file that cannot be replaced fails the store first. */
+
+    if (mkdir(paths->ver, 0700) != 0) {
+        nxt_main_store_test_fail(thr, "mkdir(\"%s\") failed %E", paths->ver,
+                                 nxt_errno);
+    }
+
+    if (nxt_main_store_test_schedule(task, "{\"v\":2}") != NXT_OK) {
+        nxt_main_store_test_fail(thr, "cannot map the second store");
+    }
+
+    /* The same in a child. */
+
+    nxt_main_test_store_fork_failures(0);
+
+    if (nxt_main_store_test_schedule(task, "{\"v\":2}") != NXT_OK) {
+        nxt_main_store_test_fail(thr, "cannot map the store of a child");
+    }
+
+    pid = nxt_main_test_store_pid();
+    if (pid == 0 || nxt_main_store_test_wait(pid, &status) != 0) {
+        nxt_main_store_test_fail(thr, "the store did not run in a child");
+    }
+
+    (void) nxt_main_test_store_exited(task, pid, status);
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) {
+        nxt_main_store_test_fail(thr, "a child without a version file ended "
+                                 "with status %d", status);
+    }
+
+    if (!nxt_main_store_test_holds(paths->conf, "{\"d\":4}")) {
+        nxt_main_store_test_fail(thr, "\"%s\" was replaced without its "
+                                 "version file", paths->conf);
+    }
+
+    if (lstat(paths->ver_tmp, &st) == 0) {
+        nxt_main_store_test_fail(thr, "\"%s\" was left behind",
+                                 paths->ver_tmp);
+    }
+
+    if (nxt_conf_ver != 0) {
+        nxt_main_store_test_fail(thr, "nxt_conf_ver is set without a version "
+                                 "file");
+    }
+
+    nxt_main_test_store_fork_failures(1);
+
+    (void) rmdir(paths->ver);
+
+    /* Nothing is in the way: both files are stored. */
+
+    nxt_conf_ver = 0;
+
+    if (nxt_main_store_test_schedule(task, "{\"v\":3}") != NXT_OK) {
+        nxt_main_store_test_fail(thr, "cannot map the third store");
+    }
+
+    (void) nxt_sprintf((u_char *) ver, (u_char *) ver + sizeof(ver), "%d%Z",
+                       NXT_VERNUM);
+
+    if (!nxt_main_store_test_holds(paths->conf, "{\"v\":3}")
+        || !nxt_main_store_test_holds(paths->ver, ver)
+        || nxt_conf_ver != NXT_VERNUM)
+    {
+        nxt_main_store_test_fail(thr, "the configuration and the version "
+                                 "were not both stored");
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    nxt_main_test_store_fork_failures(0);
+    nxt_main_store_test_reap_all(task);
+
+    /* Each fails when the case has removed the directory already. */
+    (void) rmdir(paths->conf_tmp);
+    (void) rmdir(paths->ver);
 
     return ret;
 }
@@ -1149,10 +1291,10 @@ static nxt_int_t
 nxt_main_store_test_conf(nxt_task_t *task, nxt_main_store_test_paths_t *paths,
     nxt_port_t *port, const char *content, uint32_t stream)
 {
-    size_t               size;
-    nxt_fd_t             fd;
-    nxt_buf_t            b;
-    nxt_port_recv_msg_t  msg;
+    nxt_fd_t                   fd;
+    nxt_buf_t                  b;
+    nxt_port_recv_msg_t        msg;
+    nxt_main_conf_store_msg_t  store;
 
     if (nxt_main_store_test_write(paths->bundle, content) != NXT_OK) {
         return NXT_ERROR;
@@ -1163,9 +1305,11 @@ nxt_main_store_test_conf(nxt_task_t *task, nxt_main_store_test_paths_t *paths,
         return NXT_ERROR;
     }
 
-    size = nxt_strlen(content);
+    nxt_memzero(&store, sizeof(store));
 
-    nxt_main_store_test_msg(&msg, &b, (u_char *) &size, sizeof(size_t), port,
+    store.size = nxt_strlen(content);
+
+    nxt_main_store_test_msg(&msg, &b, (u_char *) &store, sizeof(store), port,
                             stream, fd);
     msg.port_msg.type = _NXT_PORT_MSG_CONF_STORE;
 
@@ -1877,6 +2021,10 @@ nxt_main_store_test(nxt_thread_t *thr)
 
     if (ret == NXT_OK) {
         ret = nxt_main_store_test_finished(thr, task, &paths);
+    }
+
+    if (ret == NXT_OK) {
+        ret = nxt_main_store_test_version(thr, task, &paths);
     }
 
     if (ret == NXT_OK) {
