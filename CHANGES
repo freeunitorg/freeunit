@@ -67,6 +67,10 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        gives the numbers of /status in the Prometheus text format, so
        Prometheus can read them without an exporter.
 
+    *) Bugfix: a "wasm" application whose "module" is a directory crashed at
+       start; it is now refused with an error. An "access.filesystem"
+       directory that cannot be opened is now logged.
+
     *) Bugfix: the "access" "filesystem" array of a "wasm" or
        "wasm-wasi-component" application accepted entries that are not
        strings or have a NUL. The control API now rejects them. A stored

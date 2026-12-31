@@ -97,6 +97,14 @@ an exporter.
 
 <change type="bugfix">
 <para>
+a "wasm" application whose "module" is a directory crashed at start; it is now
+refused with an error.  An "access.filesystem" directory that cannot be opened
+is now logged.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 the "access" "filesystem" array of a "wasm" or "wasm-wasi-component"
 application accepted entries that are not strings or have a NUL.  The control
 API now rejects them.  A stored configuration with one still loads, with a
