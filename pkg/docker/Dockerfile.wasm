@@ -7,6 +7,10 @@ ARG UNIT_VERSION=1.37.4
 # Optional commit timestamp for reproducible builds (PR #626).  When unset,
 # the build step falls back to the commit timestamp of the cloned tag.
 ARG SOURCE_DATE_EPOCH
+# The Rust release.  "make dockerfiles" writes the default from
+# rust-toolchain.toml.  RUSTUP_TOOLCHAIN below makes a --build-arg win over
+# that file in the cloned source.
+ARG RUST_VERSION=1.101.0
 
 LABEL org.opencontainers.image.title="FreeUnit (wasm)"
 LABEL org.opencontainers.image.description="Community build of FreeUnit for Docker."
@@ -22,7 +26,7 @@ RUN set -ex \
     && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade \
     && apt-get install --no-install-recommends --no-install-suggests -y \
          ca-certificates git build-essential libssl-dev openssl libpcre2-dev zlib1g-dev libzstd-dev libbrotli-dev curl wget pkg-config pkgconf libclang-dev cmake \
-    && export RUST_VERSION=1.95.0 \
+    && export RUSTUP_TOOLCHAIN="$RUST_VERSION" \
     && export RUSTUP_HOME=/usr/src/unit/rustup \
     && export CARGO_HOME=/usr/src/unit/cargo \
     && export PATH=/usr/src/unit/cargo/bin:$PATH \

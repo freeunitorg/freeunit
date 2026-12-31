@@ -5,6 +5,16 @@ updates:
     schedule:
       interval: weekly
 
+  # The Rust release in rust-toolchain.toml.  Its pull request fails
+  # check-version.sh until tools/bump-rust.sh copies the new release to the
+  # files that repeat it.
+  - package-ecosystem: rust-toolchain
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "build(deps)"
+
   # Every Cargo.toml that has its own Cargo.lock.  tools/unitctl is one
   # workspace, so its root covers the three member crates.  The tests build
   # a copy of each test/wasm_component fixture with "cargo component build",
