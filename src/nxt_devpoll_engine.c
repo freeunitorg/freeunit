@@ -455,6 +455,14 @@ nxt_devpoll_cancel_changes(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
 }
 
 
+void
+nxt_devpoll_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
+{
+    nxt_fd_event_hash_delete(ev->task, &engine->u.devpoll.fd_hash, ev->fd, 1);
+    nxt_devpoll_remove(engine, ev->fd);
+}
+
+
 static nxt_int_t
 nxt_devpoll_commit_changes(nxt_event_engine_t *engine)
 {
@@ -551,9 +559,7 @@ nxt_devpoll_change_error(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
     nxt_work_queue_add(&engine->fast_work_queue, ev->error_handler,
                        ev->task, ev, ev->data);
 
-    nxt_fd_event_hash_delete(ev->task, &engine->u.devpoll.fd_hash, ev->fd, 1);
-
-    nxt_devpoll_remove(engine, ev->fd);
+    nxt_devpoll_fd_delete(engine, ev);
 }
 
 
