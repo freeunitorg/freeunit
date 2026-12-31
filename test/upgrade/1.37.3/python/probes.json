@@ -1,0 +1,300 @@
+[
+ {
+  "request": {
+   "url": "/wsgi/path?x=1",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "X-Probe": "p"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "230",
+    "X-App": "wsgi",
+    "X-Route": "wsgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=GET\nscript_name=\npath_info=/wsgi/path\nrequest_uri=/wsgi/path?x=1\nquery_string=x=1\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=p\nbody_length=0\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/wsgi/post",
+   "port": 8080,
+   "method": "POST",
+   "body_size": 100000,
+   "headers": {
+    "Host": "localhost",
+    "Content-Type": "text/x-probe"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "246",
+    "X-App": "wsgi",
+    "X-Route": "wsgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=POST\nscript_name=\npath_info=/wsgi/post\nrequest_uri=/wsgi/post\nquery_string=\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=text/x-probe\ncontent_length=100000\nx_probe=\nbody_length=100000\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/wsgi/%2Fenc%20oded?a=%20b",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "248",
+    "X-App": "wsgi",
+    "X-Route": "wsgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=GET\nscript_name=\npath_info=/wsgi/enc oded\nrequest_uri=/wsgi/%2Fenc%20oded?a=%20b\nquery_string=a=%20b\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/a/path",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "214",
+    "X-App": "target_a",
+    "X-Route": "target",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=target_a\nmethod=GET\nscript_name=\npath_info=/a/path\nrequest_uri=/a/path\nquery_string=\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/asgi/path?y=2",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "content-type": "text/plain",
+    "content-length": "106",
+    "x-app": "asgi",
+    "X-Route": "asgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=asgi\nmethod=GET\nroot_path=\npath=/asgi/path\nquery_string=y=2\nscheme=http\nhttp_version=1.1\nbody_length=0"
+  }
+ },
+ {
+  "request": {
+   "url": "/asgi/post",
+   "port": 8080,
+   "method": "POST",
+   "body_size": 100000
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "content-type": "text/plain",
+    "content-length": "109",
+    "x-app": "asgi",
+    "X-Route": "asgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=asgi\nmethod=POST\nroot_path=\npath=/asgi/post\nquery_string=\nscheme=http\nhttp_version=1.1\nbody_length=100000"
+  }
+ },
+ {
+  "request": {
+   "url": "/rewrite/path?z=3",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "245",
+    "X-App": "wsgi",
+    "X-Route": "rewrite",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=GET\nscript_name=\npath_info=/rewritten/rewrite/path\nrequest_uri=/rewrite/path?z=3\nquery_string=z=3\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/app/x?app=wsgi",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "231",
+    "X-App": "wsgi",
+    "X-Route": "variable",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=GET\nscript_name=\npath_info=/app/x\nrequest_uri=/app/x?app=wsgi\nquery_string=app=wsgi\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/app/x?app=missing",
+   "port": 8080
+  },
+  "answer": {
+   "status": 404,
+   "headers": {
+    "Content-Type": "text/html",
+    "Server": "Unit",
+    "Content-Length": "54",
+    "Connection": "close"
+   },
+   "body": "<!DOCTYPE html><title>Error 404</title><p>Error 404.\r\n"
+  }
+ },
+ {
+  "request": {
+   "url": "/static/hello.txt",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Accept-Ranges": "bytes",
+    "X-Route": "share",
+    "Server": "Unit",
+    "Content-Length": "6",
+    "Connection": "close"
+   },
+   "body": "hello\n"
+  }
+ },
+ {
+  "request": {
+   "url": "/static/hello.txt",
+   "port": 8080,
+   "method": "POST",
+   "body": "d"
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "238",
+    "X-App": "wsgi",
+    "X-Route": "share",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=POST\nscript_name=\npath_info=/static/hello.txt\nrequest_uri=/static/hello.txt\nquery_string=\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=1\nx_probe=\nbody_length=1\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/no/such/file?q=1",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "235",
+    "X-App": "wsgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=GET\nscript_name=\npath_info=/no/such/file\nrequest_uri=/no/such/file?q=1\nquery_string=q=1\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/no/such/file",
+   "port": 8080,
+   "method": "POST",
+   "body_size": 10
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "232",
+    "X-App": "wsgi",
+    "X-Route": "share",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=POST\nscript_name=\npath_info=/no/such/file\nrequest_uri=/no/such/file\nquery_string=\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=10\nx_probe=\nbody_length=10\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/legacy?l=1",
+   "port": 8081
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "223",
+    "X-App": "wsgi",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=wsgi\nmethod=GET\nscript_name=\npath_info=/legacy\nrequest_uri=/legacy?l=1\nquery_string=l=1\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=stored\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/b/path",
+   "port": 8082
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "214",
+    "X-App": "target_b",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=target_b\nmethod=GET\nscript_name=/b\npath_info=/path\nrequest_uri=/b/path\nquery_string=\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=\ncwd=app"
+  }
+ },
+ {
+  "request": {
+   "url": "/other",
+   "port": 8082
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "text/plain",
+    "Content-Length": "212",
+    "X-App": "target_b",
+    "Server": "Unit",
+    "Connection": "close"
+   },
+   "body": "app=target_b\nmethod=GET\nscript_name=\npath_info=/other\nrequest_uri=/other\nquery_string=\nscheme=http\nprotocol=HTTP/1.1\nremote_addr=127.0.0.1\ncontent_type=\ncontent_length=\nx_probe=\nbody_length=0\nenvironment=\ncwd=app"
+  }
+ }
+]

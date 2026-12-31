@@ -49,6 +49,8 @@
 #include <nxt_router.h>
 #include <nxt_main_process.h>
 #include <nxt_event_engine.h>
+#include <nxt_port_queue.h>
+#include <nxt_port_memory_int.h>
 #include "nxt_tests.h"
 
 #include <fcntl.h>
@@ -774,6 +776,267 @@ nxt_router_sender_test_drain(nxt_task_t *task)
 }
 
 
+/* Runs the timers and returns the type of the message on "fd", or -1. */
+
+static int
+nxt_router_sender_test_answer(nxt_task_t *task, int fd)
+{
+    ssize_t             n;
+    nxt_event_engine_t  *engine;
+
+    struct {
+        nxt_port_msg_t  msg;
+        u_char          tail[64];
+    } answer;
+
+    engine = task->thread->engine;
+
+    (void) nxt_timer_find(engine);
+    nxt_timer_expire(engine, engine->timers.now + 1000);
+    nxt_router_sender_test_drain(task);
+
+    n = recv(fd, &answer, sizeof(answer), 0);
+
+    return (n >= (ssize_t) sizeof(nxt_port_msg_t)) ? answer.msg.type : -1;
+}
+
+
+/*
+ * The queue of the worker is full when it asks for a segment and for a port.
+ * The worker asks only once, so the router must keep both answers, send each
+ * one time when the queue has room, and forget them when the worker is gone.
+ */
+
+static nxt_int_t
+nxt_router_sender_test_queue_full(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_port_t *reply_port, nxt_port_t *engine_port)
+{
+    int                           sv[2], notify, first, second, third;
+    u_char                        item[NXT_PORT_QUEUE_MSG_SIZE];
+    ssize_t                       n;
+    nxt_app_t                     *app;
+    nxt_int_t                     ret;
+    nxt_uint_t                    i;
+    const char                    *err;
+    nxt_runtime_t                 *rt;
+    nxt_port_mmap_t               mmap;
+    nxt_port_queue_t              *queue;
+    nxt_event_engine_t            *engine;
+    nxt_port_mmap_handler_t       mmap_handler;
+    nxt_router_sender_test_msg_t  m;
+
+    static const nxt_uint_t  types[] = {
+        _NXT_PORT_MSG_GET_MMAP, _NXT_PORT_MSG_GET_MMAP, _NXT_PORT_MSG_GET_PORT,
+    };
+
+    rt = thr->runtime;
+    engine = thr->engine;
+    ret = NXT_ERROR;
+
+    app = nxt_mp_zalloc(rt->mem_pool, sizeof(nxt_app_t));
+    queue = nxt_mp_zalloc(rt->mem_pool, sizeof(nxt_port_queue_t));
+
+    if (app == NULL || queue == NULL
+        || nxt_thread_mutex_create(&app->outgoing.mutex) != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    if (nxt_timers_init(&engine->timers, 4) != NXT_OK) {
+        goto no_timers;
+    }
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router sender test: socketpair() failed %E",
+                      nxt_errno);
+        goto no_socket;
+    }
+
+    (void) fcntl(sv[1], F_SETFL, O_NONBLOCK);
+
+    nxt_memzero(&mmap_handler, sizeof(nxt_port_mmap_handler_t));
+
+    /* A message with a descriptor goes through the socket. */
+    mmap_handler.fd = sv[0];
+    engine_port->pair[1] = sv[0];
+
+    mmap.mmap_handler = &mmap_handler;
+
+    app->outgoing.elts = &mmap;
+    app->outgoing.size = 1;
+
+    nxt_port_queue_init(queue);
+
+    reply_port->app = app;
+    reply_port->queue = queue;
+    reply_port->socket.fd = sv[0];
+    reply_port->socket.task = task;
+    reply_port->socket.write_ready = 1;
+
+    item[0] = _NXT_PORT_MSG_READ_SOCKET;
+
+    while (nxt_port_queue_send(queue, item, 1, &notify) == NXT_OK) {
+        /* Fill the queue. */
+    }
+
+    for (i = 0; i < nxt_nitems(types); i++) {
+        nxt_router_sender_test_msg(&m, types[i], NXT_ROUTER_SENDER_TEST_WORKER,
+                                   NXT_ROUTER_SENDER_TEST_WORKER);
+        nxt_router_sender_test_dispatch(task, &m.msg);
+    }
+
+    err = "an answer passed a full queue";
+
+    if (nxt_router_sender_test_answer(task, sv[1]) != -1) {
+        goto done;
+    }
+
+    while (nxt_port_queue_recv(queue, item) != -1) {
+        /* Drain it. */
+    }
+
+    first = nxt_router_sender_test_answer(task, sv[1]);
+    second = nxt_router_sender_test_answer(task, sv[1]);
+    third = nxt_router_sender_test_answer(task, sv[1]);
+
+    err = "the answers were not sent once each after the queue got room";
+
+    if (!((first == _NXT_PORT_MSG_MMAP && second == _NXT_PORT_MSG_NEW_PORT)
+          || (first == _NXT_PORT_MSG_NEW_PORT && second == _NXT_PORT_MSG_MMAP))
+        || third != -1)
+    {
+        goto done;
+    }
+
+    /* The port asked for goes away while the answer waits. */
+
+    while (nxt_port_queue_send(queue, item, 1, &notify) == NXT_OK) {
+        /* Fill the queue. */
+    }
+
+    nxt_router_sender_test_msg(&m, _NXT_PORT_MSG_GET_PORT,
+                               NXT_ROUTER_SENDER_TEST_WORKER,
+                               NXT_ROUTER_SENDER_TEST_WORKER);
+    m.body.get_port_ext.flags = NXT_PORT_GET_PORT_ANSWER_REFUSAL;
+    m.buf.mem.free = m.buf.mem.start + sizeof(nxt_port_msg_get_port_ext_t);
+    m.buf.mem.end = m.buf.mem.free;
+
+    nxt_router_sender_test_dispatch(task, &m.msg);
+
+    (void) nxt_port_hash_remove(&rt->ports, engine_port);
+
+    first = nxt_router_sender_test_answer(task, sv[1]);
+
+    while (nxt_port_queue_recv(queue, item) != -1) {
+        /* Drain it. */
+    }
+
+    /* A small message with no descriptor goes through the queue. */
+
+    (void) nxt_router_sender_test_answer(task, sv[1]);
+
+    n = nxt_port_queue_recv(queue, item);
+
+    err = "the refusal of a port that is gone was lost at a full queue";
+
+    if (nxt_port_hash_add(&rt->ports, engine_port) != NXT_OK
+        || first != -1
+        || n < (ssize_t) sizeof(nxt_port_msg_t)
+        || ((nxt_port_msg_t *) item)->type != _NXT_PORT_MSG_RPC_ERROR)
+    {
+        goto done;
+    }
+
+    /* The answers that wait for one process have a limit. */
+
+    while (nxt_port_queue_send(queue, item, 1, &notify) == NXT_OK) {
+        /* Fill the queue. */
+    }
+
+    for (i = 0; i < 1100; i++) {
+        nxt_router_sender_test_msg(&m, _NXT_PORT_MSG_GET_PORT,
+                                   NXT_ROUTER_SENDER_TEST_WORKER,
+                                   NXT_ROUTER_SENDER_TEST_WORKER);
+        m.body.get_port_ext.port.id = 1000 + i;
+        m.body.get_port_ext.flags = NXT_PORT_GET_PORT_ANSWER_REFUSAL;
+        m.buf.mem.free = m.buf.mem.start + sizeof(nxt_port_msg_get_port_ext_t);
+        m.buf.mem.end = m.buf.mem.free;
+
+        nxt_router_sender_test_dispatch(task, &m.msg);
+    }
+
+    while (nxt_port_queue_recv(queue, item) != -1) {
+        /* Drain it. */
+    }
+
+    (void) nxt_router_sender_test_answer(task, sv[1]);
+
+    for (i = 0; nxt_port_queue_recv(queue, item) != -1; i++) {
+        /* Count the refusals. */
+    }
+
+    err = "the number of answers that wait for one process is not 1024";
+
+    if (i != 1024) {
+        goto done;
+    }
+
+    /* The wake-up of the reader. */
+    (void) recv(sv[1], item, sizeof(item), 0);
+
+    /* The worker goes away while an answer waits. */
+
+    while (nxt_port_queue_send(queue, item, 1, &notify) == NXT_OK) {
+        /* Fill the queue. */
+    }
+
+    nxt_router_sender_test_msg(&m, _NXT_PORT_MSG_GET_MMAP,
+                               NXT_ROUTER_SENDER_TEST_WORKER,
+                               NXT_ROUTER_SENDER_TEST_WORKER);
+    nxt_router_sender_test_dispatch(task, &m.msg);
+
+    (void) nxt_port_hash_remove(&rt->ports, reply_port);
+    (void) nxt_router_sender_test_answer(task, sv[1]);
+    (void) nxt_timer_find(engine);
+
+    err = "the answer to a worker that is gone still waits";
+
+    if (nxt_port_hash_add(&rt->ports, reply_port) == NXT_OK
+        && nxt_rbtree_is_empty(&engine->timers.tree))
+    {
+        ret = NXT_OK;
+    }
+
+done:
+
+    if (ret != NXT_OK) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log, "router sender test: %s", err);
+    }
+
+    engine_port->pair[1] = -1;
+
+    reply_port->app = NULL;
+    reply_port->queue = NULL;
+    reply_port->socket.fd = -1;
+    reply_port->socket.task = NULL;
+    reply_port->socket.write_ready = 0;
+
+    close(sv[0]);
+    close(sv[1]);
+
+no_socket:
+
+    nxt_free(engine->timers.changes);
+
+no_timers:
+
+    nxt_thread_mutex_destroy(&app->outgoing.mutex);
+
+    return ret;
+}
+
+
 static nxt_port_t *
 nxt_router_sender_test_port(nxt_task_t *task, nxt_port_id_t id,
     nxt_uint_t sender, nxt_process_type_t type)
@@ -902,6 +1165,8 @@ nxt_router_sender_test(nxt_thread_t *thr)
     engine.fast_work_queue.cache = &engine.work_queue_cache;
     nxt_work_queue_name(&engine.fast_work_queue, "fast");
     engine.mem_pool = mp;
+    engine.task.thread = thr;
+    engine.task.log = thr->log;
     wq_cache = 1;
 
     thr->runtime = rt;
@@ -963,6 +1228,12 @@ nxt_router_sender_test(nxt_thread_t *thr)
     if (ret == NXT_OK) {
         /* hashed[1] is the reply port of the worker. */
         ret = nxt_router_sender_test_get_port_refused(thr, task, hashed[1]);
+    }
+
+    if (ret == NXT_OK) {
+        /* hashed[2] is the router engine port. */
+        ret = nxt_router_sender_test_queue_full(thr, task, hashed[1],
+                                                hashed[2]);
     }
 
     if (ret == NXT_OK) {

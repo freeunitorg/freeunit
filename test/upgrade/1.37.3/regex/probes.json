@@ -1,0 +1,109 @@
+[
+ {
+  "request": {
+   "url": "/item/42",
+   "port": 8080
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "uri",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/item/x",
+   "port": 8080
+  },
+  "answer": {
+   "status": 404,
+   "headers": {
+    "Content-Type": "text/html",
+    "Server": "Unit",
+    "Content-Length": "54",
+    "Connection": "close"
+   },
+   "body": "<!DOCTYPE html><title>Error 404</title><p>Error 404.\r\n"
+  }
+ },
+ {
+  "request": {
+   "url": "/ITEM/42",
+   "port": 8080
+  },
+  "answer": {
+   "status": 404,
+   "headers": {
+    "Content-Type": "text/html",
+    "Server": "Unit",
+    "Content-Length": "54",
+    "Connection": "close"
+   },
+   "body": "<!DOCTYPE html><title>Error 404</title><p>Error 404.\r\n"
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "v2.example.com"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "host",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "User-Agent": "curl/8.1"
+   }
+  },
+  "answer": {
+   "status": 200,
+   "headers": {
+    "X-Route": "header",
+    "Server": "Unit",
+    "Content-Length": "0",
+    "Connection": "close"
+   },
+   "body": ""
+  }
+ },
+ {
+  "request": {
+   "url": "/",
+   "port": 8080,
+   "headers": {
+    "Host": "localhost",
+    "User-Agent": "curl/8.1 bot"
+   }
+  },
+  "answer": {
+   "status": 404,
+   "headers": {
+    "Content-Type": "text/html",
+    "Server": "Unit",
+    "Content-Length": "54",
+    "Connection": "close"
+   },
+   "body": "<!DOCTYPE html><title>Error 404</title><p>Error 404.\r\n"
+  }
+ }
+]

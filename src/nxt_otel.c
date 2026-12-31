@@ -380,12 +380,17 @@ nxt_otel_span_add_body(nxt_http_request_t *r)
 }
 
 
-static void
-nxt_otel_span_add_status(nxt_task_t *task, nxt_http_request_t *r)
+/*
+ * Set the application attributes when the router gives the request to an
+ * application.  They cannot wait until the span is collected: if the whole
+ * response comes in one message, such as a response without a body, the
+ * router unlinks the RPC data, and with it the application, before it sends
+ * the response header.
+ */
+void
+nxt_otel_request_app(nxt_http_request_t *r, nxt_app_t *app)
 {
-    nxt_app_t               *app;
-    nxt_otel_attr_batch_t   batch;
-    nxt_request_rpc_data_t  *rpc;
+    nxt_otel_attr_batch_t  batch;
 
     if (r->otel == NULL || r->otel->trace == NULL || !r->otel->recording) {
         return;
@@ -393,19 +398,24 @@ nxt_otel_span_add_status(nxt_task_t *task, nxt_http_request_t *r)
 
     nxt_otel_attr_batch_init(&batch);
 
-    /*
-     * Application identity is resolved during routing, so it is only known by
-     * the time the span is collected (after the response). A reverse proxy
-     * can't emit this; Unit can.
-     */
-    rpc = r->req_rpc_data;
-    if (rpc != NULL && rpc->app != NULL) {
-        app = rpc->app;
-        nxt_otel_attr_str(&batch, NXT_OTEL_ATTR_APP_NAME, &app->name);
+    nxt_otel_attr_str(&batch, NXT_OTEL_ATTR_APP_NAME, &app->name);
+    nxt_otel_attr_static(&batch, NXT_OTEL_ATTR_APP_TYPE,
+                         nxt_otel_app_type_value(app->type));
 
-        nxt_otel_attr_static(&batch, NXT_OTEL_ATTR_APP_TYPE,
-                             nxt_otel_app_type_value(app->type));
+    nxt_otel_attr_flush(r, &batch);
+}
+
+
+static void
+nxt_otel_span_add_status(nxt_task_t *task, nxt_http_request_t *r)
+{
+    nxt_otel_attr_batch_t  batch;
+
+    if (r->otel == NULL || r->otel->trace == NULL || !r->otel->recording) {
+        return;
     }
+
+    nxt_otel_attr_batch_init(&batch);
 
     // dont bother logging an unset status
     if (r->status != 0) {
