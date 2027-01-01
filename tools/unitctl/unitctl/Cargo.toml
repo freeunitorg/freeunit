@@ -29,7 +29,7 @@ unit-client-rs = { path = "../unit-client-rs", default-features = false }
 colored_json = "5.0.0"
 tempfile = "3.8"
 which = "8.0.2"
-walkdir = "2.4"
+walkdir = "3.1"
 
 hyper = { version = "1.9.0", features = ["server", "client"] }
 http-body-util = "0.1"

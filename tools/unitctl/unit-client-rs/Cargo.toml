@@ -43,7 +43,7 @@ unit-openapi = { path = "../unit-openapi" }
 # which hyper-rustls does not turn on for us: "prefer-post-quantum" comes from
 # this line alone.
 rustls = { version = "0.23.5", optional = true }
-bollard = "0.21"
+bollard = "0.22"
 regex = "1.10.4"
 pbr = "1.1.1"
 
