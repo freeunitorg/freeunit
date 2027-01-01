@@ -12,9 +12,9 @@ import time
 import pytest
 
 from conftest import pid_by_name, unit_stop
+from unit import port as port_map
 from unit.applications.tls import ApplicationTLS
 from unit.option import option
-from unit.port import port as unit_port
 
 # HTTP/2 over TLS (ADR 0005, phase 1).  The client is the pure-Python "h2"
 # package when it is installed; otherwise the nghttp CLI drives the tests
@@ -112,7 +112,7 @@ class H2Client:
     several streams."""
 
     def __init__(self, port=8080, alpn=('h2',)):
-        raw = socket.create_connection(('127.0.0.1', unit_port(port)), timeout=10)
+        raw = socket.create_connection(('127.0.0.1', port_map.port(port)), timeout=10)
         self.sock = ssl_context(alpn).wrap_socket(
             raw, server_hostname='localhost'
         )
@@ -257,7 +257,7 @@ class H2Client:
 def nghttp_get(path, method='GET', body=None):
     """The nghttp CLI fallback: returns a dict like H2Client.wait()."""
 
-    url = f'https://127.0.0.1:{unit_port(8080)}{path}'
+    url = f'https://127.0.0.1:{port_map.port(8080)}{path}'
     args = [NGHTTP]
 
     if body is not None:
@@ -420,7 +420,7 @@ def test_http2_alpn_fallback_http1():
 
     assert resp['status'] == 200
 
-    raw = socket.create_connection(('127.0.0.1', unit_port(8080)), timeout=5)
+    raw = socket.create_connection(('127.0.0.1', port_map.port(8080)), timeout=5)
     sock = ssl_context(alpn=('http/1.1',)).wrap_socket(
         raw, server_hostname='localhost'
     )
@@ -435,7 +435,7 @@ def test_http2_option_off():
 
     # "h2" is offered but the listener has no http2 option, so the server
     # does not take part in ALPN at all, exactly as before the option.
-    raw = socket.create_connection(('127.0.0.1', unit_port(8080)), timeout=5)
+    raw = socket.create_connection(('127.0.0.1', port_map.port(8080)), timeout=5)
     sock = ssl_context(alpn=('h2', 'http/1.1')).wrap_socket(
         raw, server_hostname='localhost'
     )
@@ -613,7 +613,7 @@ class RawH2:
     def __init__(
         self, port=8080, ack_settings=True, settings=None, window_update=True
     ):
-        raw = socket.create_connection(('127.0.0.1', unit_port(port)), timeout=10)
+        raw = socket.create_connection(('127.0.0.1', port_map.port(port)), timeout=10)
         self.sock = ssl_context().wrap_socket(raw, server_hostname='localhost')
         assert self.sock.selected_alpn_protocol() == 'h2'
 
@@ -1326,7 +1326,7 @@ def test_http2_expect_continue():
 def h1_chunked_post(path, body):
     """An HTTP/1.1 request with a chunked body, over TLS."""
 
-    raw = socket.create_connection(('127.0.0.1', unit_port(8080)), timeout=10)
+    raw = socket.create_connection(('127.0.0.1', port_map.port(8080)), timeout=10)
     sock = ssl_context(alpn=('http/1.1',)).wrap_socket(
         raw, server_hostname='localhost'
     )
