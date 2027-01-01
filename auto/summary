@@ -5,6 +5,10 @@
 
 NXT_TLS_SUMMARY=$NXT_OPENSSL
 
+if [ $NXT_RUSTLS = YES ]; then
+    NXT_TLS_SUMMARY="YES (rustls)"
+fi
+
 if [ $NXT_TLS_MODULE = YES ]; then
     NXT_TLS_SUMMARY="YES (TLS module)"
 fi

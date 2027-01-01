@@ -9,7 +9,7 @@ from unit.check.isolation import check_isolation
 from unit.check.njs import check_njs
 from unit.check.node import check_node
 from unit.check.regex import check_regex
-from unit.check.tls import check_openssl
+from unit.check.tls import check_openssl, tls_backend
 from unit.check.unix_abstract import check_unix_abstract
 from unit.log import Log
 from unit.option import option
@@ -37,11 +37,14 @@ def discover_available(unit):
 
     # discover modules using check
 
+    modules_dir = f'{option.current_dir}/build/lib/unit/modules'
+
+    option.tls_backend = tls_backend(output_version, modules_dir)
     option.available['modules']['go'] = check_go()
     option.available['modules']['njs'] = check_njs(output_version)
     option.available['modules']['node'] = check_node()
     option.available['modules']['openssl'] = check_openssl(
-        output_version, f'{option.current_dir}/build/lib/unit/modules'
+        output_version, modules_dir
     )
     option.available['modules']['regex'] = check_regex(output_version)
 

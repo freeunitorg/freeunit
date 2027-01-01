@@ -25,6 +25,7 @@ updates:
     directories:
       - "/tools/unitctl"
       - "/src/otel"
+      - "/src/rustls"
       - "/src/wasm-wasi-component"
       - "/pkg/eol"
       - "/test/fake_otlp"

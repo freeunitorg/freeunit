@@ -3,6 +3,18 @@ import subprocess
 from pathlib import Path
 
 
+def tls_backend(output_version, modules_dir):
+    """The TLS library that unitd uses: "rustls" or "openssl"."""
+    if re.search('--tls-module', output_version):
+        rustls = any(Path(modules_dir).glob('rustls*.tls.so'))
+    else:
+        rustls = re.search('--rustls', output_version)
+
+    return 'rustls' if rustls else 'openssl'
+
+
+# The name is the one in "prerequisites" of the tests.  It stands for "TLS
+# works, and the openssl command is there", whatever library unitd uses.
 def check_openssl(output_version, modules_dir):
     try:
         subprocess.check_output(['which', 'openssl'])
@@ -19,4 +31,4 @@ def check_openssl(output_version, modules_dir):
         # As below: conftest.py reads "available[0]" as the version.
         return tls_module
 
-    return re.search('--openssl', output_version)
+    return re.search('--(openssl|rustls)', output_version)

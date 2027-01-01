@@ -1,14 +1,9 @@
 import socket
+import ssl
+import time
 
 import pytest
 
-pytest.importorskip('OpenSSL.SSL')
-from OpenSSL.SSL import (
-    TLSv1_2_METHOD,
-    Context,
-    Connection,
-    _lib,
-)
 from unit.applications.tls import ApplicationTLS
 from unit import port as port_map
 
@@ -47,30 +42,27 @@ def setup_method_fixture():
     ), 'load application configuration'
 
 
-def connect(ctx=None, session=None, port=8080):
-    sock = socket.create_connection(('127.0.0.1', port_map.port(port)))
-
+def connect(ctx=None, session=None, port=8080, version='TLSv1_2'):
     if ctx is None:
-        ctx = Context(TLSv1_2_METHOD)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion[version]
+        ctx.maximum_version = ssl.TLSVersion[version]
 
-    conn = Connection(ctx, sock)
-    conn.set_connect_state()
+    with ctx.wrap_socket(
+        socket.create_connection(('127.0.0.1', port_map.port(port))),
+        session=session,
+    ) as sock:
+        # A TLS 1.3 ticket comes after the handshake, so read a response.
+        sock.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+        assert sock.recv(4096).startswith(b'HTTP/1.1 200')
 
-    if session is not None:
-        conn.set_session(session)
-
-    conn.do_handshake()
-    conn.shutdown()
-
-    return (
-        conn.get_session(),
-        ctx,
-        _lib.SSL_session_reused(conn._ssl),
-    )
+        return (sock.session, ctx, sock.session_reused)
 
 
 def has_ticket(sess):
-    return _lib.SSL_SESSION_has_ticket(sess._session)
+    return sess is not None and sess.has_ticket
 
 
 def set_tickets(tickets=True, port=8080):
@@ -80,10 +72,6 @@ def set_tickets(tickets=True, port=8080):
     )
 
 
-@pytest.mark.skipif(
-    not hasattr(_lib, 'SSL_SESSION_has_ticket'),
-    reason='ticket check is not supported',
-)
 def test_tls_ticket():
     sess, ctx, reused = connect()
     assert has_ticket(sess), 'tickets True'
@@ -106,10 +94,6 @@ def test_tls_ticket():
     assert not has_ticket(sess), 'tickets default (false)'
 
 
-@pytest.mark.skipif(
-    not hasattr(_lib, 'SSL_SESSION_has_ticket'),
-    reason='ticket check is not supported',
-)
 def test_tls_ticket_string():
     set_tickets(TICKET)
     sess, ctx, _ = connect()
@@ -143,10 +127,6 @@ def test_tls_ticket_string():
     assert not reused, 'wrong ticket 80 not reused'
 
 
-@pytest.mark.skipif(
-    not hasattr(_lib, 'SSL_SESSION_has_ticket'),
-    reason='ticket check is not supported',
-)
 def test_tls_ticket_array():
     set_tickets([])
 
@@ -183,6 +163,38 @@ def test_tls_ticket_array():
     assert not reused, 'not last ticket 2'
     _, _, reused = connect(ctx, sess, port=8081)
     assert reused, 'last ticket 2'
+
+
+def test_tls_ticket_tls13():
+    set_tickets([TICKET80, TICKET])
+    set_tickets(TICKET, port=8081)
+    set_tickets(TICKET2, port=8082)
+
+    sess, ctx, reused = connect(version='TLSv1_3')
+    assert has_ticket(sess), 'ticket'
+    assert not reused, 'first connection'
+
+    _, _, reused = connect(ctx, sess)
+    assert reused, 'the same listener'
+    _, _, reused = connect(ctx, sess, port=8081)
+    assert reused, 'the same key'
+    _, _, reused = connect(ctx, sess, port=8082)
+    assert not reused, 'another key'
+
+
+def test_tls_ticket_timeout():
+    assert 'success' in client.conf(
+        {"cache_size": 10, "timeout": 1, "tickets": TICKET},
+        'listeners/*:8080/tls/session',
+    )
+
+    sess, ctx, _ = connect()
+    assert has_ticket(sess)
+
+    time.sleep(2.5)
+
+    _, _, reused = connect(ctx, sess)
+    assert not reused, 'expired'
 
 
 def test_tls_ticket_invalid():

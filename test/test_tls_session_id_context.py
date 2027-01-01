@@ -5,6 +5,7 @@ import pytest
 
 from unit import port as port_map
 from unit.applications.tls import ApplicationTLS
+from unit.option import option
 
 prerequisites = {'modules': {'openssl': 'any'}}
 
@@ -129,6 +130,9 @@ def test_tls_session_id_context_sni_certificate_replaced(version):
 def test_tls_session_id_context_client_verification(version, skip_alert):
     # A session of a client without a certificate must not let it in after
     # the listener starts to ask for one.
+
+    if option.tls_backend != 'openssl':
+        pytest.skip('"VerifyMode" is a command of OpenSSL only')
 
     skip_alert(r'SSL_do_handshake.+failed')
 

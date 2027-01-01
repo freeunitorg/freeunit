@@ -1,0 +1,57 @@
+
+# Copyright (C) FreeUnit Community
+
+
+# The rustls library, for unitd and for the TLS module.  Cargo builds it from
+# the crate in src/rustls, which also gives the header rustls.h.
+#
+# nxt_rustls_lib:  the static library.
+# nxt_rustls_libs: the system libraries that it needs.
+
+
+$echo "checking for rustls requirements:"
+
+for nxt_tool in rustc cargo; do
+    $echo -n "  - checking for $nxt_tool ... "
+
+    if ! command -v $nxt_tool > /dev/null 2>&1; then
+        $echo "not found"
+        $echo
+        $echo $0: error: rustls needs $nxt_tool.
+        $echo
+        exit 1;
+    fi
+
+    $echo "found"
+done
+
+
+nxt_rustls_lib=$NXT_BUILD_DIR/lib/libnxt_rustls.a
+
+case "$NXT_SYSTEM" in
+    Darwin)
+        nxt_rustls_libs="-framework CoreFoundation -framework Security"
+    ;;
+
+    *)
+        # The rest comes from the compiler driver (libc, libgcc_s).
+        nxt_rustls_libs="-lpthread -lm -ldl"
+    ;;
+esac
+
+
+# The cargo directory is in the build directory, so "make clean" removes it.
+
+nxt_rustls_make_rule() {
+    cat << END >> $NXT_MAKEFILE
+
+$nxt_rustls_lib: src/rustls/src/lib.rs src/rustls/build.rs \\
+		src/rustls/Cargo.toml src/rustls/Cargo.lock
+	\$(PP_CR) \$@
+	\$(v)NXT_RUSTLS_INCLUDE="\$(CURDIR)/$NXT_BUILD_DIR/include" \$(RUST_ENV) \\
+		cargo rustc \$(RUST_FLAGS) \$(RUST_LOCKED) \\
+		--manifest-path src/rustls/Cargo.toml \\
+		--target-dir $NXT_BUILD_DIR/rustls \\
+		-- --emit link=../../$nxt_rustls_lib
+END
+}
