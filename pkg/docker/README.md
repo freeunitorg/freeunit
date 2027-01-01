@@ -411,7 +411,8 @@ that already contain all build tools and Rust. This eliminates ~100 MB apt downl
 and ~70 MB Rust download per build — useful for iterating locally.
 
 Builder images (`Dockerfile.builder-*`) are pulled from GHCR automatically, or
-built locally on first use if unavailable:
+built locally on first use if unavailable.  The "Builder images" workflow
+publishes them when a new Rust release reaches master:
 
 ```
 Dockerfile.builder-trixie   →  ghcr.io/freeunitorg/freeunit-builder:trixie-rust1.101.0
