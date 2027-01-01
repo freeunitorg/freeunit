@@ -19,8 +19,6 @@ on:
       - '**/Cargo.lock'
       - '**/rust-toolchain.toml'
       - '**/*.rs'
-      - 'tools/unitctl/unit-openapi/openapi-templates/**'
-      - 'docs/unit-openapi.yaml'
       - 'pkg/eol.json'
       - '.github/scripts/check-rust-version.py'
       - '.github/scripts/check-rust-policy.py'
@@ -32,8 +30,6 @@ on:
       - '**/Cargo.lock'
       - '**/rust-toolchain.toml'
       - '**/*.rs'
-      - 'tools/unitctl/unit-openapi/openapi-templates/**'
-      - 'docs/unit-openapi.yaml'
       - 'pkg/eol.json'
       - '.github/scripts/check-rust-version.py'
       - '.github/scripts/check-rust-policy.py'
@@ -63,8 +59,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - dir: tools/unitctl
-            setup: openapi
           - dir: src/otel
           - dir: src/wasm-wasi-component
             setup: libunit
@@ -80,14 +74,6 @@ jobs:
     name: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
-
-      # The OpenAPI client is generated, not tracked.  The generator also
-      # rewrites unit-openapi/Cargo.toml, so the tracked file is restored.
-      - name: Generate the OpenAPI client
-        if: matrix.setup == 'openapi'
-        run: |
-          make -C tools/unitctl CARGO=true openapi-generate
-          git checkout -- tools/unitctl/unit-openapi/Cargo.toml
 
       # A stalled mirror must fail the step, not the job. Apt retries 3 times
       # and treats 30 s without data as a stall. Later apt commands use this.

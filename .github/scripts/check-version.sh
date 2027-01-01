@@ -179,14 +179,6 @@ while IFS=$tab read -r path kind a1 a2; do
         fi ;;
     dockerfiles)
         dockerfiles "$path" ;;
-    changelog-md)
-        grep -q "^## \[$re\]" "$path" \
-            || err "$path: no \"## [$ver]\" section"
-        grep -q "^\[$re\]: " "$path" \
-            || err "$path: no \"[$ver]:\" link"
-        # [Unreleased] compares from the released version, not an older one.
-        grep -q "^\[Unreleased\]: .*/compare/unitctl/$re\.\.\.HEAD\$" "$path" \
-            || err "$path: [Unreleased] does not compare from unitctl/$ver" ;;
     security-md)
         # Match the status cell exactly: "✅ Active".  FreeUnit has no
         # long-term support line.  LC_ALL=C makes grep match the check mark

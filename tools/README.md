@@ -6,7 +6,11 @@ should be considered experimental.
 
 * [`setup-unit`](#setup-unit)
 * [`unitc`](#unitc)
-* [`unitctl`](#unitctl)
+
+`unitctl`, the Rust control API client, lived in `tools/unitctl` up to
+FreeUnit 1.37. It is now its own project,
+[freeunitorg/unitctl](https://github.com/freeunitorg/unitctl), with its
+history.
 
 ---
 
@@ -103,16 +107,5 @@ echo '{"http": {"log_route": true}}' | unitc docker://d43251184c54 /settings
 unitc docker://f4f3d9e918e6/root/unit.sock /control/applications/my_app/restart
 UNIT_CTRL=docker://4d0431488982 unitc /status/requests/total
 ```
-
----
-
-## unitctl
-
-### FreeUnit Rust SDK and unitctl CLI (ex NGINX Unit)
-
-This project provides a Rust SDK interface to the
-[FreeUnit](https://github.com/freeunitorg/freeunit)
-control API
-and a CLI (`unitctl`) that exposes the functionality provided by the SDK.
 
 ---
