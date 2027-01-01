@@ -260,6 +260,12 @@ nxt_limit_zone_check(nxt_limit_zone_t *zone, const uint8_t *key,
 }
 
 
+/* Out of the function: gcc 4.4 warns on the C99 form inside one. */
+
+nxt_static_assert(2 * sizeof(uint64_t) == NXT_LIMIT_KEY_MAX,
+                  "a text key must fill the key of an entry");
+
+
 /*
  * The key of a text: two SipHash values with independent random keys.  The
  * zone keeps no text, so a long one takes no more memory than an address,
@@ -271,9 +277,6 @@ nxt_limit_zone_text_key(const nxt_limit_zone_t *zone, const nxt_str_t *text,
     uint8_t key[NXT_LIMIT_KEY_MAX])
 {
     uint64_t  hash[2];
-
-    nxt_static_assert(sizeof(hash) == NXT_LIMIT_KEY_MAX,
-                      "a text key must fill the key of an entry");
 
     hash[0] = nxt_limit_siphash(&zone->text_key[0], text->start,
                                 text->length);
