@@ -1718,6 +1718,81 @@ def test_tls_certificate_cstring_nul():
     assert 'null character' in resp.get('detail', ''), 'array nul'
 
 
+@pytest.mark.parametrize('version', ['TLSv1_2', 'TLSv1_3'])
+def test_tls_ticket_timeout_without_cache(version, wait_for_record):
+    """"timeout" limits a session ticket also when "cache_size" is 0."""
+    client.certificate()
+
+    def configure(timeout):
+        assert 'success' in client.conf(
+            {
+                "listeners": {
+                    "*:8080": {
+                        "pass": "routes",
+                        "tls": {
+                            "certificate": "default",
+                            "session": {
+                                "cache_size": 0,
+                                "timeout": timeout,
+                                "tickets": True,
+                            },
+                        },
+                    }
+                },
+                "routes": [{"action": {"return": 200}}],
+                "applications": {},
+            }
+        ), 'load application configuration'
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.minimum_version = ssl.TLSVersion[version]
+    context.maximum_version = ssl.TLSVersion[version]
+
+    def connect(session=None):
+        with context.wrap_socket(
+            socket.create_connection(('127.0.0.1', port_map.port(8080))),
+            session=session,
+        ) as sock:
+            # A TLS 1.3 ticket comes after the handshake: read a response.
+            sock.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            assert sock.recv(4096).startswith(b'HTTP/1.1 200')
+
+            return sock.session, sock.session_reused
+
+    configure(60)
+
+    session, _ = connect()
+    assert session.has_ticket, 'ticket'
+    assert session.ticket_lifetime_hint == 60, 'lifetime hint'
+    assert connect(session)[1], 'reused before the timeout'
+
+    configure(1)
+
+    session, _ = connect()
+    assert session.has_ticket, 'ticket, short timeout'
+    assert session.ticket_lifetime_hint == 1, 'lifetime hint, short timeout'
+
+    time.sleep(2.5)
+
+    assert not connect(session)[1], 'not reused after the timeout'
+
+    # More than 32 bits: the largest lifetime, not the low bits of the number.
+    # TLS 1.3 has a limit of seven days, which an old OpenSSL 1.1.1 ignores.
+    configure(2**32 + 1)
+
+    session, _ = connect()
+    assert session.has_ticket, 'ticket, long timeout'
+
+    lifetimes = [2**31 - 1]
+    if version == 'TLSv1_3':
+        lifetimes.append(7 * 24 * 3600)
+
+    assert session.ticket_lifetime_hint in lifetimes, 'lifetime, long timeout'
+    assert wait_for_record(r'\[warn\].+"timeout" is too large') is not None
+
+
 def test_tls_handshake_old_version_log_level(wait_for_record, findall):
     client.certificate()
 

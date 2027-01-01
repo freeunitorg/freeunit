@@ -8133,7 +8133,9 @@ components:
 
         timeout:
           type: integer
-          description: "Session timeout for the TLS session cache in seconds."
+          description: "Session timeout in seconds, for the TLS session cache
+            and for session tickets. The largest value is 2147483647; a larger
+            one is accepted and cut to it, with a warning in the log."
           default: 300
 
         tickets:
