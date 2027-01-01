@@ -269,6 +269,9 @@ nxt_py_asgi_websocket_send(PyObject *self, PyObject *dict)
     }
 
     type_str = PyUnicode_AsUTF8AndSize(type, &type_len);
+    if (nxt_slow_path(type_str == NULL)) {
+        return NULL;
+    }
 
     nxt_unit_req_debug(ws->req, "asgi_websocket_send type is '%.*s'",
                        (int) type_len, type_str);
@@ -542,6 +545,10 @@ nxt_py_asgi_websocket_send_frame(nxt_py_asgi_websocket_t *ws, PyObject *dict)
 
     } else {
         buf = PyUnicode_AsUTF8AndSize(text, &buf_size);
+        if (nxt_slow_path(buf == NULL)) {
+            return NULL;
+        }
+
         opcode = NXT_WEBSOCKET_OP_TEXT;
     }
 
@@ -1350,6 +1357,8 @@ nxt_py_asgi_websocket_done(PyObject *self, PyObject *future)
     ws = (nxt_py_asgi_websocket_t *) self;
 
     nxt_unit_req_debug(ws->req, "asgi_websocket_done: %p", self);
+
+    nxt_py_asgi_task_done(ws->req->ctx->data, future);
 
     /*
      * Get Future.result() and it raises an exception, if coroutine exited

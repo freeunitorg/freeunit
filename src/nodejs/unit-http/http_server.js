@@ -110,6 +110,22 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
     this.headers_count += count;
 };
 
+/* As in Node.js: a value is added to the values that the header has already. */
+ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
+    const entry = typeof name === 'string'
+                  && this.headers[name.toLowerCase()];
+
+    /* Not an array for "constructor" and "__proto__", which are not headers. */
+    if (Array.isArray(entry)) {
+        name = entry[0];
+        value = [].concat(entry[1], value);
+    }
+
+    this.setHeader(name, value);
+
+    return this;
+};
+
 ServerResponse.prototype.getHeader = function getHeader(name) {
     const entry = this.headers[name.toLowerCase()];
 

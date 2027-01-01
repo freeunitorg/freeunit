@@ -380,6 +380,16 @@ def test_node_application_set_header_array_empty_first():
     assert 'Set-Cookie' not in resp['headers'], 'empty array first'
 
 
+def test_node_application_append_header():
+    client.load('append_header')
+
+    resp = client.get()
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Set-Cookie'] == ['a=1', 'b=2', 'c=3'], 'append'
+    assert resp['headers']['X-New'] == '1', 'no such header yet'
+    assert resp['body'] == 'true', 'returns the response'
+
+
 @pytest.mark.skip('not yet')
 def test_node_application_status_message():
     client.load('status_message')
@@ -391,6 +401,26 @@ def test_node_application_get_header_type():
     client.load('get_header_type')
 
     assert client.get()['headers']['X-Type'] == 'number', 'get header type'
+
+
+def test_node_application_header_line_break(wait_for_record):
+    client.load('header_line_break')
+
+    resp = client.get()
+    assert resp['status'] == 200
+
+    headers = resp['headers']
+    assert headers['X-Value'] == 'a  b'
+    assert headers['X-List'] == ['a', 'b c']
+    assert headers['X-Nul'] == 'a b'
+    assert headers['X-Latin1'] == 'a b'
+    assert headers['X-Later'] == 'a b'
+    assert headers['X-Na_me'] == '1'
+
+    assert (
+        wait_for_record(r'\[warn\].*CR, LF or NUL in a response header value')
+        is not None
+    )
 
 
 def test_node_application_header_name_case():

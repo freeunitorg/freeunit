@@ -63,6 +63,7 @@
 #include <nxt_http.h>
 #include <nxt_port_memory_int.h>
 #include <nxt_router_request.h>
+#include <nxt_unit_response.h>
 #include <nxt_app_queue.h>
 #include <nxt_event_engine.h>
 #include "nxt_tests.h"
@@ -273,6 +274,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
     nxt_buf_t                *header, *body;
     nxt_http_request_t       *r;
     nxt_socket_conf_t        *skcf;
+    nxt_router_conf_t        *rtcf;
     nxt_request_rpc_data_t   *req_rpc_data;
     nxt_socket_conf_joint_t  *joint;
 
@@ -286,6 +288,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
     body = nxt_mp_zalloc(mp, sizeof(nxt_buf_t));
     joint = nxt_mp_zalloc(mp, sizeof(nxt_socket_conf_joint_t));
     skcf = nxt_mp_zalloc(mp, sizeof(nxt_socket_conf_t));
+    rtcf = nxt_mp_zalloc(mp, sizeof(nxt_router_conf_t));
 
     if (rpc_port != NULL) {
         req_rpc_data = nxt_router_test_request_rpc_register(task, rpc_port);
@@ -296,7 +299,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
 
     if (nxt_slow_path(r == NULL || req_rpc_data == NULL
                       || header == NULL || body == NULL
-                      || joint == NULL || skcf == NULL))
+                      || joint == NULL || skcf == NULL || rtcf == NULL))
     {
         return NXT_ERROR;
     }
@@ -313,6 +316,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
     r->proto.any = NULL;
 
     if (rpc_port != NULL) {
+        skcf->router_conf = rtcf;
         joint->socket_conf = skcf;
         r->conf = joint;
 
@@ -412,6 +416,50 @@ nxt_router_app_timeout_test_late(nxt_task_t *task, nxt_port_t *port,
 
 
 /*
+ * The headers of a 101 response from the worker for "stream", through the
+ * same dispatch.
+ */
+
+static nxt_int_t
+nxt_router_app_timeout_test_upgrade(nxt_task_t *task, nxt_mp_t *mp,
+    nxt_port_t *port, uint32_t stream, nxt_bool_t last)
+{
+    nxt_buf_t            *b;
+    nxt_unit_response_t  *resp;
+    nxt_port_recv_msg_t  msg;
+
+    b = nxt_buf_mem_alloc(mp, sizeof(nxt_unit_response_t), 0);
+    if (nxt_slow_path(b == NULL)) {
+        return NXT_ERROR;
+    }
+
+    b->completion_handler = nxt_router_app_timeout_test_completion;
+
+    resp = (nxt_unit_response_t *) b->mem.free;
+    nxt_memzero(resp, sizeof(nxt_unit_response_t));
+    resp->status = NXT_HTTP_SWITCHING_PROTOCOLS;
+    b->mem.free += sizeof(nxt_unit_response_t);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port = port;
+    msg.buf = b;
+    msg.size = sizeof(nxt_unit_response_t);
+
+    msg.port_msg.stream = stream;
+    msg.port_msg.pid = nxt_pid;
+    msg.port_msg.type = _NXT_PORT_MSG_DATA;
+    msg.port_msg.last = last;
+
+    nxt_port_rpc_handler(task, &msg);
+
+    return NXT_OK;
+}
+
+
+/*
  * The reply to a process start: the process of "port" announces itself for
  * a start of "generation".  Answers the type of the message the router
  * wrote back to it, -1 for none, or -2 when no socket pair could be made.
@@ -463,6 +511,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 {
     nxt_mp_t                           *mp, *req_mp;
     nxt_app_t                          *app;
+    nxt_buf_t                          *last;
     nxt_int_t                          ret;
     nxt_task_t                         *task;
     nxt_port_t                         *shared_port, *engine_port;
@@ -472,7 +521,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     nxt_app_queue_t                    *queue;
     nxt_event_engine_t                 engine, *saved_engine;
     nxt_router_app_timeout_test_req_t  claimed, unclaimed, skipped, untimed;
-    nxt_router_app_timeout_test_req_t  acked, requeued, taken, lost;
+    nxt_router_app_timeout_test_req_t  acked, upgraded, requeued, taken, lost;
     nxt_port_t                         *dead_port;
     uint32_t                           cookie;
     uint8_t                            rbuf[NXT_APP_QUEUE_MSG_SIZE];
@@ -488,12 +537,18 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     nxt_thread_time_update(thr);
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "router app timeout test started");
 
+#if (NXT_HAVE_HTTP1_MODULE)
+    /* An upgrade calls HTTP/1 through the table. */
+    nxt_http_proto[NXT_HTTP_PROTO_H1] = &nxt_h1p_lib.table;
+#endif
+
     ret = NXT_ERROR;
     shared_port = NULL;
     engine_port = NULL;
     claimed.stream = 0;
     untimed.stream = 0;
     acked.stream = 0;
+    upgraded.stream = 0;
     requeued.stream = 0;
     taken.stream = 0;
     lost.stream = 0;
@@ -635,7 +690,8 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 
     /*
      * The pool the requests live in.  Retained beyond what the legs release,
-     * so nothing frees a request out from under the assertions that follow.
+     * so nothing frees a request out from under the assertions that follow:
+     * one retain for each of the eleven requests that the legs arm.
      */
 
     req_mp = nxt_mp_create(1024, 128, 256, 32);
@@ -643,7 +699,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
         goto done;
     }
 
-    for (n = 0; n < 8; n++) {
+    for (n = 0; n < 11; n++) {
         nxt_mp_retain(req_mp);
     }
 
@@ -1155,6 +1211,159 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     }
 
     acked.stream = 0;
+
+    /*
+     * An upgrade that comes before the acknowledgement is not an answer:
+     * the session belongs to no worker port yet.  The request gets 503 and
+     * no session is counted.  The same holds for an upgrade in the last
+     * message, where the request has left its port already.  The error
+     * response ends with r->last, so it must be back in place, and not
+     * completed yet: the three completions are the two buffers of the
+     * request and the one of the response.  The shared port is its own main
+     * port here, so that a session counted on it is seen below.
+     */
+
+    shared_port->main_app_port = shared_port;
+
+    for (n = 0; n < 2; n++) {
+        if (nxt_slow_path(nxt_router_app_timeout_test_arm(task, &engine,
+                                                          req_mp, app,
+                                                          engine_port, 0,
+                                                          &upgraded)
+                          != NXT_OK))
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: could not arm a request");
+            goto done;
+        }
+
+        if (nxt_slow_path(!nxt_router_app_timeout_test_claim(queue))) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: the worker could not "
+                          "claim the queued message");
+            goto done;
+        }
+
+        last = nxt_buf_sync_alloc(req_mp, NXT_BUF_SYNC_LAST);
+        if (nxt_slow_path(last == NULL)) {
+            goto done;
+        }
+
+        last->completion_handler = nxt_router_app_timeout_test_completion;
+
+        upgraded.r->last = last;
+        upgraded.r->websocket_handshake = 1;
+
+        nxt_router_app_timeout_test_completions = 0;
+        nxt_router_app_timeout_test_alerts = 0;
+
+        if (nxt_slow_path(nxt_router_app_timeout_test_upgrade(&engine.task,
+                                              req_mp, engine_port,
+                                              upgraded.stream, n)
+                          != NXT_OK))
+        {
+            goto done;
+        }
+
+        if (upgraded.r->status != NXT_HTTP_SERVICE_UNAVAILABLE
+            || upgraded.r->req_rpc_data != NULL
+            || upgraded.r->websocket_upgrade
+            || upgraded.r->last != last
+            || upgraded.r->out != NULL
+            || shared_port->active_websockets != 0
+            || app->active_requests != 0
+            || nxt_router_app_timeout_test_completions != 3
+            || nxt_router_app_timeout_test_alerts != 1)
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: an upgrade before the "
+                          "acknowledgement was not refused (last %ui, "
+                          "status %d, %uD sessions, %uA requests, "
+                          "%ui completions, %ui alerts, r->last %p)",
+                          n, (int) upgraded.r->status,
+                          shared_port->active_websockets,
+                          app->active_requests,
+                          nxt_router_app_timeout_test_completions,
+                          nxt_router_app_timeout_test_alerts,
+                          upgraded.r->last);
+            goto done;
+        }
+
+        upgraded.stream = 0;
+    }
+
+    shared_port->main_app_port = NULL;
+
+    /*
+     * After the acknowledgement the same response is accepted, and the worker
+     * port counts the session until the request ends.
+     */
+
+    if (nxt_slow_path(nxt_router_app_timeout_test_arm(task, &engine, req_mp,
+                                                      app, engine_port, 0,
+                                                      &upgraded)
+                      != NXT_OK))
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: could not arm a request");
+        goto done;
+    }
+
+    upgraded.header->next = NULL;
+    upgraded.r->websocket_handshake = 1;
+
+    if (nxt_slow_path(!nxt_router_app_timeout_test_claim(queue))) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: the worker could not claim "
+                      "the queued message");
+        goto done;
+    }
+
+    nxt_router_app_timeout_test_alerts = 0;
+
+    nxt_router_app_timeout_test_late(task, engine_port, upgraded.stream,
+                                     _NXT_PORT_MSG_REQ_HEADERS_ACK, 0);
+
+    if (nxt_slow_path(nxt_router_app_timeout_test_upgrade(&engine.task,
+                                              req_mp, engine_port,
+                                              upgraded.stream, 0)
+                      != NXT_OK))
+    {
+        goto done;
+    }
+
+    if (upgraded.r->status != NXT_HTTP_SWITCHING_PROTOCOLS
+        || upgraded.r->req_rpc_data == NULL
+        || !upgraded.r->websocket_upgrade
+        || worker_port->active_websockets != 1
+        || worker_port->active_requests != 0
+        || nxt_router_app_timeout_test_alerts != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: an upgrade after the "
+                      "acknowledgement was not accepted (status %d, "
+                      "%uD sessions, %uD requests, %ui alerts)",
+                      (int) upgraded.r->status,
+                      worker_port->active_websockets,
+                      worker_port->active_requests,
+                      nxt_router_app_timeout_test_alerts);
+        goto done;
+    }
+
+    nxt_router_app_timeout_test_late(task, engine_port, upgraded.stream,
+                                     _NXT_PORT_MSG_RPC_ERROR, 1);
+
+    if (upgraded.r->req_rpc_data != NULL
+        || worker_port->active_websockets != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: the end of an upgraded "
+                      "request left %uD sessions on the worker port",
+                      worker_port->active_websockets);
+        goto done;
+    }
+
+    upgraded.stream = 0;
 
     /*
      * Leg 7: "timeout": 0, and the last process died before it claimed the
@@ -1847,6 +2056,9 @@ done:
     }
 
     if (shared_port != NULL) {
+        /* The upgrade leg makes it its own main port, and can fail then. */
+        shared_port->main_app_port = NULL;
+
         nxt_port_use(task, shared_port, -1);
     }
 
@@ -1862,6 +2074,10 @@ done:
 
         if (acked.stream != 0) {
             nxt_port_rpc_cancel(task, engine_port, acked.stream);
+        }
+
+        if (upgraded.stream != 0) {
+            nxt_port_rpc_cancel(task, engine_port, upgraded.stream);
         }
 
         if (requeued.stream != 0) {

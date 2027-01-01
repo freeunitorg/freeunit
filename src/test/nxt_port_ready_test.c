@@ -945,6 +945,245 @@ nxt_port_ready_test_announced(nxt_thread_t *thr, nxt_task_t *task,
 }
 
 
+#if (NXT_USE_CMSG_PID)
+
+/*
+ * The router refuses the port of the process, whose start stream is already
+ * cleared.  "child" is the process that has to be killed for it.
+ */
+static nxt_int_t
+nxt_port_ready_test_refused(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_process_t *process, nxt_port_t *router_port, nxt_port_t *main_port,
+    uint32_t stream, pid_t child)
+{
+    int                  status;
+    nxt_buf_t            buf;
+    nxt_pid_t            pid;
+    nxt_port_recv_msg_t  msg;
+
+    pid = process->pid;
+
+    nxt_memzero(&buf, sizeof(nxt_buf_t));
+    buf.mem.pos = (u_char *) &pid;
+    buf.mem.free = buf.mem.pos + sizeof(nxt_pid_t);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+    msg.port_msg.stream = stream;
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.buf = &buf;
+
+    /* Another process cannot do it. */
+
+    msg.cmsg_pid = router_port->pid + 1;
+
+    nxt_port_new_port_refused_handler(task, &msg);
+
+    if (process->start_failed || process->stream != 0) {
+        nxt_log_alert(thr->log, "port ready test: a foreign refusal failed "
+                      "the start");
+        return NXT_ERROR;
+    }
+
+    /* The process has already gone: the router gets the error. */
+
+    msg.cmsg_pid = router_port->pid;
+    pid = process->pid + 100;
+
+    nxt_port_new_port_refused_handler(task, &msg);
+
+    if (nxt_port_ready_test_announced(thr, task, router_port, main_port,
+                                      stream, NULL, "a refusal for a process "
+                                      "that is gone")
+        != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    /* The same, and a new process, announced as well, has its pid. */
+
+    pid = process->pid;
+    process->announced_stream = stream + 1;
+
+    nxt_port_new_port_refused_handler(task, &msg);
+
+    if (process->start_failed || process->stream != 0) {
+        nxt_log_alert(thr->log, "port ready test: a refusal failed the start "
+                      "of a new process with the same pid");
+        return NXT_ERROR;
+    }
+
+    if (nxt_port_ready_test_announced(thr, task, router_port, main_port,
+                                      stream, NULL, "a refusal for a reused "
+                                      "pid")
+        != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    /* It has exited, but its structure is still here. */
+
+    process->announced_stream = stream;
+
+    nxt_port_remove_notify_others(task, process);
+
+    (void) nxt_port_ready_test_announced(thr, task, router_port, main_port,
+                                         NXT_PORT_READY_TEST_ANY, NULL,
+                                         "an exit");
+
+    nxt_port_new_port_refused_handler(task, &msg);
+
+    if (process->start_failed || process->stream != 0) {
+        nxt_log_alert(thr->log, "port ready test: a refusal failed the start "
+                      "of a process that has exited");
+        return NXT_ERROR;
+    }
+
+    if (nxt_port_ready_test_announced(thr, task, router_port, main_port,
+                                      stream, NULL, "a refusal for a process "
+                                      "that has exited")
+        != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    process->announced_stream = stream;
+
+    nxt_port_new_port_refused_handler(task, &msg);
+
+    if (!process->start_failed || process->stream != stream) {
+        nxt_log_alert(thr->log, "port ready test: a refused port did not "
+                      "fail the start");
+        return NXT_ERROR;
+    }
+
+    if (waitpid(child, &status, 0) != child
+        || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)
+    {
+        nxt_log_alert(thr->log, "port ready test: the process of a refused "
+                      "port was not killed");
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
+}
+
+
+static void
+nxt_port_ready_test_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
+    void *data)
+{
+    nxt_uint_t  *errors = data;
+
+    if (msg->port_msg.type == _NXT_PORT_MSG_RPC_ERROR
+        && msg->size == 0 && msg->cancelled == 0 && msg->port_msg.mmap == 0)
+    {
+        (*errors)++;
+    }
+}
+
+
+/*
+ * The router cannot send a refusal: the start ends with an error.  There is no
+ * memory, or the router has closed the port.
+ */
+
+static nxt_int_t
+nxt_port_ready_test_refuse(nxt_thread_t *thr, nxt_task_t *task,
+    nxt_port_t *router_port, nxt_port_t *main_port, nxt_bool_t closed)
+{
+    nxt_fd_t                 fd;
+    nxt_buf_t                buf;
+    nxt_int_t                ret;
+    nxt_uint_t               errors;
+    nxt_port_recv_msg_t      msg;
+    nxt_port_msg_new_port_t  new_port_msg;
+
+    errors = 0;
+
+    nxt_memzero(&new_port_msg, sizeof(nxt_port_msg_new_port_t));
+    new_port_msg.pid = main_port->pid + 100;
+    new_port_msg.type = NXT_PROCESS_APP;
+
+    nxt_memzero(&buf, sizeof(nxt_buf_t));
+    buf.mem.pos = (u_char *) &new_port_msg;
+    buf.mem.free = buf.mem.pos + sizeof(nxt_port_msg_new_port_t);
+
+    /* A message with truncated control data has no size yet. */
+    nxt_memset(&msg, 0xAA, sizeof(nxt_port_recv_msg_t));
+    nxt_memzero(&msg.port_msg, sizeof(nxt_port_msg_t));
+    msg.port = router_port;
+    msg.port_msg.type = _NXT_PORT_MSG_NEW_PORT;
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.buf = &buf;
+
+    /* An RPC needs a port that can be read.  Nothing reads this one. */
+    router_port->pair[0] = 0;
+
+    msg.port_msg.stream = nxt_port_rpc_register_handler(task, router_port,
+                                              nxt_port_ready_test_rpc_handler,
+                                              nxt_port_ready_test_rpc_handler,
+                                              -1, &errors);
+
+    router_port->pair[0] = -1;
+
+    if (msg.port_msg.stream == 0) {
+        return NXT_ERROR;
+    }
+
+    (void) nxt_port_hash_add(&thr->runtime->ports, main_port);
+
+    fd = main_port->pair[1];
+
+    if (closed) {
+        main_port->pair[1] = -1;
+
+    } else {
+        nxt_port_test_msg_alloc_failures(1);
+    }
+
+    /* A sender that is not main or a prototype ends nothing. */
+
+    (void) nxt_port_hash_add(&thr->runtime->ports, router_port);
+
+    msg.cmsg_pid = router_port->pid;
+    ret = nxt_port_refuse_new_port(task, &msg);
+
+    (void) nxt_port_hash_remove(&thr->runtime->ports, router_port);
+
+    if (ret != NXT_ERROR || errors != 0) {
+        nxt_log_alert(thr->log, "port ready test: a forged port ended a "
+                      "start");
+        ret = NXT_ERROR;
+        goto done;
+    }
+
+    msg.cmsg_pid = main_port->pid;
+    ret = nxt_port_refuse_new_port(task, &msg);
+
+    if (ret != NXT_OK || errors != 1
+        || !nxt_queue_is_empty(&main_port->messages))
+    {
+        nxt_log_alert(thr->log, "port ready test: a refusal that was not "
+                      "sent%s did not end the start",
+                      closed ? " to a closed port" : "");
+        ret = NXT_ERROR;
+    }
+
+done:
+
+    main_port->pair[1] = fd;
+    nxt_port_test_msg_alloc_failures(0);
+    (void) nxt_port_hash_remove(&thr->runtime->ports, main_port);
+    nxt_port_rpc_cancel(task, router_port, msg.port_msg.stream);
+
+    return ret;
+}
+
+#endif
+
+
 /*
  * Issue #271: process->stream is the start RPC the initiator armed, and the
  * handler has to retire it exactly when that RPC has been answered -- which
@@ -977,6 +1216,7 @@ static nxt_int_t
 nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
     nxt_runtime_t *rt, nxt_mp_t *mp)
 {
+    pid_t                child;
     uint32_t             stream;
     nxt_int_t            ret;
     nxt_bool_t           router_got_it;
@@ -984,6 +1224,10 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
     nxt_process_t        *proto, *router, *mainp;
     nxt_event_engine_t   engine, *saved_engine;
     nxt_port_recv_msg_t  msg;
+#if (NXT_USE_CMSG_PID)
+    nxt_fd_t             fd;
+    nxt_port_t           new_router;
+#endif
 
     ret = NXT_ERROR;
     proto_port = NULL;
@@ -999,8 +1243,28 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
         return NXT_ERROR;
     }
 
+    /*
+     * The handler kills a process that it cannot announce, so isolated_pid
+     * has to be a child.  It is reaped only at the end, and until then no
+     * other process can get its pid.
+     */
+    child = fork();
+    if (child == -1) {
+        nxt_log_alert(thr->log, "port ready test failed to fork the kill "
+                      "target");
+        return NXT_ERROR;
+    }
+
+    if (child == 0) {
+        for ( ;; ) {
+            pause();
+        }
+
+        _exit(0);
+    }
+
     proto->pid = nxt_pid + 7;
-    proto->isolated_pid = nxt_pid + 8;
+    proto->isolated_pid = child;
     proto->state = NXT_PROCESS_STATE_CREATING;
     proto->stream = stream;
     nxt_queue_init(&proto->ports);
@@ -1041,8 +1305,9 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
         goto done;
     }
 
+    /* An open port.  Nothing is written to it: the messages are queued. */
     main_port->pair[0] = -1;
-    main_port->pair[1] = -1;
+    main_port->pair[1] = dup(0);
     main_port->socket.fd = -1;
 
     /* The fixture's own hold on the record, as main's would be. */
@@ -1063,13 +1328,20 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
     }
 
     router_port->pair[0] = -1;
-    router_port->pair[1] = -1;
+    router_port->pair[1] = dup(0);
     router_port->socket.fd = -1;
 
     /* The fixture's own hold on the record, as main's would be. */
     router->use_count = 1;
 
     nxt_process_port_add(task, router, router_port);
+
+    if (nxt_slow_path(main_port->pair[1] == -1
+                      || router_port->pair[1] == -1))
+    {
+        nxt_log_alert(thr->log, "port ready test failed to open a descriptor");
+        goto done;
+    }
 
     /*
      * An engine only for the announcement: nxt_port_send_port() allocates
@@ -1103,11 +1375,13 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
      * stream has to survive -- it is the only thing that will fail that RPC
      * when this process dies.
      */
+    rt->port_by_type[NXT_PROCESS_ROUTER] = router_port;
     nxt_port_test_msg_alloc_failures(2);
 
     nxt_port_process_ready_handler(task, &msg);
 
     nxt_port_test_msg_alloc_failures(0);
+    rt->port_by_type[NXT_PROCESS_ROUTER] = NULL;
 
     if (nxt_slow_path(nxt_port_ready_test_announced(thr, task, router_port,
                                                     main_port,
@@ -1133,6 +1407,16 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
                       "nothing is left to fail that RPC");
         goto drain;
     }
+
+#if (NXT_USE_CMSG_PID)
+    if (nxt_slow_path(!proto->start_failed)) {
+        nxt_log_alert(thr->log, "port ready test: the announcement never "
+                      "went out, and the process was left running");
+        goto drain;
+    }
+
+    proto->start_failed = 0;
+#endif
 
     /*
      * The same message again, with the announcement allowed through.  Now
@@ -1289,7 +1573,117 @@ nxt_port_ready_test_stream(nxt_thread_t *thr, nxt_task_t *task,
 
     msg.port_msg.stream = stream;
 
+#if (NXT_USE_CMSG_PID)
+    /* The router has exited: the process is left to its QUIT. */
+
+    proto->stream = stream;
+    proto->state = NXT_PROCESS_STATE_CREATING;
+    proto->start_failed = 0;
+
+    rt->port_by_type[NXT_PROCESS_ROUTER] = router_port;
+    router_port->socket.error = NXT_EPIPE;
+
+    nxt_port_test_msg_alloc_failures(2);
+
+    nxt_port_process_ready_handler(task, &msg);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    router_port->socket.error = 0;
+    rt->port_by_type[NXT_PROCESS_ROUTER] = NULL;
+
+    if (proto->start_failed) {
+        nxt_log_alert(thr->log, "port ready test: a process was killed because "
+                      "the router has exited");
+        goto drain;
+    }
+
+    /* The same, but the port of the router has been removed already. */
+
+    proto->stream = stream;
+    proto->state = NXT_PROCESS_STATE_CREATING;
+
+    nxt_port_test_msg_alloc_failures(2);
+
+    nxt_port_process_ready_handler(task, &msg);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    if (proto->start_failed) {
+        nxt_log_alert(thr->log, "port ready test: a process was killed because "
+                      "the port of the router was removed");
+        goto drain;
+    }
+
+    /* The record of the router that has exited stays beside a new router. */
+
+    proto->stream = stream;
+    proto->state = NXT_PROCESS_STATE_CREATING;
+
+    nxt_memzero(&new_router, sizeof(nxt_port_t));
+    rt->port_by_type[NXT_PROCESS_ROUTER] = &new_router;
+
+    fd = router_port->pair[1];
+    router_port->pair[1] = -1;
+
+    nxt_port_test_msg_alloc_failures(2);
+
+    nxt_port_process_ready_handler(task, &msg);
+
+    nxt_port_test_msg_alloc_failures(0);
+
+    router_port->pair[1] = fd;
+    rt->port_by_type[NXT_PROCESS_ROUTER] = NULL;
+
+    if (proto->start_failed) {
+        nxt_log_alert(thr->log, "port ready test: a process was killed because "
+                      "its port could not be sent to a former router");
+        goto drain;
+    }
+
+    /* The child of the first case is killed.  A new one for this case. */
+
+    (void) kill(child, SIGKILL);
+    (void) waitpid(child, NULL, 0);
+
+    child = fork();
+    if (child == -1) {
+        nxt_log_alert(thr->log, "port ready test failed to fork the kill "
+                      "target");
+        goto drain;
+    }
+
+    if (child == 0) {
+        for ( ;; ) {
+            pause();
+        }
+
+        _exit(0);
+    }
+
+    proto->isolated_pid = child;
+    proto->start_failed = 0;
+    proto->stream = 0;
+
+    rt->port_by_type[NXT_PROCESS_ROUTER] = router_port;
+
+    ret = nxt_port_ready_test_refused(thr, task, proto, router_port,
+                                      main_port, stream, child);
+
+    rt->port_by_type[NXT_PROCESS_ROUTER] = NULL;
+
+    if (ret == NXT_OK) {
+        child = -1;
+
+        ret = nxt_port_ready_test_refuse(thr, task, router_port, main_port, 0);
+    }
+
+    if (ret == NXT_OK) {
+        ret = nxt_port_ready_test_refuse(thr, task, router_port, main_port, 1);
+    }
+#else
     ret = NXT_OK;
+#endif
 
 drain:
 
@@ -1311,6 +1705,11 @@ drain:
     nxt_work_queue_cache_destroy(&engine.work_queue_cache);
 
 done:
+
+    if (child != -1) {
+        (void) kill(child, SIGKILL);
+        (void) waitpid(child, NULL, 0);
+    }
 
     /*
      * Each port was paired with its process by nxt_process_port_add(),

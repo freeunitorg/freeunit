@@ -2868,8 +2868,11 @@ nxt_conf_json_position(u_char *start, const u_char *pos, nxt_uint_t *line,
 
     symbols = nxt_utf8_length(start, p - start);
 
-    if (symbols != -1) {
-        *line = lines;
-        *column = 1 + symbols;
+    if (symbols == -1) {
+        /* The line is not valid UTF-8: count bytes instead of characters. */
+        symbols = p - start;
     }
+
+    *line = lines;
+    *column = 1 + symbols;
 }

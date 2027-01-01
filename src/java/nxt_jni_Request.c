@@ -38,6 +38,7 @@ static jstring JNICALL nxt_java_Request_getContentType(JNIEnv *env, jclass cls,
     jlong req_ptr);
 static jstring JNICALL nxt_java_Request_getLocalAddr(JNIEnv *env, jclass cls,
     jlong req_ptr);
+static jstring nxt_java_newHost(JNIEnv *env, const char *addr, uint32_t len);
 static jstring JNICALL nxt_java_Request_getLocalName(JNIEnv *env, jclass cls,
     jlong req_ptr);
 static jint JNICALL nxt_java_Request_getLocalPort(JNIEnv *env, jclass cls,
@@ -469,50 +470,47 @@ nxt_java_Request_getLocalAddr(JNIEnv *env, jclass cls, jlong req_ptr)
 }
 
 
+/*
+ * The address is an IPv4 or IPv6 address without a port, or "unix:" and
+ * a path.  The host name of a UNIX domain socket is "unix".
+ */
+
+static jstring
+nxt_java_newHost(JNIEnv *env, const char *addr, uint32_t len)
+{
+    if (len >= 5 && memcmp(addr, "unix:", 5) == 0) {
+        len = 4;
+    }
+
+    return nxt_java_newString(env, addr, len);
+}
+
+
 static jstring JNICALL
 nxt_java_Request_getLocalName(JNIEnv *env, jclass cls, jlong req_ptr)
 {
-    char                *local, *colon;
     nxt_unit_request_t  *r;
 
     r = nxt_jlong2ptr(req_ptr);
 
-    local = nxt_unit_sptr_get(&r->local_addr);
-    colon = memchr(local, ':', r->local_addr_length);
-
-    if (colon == NULL) {
-        colon = local + r->local_addr_length;
-    }
-
-    return nxt_java_newString(env, local, colon - local);
+    return nxt_java_newHost(env, nxt_unit_sptr_get(&r->local_addr),
+                            r->local_addr_length);
 }
 
 
 static jint JNICALL
 nxt_java_Request_getLocalPort(JNIEnv *env, jclass cls, jlong req_ptr)
 {
-    jint                res;
-    char                *local, *colon, tmp;
+    char                *p;
     nxt_unit_request_t  *r;
 
     r = nxt_jlong2ptr(req_ptr);
 
-    local = nxt_unit_sptr_get(&r->local_addr);
-    colon = memchr(local, ':', r->local_addr_length);
+    /* The port of a UNIX domain socket is an empty string, which gives 0. */
 
-    if (colon == NULL) {
-        return 80;
-    }
+    p = nxt_unit_sptr_get(&r->local_port);
 
-    tmp = local[r->local_addr_length];
-
-    local[r->local_addr_length] = '\0';
-
-    res = strtol(colon + 1, NULL, 10);
-
-    local[r->local_addr_length] = tmp;
-
-    return res;
+    return strtol(p, NULL, 10);
 }
 
 
@@ -543,19 +541,12 @@ nxt_java_Request_getRemoteAddr(JNIEnv *env, jclass cls, jlong req_ptr)
 static jstring JNICALL
 nxt_java_Request_getRemoteHost(JNIEnv *env, jclass cls, jlong req_ptr)
 {
-    char                *remote, *colon;
     nxt_unit_request_t  *r;
 
     r = nxt_jlong2ptr(req_ptr);
 
-    remote = nxt_unit_sptr_get(&r->remote);
-    colon = memchr(remote, ':', r->remote_length);
-
-    if (colon == NULL) {
-        colon = remote + r->remote_length;
-    }
-
-    return nxt_java_newString(env, remote, colon - remote);
+    return nxt_java_newHost(env, nxt_unit_sptr_get(&r->remote),
+                            r->remote_length);
 }
 
 
@@ -675,7 +666,10 @@ nxt_java_Request_log(JNIEnv *env, jclass cls, jlong req_info_ptr, jstring msg,
         return;
     }
 
-    nxt_unit_req_log(req, NXT_UNIT_LOG_INFO, "%.*s", msg_len, msg_str);
+    /* "msg_len" is in UTF-16 units, and "msg_str" can be longer. */
+    msg_len = (*env)->GetStringUTFLength(env, msg);
+
+    nxt_unit_req_log(req, NXT_UNIT_LOG_INFO, "%.*s", (int) msg_len, msg_str);
 
     (*env)->ReleaseStringUTFChars(env, msg, msg_str);
 }
@@ -696,7 +690,10 @@ nxt_java_Request_trace(JNIEnv *env, jclass cls, jlong req_info_ptr, jstring msg,
         return;
     }
 
-    nxt_unit_req_debug(req, "%.*s", msg_len, msg_str);
+    /* "msg_len" is in UTF-16 units, and "msg_str" can be longer. */
+    msg_len = (*env)->GetStringUTFLength(env, msg);
+
+    nxt_unit_req_debug(req, "%.*s", (int) msg_len, msg_str);
 
     (*env)->ReleaseStringUTFChars(env, msg, msg_str);
 #endif

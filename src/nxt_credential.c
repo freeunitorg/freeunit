@@ -64,7 +64,7 @@ nxt_credential_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc,
         return NXT_ERROR;
     }
 
-#if (NXT_DEBUG)
+#if (NXT_DEBUG && !NXT_MACOSX)
     {
         u_char      *p, *end;
         nxt_uint_t  i;
@@ -89,7 +89,29 @@ nxt_credential_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc,
 }
 
 
-#if (NXT_HAVE_GETGROUPLIST && !NXT_MACOSX)
+#if (NXT_MACOSX)
+
+/*
+ * MacOSX leaves the groups to initgroups() in the forked process, see
+ * nxt_credential_setgids(): it keeps the group membership of the user which
+ * Open Directory resolves, and setgroups() would turn that off.  The main
+ * process must not ask for groups itself.  With _DARWIN_C_SOURCE, getgroups()
+ * starts a thread, and the Objective-C runtime then aborts a forked process
+ * which loads a framework, such as the discovery of a Homebrew Python module.
+ */
+
+static nxt_int_t
+nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
+    nxt_credential_t *uc)
+{
+    uc->gids = NULL;
+    uc->ngroups = 0;
+
+    return NXT_OK;
+}
+
+
+#elif (NXT_HAVE_GETGROUPLIST)
 
 #define NXT_NGROUPS nxt_min(256, NGROUPS_MAX)
 
@@ -152,31 +174,19 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp,
 #else
 
 /*
- * For operating systems that lack getgrouplist(3) or it's buggy (MacOS),
- * nxt_credential_groups_get() stores an array of groups IDs which should be
- * set by the setgroups() function for a given user.  The initgroups()
- * may block a just forked worker process for some time if LDAP or NDIS+
- * is used, so nxt_credential_groups_get() allows to get worker user groups in
- * main process.  In a nutshell the initgroups() calls getgrouplist()
- * followed by setgroups().  However older Solaris lacks the getgrouplist().
- * Besides getgrouplist() does not allow to query the exact number of
- * groups in some platforms, while NGROUPS_MAX can be quite large (e.g.
- * 65536 on Linux).
+ * For operating systems that lack getgrouplist(3), nxt_credential_groups_get()
+ * stores an array of groups IDs which should be set by the setgroups()
+ * function for a given user.  The initgroups() may block a just forked worker
+ * process for some time if LDAP or NDIS+ is used, so
+ * nxt_credential_groups_get() allows to get worker user groups in main
+ * process.  In a nutshell the initgroups() calls getgrouplist() followed by
+ * setgroups().  However older Solaris lacks the getgrouplist().  Besides
+ * getgrouplist() does not allow to query the exact number of groups in some
+ * platforms, while NGROUPS_MAX can be quite large (e.g. 65536 on Linux).
  * So nxt_credential_groups_get() emulates getgrouplist(): at first the
  * function saves the super-user groups IDs, then calls initgroups() and saves
  * the specified user groups IDs, and then restores the super-user groups IDs.
- * This works at least on Linux, FreeBSD, and Solaris, but does not work
- * on MacOSX, getgroups(2):
- *
- *   To provide compatibility with applications that use getgroups() in
- *   environments where users may be in more than {NGROUPS_MAX} groups,
- *   a variant of getgroups(), obtained when compiling with either the
- *   macros _DARWIN_UNLIMITED_GETGROUPS or _DARWIN_C_SOURCE defined, can
- *   be used that is not limited to {NGROUPS_MAX} groups.  However, this
- *   variant only returns the user's default group access list and not
- *   the group list modified by a call to setgroups(2).
- *
- * For such cases initgroups() is used in worker process as fallback.
+ * This works at least on Linux, FreeBSD, and Solaris.
  */
 
 static nxt_int_t
@@ -194,15 +204,6 @@ nxt_credential_groups_get(nxt_task_t *task, nxt_mp_t *mp, nxt_credential_t *uc)
     }
 
     nxt_debug(task, "getgroups(0, NULL): %d", nsaved);
-
-    if (nsaved > NGROUPS_MAX) {
-        /* MacOSX case. */
-
-        uc->gids = NULL;
-        uc->ngroups = 0;
-
-        return NXT_OK;
-    }
 
     saved = nxt_mp_alloc(mp, nsaved * sizeof(nxt_gid_t));
 
@@ -310,8 +311,13 @@ nxt_credential_setgids(nxt_task_t *task, nxt_credential_t *uc)
 {
     nxt_runtime_t  *rt;
 
+#if (NXT_MACOSX)
+    nxt_debug(task, "user cred set gids: base gid:%d, groups by initgroups()",
+              uc->base_gid);
+#else
     nxt_debug(task, "user cred set gids: base gid:%d, ngroups: %d",
               uc->base_gid, uc->ngroups);
+#endif
 
     rt = task->thread->runtime;
 
@@ -333,6 +339,16 @@ nxt_credential_setgids(nxt_task_t *task, nxt_credential_t *uc)
         return NXT_OK;
     }
 
+#if (NXT_MACOSX)
+
+    if (nxt_slow_path(initgroups(uc->user, uc->base_gid) != 0)) {
+        nxt_alert(task, "initgroups(%s, %d) failed %E", uc->user,
+                  uc->base_gid, nxt_errno);
+        return NXT_ERROR;
+    }
+
+#else
+
     if (nxt_slow_path(uc->ngroups > 0
                       && setgroups(uc->ngroups, uc->gids) != 0)) {
 
@@ -348,6 +364,8 @@ nxt_credential_setgids(nxt_task_t *task, nxt_credential_t *uc)
         nxt_alert(task, "setgroups(%i) failed %E", uc->ngroups, nxt_errno);
         return NXT_ERROR;
     }
+
+#endif
 
     return NXT_OK;
 }

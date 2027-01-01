@@ -219,7 +219,7 @@ extern nxt_app_module_t      nxt_external_module;
 NXT_EXPORT nxt_int_t nxt_unit_default_init(nxt_task_t *task,
     nxt_unit_init_t *init, nxt_common_app_conf_t *conf);
 
-NXT_EXPORT nxt_int_t nxt_app_set_logs(void);
+NXT_EXPORT nxt_int_t nxt_app_set_logs(nxt_process_t *worker);
 
 NXT_EXPORT int nxt_app_thread_attr_init(pthread_attr_t *attr,
     size_t stack_size);

@@ -60,18 +60,6 @@ def test_fd_kinds_unix_autobind_five_hex_only():
     }
 
 
-def test_fd_kinds_non_utf8_bytes(tmp_path):
-    raw = (HEADER + unix_line(5, '/tmp/x\udcff')).encode(
-        'utf-8', 'surrogateescape'
-    )
-    assert b'\xff' in raw
-
-    # same decode as _socket_names() applies to the file bytes
-    text = raw.decode('utf-8', 'backslashreplace')
-
-    assert _parse_socket_table('unix', text) == {'5': 'unix:/tmp/x\\xff'}
-
-
 def test_fd_kinds_socket_names_reads_non_utf8_table(monkeypatch):
     class Fake:
         def __init__(self, path):
@@ -196,3 +184,20 @@ def test_fd_kinds_non_utf8_file_name(tmp_path):
 
     assert kind.endswith('leak-\\xff.bin')
     kind.encode('utf-8')
+
+
+@pytest.mark.skipif(
+    not os.path.isdir('/proc/self/fd'), reason='requires /proc/<pid>/fd'
+)
+def test_fd_kinds_count_of_a_process_which_is_gone(monkeypatch):
+    # With --restart unitd has exited before the descriptor check.  A tool
+    # which cannot select a process, such as the lsof of busybox, must not
+    # be asked about it.
+    monkeypatch.setattr(
+        conftest.subprocess, 'check_output', lambda *a, **k: b'fd\n' * 100
+    )
+
+    pid = os.posix_spawnp('true', ['true'], os.environ)
+    os.waitpid(pid, 0)
+
+    assert conftest._count_fds(str(pid)) == 0

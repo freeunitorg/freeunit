@@ -57,6 +57,10 @@
  *   8. A message that the stopped process never reads must delay this QUIT
  *      only for a limited time.  When the queue is full, the QUIT must be
  *      sent again later.
+ *   9. The millisecond clock wraps, as it does every 49 days.  All waits
+ *      must be as long as usual (#1220): "idle_timeout", the wait for a
+ *      request that needs the idle process, and the waits after the QUIT.
+ *      A process that gets idle at the time 0 must not count as a spare one.
  */
 
 #include <nxt_main.h>
@@ -66,6 +70,13 @@
 #include <nxt_router.h>
 #include <nxt_event_engine.h>
 #include "nxt_tests.h"
+
+
+static nxt_uint_t  nxt_router_idle_quit_test_warnings;
+
+
+static void nxt_cdecl nxt_router_idle_quit_test_log_handler(nxt_uint_t level,
+    nxt_log_t *log, const char *fmt, ...);
 
 
 /* Drain the work queue of the engine. */
@@ -209,12 +220,134 @@ nxt_router_idle_quit_test_process(nxt_task_t *task, nxt_runtime_t *rt,
 }
 
 
+/*
+ * Count the warning that a new process passes "processes": {"max"}.  Pass
+ * every line on to the main log, so that the test output stays readable.
+ */
+
+static void nxt_cdecl
+nxt_router_idle_quit_test_log_handler(nxt_uint_t level, nxt_log_t *log,
+    const char *fmt, ...)
+{
+    u_char   *p;
+    va_list  args;
+    u_char   msg[NXT_MAX_ERROR_STR];
+
+    va_start(args, fmt);
+    p = nxt_vsprintf(msg, msg + NXT_MAX_ERROR_STR - 1, fmt, args);
+    va_end(args);
+
+    *p = '\0';
+
+    if (level == NXT_LOG_WARN
+        && nxt_memstrn(msg, p, "have not exited after a QUIT",
+                       nxt_length("have not exited after a QUIT"))
+           != NULL)
+    {
+        nxt_router_idle_quit_test_warnings++;
+    }
+
+    nxt_log_error(level, &nxt_main_log, "%s", msg);
+}
+
+
+/*
+ * The warning must be logged only when lingering processes make the
+ * application pass "processes": {"max"}.  At the limit, or without lingering
+ * processes, there is nothing to warn about.
+ */
+
+static int
+nxt_router_idle_quit_test_max(nxt_task_t *task)
+{
+    int        failed;
+    nxt_app_t  app;
+    nxt_log_t  log = {
+        NXT_LOG_WARN,
+        0,
+        nxt_router_idle_quit_test_log_handler,
+        NULL,
+        NULL
+    };
+    nxt_log_t  *saved_log;
+
+    failed = 0;
+
+    nxt_memzero(&app, sizeof(nxt_app_t));
+    nxt_str_set(&app.name, "idle-quit-test");
+    app.max_processes = 2;
+
+    saved_log = task->log;
+    task->log = &log;
+
+    /* One running and one lingering process: at the limit, no warning. */
+
+    app.processes = 1;
+    app.lingering_processes = 1;
+    nxt_router_idle_quit_test_warnings = 0;
+    nxt_router_test_app_check_max(task, &app);
+
+    if (nxt_router_idle_quit_test_warnings != 0) {
+        nxt_log_alert(task->log, "router idle quit test: warning at the "
+                      "limit (%ui); expected 0",
+                      nxt_router_idle_quit_test_warnings);
+        failed = 1;
+    }
+
+    /* Three running processes and no lingering one: not this warning. */
+
+    app.processes = 3;
+    app.lingering_processes = 0;
+    nxt_router_idle_quit_test_warnings = 0;
+    nxt_router_test_app_check_max(task, &app);
+
+    if (nxt_router_idle_quit_test_warnings != 0) {
+        nxt_log_alert(task->log, "router idle quit test: warning without a "
+                      "lingering process (%ui); expected 0",
+                      nxt_router_idle_quit_test_warnings);
+        failed = 1;
+    }
+
+    /* Two running and one lingering: the limit is passed. */
+
+    app.processes = 2;
+    app.lingering_processes = 1;
+    nxt_router_idle_quit_test_warnings = 0;
+    nxt_router_test_app_check_max(task, &app);
+
+    if (nxt_router_idle_quit_test_warnings != 1) {
+        nxt_log_alert(task->log, "router idle quit test: warning when the "
+                      "limit is passed (%ui); expected 1",
+                      nxt_router_idle_quit_test_warnings);
+        failed = 1;
+    }
+
+    /* The next start says nothing new. */
+
+    app.processes = 3;
+    nxt_router_idle_quit_test_warnings = 0;
+    nxt_router_test_app_check_max(task, &app);
+
+    if (nxt_router_idle_quit_test_warnings != 0) {
+        nxt_log_alert(task->log, "router idle quit test: the warning was "
+                      "repeated (%ui); expected 0",
+                      nxt_router_idle_quit_test_warnings);
+        failed = 1;
+    }
+
+    task->log = saved_log;
+
+    return failed;
+}
+
+
 /* Check the counters of the application and the QUITs of the port, if any. */
 
 static int
 nxt_router_idle_quit_test_check(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, const char *step, nxt_uint_t processes,
-    nxt_uint_t readers, nxt_uint_t starts, nxt_uint_t quits)
+    nxt_uint_t lingering, nxt_uint_t readers, nxt_uint_t starts,
+    nxt_uint_t quits)
 {
     nxt_uint_t  n;
     nxt_bool_t  graceful;
@@ -222,6 +355,7 @@ nxt_router_idle_quit_test_check(nxt_task_t *task, nxt_app_t *app,
     n = (port != NULL) ? nxt_router_idle_quit_test_quits(port, &graceful) : 0;
 
     if (app->processes == processes
+        && app->lingering_processes == lingering
         && app->port_hash_count == readers
         && nxt_router_test_app_starts == starts
         && n == quits)
@@ -229,11 +363,12 @@ nxt_router_idle_quit_test_check(nxt_task_t *task, nxt_app_t *app,
         return 0;
     }
 
-    nxt_alert(task, "router idle quit test: step %s: processes %uA, readers "
-              "%uA, starts %ui, QUIT messages %ui; expected %ui, %ui, %ui, "
-              "%ui", step, app->processes, app->port_hash_count,
-              nxt_router_test_app_starts, n, processes, readers, starts,
-              quits);
+    nxt_alert(task, "router idle quit test: step %s: processes %uA, "
+              "lingering %uA, readers %uA, starts %ui, QUIT messages %ui; "
+              "expected %ui, %ui, %ui, %ui, %ui", step, app->processes,
+              app->lingering_processes, app->port_hash_count,
+              nxt_router_test_app_starts, n, processes, lingering, readers,
+              starts, quits);
 
     return 1;
 }
@@ -269,20 +404,21 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
     nxt_router_test_adjust_idle_timer(task, app);
 
     failed = nxt_router_idle_quit_test_check(task, app, ports[0],
-                                             "6, at once", 1, 2, 0, 0);
+                                             "6, at once", 1, 0, 2, 0, 0);
 
     timers->now += NXT_ROUTER_IDLE_REQ_WAIT;
 
     nxt_router_test_adjust_idle_timer(task, app);
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
-                                              "6, after the wait", 0, 0, 1, 1);
+                                              "6, after the wait",
+                                              0, 1, 0, 1, 1);
 
     nxt_process_close_ports(task, process);
 
     failed |= nxt_router_idle_quit_test_check(task, app, NULL,
                                               "6, after REMOVE_PID",
-                                              0, 0, 1, 0);
+                                              0, 0, 0, 1, 0);
 
     /* 7. */
 
@@ -308,14 +444,15 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
     nxt_router_test_adjust_idle_timer(task, app);
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
-                                              "7, too early", 1, 2, 0, 1);
+                                              "7, too early", 1, 0, 2, 0, 1);
 
     timers->now += NXT_ROUTER_IDLE_REQ_WAIT;
 
     nxt_router_test_adjust_idle_timer(task, app);
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
-                                              "7, after the wait", 0, 1, 1, 1);
+                                              "7, after the wait",
+                                              0, 1, 1, 1, 1);
 
     nxt_port_inc_use(ports[1]);
 
@@ -324,7 +461,7 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
                                               "7, after the response",
-                                              0, 0, 1, 1);
+                                              0, 1, 0, 1, 1);
 
     /* As nxt_router_app_abandon() marks it. */
     ports[0]->detached = 1;
@@ -343,7 +480,7 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
                                               "7, unread message",
-                                              0, 0, 1, 1);
+                                              0, 1, 0, 1, 1);
 
     timers->now += NXT_ROUTER_IDLE_QUIT_WAIT;
 
@@ -351,9 +488,10 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
     nxt_router_test_adjust_idle_timer(task, app);
 
     failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
-                                              "7, main port", 0, 0, 1, 2);
+                                              "7, main port", 0, 1, 0, 1, 2);
     failed |= nxt_router_idle_quit_test_check(task, app, ports[1],
-                                              "7, other port", 0, 0, 1, 1);
+                                              "7, other port",
+                                              0, 1, 0, 1, 1);
 
     (void) nxt_router_idle_quit_test_quits(ports[1], &graceful);
 
@@ -372,7 +510,7 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
 
     failed |= nxt_router_idle_quit_test_check(task, app, NULL,
                                               "7, after REMOVE_PID",
-                                              0, 0, 1, 0);
+                                              0, 0, 0, 1, 0);
 
     /* 8. */
 
@@ -441,6 +579,223 @@ nxt_router_idle_quit_test_slot(nxt_task_t *task, nxt_runtime_t *rt,
 }
 
 
+/* Check when the idle timer looks again. */
+
+static int
+nxt_router_idle_quit_test_delay(nxt_task_t *task, nxt_event_engine_t *engine,
+    const char *step, nxt_msec_t expected)
+{
+    nxt_msec_t  delay;
+
+    delay = nxt_timer_find(engine);
+
+    if (delay == expected) {
+        return 0;
+    }
+
+    nxt_alert(task, "router idle quit test: step %s: the timer looks again "
+              "in %M ms; expected %M", step, delay, expected);
+
+    return 1;
+}
+
+
+/* Step 9. */
+
+static int
+nxt_router_idle_quit_test_wrap(nxt_task_t *task, nxt_runtime_t *rt,
+    nxt_app_t *app, nxt_event_engine_t *engine)
+{
+    int               failed;
+    nxt_port_t        *ports[2], *idle_ports[2];
+    nxt_timers_t      *timers;
+    nxt_process_t     *process, *idle;
+    nxt_queue_link_t  waiting;
+
+    timers = &engine->timers;
+
+    /* "idle_timeout" is over 10 seconds after the wrap. */
+
+    app->idle_timeout = 15000;
+    timers->now = (nxt_msec_t) -5000;
+
+    process = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 6,
+                                                ports);
+    if (nxt_slow_path(process == NULL)) {
+        return 1;
+    }
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed = nxt_router_idle_quit_test_check(task, app, ports[0],
+                                             "9, before wrap", 1, 0, 2, 0, 0);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, before wrap",
+                                              15000);
+
+    timers->now += 14999;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, after the wrap",
+                                              1, 0, 2, 0, 0);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, after the wrap",
+                                              1);
+
+    timers->now += 1;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, idle_timeout",
+                                              1, 0, 2, 0, 1);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, idle_timeout",
+                                              100);
+
+    nxt_process_close_ports(task, process);
+
+    /* The largest "idle_timeout", and a clock of another engine ahead. */
+
+    app->idle_timeout = NXT_ROUTER_IDLE_TIMEOUT_MAX;
+
+    process = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 9,
+                                                ports);
+    if (nxt_slow_path(process == NULL)) {
+        return 1;
+    }
+
+    ports[0]->idle_start = timers->now + 1000;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, the largest",
+                                              1, 0, 2, 0, 0);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, the largest",
+                                              app->idle_timeout);
+
+    /* A request waits when the timeout ends, and nobody takes it. */
+
+    timers->now = ports[0]->idle_start + app->idle_timeout;
+    nxt_queue_insert_tail(&app->ack_waiting_req, &waiting);
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, its end", 1, 0, 2, 0, 0);
+
+    timers->now += NXT_ROUTER_IDLE_REQ_WAIT;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    nxt_queue_remove(&waiting);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, after its end",
+                                              0, 1, 0, 0, 1);
+
+    nxt_process_close_ports(task, process);
+
+    /* A request waits, and the process has not taken it yet. */
+
+    app->idle_timeout = 0;
+    timers->now = (nxt_msec_t) -1000;
+
+    process = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 7,
+                                                ports);
+    if (nxt_slow_path(process == NULL)) {
+        return 1;
+    }
+
+    nxt_queue_insert_tail(&app->ack_waiting_req, &waiting);
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    nxt_queue_remove(&waiting);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, request waits",
+                                              1, 0, 2, 0, 0);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, request waits",
+                                              100);
+
+    /* The QUIT is sent, and the process exits after the wrap. */
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    timers->now += NXT_ROUTER_IDLE_QUIT_WAIT - 1;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, after the QUIT",
+                                              1, 0, 2, 0, 1);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, after the QUIT",
+                                              100);
+
+    timers->now += 1;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_check(task, app, ports[0],
+                                              "9, the slot", 0, 1, 0, 0, 1);
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, the slot",
+                                              NXT_ROUTER_IDLE_QUIT_LOOK);
+
+    /* With an idle process beside it, the timer takes the sooner time. */
+
+    ports[0]->idle_start = timers->now;
+    app->idle_timeout = 15000;
+
+    idle = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 10,
+                                             idle_ports);
+    if (nxt_slow_path(idle == NULL)) {
+        return 1;
+    }
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, two processes",
+                                              NXT_ROUTER_IDLE_QUIT_LOOK);
+
+    app->idle_timeout = 500;
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    failed |= nxt_router_idle_quit_test_delay(task, engine, "9, idle first",
+                                              500);
+
+    app->idle_timeout = 0;
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    nxt_process_close_ports(task, idle);
+
+    nxt_process_close_ports(task, process);
+
+    /* The time 0. */
+
+    timers->now = 0;
+
+    process = nxt_router_idle_quit_test_process(task, rt, app, nxt_pid + 8,
+                                                ports);
+    if (nxt_slow_path(process == NULL)) {
+        return 1;
+    }
+
+    if (nxt_queue_is_empty(&app->idle_ports) || ports[0]->idle_start == 0) {
+        nxt_alert(task, "router idle quit test: step 9: an idle process "
+                  "counts as a spare one at the time 0");
+        failed = 1;
+    }
+
+    nxt_router_test_adjust_idle_timer(task, app);
+
+    nxt_process_close_ports(task, process);
+
+    return failed;
+}
+
+
 static int
 nxt_router_idle_quit_test_run(void *data)
 {
@@ -468,6 +823,8 @@ nxt_router_idle_quit_test_run(void *data)
 
     task = thr->task;
     task->thread = thr;
+
+    failed = nxt_router_idle_quit_test_max(task);
 
     mp = nxt_mp_create(1024, 128, 256, 32);
     if (nxt_slow_path(mp == NULL)) {
@@ -785,6 +1142,7 @@ nxt_router_idle_quit_test_run(void *data)
     nxt_process_close_ports(task, process);
 
     if (app->processes != 0
+        || app->lingering_processes != 0
         || app->port_hash_count != 0
         || app->pending_processes != 1
         || nxt_router_test_app_starts != 1
@@ -793,10 +1151,11 @@ nxt_router_idle_quit_test_run(void *data)
         || !nxt_queue_is_empty(&process->ports))
     {
         nxt_log_alert(thr->log, "router idle quit test: after REMOVE_PID: "
-                      "processes %uA, readers %uA, pending %uA, starts %ui, "
-                      "app ports empty %d, process ports empty %d; "
-                      "expected 0, 0, 1, 1, 1, 1",
-                      app->processes, app->port_hash_count,
+                      "processes %uA, lingering %uA, readers %uA, "
+                      "pending %uA, starts %ui, app ports empty %d, process "
+                      "ports empty %d; expected 0, 0, 0, 1, 1, 1, 1",
+                      app->processes, app->lingering_processes,
+                      app->port_hash_count,
                       app->pending_processes, nxt_router_test_app_starts,
                       nxt_queue_is_empty(&app->ports),
                       nxt_queue_is_empty(&process->ports));
@@ -928,6 +1287,7 @@ nxt_router_idle_quit_test_run(void *data)
     nxt_router_test_adjust_idle_timer(task, app);
 
     if (app->processes != 0
+        || app->lingering_processes != 1
         || app->port_hash_count != 0
         || main_port->quit_sent != NXT_PORT_QUIT_SLOT_FREE
         || nxt_port_hash_find(&app->port_hash, process->pid, 0) != main_port
@@ -935,10 +1295,11 @@ nxt_router_idle_quit_test_run(void *data)
         || nxt_router_test_app_starts != 1)
     {
         nxt_log_alert(thr->log, "router idle quit test: step 5: after the "
-                      "wait: processes %uA, readers %uA, quit_sent %uA, "
-                      "main port in hash %d, pending %uA, starts %ui; "
-                      "expected 0, 0, 2, 1, 1, 1",
-                      app->processes, app->port_hash_count,
+                      "wait: processes %uA, lingering %uA, readers %uA, "
+                      "quit_sent %uA, main port in hash %d, pending %uA, "
+                      "starts %ui; expected 0, 1, 0, 2, 1, 1, 1",
+                      app->processes, app->lingering_processes,
+                      app->port_hash_count,
                       main_port->quit_sent,
                       nxt_port_hash_find(&app->port_hash, process->pid, 0)
                       == main_port,
@@ -954,20 +1315,23 @@ nxt_router_idle_quit_test_run(void *data)
     nxt_process_close_ports(task, process);
 
     if (app->processes != 0
+        || app->lingering_processes != 0
         || app->port_hash_count != 0
         || nxt_router_test_app_starts != 1
         || !nxt_queue_is_empty(&app->ports))
     {
         nxt_log_alert(thr->log, "router idle quit test: step 5: after "
-                      "REMOVE_PID: processes %uA, readers %uA, starts %ui, "
-                      "app ports empty %d; expected 0, 0, 1, 1",
-                      app->processes, app->port_hash_count,
+                      "REMOVE_PID: processes %uA, lingering %uA, readers "
+                      "%uA, starts %ui, app ports empty %d; expected "
+                      "0, 0, 0, 1, 1", app->processes,
+                      app->lingering_processes, app->port_hash_count,
                       nxt_router_test_app_starts,
                       nxt_queue_is_empty(&app->ports));
         failed = 1;
     }
 
     failed |= nxt_router_idle_quit_test_slot(task, rt, app, &engine.timers);
+    failed |= nxt_router_idle_quit_test_wrap(task, rt, app, &engine);
 
     nxt_router_test_app_start_hold = 0;
 

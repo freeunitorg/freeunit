@@ -245,6 +245,12 @@ nxt_h1p_conn_ws_keepalive(nxt_task_t *task, void *obj, void *data)
         return;
     }
 
+    if (r->ws_app_rest != 0) {
+        /* No frame may go inside the application's one: try again later. */
+        nxt_h1p_conn_ws_keepalive_enable(task, h1p);
+        return;
+    }
+
     out = nxt_http_buf_mem(task, r, 2);
     if (nxt_slow_path(out == NULL)) {
         nxt_http_request_error_handler(task, r, r->proto.any);
@@ -967,6 +973,12 @@ hxt_h1p_send_ws_error(nxt_task_t *task, nxt_http_request_t *r,
 
     nxt_log(task, NXT_LOG_INFO, "websocket error %d: %V", err->code, &desc);
 
+    if (nxt_slow_path(r->ws_app_rest != 0)) {
+        /* The CLOSE would be payload; see nxt_http_websocket_close(). */
+        r->state->error_handler(task, r, r->proto.any);
+        return;
+    }
+
     out = nxt_http_buf_mem(task, r, 2 + sizeof(err->code) + desc.length);
     if (nxt_slow_path(out == NULL)) {
         nxt_http_request_error_handler(task, r, r->proto.any);
@@ -1048,9 +1060,12 @@ nxt_h1p_conn_ws_pong(nxt_task_t *task, void *obj, void *data)
      * It keeps the PONG for the most recent PING in a buffer that the next
      * PING overwrites, and queues it when the queued PONG is sent.  The
      * router then keeps at most two PONGs for a connection.
+     *
+     * A PONG also waits while a frame of the application's is only partly
+     * forwarded: the client would read it as that frame's payload.
      */
 
-    deferred = h1p->websocket_pong_queued;
+    deferred = h1p->websocket_pong_queued || r->ws_app_rest != 0;
 
     if (deferred) {
         out = h1p->websocket_pong_next;
@@ -1123,16 +1138,52 @@ nxt_h1p_conn_ws_pong_send(nxt_task_t *task, nxt_http_request_t *r,
 
 
 /*
+ * Queue the PONG that waits, if there is one and nothing holds it back.  Do
+ * not queue it when the request is closed or failed, or when a CLOSE or its
+ * last buffer is sent: no frame can follow them.
+ */
+
+void
+nxt_h1p_websocket_pong_next(nxt_task_t *task, nxt_http_request_t *r)
+{
+    nxt_buf_t      *out;
+    nxt_h1proto_t  *h1p;
+
+    h1p = r->proto.h1;
+
+    if (h1p == NULL || h1p->websocket_pong_queued || r->ws_app_rest != 0) {
+        return;
+    }
+
+    out = h1p->websocket_pong_next;
+
+    if (out == NULL) {
+        return;
+    }
+
+    h1p->websocket_pong_next = NULL;
+
+    if (r->error || r->ws_closed || r->last == NULL || h1p->conn->closing) {
+        nxt_mp_free(r->mem_pool, out);
+        return;
+    }
+
+    /* The completion handler releases the pool. */
+    nxt_mp_retain(r->mem_pool);
+
+    nxt_h1p_conn_ws_pong_send(task, r, out);
+}
+
+
+/*
  * The queued PONG is sent, or it is discarded.  If a PING came in the
- * meantime, queue the PONG for the most recent PING now.  Do not queue it
- * when the request is closed or failed, or when its last buffer is sent:
- * no frame can follow the last buffer.
+ * meantime, queue the PONG for the most recent PING now.
  */
 
 static void
 nxt_h1p_conn_ws_pong_sent(nxt_task_t *task, void *obj, void *data)
 {
-    nxt_buf_t           *b, *next, *out;
+    nxt_buf_t           *b, *next;
     nxt_h1proto_t       *h1p;
     nxt_http_request_t  *r;
 
@@ -1146,20 +1197,7 @@ nxt_h1p_conn_ws_pong_sent(nxt_task_t *task, void *obj, void *data)
     if (h1p != NULL) {
         h1p->websocket_pong_queued = 0;
 
-        out = h1p->websocket_pong_next;
-        h1p->websocket_pong_next = NULL;
-
-        if (out != NULL) {
-            if (r->error || r->last == NULL || h1p->conn->closing) {
-                nxt_mp_free(r->mem_pool, out);
-
-            } else {
-                /* The completion handler releases the pool. */
-                nxt_mp_retain(r->mem_pool);
-
-                nxt_h1p_conn_ws_pong_send(task, r, out);
-            }
-        }
+        nxt_h1p_websocket_pong_next(task, r);
     }
 
     /* The pool can be freed with the last release, and r with it. */
