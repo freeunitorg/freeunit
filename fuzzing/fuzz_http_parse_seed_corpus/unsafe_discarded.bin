@@ -1,0 +1,5 @@
+GET / HTTP/1.1
+Host: a
+X_a: 1
+X-B.c: 2
+
