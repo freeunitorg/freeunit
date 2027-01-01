@@ -81,6 +81,12 @@ to 7200.
 
 <change type="bugfix">
 <para>
+a unitd process could block in a send to another unitd process.
+</para>
+</change>
+
+<change type="bugfix">
+<para>
 a "wasm" application whose "module" is a directory crashed at start; it is now
 refused with an error.  An "access.filesystem" directory that cannot be opened
 is now logged.

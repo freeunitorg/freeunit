@@ -51,6 +51,9 @@ typedef struct {
 #define NXT_PORT_RETRY_MIN_DELAY  1
 #define NXT_PORT_RETRY_MAX_DELAY  32
 
+/* The delay of nxt_port_socket_flush() in a shortage, in nanoseconds. */
+#define NXT_PORT_FLUSH_DELAY      1000000
+
 
 static uint8_t nxt_port_enqueue_buf(nxt_task_t *task, nxt_port_msg_t *pm,
     void *qbuf, nxt_buf_t *b);
@@ -820,7 +823,8 @@ nxt_port_msg_reserve(const nxt_port_send_msg_t *m)
 /*
  * Nothing sends the messages of a closed port any more.  The static ones are
  * given back.  A process also inherits them with the port at fork(): it gives
- * them back if it closes that port, and else they stay taken there.
+ * them back if it closes that port, and nxt_port_child_reset() does if it
+ * keeps the port.
  *
  * An application port in the router is not closed here, because another engine
  * can be writing to it.  It has a queue, so it does not take a static message.
@@ -1935,6 +1939,83 @@ nxt_port_write_handler(nxt_task_t *task, void *obj, void *data)
     }
 
     (void) nxt_port_write_msgs(task, obj, data, NULL);
+}
+
+
+/*
+ * For a port that a forked child keeps.  The messages that wait there are the
+ * parent's, and the parent sends them.  The event is in the parent's set, so
+ * its state is wrong for the set that the child makes.  The child starts with
+ * an idle port, and its engine is still marked as inherited here.
+ */
+
+void
+nxt_port_child_reset(nxt_task_t *task, nxt_port_t *port)
+{
+    if (port->engine == NULL || port->pair[1] == -1) {
+        return;
+    }
+
+    nxt_port_release_reserved_msgs(task, port);
+
+    nxt_atomic_store(&port->announce, 0);
+
+    (void) nxt_fd_event_forget(port->engine, &port->socket);
+
+    /* A port which the parent reads is only written here. */
+    port->socket.read_ready = 0;
+
+    nxt_port_write_enable(task, port);
+}
+
+
+/*
+ * Sends the messages that wait on the port, and waits for room in the socket
+ * if there is none.  It is for a process that leaves its event loop for good:
+ * nothing sends them after that.  It runs on port->engine.  The peer must not
+ * wait for this process in its turn.
+ */
+
+nxt_int_t
+nxt_port_socket_flush(nxt_task_t *task, nxt_port_t *port)
+{
+    int            n;
+    nxt_bool_t     failed;
+    struct pollfd  pfd;
+
+    while (nxt_port_msg_first(port) != NULL) {
+
+        pfd.fd = port->socket.fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+
+        n = poll(&pfd, 1, -1);
+
+        if (nxt_slow_path(n == -1)) {
+            if (nxt_errno == NXT_EINTR) {
+                continue;
+            }
+
+            nxt_alert(task, "poll(%d) failed %E", port->socket.fd, nxt_errno);
+            return NXT_ERROR;
+        }
+
+        port->socket.write_ready = 1;
+
+        (void) nxt_port_write_msgs(task, &port->socket, NULL, &failed);
+
+        if (nxt_slow_path(failed)) {
+            /* The error handler drops the messages, if it still runs. */
+            return NXT_ERROR;
+        }
+
+        if (port->socket.error != 0 && port->socket.error != NXT_EAGAIN) {
+            /* poll() does not see that the kernel has no memory. */
+            nxt_nanosleep(NXT_PORT_FLUSH_DELAY);
+        }
+    }
+
+    return NXT_OK;
 }
 
 
