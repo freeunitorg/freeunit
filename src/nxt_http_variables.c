@@ -515,7 +515,7 @@ nxt_http_var_body_bytes_sent(nxt_task_t *task, nxt_str_t *str, void *ctx,
         return NXT_ERROR;
     }
 
-    bytes = nxt_http_proto[r->protocol].body_bytes_sent(task, r->proto);
+    bytes = nxt_http_proto[r->protocol]->body_bytes_sent(task, r->proto);
 
     p = nxt_sprintf(str->start, str->start + NXT_OFF_T_LEN, "%O", bytes);
 
@@ -602,7 +602,7 @@ nxt_http_var_response_connection(nxt_task_t *task, nxt_str_t *str, void *ctx,
         conn = 2;
 
     } else {
-        conn = nxt_http_proto[r->protocol].resp_connection(task, r->proto);
+        conn = nxt_http_proto[r->protocol]->resp_connection(task, r->proto);
     }
 
     if (conn >= 0) {
@@ -660,7 +660,7 @@ nxt_http_var_response_transfer_encoding(nxt_task_t *task, nxt_str_t *str,
 
     r = ctx;
 
-    if (nxt_http_proto[r->protocol].resp_chunked(task, r->proto)) {
+    if (nxt_http_proto[r->protocol]->resp_chunked(task, r->proto)) {
         nxt_str_set(str, "chunked");
 
     } else {

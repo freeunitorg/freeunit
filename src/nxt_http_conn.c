@@ -85,13 +85,33 @@ nxt_http_conn_tls_start(nxt_task_t *task, nxt_conn_t *c)
 
 
 /*
- * The choice of the protocol for a connection.  There is only HTTP/1 now;
- * the result of ALPN belongs here.
+ * The choice of the protocol for a connection: the result of ALPN.  Without
+ * TLS, without ALPN, and before the handshake it is HTTP/1.
  */
 
 nxt_inline nxt_http_protocol_t
 nxt_http_conn_protocol(nxt_conn_t *c)
 {
+#if (NXT_TLS)
+    nxt_str_t            name;
+    nxt_uint_t           i;
+    const nxt_tls_lib_t  *lib;
+
+    if (c->u.tls != NULL) {
+        lib = c->socket.task->thread->runtime->tls;
+
+        if (lib->conn_alpn(c, &name)) {
+            for (i = 0; i < NXT_HTTP_PROTO_MAX; i++) {
+                if (nxt_http_proto[i] != NULL
+                    && nxt_strstr_eq(&name, &nxt_http_proto[i]->alpn))
+                {
+                    return i;
+                }
+            }
+        }
+    }
+#endif
+
     return NXT_HTTP_PROTO_H1;
 }
 
@@ -104,7 +124,7 @@ nxt_http_conn_protocol(nxt_conn_t *c)
 static void
 nxt_http_conn_start(nxt_task_t *task, nxt_conn_t *c)
 {
-    nxt_http_proto[nxt_http_conn_protocol(c)].conn_start(task, c);
+    nxt_http_proto[nxt_http_conn_protocol(c)]->conn_start(task, c);
 }
 
 
@@ -370,7 +390,7 @@ nxt_http_conn_idle_close(nxt_task_t *task, void *obj, void *data)
 {
     nxt_debug(task, "http conn idle close");
 
-    nxt_http_proto[nxt_http_conn_protocol(obj)].conn_idle_close(task, obj);
+    nxt_http_proto[nxt_http_conn_protocol(obj)]->conn_idle_close(task, obj);
 }
 
 
@@ -387,7 +407,7 @@ nxt_http_conn_idle_timeout(nxt_task_t *task, void *obj, void *data)
     c = nxt_read_timer_conn(timer);
     c->block_read = 1;
 
-    nxt_http_proto[nxt_http_conn_protocol(c)].conn_idle_close(task, c);
+    nxt_http_proto[nxt_http_conn_protocol(c)]->conn_idle_close(task, c);
 }
 
 #endif
@@ -495,4 +515,19 @@ nxt_http_conn_free(nxt_task_t *task, void *obj, void *data)
     nxt_conn_free(task, c);
 
     nxt_router_listen_event_release(&engine->task, lev, NULL);
+}
+
+
+void
+nxt_http_conns_drain(nxt_task_t *task, nxt_event_engine_t *engine)
+{
+    nxt_uint_t  i;
+
+    for (i = 0; i < NXT_HTTP_PROTO_MAX; i++) {
+        if (nxt_http_proto[i] != NULL
+            && nxt_http_proto[i]->conns_drain != NULL)
+        {
+            nxt_http_proto[i]->conns_drain(task, engine);
+        }
+    }
 }

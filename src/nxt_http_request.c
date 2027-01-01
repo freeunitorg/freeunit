@@ -92,34 +92,68 @@ nxt_time_string_t  nxt_http_date_cache = {
 };
 
 
-#if (NXT_HAVE_HTTP1_MODULE)
-nxt_http_proto_table_t  nxt_http_proto[3];
+const nxt_http_proto_table_t *NXT_HTTP_PROTO_CONST
+    nxt_http_proto[NXT_HTTP_PROTO_MAX] =
+{
+#if !(NXT_HAVE_HTTP1_MODULE)
+    [NXT_HTTP_PROTO_H1] = &nxt_h1p_lib.table,
+#endif
+#if (NXT_HAVE_NGHTTP2 && !NXT_HAVE_H2_MODULE)
+    [NXT_HTTP_PROTO_H2] = &nxt_h2p_lib.table,
+#endif
+};
+
+
+#if (NXT_HAVE_HTTP_MODULE)
+
+static nxt_int_t
+nxt_http_proto_load(nxt_task_t *task, const char *file, const char *kind)
+{
+    const nxt_http_proto_lib_t  *lib;
+
+    lib = nxt_http_module_load(task, file, kind);
+
+    if (nxt_slow_path(lib == NULL)) {
+        return NXT_ERROR;
+    }
+
+    if (nxt_slow_path(lib->init(task) != NXT_OK)) {
+        nxt_alert(task, "the %s failed to initialize", kind);
+        return NXT_ERROR;
+    }
+
+    nxt_http_proto[lib->protocol] = &lib->table;
+
+    return NXT_OK;
+}
+
 #endif
 
 
 nxt_int_t
 nxt_http_init(nxt_task_t *task)
 {
-#if (NXT_HAVE_HTTP1_MODULE)
-    const nxt_http_proto_lib_t  *lib;
-
-    lib = nxt_http_module_load(task);
-
-    if (lib != NULL && lib->init(task) == NXT_OK) {
-        nxt_http_proto[lib->protocol] = lib->table;
-
-    } else {
-        /* Without a module the router runs on and opens no listener. */
-
-        if (lib != NULL) {
-            nxt_alert(task, "the HTTP/1 module failed to initialize");
-        }
-
-        task->thread->runtime->http1_missing = 1;
+    if (nxt_slow_path(nxt_http_stream_init(task) != NXT_OK)) {
+        return NXT_ERROR;
     }
 
+#if (NXT_HAVE_HTTP1_MODULE)
+    /* Without the module the router runs on and opens no listener. */
+    if (nxt_http_proto_load(task, "http1", "HTTP/1 module") != NXT_OK) {
+        task->thread->runtime->http1_missing = 1;
+    }
 #else
-    if (nxt_slow_path(nxt_h1p_init(task) != NXT_OK)) {
+    if (nxt_slow_path(nxt_h1p_lib.init(task) != NXT_OK)) {
+        return NXT_ERROR;
+    }
+#endif
+
+    /* If this module is missing, ALPN does not offer the protocol. */
+
+#if (NXT_HAVE_H2_MODULE)
+    (void) nxt_http_proto_load(task, "http2", "HTTP/2 module");
+#elif (NXT_HAVE_NGHTTP2)
+    if (nxt_slow_path(nxt_h2p_lib.init(task) != NXT_OK)) {
         return NXT_ERROR;
     }
 #endif
@@ -617,7 +651,10 @@ nxt_http_request_chunked_transform(nxt_http_request_t *r)
     u_char            *p, *end;
     nxt_http_field_t  *f;
 
-    r->chunked_field->skip = 1;
+    /* HTTP/2 and HTTP/3 have no "Transfer-Encoding" field. */
+    if (r->chunked_field != NULL) {
+        r->chunked_field->skip = 1;
+    }
 
     size = r->body->file_end;
 
@@ -741,7 +778,7 @@ static void
 nxt_http_request_proto_info(nxt_task_t *task, nxt_http_request_t *r)
 {
     if (nxt_fast_path(r->proto.any != NULL)) {
-        nxt_http_proto[r->protocol].local_addr(task, r);
+        nxt_http_proto[r->protocol]->local_addr(task, r);
     }
 }
 
@@ -750,7 +787,7 @@ void
 nxt_http_request_read_body(nxt_task_t *task, nxt_http_request_t *r)
 {
     if (nxt_fast_path(r->proto.any != NULL)) {
-        nxt_http_proto[r->protocol].body_read(task, r);
+        nxt_http_proto[r->protocol]->body_read(task, r);
     }
 }
 
@@ -977,7 +1014,7 @@ nxt_http_request_header_send(nxt_task_t *task, nxt_http_request_t *r,
     }
 
     if (nxt_fast_path(r->proto.any != NULL)) {
-        nxt_http_proto[r->protocol].header_send(task, r, body_handler, data);
+        nxt_http_proto[r->protocol]->header_send(task, r, body_handler, data);
     }
 
     return;
@@ -993,7 +1030,7 @@ nxt_http_request_ws_frame_start(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *ws_frame)
 {
     if (r->proto.any != NULL) {
-        nxt_http_proto[r->protocol].ws_frame_start(task, r, ws_frame);
+        nxt_http_proto[r->protocol]->ws_frame_start(task, r, ws_frame);
     }
 }
 
@@ -1184,7 +1221,7 @@ nxt_http_request_send(nxt_task_t *task, nxt_http_request_t *r, nxt_buf_t *out)
     }
 
     if (nxt_fast_path(r->proto.any != NULL)) {
-        nxt_http_proto[r->protocol].send(task, r, out);
+        nxt_http_proto[r->protocol]->send(task, r, out);
     }
 }
 
@@ -1275,7 +1312,7 @@ nxt_http_request_error_handler(nxt_task_t *task, void *obj, void *data)
     r->error = 1;
 
     if (nxt_fast_path(proto.any != NULL)) {
-        nxt_http_proto[r->protocol].discard(task, r, nxt_http_buf_last(r));
+        nxt_http_proto[r->protocol]->discard(task, r, nxt_http_buf_last(r));
     }
 }
 
@@ -1332,7 +1369,7 @@ nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data)
     if (nxt_fast_path(proto.any != NULL)) {
         protocol = r->protocol;
 
-        nxt_http_proto[protocol].close(task, proto, conf);
+        nxt_http_proto[protocol]->close(task, proto, conf);
 
         nxt_mp_release(r->mem_pool);
     }

@@ -39,7 +39,7 @@ typedef struct nxt_tls_tickets_s      nxt_tls_tickets_t;
  * A backend can be built apart from the core.  Change the version when
  * the table changes.
  */
-#define NXT_TLS_LIB_VERSION       2
+#define NXT_TLS_LIB_VERSION       3
 
 /*
  * The initializer of a uint32_t array that must be equal in a backend and
@@ -94,6 +94,12 @@ typedef struct {
      */
     void                          (*conn_init)(nxt_task_t *task,
                                       nxt_tls_conf_t *conf, nxt_conn_t *c);
+    /*
+     * The protocol that ALPN has chosen from conf->alpn.  Returns 0 if there
+     * is none, also before the end of the handshake.
+     */
+    nxt_bool_t                    (*conn_alpn)(nxt_conn_t *c,
+                                      nxt_str_t *name);
 
     /*
      * A stored bundle, a chain and a key, in PEM.  cert_mem() and cert_fd()
@@ -139,6 +145,12 @@ struct nxt_tls_conf_s {
 
     char                          *ca_certificate;
 
+    /*
+     * The ALPN names that the server accepts, in its order of preference, in
+     * the wire format: a length byte before each name.  Empty for no ALPN.
+     */
+    nxt_str_t                     alpn;
+
     size_t                        buffer_size;
 
     uint8_t                       no_wait_shutdown;  /* 1 bit */
@@ -152,6 +164,8 @@ struct nxt_tls_init_s {
     nxt_conf_value_t              *tickets_conf;
 
     nxt_tls_conf_t                *conf;
+
+    uint8_t                       http2;       /* 1 bit */
 };
 
 

@@ -539,7 +539,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 
 #if (NXT_HAVE_HTTP1_MODULE)
     /* An upgrade calls HTTP/1 through the table. */
-    nxt_http_proto[NXT_HTTP_PROTO_H1] = nxt_h1p_lib.table;
+    nxt_http_proto[NXT_HTTP_PROTO_H1] = &nxt_h1p_lib.table;
 #endif
 
     ret = NXT_ERROR;

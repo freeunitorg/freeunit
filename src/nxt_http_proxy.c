@@ -176,7 +176,7 @@ nxt_http_proxy_upstream_ready(nxt_task_t *task, nxt_upstream_server_t *us)
 
     peer->request->state = &nxt_http_proxy_header_send_state;
 
-    nxt_http_proto[peer->protocol].peer_connect(task, peer);
+    nxt_http_proto[peer->protocol]->peer_connect(task, peer);
 }
 
 
@@ -211,7 +211,7 @@ nxt_http_proxy_header_send(nxt_task_t *task, void *obj, void *data)
     peer = data;
     r->state = &nxt_http_proxy_header_sent_state;
 
-    nxt_http_proto[peer->protocol].peer_header_send(task, peer);
+    nxt_http_proto[peer->protocol]->peer_header_send(task, peer);
 }
 
 
@@ -234,7 +234,7 @@ nxt_http_proxy_header_sent(nxt_task_t *task, void *obj, void *data)
     r->state = &nxt_http_proxy_header_read_state;
 
     peer->reading = 1;
-    nxt_http_proto[peer->protocol].peer_header_read(task, peer);
+    nxt_http_proto[peer->protocol]->peer_header_read(task, peer);
 }
 
 
@@ -307,7 +307,7 @@ fail:
     nxt_http_request_body_cancel(task, r, out);
 
     if (closed || !peer->closed) {
-        nxt_http_proto[peer->protocol].peer_close(task, peer);
+        nxt_http_proto[peer->protocol]->peer_close(task, peer);
 
         nxt_mp_release(r->mem_pool);
     }
@@ -346,7 +346,7 @@ nxt_http_proxy_send_body(nxt_task_t *task, void *obj, void *data)
     }
 
     if (closed) {
-        nxt_http_proto[peer->protocol].peer_close(task, peer);
+        nxt_http_proto[peer->protocol]->peer_close(task, peer);
 
         nxt_mp_release(r->mem_pool);
 
@@ -371,7 +371,7 @@ nxt_http_proxy_read_body(nxt_task_t *task, nxt_http_request_t *r,
         && peer->num_buffers < r->conf->socket_conf->proxy_buffers)
     {
         peer->reading = 1;
-        nxt_http_proto[peer->protocol].peer_read(task, peer);
+        nxt_http_proto[peer->protocol]->peer_read(task, peer);
     }
 }
 
@@ -551,7 +551,7 @@ nxt_http_proxy_error(nxt_task_t *task, void *obj, void *data)
     peer = r->peer;
 
     if (!peer->closed) {
-        nxt_http_proto[peer->protocol].peer_close(task, peer);
+        nxt_http_proto[peer->protocol]->peer_close(task, peer);
         nxt_mp_release(r->mem_pool);
     }
 
