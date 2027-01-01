@@ -226,12 +226,27 @@ struct nxt_app_s {
      */
     nxt_atomic_t           unaccounted_processes;
 
+    /*
+     * Processes that were told to quit, have not exited, and have given their
+     * slot back: see nxt_router_app_quit_slot_free().  They are not in
+     * ->processes, so only this counter tells that "processes": {"max"} is
+     * passed.
+     */
+    nxt_atomic_t           lingering_processes;
+
+    /* Set once the warning is logged, until ->lingering_processes is zero. */
+    nxt_atomic_t           max_warned;
+
     uint32_t               max_processes;
     uint32_t               spare_processes;
     uint32_t               max_pending_processes;
 
     uint32_t               generation;
     uint32_t               proto_port_requests;
+
+    /* When a replaced worker last got its successor at once. */
+    nxt_msec_t             replace_time;
+    uint8_t                replace_timed;  /* 1 bit */
 
     nxt_msec_t             timeout;
     nxt_msec_t             idle_timeout;
@@ -312,6 +327,14 @@ struct nxt_app_s {
  * not take them, or for a stopped one that does not exit, in ms.
  */
 #define NXT_ROUTER_IDLE_REQ_WAIT   2000
+
+/*
+ * The configuration allows "idle_timeout" up to the limit of nxt_msec_diff(),
+ * 24.8 days.  This is 10 seconds less, so that a process idle for a bit longer,
+ * as requests wait or the timer is late, does not look like one that has just
+ * become idle.
+ */
+#define NXT_ROUTER_IDLE_TIMEOUT_MAX  (NXT_INT32_T_MAX - 10000)
 
 /* How often the idle timer looks at the processes that it stopped, in ms. */
 #define NXT_ROUTER_IDLE_QUIT_LOOK  1000
@@ -554,6 +577,7 @@ struct nxt_router_access_log_s {
 void nxt_router_process_http_request(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_action_t *action);
 void nxt_router_app_port_close(nxt_task_t *task, nxt_port_t *port);
+void nxt_router_app_port_replace(nxt_task_t *task, nxt_port_t *port);
 nxt_int_t nxt_router_application_init(nxt_router_conf_t *rtcf, nxt_mp_t *mp,
     nxt_str_t *name, nxt_str_t *target, nxt_http_action_t *action);
 void nxt_router_listen_event_release(nxt_task_t *task, nxt_listen_event_t *lev,
@@ -646,6 +670,8 @@ void nxt_router_test_listen_socket_release_stale(nxt_task_t *task,
 /* The listen socket create and update jobs, for the stale joint test. */
 void nxt_router_test_listen_socket_create(nxt_task_t *task,
     nxt_joint_job_t *job, nxt_socket_conf_joint_t *joint);
+void nxt_router_test_listen_socket_lost(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg, nxt_sockaddr_t *sa);
 void nxt_router_test_listen_socket_update(nxt_task_t *task,
     nxt_joint_job_t *job, nxt_socket_conf_joint_t *joint);
 
@@ -667,6 +693,7 @@ void nxt_router_test_app_start_failed(nxt_task_t *task, nxt_app_t *app,
 void nxt_router_test_app_resend_post(nxt_task_t *task, nxt_app_t *app);
 void nxt_router_test_app_port_ready(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, uint32_t generation);
+void nxt_router_test_app_check_max(nxt_task_t *task, nxt_app_t *app);
 void nxt_router_test_http_request_error(nxt_task_t *task, void *obj,
     void *data);
 extern nxt_bool_t  nxt_router_test_app_start_hold;

@@ -1342,3 +1342,32 @@ def test_static_compression_tmpdir_full(
         subprocess.check_call(['umount', '-l', temp_dir])
 
     assert get_gzip('/random.css')['status'] == 200, 'next request'
+
+
+@pytest.mark.parametrize('repeats', range(1, 7))
+def test_static_compression_repeated_compressors(repeats):
+    # "compressors" can repeat an encoding, so the index of an entry can be
+    # equal to any small number.  One of these positions was read as "not
+    # enabled"; which one depends on the libraries in the build.
+    compressors = [{"encoding": "deflate"}] * repeats + [{"encoding": "gzip"}]
+
+    assert 'success' in client.conf(
+        compressors, 'settings/http/compression/compressors'
+    )
+
+    def get(accept_encoding):
+        return client.get(
+            url='/big.css',
+            headers={
+                'Host': 'localhost',
+                'Accept-Encoding': accept_encoding,
+                'Connection': 'close',
+            },
+        )
+
+    resp = get('gzip, identity;q=0')
+    assert resp['status'] == 200, 'named'
+    assert resp['headers']['Content-Encoding'] == 'gzip', 'named coding'
+
+    resp = get('gzip;q=0, deflate;q=0, identity;q=0, *')
+    assert resp['headers'].get('Content-Encoding') != 'gzip', 'refused'

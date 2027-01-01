@@ -387,6 +387,59 @@ def test_otel_span_application_type(tmp_path, protocol):
 
 
 @_skipif_no_fake_otlp
+def test_otel_span_application_no_body(tmp_path):
+    """A response without a body also records the application.
+
+    It comes from the application in one message.  The router unlinks the
+    RPC data, and with it the application, before it sends the header.
+    """
+    if not option.available['modules'].get('php'):
+        pytest.skip('no php module')
+
+    port = _get_free_port()
+    dump = str(tmp_path / 'otlp_dump.bin')
+    proc = _run_fake_otlp(port, requests=1, dump=dump)
+    try:
+        # Skips when unit was built without --otel.
+        _configure_or_skip(port)
+
+        conf = _config(_valid_telemetry(port))
+        conf['routes'] = [{"action": {"pass": "applications/redirect"}}]
+        conf['applications'] = {
+            "redirect": {
+                "type": "php",
+                "processes": {"spare": 0},
+                "root": f'{option.test_dir}/php/redirect',
+                "script": "index.php",
+            }
+        }
+        assert 'success' in client.conf(conf)
+
+        for _ in range(150):
+            resp = client.get()
+            if 'traceparent' in _response_headers_lower(resp):
+                break
+            time.sleep(0.1)
+        assert resp['status'] == 302
+
+        try:
+            proc.wait(timeout=EXPORT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pytest.fail('fake_otlp did not receive an exported span')
+
+        with open(dump, 'rb') as f:
+            body = f.read()
+        assert _has_keyed_str_attr(
+            body, b'unit.application.name', b'redirect'
+        ), 'span must carry unit.application.name=redirect'
+        assert _has_keyed_str_attr(
+            body, b'unit.application.type', b'php'
+        ), 'span must carry unit.application.type=php'
+    finally:
+        _kill(proc)
+
+
+@_skipif_no_fake_otlp
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_otel_span_5xx_status(tmp_path, protocol):
     """A 5xx response is still traced and the span records the error status.

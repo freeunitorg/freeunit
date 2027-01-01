@@ -180,11 +180,20 @@ func nxt_go_remove_port(unit *C.nxt_unit_t, ctx *C.nxt_unit_ctx_t,
 	}
 
 	port_registry_.Lock()
-	if port_registry_.m != nil {
-		delete(port_registry_.m, key)
-	}
-
+	old := port_registry_.m[key]
+	delete(port_registry_.m, key)
 	port_registry_.Unlock()
+
+	// Close the socket, so that a goroutine which waits in
+	// nxt_go_port_recv() returns.  A goroutine that ends the last request
+	// can also end the context, while another one waits for the next message
+	// of the context: the read returns, and nxt_unit_run_ctx() ends.
+	// libunit removes the shared port when it stops taking requests.  The
+	// reader of that port must stop too: it would take a request that a
+	// process which exits cannot answer.
+	if old != nil && old.rcv != nil {
+		old.rcv.Close()
+	}
 }
 
 //export nxt_go_port_send
@@ -264,7 +273,7 @@ func nxt_go_port_recv(pid C.int, id C.int, buf unsafe.Pointer, buf_size C.int,
 	p := find_port(key)
 
 	if p == nil {
-		nxt_go_alert("port %d:%d not found", pid, id)
+		// Removed since libunit checked the context, see nxt_go_remove_port().
 		return 0
 	}
 
@@ -300,7 +309,8 @@ func nxt_go_port_recv(pid C.int, id C.int, buf unsafe.Pointer, buf_size C.int,
 
 	if err != nil {
 		if nerr, ok := err.(*net.OpError); ok {
-			if nerr.Err == io.EOF {
+			// Closed by nxt_go_remove_port(): the context has ended.
+			if nerr.Err == io.EOF || nerr.Err == net.ErrClosed {
 				return 0
 			}
 		}

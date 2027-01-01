@@ -137,7 +137,27 @@ struct nxt_port_mmap_handler_s {
     nxt_port_mmap_header_t  *hdr;
     nxt_atomic_t            use_count;
     nxt_fd_t                fd;
+
+    /*
+     * Who has to release each busy chunk of an outgoing segment, NULL for an
+     * incoming one.  It is the address of the buffer, which is even, from the
+     * allocation until the message is sent, and NXT_PORT_MMAP_HOLDER(pid)
+     * after that.  The receiver does not change the word when it releases the
+     * chunk, so the word means something only while the chunk is busy.  The
+     * segment header has no copy: the peers can write it, and libunit does
+     * not have to know about this.
+     */
+    nxt_atomic_t            *holders;
+
+    /*
+     * A process has this segment without the lock of nxt_port_mmap_fd_dup(),
+     * so nobody can tell when its chunks are out of use.  Under the mutex of
+     * the segments.
+     */
+    nxt_bool_t              unlocked;
 };
+
+#define NXT_PORT_MMAP_HOLDER(pid)  (((nxt_atomic_uint_t) (pid) << 1) | 1)
 
 /*
  * Element of nxt_process_t.incoming/outgoing, shared memory segment
@@ -289,24 +309,23 @@ nxt_port_mmap_set_chunk_busy(nxt_free_map_t *m, nxt_chunk_id_t c)
 nxt_inline nxt_bool_t
 nxt_port_mmap_chk_set_chunk_busy(nxt_free_map_t *m, nxt_chunk_id_t c)
 {
-    nxt_free_map_t  *f;
-    nxt_free_map_t  free_val, busy_val;
+    nxt_free_map_t  *f, mask;
 
     f = m + FREE_IDX(c);
+    mask = FREE_MASK(c);
 
-    for ( ;; ) {
-        free_val = nxt_atomic_load(f);
+    /* Do not write to the shared cache line for a chunk that is busy. */
 
-        if ((free_val & FREE_MASK(c)) == 0) {
-            return 0;
-        }
-
-        busy_val = free_val & ~FREE_MASK(c);
-
-        if (nxt_atomic_cmp_set(f, free_val, busy_val) != 0) {
-            return 1;
-        }
+    if ((nxt_atomic_load(f) & mask) == 0) {
+        return 0;
     }
+
+    /*
+     * One atomic operation, not a compare-and-set loop: the peer can write
+     * the map, and each change of another bit would make the loop retry.
+     */
+
+    return (nxt_atomic_fetch_and(f, ~mask) & mask) != 0;
 }
 
 

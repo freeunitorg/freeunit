@@ -690,7 +690,9 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
         if (chr->length > 0) {
             resolve |= RESOLVE_IN_ROOT;
 
-            fname = share->is_const
+            /* share->fname is without the index that is appended above. */
+
+            fname = (share->is_const && fname == ctx->share.start)
                     ? share->fname
                     : nxt_http_static_chroot_match(chr->start, file.name);
 

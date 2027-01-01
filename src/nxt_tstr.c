@@ -116,7 +116,7 @@ nxt_tstr_compile(nxt_tstr_state_t *state, const nxt_str_t *str,
 
         nxt_tstr_str(tstr, &tpl);
 
-        tstr->u.js = nxt_js_add_tpl(state->jcf, &tpl, flags);
+        tstr->u.js = nxt_js_add_tpl(state->jcf, &tpl);
         if (nxt_slow_path(tstr->u.js == NULL)) {
             return NULL;
         }
@@ -265,10 +265,43 @@ nxt_tstr_query_init(nxt_tstr_query_t **query_p, nxt_tstr_state_t *state,
 #if (NXT_HAVE_NJS)
 
 /*
+ * The newline and the trailing NUL are added to the result and not to the text
+ * of the template: in a template such as "`a` ? `b` : `c`" a suffix would
+ * belong to the last operand only.
+ */
+
+static nxt_int_t
+nxt_tstr_js_suffix(nxt_mp_t *mp, nxt_str_t *val, nxt_tstr_flags_t flags)
+{
+    u_char  *p, *start;
+
+    start = nxt_mp_nget(mp, val->length + 2);
+    if (nxt_slow_path(start == NULL)) {
+        return NXT_ERROR;
+    }
+
+    p = nxt_cpymem(start, val->start, val->length);
+
+    if (flags & NXT_TSTR_NEWLINE) {
+        *p++ = '\n';
+    }
+
+    if (flags & NXT_TSTR_STRZ) {
+        *p++ = '\0';
+    }
+
+    val->start = start;
+    val->length = p - start;
+
+    return NXT_OK;
+}
+
+
+/*
  * A JS template produces the whole record, so there is no template text to
  * keep apart from the values -- escape all of it.  The trailing newline is
- * part of that value: nxt_js_add_tpl() appends it inside the generated
- * function, so escaping it too would turn every record into one line.
+ * part of that value: nxt_tstr_js_suffix() has appended it, so escaping it
+ * too would turn every record into one line.
  */
 
 static nxt_int_t
@@ -407,6 +440,13 @@ nxt_tstr_query(nxt_task_t *task, nxt_tstr_query_t *query, nxt_tstr_t *tstr,
 
         if (nxt_slow_path(ret != NXT_OK)) {
             return NXT_ERROR;
+        }
+
+        if (tstr->flags & (NXT_TSTR_NEWLINE | NXT_TSTR_STRZ)) {
+            ret = nxt_tstr_js_suffix(query->cache->var.pool, val, tstr->flags);
+            if (nxt_slow_path(ret != NXT_OK)) {
+                return NXT_ERROR;
+            }
         }
 
         if (tstr->flags & NXT_TSTR_ESCAPE) {

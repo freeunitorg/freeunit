@@ -435,6 +435,14 @@ nxt_pollset_cancel_changes(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
 }
 
 
+void
+nxt_pollset_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
+{
+    nxt_fd_event_hash_delete(ev->task, &engine->u.pollset.fd_hash, ev->fd, 1);
+    nxt_pollset_remove(engine, ev->fd);
+}
+
+
 static nxt_int_t
 nxt_pollset_commit_changes(nxt_event_engine_t *engine)
 {
@@ -530,10 +538,7 @@ nxt_pollset_change_error(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
     nxt_work_queue_add(&engine->fast_work_queue, ev->error_handler,
                        ev->task, ev, ev->data);
 
-    nxt_fd_event_hash_delete(&engine->task, &engine->u.pollset.fd_hash,
-                             ev->fd, 1);
-
-    nxt_pollset_remove(engine, ev->fd);
+    nxt_pollset_fd_delete(engine, ev);
 }
 
 
