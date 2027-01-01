@@ -746,8 +746,8 @@ nxt_port_refuse_new_port(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     }
 
     /*
-     * The router has closed the port of a prototype that it stops.  The port
-     * stays in the runtime until the prototype exits.
+     * A port which the router has closed takes no message.  It can stay in
+     * the runtime for a while.
      */
     if (nxt_slow_path(port->pair[1] == -1)) {
         goto fail;
@@ -1218,13 +1218,11 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
          * PROCESS_CREATED first (nxt_process.c:918) and the
          * prototype sets the state when it handles it
          * (nxt_application.c:769).  Both messages travel the same
-         * socketpair, so READY cannot overtake CREATED.  It can
-         * however be LOST: if that write hits EAGAIN the message is
-         * buffered on the port (nxt_port_socket.c:331-359) and the
-         * worker then enters init->start and never returns to its
-         * loop to flush it, while libunit makes the descriptor
-         * blocking and sends READY regardless.  The record is then
-         * still CREATING here.
+         * socketpair, so READY cannot overtake CREATED: if that write
+         * hits EAGAIN, the worker waits in nxt_port_socket_flush()
+         * before it enters init->start.  It can however be LOST if
+         * the write fails, for lack of memory, and libunit sends
+         * READY regardless.  The record is then still CREATING here.
          *
          * Advancing it is what guarantees the REMOVE_PID that
          * carries the start stream; leaving it at CREATING would
