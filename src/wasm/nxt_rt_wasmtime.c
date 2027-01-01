@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdarg.h>
+#include <sys/stat.h>
 
 #include <wasm.h>
 #include <wasi.h>
@@ -346,6 +347,7 @@ nxt_wasmtime_wasi_init(const nxt_wasm_ctx_t *ctx)
 {
     char                **dir;
     wasi_config_t       *wasi_config;
+    bool                ok;
     wasmtime_error_t    *error;
     nxt_wasmtime_ctx_t  *rt_ctx = &nxt_wasmtime_ctx;
 
@@ -358,14 +360,20 @@ nxt_wasmtime_wasi_init(const nxt_wasm_ctx_t *ctx)
 
     for (dir = ctx->dirs; dir != NULL && *dir != NULL; dir++) {
 #if defined(WASMTIME_VERSION_MAJOR) && (WASMTIME_VERSION_MAJOR >= 48)
-        wasi_config_preopen_dir(wasi_config, *dir, *dir, true);
+        ok = wasi_config_preopen_dir(wasi_config, *dir, *dir, true);
 #elif defined(WASMTIME_VERSION_MAJOR) && (WASMTIME_VERSION_MAJOR >= 27)
-        wasi_config_preopen_dir(wasi_config, *dir, *dir,
+        ok = wasi_config_preopen_dir(wasi_config, *dir, *dir,
                 WASMTIME_WASI_DIR_PERMS_READ|WASMTIME_WASI_DIR_PERMS_WRITE,
                 WASMTIME_WASI_FILE_PERMS_READ|WASMTIME_WASI_FILE_PERMS_WRITE);
 #else
-        wasi_config_preopen_dir(wasi_config, *dir, *dir);
+        ok = wasi_config_preopen_dir(wasi_config, *dir, *dir);
 #endif
+
+        /* Not fatal: the application ran without the directory before. */
+        if (!ok) {
+            nxt_wasmtime_err_msg(NULL, NULL,
+                                 "failed to open directory (%s)", *dir);
+        }
     }
 
     error = wasmtime_context_set_wasi(rt_ctx->ctx, wasi_config);
@@ -518,6 +526,7 @@ nxt_wasmtime_init(nxt_wasm_ctx_t *ctx)
     int                 err;
     FILE                *fp;
     size_t              file_size;
+    struct stat         st;
     wasm_byte_vec_t     wasm;
     wasmtime_error_t    *error;
     nxt_wasmtime_ctx_t  *rt_ctx = &nxt_wasmtime_ctx;
@@ -543,10 +552,17 @@ nxt_wasmtime_init(nxt_wasm_ctx_t *ctx)
                              "error opening file (%s)", ctx->module_path);
         return -1;
     }
-    fseek(fp, 0L, SEEK_END);
-    file_size = ftell(fp);
+    /* ftell() returns LONG_MAX for a directory, so ask for the file type. */
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+        nxt_wasmtime_err_msg(NULL, NULL,
+                             "module is not a regular file (%s)",
+                             ctx->module_path);
+        fclose(fp);
+        return -1;
+    }
+
+    file_size = st.st_size;
     wasm_byte_vec_new_uninitialized(&wasm, file_size);
-    fseek(fp, 0L, SEEK_SET);
     if (fread(wasm.data, file_size, 1, fp) != 1) {
         nxt_wasmtime_err_msg(NULL, NULL, "error loading module");
         fclose(fp);
@@ -564,7 +580,10 @@ nxt_wasmtime_init(nxt_wasm_ctx_t *ctx)
 
     nxt_wasmtime_set_function_imports(ctx);
 
-    nxt_wasmtime_wasi_init(ctx);
+    err = nxt_wasmtime_wasi_init(ctx);
+    if (err) {
+        return -1;
+    }
 
     error = wasmtime_linker_module(rt_ctx->linker, rt_ctx->ctx, "", 0,
                                    rt_ctx->module);
