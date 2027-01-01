@@ -29,6 +29,7 @@ NXT_TLS_MODULE=NO
 NXT_HTTP1_MODULE=NO
 NXT_H2=NO
 NXT_H2_MODULE=NO
+NXT_LIMIT_REQ_MODULE=NO
 
 NXT_ZLIB=NO
 NXT_ZSTD=NO
@@ -124,6 +125,7 @@ do
         --http1-module)                  NXT_HTTP1_MODULE=YES                ;;
         --h2)                            NXT_H2=YES                          ;;
         --h2-module)                     NXT_H2=YES NXT_H2_MODULE=YES        ;;
+        --limit-req-module)              NXT_LIMIT_REQ_MODULE=YES            ;;
 
         --zlib)                          NXT_ZLIB=YES                        ;;
         --zstd)                          NXT_ZSTD=YES                        ;;

@@ -6,6 +6,7 @@
 
 #include <nxt_router.h>
 #include <nxt_http.h>
+#include <nxt_http_limit_req.h>
 #include <nxt_otel.h>
 #include <nxt_checked.h>
 #include <nxt_usdt.h>
@@ -157,6 +158,8 @@ nxt_http_init(nxt_task_t *task)
         return NXT_ERROR;
     }
 #endif
+
+    nxt_http_limit_req_load(task);
 
     return nxt_http_response_hash_init(task);
 }
@@ -432,6 +435,16 @@ nxt_http_request_start(nxt_task_t *task, void *obj, void *data)
         ret = nxt_http_request_forward(task, r, skcf->client_ip);
         if (nxt_slow_path(ret != NXT_OK)) {
             goto fail;
+        }
+    }
+
+    /* After "client_ip": the limit key is the address it gives. */
+
+    if (skcf->router_conf->limit_zones != NULL) {
+        ret = nxt_http_limit_req->headers(task, r);
+        if (ret != NXT_OK) {
+            /* The 429 or the 500 is sent. */
+            return;
         }
     }
 
@@ -731,6 +744,14 @@ nxt_http_request_action_run(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_action_t *action)
 {
     for ( ;; ) {
+        if (action->limit_req != NULL
+            && nxt_http_limit_req->check(task, r, action->limit_req)
+               != NXT_OK)
+        {
+            /* The 429 or the 500 is sent. */
+            return;
+        }
+
         action = action->handler(task, r, action);
 
         if (action == NULL) {

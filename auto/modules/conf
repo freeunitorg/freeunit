@@ -9,7 +9,7 @@ case "$nxt_module" in
        . auto/modules/openssl
    ;;
 
-   http1 | http2)
+   http1 | http2 | limit_req)
        . auto/modules/http_proto
    ;;
 

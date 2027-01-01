@@ -154,14 +154,14 @@
 
 
 /*
- * The functions that only the protocol modules call.  In a build that has
- * all protocols in unitd nothing outside unitd calls them.  And the objects are
+ * The functions that only the protocol and the limit_req modules call.  In a build that has
+ * all of them in unitd nothing outside unitd calls them.  And the objects are
  * compiled with -fPIC, where an exported function can be replaced by one of
  * the same name in another object, so a compiler neither inlines it nor
  * changes its calls inside its own file.
  */
 
-#if (NXT_HAVE_HTTP_MODULE)
+#if (NXT_HAVE_HTTP_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
 
 #define NXT_HTTP_API       NXT_EXPORT
 

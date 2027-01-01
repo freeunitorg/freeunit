@@ -55,9 +55,13 @@ struct nxt_runtime_s {
     uint8_t                batch;
     uint8_t                status;
     uint8_t                is_pid_isolated;
-#if (NXT_HAVE_HTTP1_MODULE)
-    /* The router runs without HTTP/1.  Set in the router and controller. */
+#if (NXT_HAVE_HTTP1_MODULE || NXT_HAVE_LIMIT_REQ_MODULE)
+    /*
+     * The router runs without HTTP/1, or without the request limiter.  Set in
+     * the router and controller.
+     */
     uint8_t                http1_missing;       /* 1 bit */
+    uint8_t                limit_req_missing;   /* 1 bit */
 #endif
     /* See nxt_port_quit_mode_t in nxt_port.h. */
     uint8_t                quit_mode;

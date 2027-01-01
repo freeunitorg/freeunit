@@ -43,6 +43,7 @@ def unit():
     # Without its other modules a build logs alerts of its own.
     instance.copy('*.tls.so')
     instance.copy('http2*.proto.so')
+    instance.copy('*.filter.so')
 
     yield instance
 

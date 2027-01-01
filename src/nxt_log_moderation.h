@@ -43,7 +43,7 @@ typedef struct {
     } while (0)
 
 
-nxt_bool_t nxt_log_moderate_allow(nxt_log_moderation_t *mod);
+NXT_HTTP_API nxt_bool_t nxt_log_moderate_allow(nxt_log_moderation_t *mod);
 
 
 #endif /* _NXT_LOG_MODERATION_H_INCLUDED_ */

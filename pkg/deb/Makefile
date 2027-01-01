@@ -278,16 +278,21 @@ debuild/$(SRCDIR)/debian:
 	done ; \
 	}
 
+# The head of a package's changelog must have the version of the source
+# tarball.  On master changes.xml starts with the entries of the next
+# release, so each changelog is taken from the entry of the "version" file.
 debuild/$(SRCDIR)/debian/changelog: ../../docs/changes.xml | debuild/$(SRCDIR)/debian
 	cd ../../docs && make ../build/unit.deb-changelog
 ifneq ($(DEFAULT_VERSION)$(DEFAULT_RELEASE), $(VERSION)$(RELEASE))
-	cat ../../build/unit.deb-changelog | sed \
+	sed -n '/^unit ($(DEFAULT_VERSION)-/,$$p' \
+		../../build/unit.deb-changelog | sed \
 		-e "s/^unit ($(DEFAULT_VERSION)-$(DEFAULT_RELEASE)~/$(BRAND) ($(VERSION)-$(RELEASE)~/" \
 		-e "s/^unit (/$(BRAND) (/" \
 		-e "s#%%CODENAME%%#$(CODENAME)#g" \
 		> debuild/$(SRCDIR)/debian/changelog
 else
-	cat ../../build/unit.deb-changelog | sed \
+	sed -n '/^unit ($(DEFAULT_VERSION)-/,$$p' \
+		../../build/unit.deb-changelog | sed \
 		-e "s/^unit (/$(BRAND) (/" \
 		-e "s#%%CODENAME%%#$(CODENAME)#g" \
 		> debuild/$(SRCDIR)/debian/changelog
@@ -336,13 +341,15 @@ debuild-%: debuild/$(BRAND)_$(VERSION).orig.tar.gz ../../docs/changes.xml
 	echo '3.0 (quilt)' > $@/$(SRCDIR)/debian/source/format
 	cd ../../docs && make ../build/unit-$(MODULE_SUFFIX_$*).deb-changelog
 ifneq ($(DEFAULT_VERSION)$(DEFAULT_RELEASE), $(VERSION)$(RELEASE))
-	cat ../../build/unit-$(MODULE_SUFFIX_$*).deb-changelog | sed \
+	sed -n '/^unit-$(MODULE_SUFFIX_$*) ($(DEFAULT_VERSION)-/,$$p' \
+		../../build/unit-$(MODULE_SUFFIX_$*).deb-changelog | sed \
 		-e "s/^unit-$(MODULE_SUFFIX_$*) ($(DEFAULT_VERSION)-$(DEFAULT_RELEASE)~/$(BRAND)-$(MODULE_SUFFIX_$*) ($(VERSION)-$(RELEASE)~/" \
 		-e "s/^unit-$(MODULE_SUFFIX_$*) (/$(BRAND)-$(MODULE_SUFFIX_$*) (/" \
 		-e "s#%%CODENAME%%#$(CODENAME)#g" \
 		> $@/$(SRCDIR)/debian/changelog
 else
-	cat ../../build/unit-$(MODULE_SUFFIX_$*).deb-changelog | sed \
+	sed -n '/^unit-$(MODULE_SUFFIX_$*) ($(DEFAULT_VERSION)-/,$$p' \
+		../../build/unit-$(MODULE_SUFFIX_$*).deb-changelog | sed \
 		-e "s/^unit-$(MODULE_SUFFIX_$*) (/$(BRAND)-$(MODULE_SUFFIX_$*) (/" \
 		-e "s#%%CODENAME%%#$(CODENAME)#g" \
 		> $@/$(SRCDIR)/debian/changelog

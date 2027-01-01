@@ -40,6 +40,7 @@ fi
 
 nxt_proto_cflags=
 nxt_proto_libs=
+nxt_proto_suffix=proto
 
 case "$nxt_module" in
 
@@ -68,6 +69,14 @@ case "$nxt_module" in
         nxt_proto_cflags=$NXT_NGHTTP2_CFLAGS
         nxt_proto_libs=$NXT_NGHTTP2_LIBS
         nxt_proto_srcs="src/nxt_h2proto.c"
+    ;;
+
+    limit_req)
+        nxt_proto_name="limit_req"
+        nxt_proto_option=--limit-req-module
+        nxt_proto_enabled=${NXT_LIMIT_REQ_MODULE:-NO}
+        nxt_proto_suffix=filter
+        nxt_proto_srcs="src/nxt_http_limit_req.c src/nxt_limit_zone.c"
     ;;
 
 esac
@@ -116,7 +125,7 @@ if grep "^$nxt_module:" $NXT_MAKEFILE > /dev/null 2>&1; then
 fi
 
 
-$echo " + $nxt_proto_name module: $nxt_module.proto.so"
+$echo " + $nxt_proto_name module: $nxt_module.$nxt_proto_suffix.so"
 
 . auto/cc/deps
 
@@ -152,7 +161,7 @@ END
 done
 
 
-nxt_so=$NXT_BUILD_DIR/lib/unit/modules/$nxt_module.proto.so
+nxt_so=$NXT_BUILD_DIR/lib/unit/modules/$nxt_module.$nxt_proto_suffix.so
 
 cat << END >> $NXT_MAKEFILE
 
@@ -180,7 +189,7 @@ $nxt_module-install: $nxt_module install-check
 uninstall: $nxt_module-uninstall
 
 $nxt_module-uninstall:
-	rm -f \$(DESTDIR)$NXT_MODULESDIR/$nxt_module.proto.so
+	rm -f \$(DESTDIR)$NXT_MODULESDIR/$nxt_module.$nxt_proto_suffix.so
 	@rmdir -p \$(DESTDIR)$NXT_MODULESDIR 2>/dev/null || true
 
 END
