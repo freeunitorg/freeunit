@@ -1,6 +1,7 @@
 import os
 import pwd
 import socket
+import stat
 
 import pytest
 
@@ -42,14 +43,14 @@ def test_controller_body_alloc_failure(skip_alert):
     assert client.conf_get(), 'controller still serves requests'
 
 
-def test_controller_early_close_peer_cred(is_su, skip_alert):
+def test_controller_early_close_peer_cred(request, is_su, skip_alert):
     # Early-teardown coverage for the four nxt_controller_conn_init() failure
     # paths (which also switched from free to close): a peer-credential reject
     # tears the conn down via nxt_controller_conn_close() before the read is
     # armed.  As above, assert Unit closes its side (recv -> EOF) so the
     # free-without-close leak is caught on the early path too.  Needs root
-    # (unitd runs as uid 0) plus a control socket an unprivileged uid can reach;
-    # skips otherwise.
+    # (unitd runs as uid 0) plus a control socket an unprivileged uid can reach.
+    # unitd makes it with mode 0600, so open the mode for this test.
     if not is_su:
         pytest.skip('needs root to create a control-socket uid mismatch')
 
@@ -63,6 +64,10 @@ def test_controller_early_close_peer_cred(is_su, skip_alert):
         pytest.skip('nobody user not found')
 
     results = []
+
+    mode = stat.S_IMODE(os.stat(addr).st_mode)
+    os.chmod(addr, 0o666)
+    request.addfinalizer(lambda: os.chmod(addr, mode))
 
     for _ in range(3):
         rfd, wfd = os.pipe()

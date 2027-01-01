@@ -10,9 +10,10 @@ use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::process::exit;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::p2::add_to_linker_async;
@@ -91,6 +92,23 @@ unsafe extern "C" fn setup(
                     );
                     let mut s = bindings::nxt_string("");
                     bindings::nxt_conf_get_string(value, &mut s);
+                    // Only a stored configuration can have such an entry.
+                    if bindings::nxt_conf_type(value)
+                        != bindings::nxt_conf_type_t_NXT_CONF_STRING
+                            as bindings::nxt_uint_t
+                        || std::slice::from_raw_parts(s.start, s.length)
+                            .contains(&0)
+                    {
+                        (*(*task).log).handler.unwrap()(
+                            bindings::NXT_LOG_WARN as _,
+                            (*task).log,
+                            c"skipped \"filesystem\" entry %ui: \
+                              not a string, or has a null character"
+                                .as_ptr(),
+                            i,
+                        );
+                        continue;
+                    }
                     dirs.push(
                         std::str::from_utf8(std::slice::from_raw_parts(
                             s.start, s.length,
@@ -133,6 +151,8 @@ unsafe extern "C" fn start(
         }
         let mut wasm_init = wasm_init.assume_init();
         wasm_init.callbacks.request_handler = Some(request_handler);
+        wasm_init.callbacks.quit = Some(quit_handler);
+        wasm_init.callbacks.shm_ack_handler = Some(shm_ack_handler);
 
         let unit_ctx = bindings::nxt_unit_init(&mut wasm_init);
         if unit_ctx.is_null() {
@@ -177,12 +197,36 @@ unsafe fn handle_result(
     }
 }
 
+/// Requests that the Tokio threads still hold.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// libunit calls this when the context quits.  With a request in flight the
+/// process ends here.  A graceful quit is completed by the last
+/// `request_done()`, on a Tokio thread, and that does not wake the main
+/// thread out of `nxt_unit_run()`: the process would stay, and serve nothing.
+unsafe extern "C" fn quit_handler(_ctx: *mut bindings::nxt_unit_ctx_t) {
+    if IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        _exit(0);
+    }
+}
+
+/// libunit calls this, on the main thread, when the router has freed shared
+/// memory.  It wakes every response that waits for some.
+unsafe extern "C" fn shm_ack_handler(_ctx: *mut bindings::nxt_unit_ctx_t) {
+    GLOBAL_STATE.get().unwrap().shm_ack.send_modify(|n| *n += 1);
+}
+
+extern "C" {
+    fn _exit(status: c_int) -> !;
+}
+
 unsafe extern "C" fn request_handler(
     info: *mut bindings::nxt_unit_request_info_t,
 ) {
     // Enqueue this request to get processed by the Tokio event loop, and
     // otherwise immediately return.
     let state = GLOBAL_STATE.get().unwrap();
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     state
         .sender
         .blocking_send(NxtRequestInfo {
@@ -204,6 +248,9 @@ struct GlobalState {
     component: ProxyPre<StoreState>,
     global_config: &'static GlobalConfig,
     sender: mpsc::Sender<NxtRequestInfo>,
+    /// Counts the shared memory acks.  See `send_response()` and
+    /// `send_data()`.
+    shm_ack: watch::Sender<u64>,
     /// `None` unless "execution_timeout" is configured, in which case the
     /// engine has epoch interruption on and every store needs a deadline.
     epoch: Option<Epoch>,
@@ -308,6 +355,7 @@ impl GlobalState {
             engine,
             component: proxy,
             sender,
+            shm_ack: watch::channel(0).0,
             global_config,
             epoch,
         })
@@ -337,6 +385,9 @@ impl GlobalState {
             Ok(()) => info.request_done(),
             Err(e) => info.fail(&e),
         }
+
+        // Only after request_done(): the quit it can run must see this one.
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 
     async fn handle_inner(
@@ -434,10 +485,9 @@ impl GlobalState {
 
         // Send the headers/status which will extract the body for the next
         // phase.
-        let body = self.send_response(info, response)?;
+        let body = self.send_response(info, response).await?;
 
-        // Send the body, a blocking operation, over time as it becomes
-        // available.
+        // Send the body over time as it becomes available.
         self.send_response_body(info, body)
             .await
             .context("failed to write response body")?;
@@ -502,21 +552,37 @@ impl GlobalState {
         Ok(Full::new(body.freeze()).map_err(|e| match e {}).boxed())
     }
 
-    fn send_response<T>(
+    async fn send_response<T>(
         &self,
         info: &mut NxtRequestInfo,
         response: http::Response<T>,
     ) -> Result<T> {
-        info.init_response(
-            response.status().as_u16(),
-            response.headers().len().try_into()?,
-            response
-                .headers()
-                .iter()
-                .map(|(k, v)| k.as_str().len() + v.len())
-                .sum::<usize>()
-                .try_into()?,
-        )?;
+        let status = response.status().as_u16();
+        let fields = response.headers().len().try_into()?;
+        let size = response
+            .headers()
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len())
+            .sum::<usize>()
+            .try_into()?;
+
+        // Headers above 1 KB need shared memory.  As in send_data(), wait
+        // for it here, not in libunit.
+        let mut ack = self.shm_ack.subscribe();
+        let mut pause = HEADERS_PAUSE;
+        while !info.try_init_response(status, fields, size)? {
+            wait_shm(&mut ack).await;
+            ack.borrow_and_update();
+            // Try at once: the body writers take what was freed.
+            if info.try_init_response(status, fields, size)? {
+                break;
+            }
+            // An ack does not say that there is room for all of the
+            // headers: pause before the next try, longer each time.
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(SHM_RETRY);
+            ack.borrow_and_update();
+        }
         for (k, v) in response.headers() {
             info.add_field(k.as_str().as_bytes(), v.as_bytes())?;
         }
@@ -541,7 +607,7 @@ impl GlobalState {
             };
             match frame.data_ref() {
                 Some(data) => {
-                    info.response_write(&data)?;
+                    self.send_data(info, data).await?;
                 }
                 None => {
                     // TODO: what to do with trailers?
@@ -549,6 +615,49 @@ impl GlobalState {
             }
         }
     }
+}
+
+impl GlobalState {
+    /// Writes `data` without waiting for shared memory in libunit.
+    ///
+    /// The main thread reads the context port in `nxt_unit_run()`, so a Tokio
+    /// thread must not wait on it too.  `shm_ack_handler()` wakes the writers
+    /// when there is shared memory again.
+    async fn send_data(
+        &self,
+        info: &mut NxtRequestInfo,
+        mut data: &[u8],
+    ) -> Result<()> {
+        let mut ack = self.shm_ack.subscribe();
+
+        while !data.is_empty() {
+            // Before the write, so that an ack that arrives between the
+            // write and the wait is not missed.
+            ack.borrow_and_update();
+
+            let sent = info.response_write_nb(data)?;
+            data = &data[sent..];
+
+            if sent == 0 {
+                wait_shm(&mut ack).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The longest wait for a shared memory ack before the write is tried again.
+const SHM_RETRY: Duration = Duration::from_millis(100);
+
+/// The first pause before room for the headers is tried for again.  It
+/// doubles up to `SHM_RETRY`.
+const HEADERS_PAUSE: Duration = Duration::from_millis(10);
+
+/// Waits for a shared memory ack.  An ack is not certain: the router can read
+/// the request for one before it knows of the new segment.  So the wait ends
+/// after a while in any case.  The sender is never dropped.
+async fn wait_shm(ack: &mut watch::Receiver<u64>) {
+    let _ = tokio::time::timeout(SHM_RETRY, ack.changed()).await;
 }
 
 /// How often the epoch advances while a guest is running.
@@ -811,16 +920,46 @@ impl NxtRequestInfo {
         Ok(())
     }
 
-    fn response_write(&mut self, data: &[u8]) -> Result<()> {
-        unsafe {
-            let rc = bindings::nxt_unit_response_write(
+    /// Writes as much of `data` as the shared memory takes now, and returns
+    /// that count.
+    fn response_write_nb(&mut self, data: &[u8]) -> Result<usize> {
+        let sent = unsafe {
+            bindings::nxt_unit_response_write_nb(
                 self.info,
                 data.as_ptr().cast(),
                 data.len(),
-            );
-            check_rc(rc, "nxt_unit_response_write")?;
+                0,
+            )
+        };
+
+        // Negative is an NXT_UNIT_* error code.
+        match usize::try_from(sent) {
+            Ok(sent) => Ok(sent),
+            Err(_) => bail!("nxt_unit_response_write_nb failed with {}", -sent),
         }
-        Ok(())
+    }
+
+    /// `init_response()` that does not wait for shared memory: false when
+    /// there is not enough of it now.
+    fn try_init_response(
+        &mut self,
+        status: u16,
+        headers: u32,
+        headers_size: u32,
+    ) -> Result<bool> {
+        let rc = unsafe {
+            bindings::nxt_unit_response_init_nb(
+                self.info,
+                status,
+                headers,
+                headers_size,
+            )
+        };
+        if rc == bindings::NXT_UNIT_AGAIN as c_int {
+            return Ok(false);
+        }
+        check_rc(rc, "nxt_unit_response_init_nb")?;
+        Ok(true)
     }
 
     fn init_response(

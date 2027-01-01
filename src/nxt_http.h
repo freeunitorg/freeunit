@@ -199,6 +199,10 @@ typedef struct {
      * seven bytes of padding.
      */
     uint8_t                         num_inline_fields;
+    /* A read of the upstream runs, or its result is not handled yet. */
+    uint8_t                         reading;          /* 1 bit  */
+    /* body buffers read from the upstream and not sent yet */
+    uint32_t                        num_buffers;
 } nxt_http_peer_t;
 
 
@@ -472,6 +476,8 @@ typedef struct {
     void (*peer_close)(nxt_task_t *task, nxt_http_peer_t *peer);
 
     void (*ws_start)(nxt_task_t *task, nxt_http_request_t *r);
+    /* A part of a message of the application is in the output chain. */
+    void (*ws_app_sent)(nxt_task_t *task, nxt_http_request_t *r);
     void (*ws_frame_start)(nxt_task_t *task, nxt_http_request_t *r,
         nxt_buf_t *ws_frame);
 
@@ -691,6 +697,8 @@ NXT_HTTP_API void nxt_http_request_error_handler(nxt_task_t *task, void *obj,
     void *data);
 NXT_HTTP_API void nxt_http_request_close_handler(nxt_task_t *task, void *obj,
     void *data);
+void nxt_http_request_body_cancel(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_buf_t *out);
 
 NXT_HTTP_API nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
     uintptr_t data);

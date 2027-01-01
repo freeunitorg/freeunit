@@ -147,11 +147,14 @@ func ListenAndServe(addr string, handler http.Handler) error {
 
 	rc := C.nxt_cgo_run(C.uintptr_t(h))
 
-	reset_handler(h)
-
 	if rc != 0 {
+		reset_handler(h)
+
 		return http.ListenAndServe(addr, handler)
 	}
+
+	// The handler stays: the goroutine of nxt_unit_run_shared() can still
+	// take a request that came as the context ended, see nxt_cgo_run().
 
 	return nil
 }

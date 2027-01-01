@@ -1,5 +1,6 @@
 import re
 import subprocess
+import sys
 
 import pytest
 
@@ -438,6 +439,29 @@ def test_ruby_application_body_file():
     client.load('body_file')
 
     assert client.get()['body'] == 'body\n', 'body file'
+
+
+@pytest.mark.skipif(sys.maxsize < 2**33, reason='needs 64-bit sizes')
+def test_ruby_application_body_file_4g():
+    # The size of the read buffer is 32 bits, and was 0 for this file.
+
+    client.load('body_file_4g')
+
+    sock = client.get(no_recv=True)
+    sock.settimeout(10)
+
+    size = 0
+
+    while size < 1024 * 1024:
+        data = sock.recv(65536)
+        if not data:
+            break
+
+        size += len(data)
+
+    sock.close()
+
+    assert size >= 1024 * 1024, 'body'
 
 
 def test_ruby_application_body_close_error(wait_for_record):
