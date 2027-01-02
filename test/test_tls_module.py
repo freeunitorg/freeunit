@@ -113,7 +113,7 @@ class Unit:
 
         public_dir(self.dir)
 
-    def start(self, *options):
+    def start(self, *options, env=None):
         args = [
             f'{option.current_dir}/build/sbin/unitd',
             '--no-daemon',
@@ -140,6 +140,7 @@ class Unit:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            env=env,
         )
 
         # The controller listens after the router applied the stored
@@ -293,6 +294,18 @@ def test_tls_module_option(unit):
     log = unit.text()
     assert re.search(rf'TLS module ".+/{module.name}" loaded', log), log
     assert 'other.tls.so' not in log, log
+
+
+def test_tls_module_option_empty_environment(unit):
+    """The process title takes the place of argv, and the name stays."""
+    unit.real_module()
+    module = next(Path(unit.modules).glob('*.tls.so'))
+
+    unit.start('--tls-module', module.name[: -len('.tls.so')], env={})
+
+    resp = unit.request('put', '/certificates/default', certificate(unit))
+    assert 'success' in resp, resp
+    assert 'success' in unit.conf(with_tls()), 'TLS configuration'
 
 
 def test_tls_module_option_missing(unit):

@@ -987,6 +987,19 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
 
     rt->modules = (char *) file_name.start;
 
+#if (NXT_HAVE_TLS_MODULE)
+    /* The process title can overwrite argv before the module is loaded. */
+    if (rt->tls_module != NULL) {
+        ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z",
+                                   rt->tls_module);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return NXT_ERROR;
+        }
+
+        rt->tls_module = (char *) file_name.start;
+    }
+#endif
+
     slash = "";
     n = nxt_strlen(rt->state);
 
