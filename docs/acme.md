@@ -129,7 +129,12 @@ A service can set a different socket with `--control`. Look for this
 option in the unit file of the service.
 
 `curl -f` returns an error for each answer of 400 or higher. The ACME
-client then reports a failed upload.
+client then reports a failed hook, but it does not run the hook again: the
+certificate on disk is new, so the next run finds nothing to renew.
+`certbot renew` even exits with 0. If FreeUnit is down at that moment, it
+keeps the old certificate until that certificate expires. The timers below
+therefore upload the bundle after each run. FreeUnit skips a bundle that
+did not change.
 
 ### certbot
 
@@ -146,31 +151,46 @@ With the link, certbot runs the hook after each renewal. certbot sets
 the `*:443` listener after it. The `certbot.timer` unit of the distribution
 runs `certbot renew` two times each day.
 
+To upload the bundle after each run of the timer, add a drop-in file. Use
+one `ExecStartPost` line for each certificate:
+
+```ini
+# /etc/systemd/system/certbot.service.d/freeunit.conf
+[Service]
+ExecStartPost=/usr/bin/env RENEWED_LINEAGE=/etc/letsencrypt/live/example.org \
+    /usr/local/sbin/freeunit-deploy-hook
+```
+
+Run `systemctl daemon-reload` after it.
+
 ### lego
+
+These commands are for lego 5. For lego 4, see [below](#lego-4).
 
 ```sh
 cat > /usr/local/sbin/lego-freeunit <<'EOF'
 #!/bin/sh
-CERT_FULLCHAIN=$LEGO_CERT_PATH CERT_KEY=$LEGO_CERT_KEY_PATH \
-UNIT_CERT_NAME=$LEGO_CERT_DOMAIN exec /usr/local/sbin/freeunit-deploy-hook
+CERT_FULLCHAIN=$LEGO_HOOK_CERT_PATH CERT_KEY=$LEGO_HOOK_CERT_KEY_PATH \
+UNIT_CERT_NAME=$LEGO_HOOK_CERT_NAME exec /usr/local/sbin/freeunit-deploy-hook
 EOF
 chmod 0755 /usr/local/sbin/lego-freeunit
 
-lego --email ops@example.org --accept-tos --path /var/lib/lego \
+lego run --email ops@example.org --accept-tos --path /var/lib/lego \
      --domains example.org --http --http.webroot /var/lib/unit-acme \
-     run --run-hook /usr/local/sbin/lego-freeunit
+     --deploy-hook /usr/local/sbin/lego-freeunit
 ```
 
-lego sets `LEGO_CERT_PATH`, `LEGO_CERT_KEY_PATH` and `LEGO_CERT_DOMAIN` for
-its hook. The wrapper maps them to the variables of the deploy hook.
+lego sets `LEGO_HOOK_CERT_PATH`, `LEGO_HOOK_CERT_KEY_PATH` and
+`LEGO_HOOK_CERT_NAME` for its hook. The wrapper maps them to the variables of the deploy hook.
 
 For a wildcard certificate, use `--dns <provider>` instead of `--http`.
 FreeUnit then needs no challenge route.
 
 ### A renewal timer for lego
 
-lego has no timer. Use a systemd timer that runs one time each day. lego
-renews a certificate only when it is close to expiry.
+lego has no timer. Use a systemd timer that runs one time each day. `lego
+run` renews a certificate only when it is close to expiry. The service
+uploads the bundle after each run, so it needs no deploy hook.
 
 ```ini
 # /etc/systemd/system/lego-renew.service
@@ -179,10 +199,13 @@ Description=Renew certificates with lego and deploy them to FreeUnit
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/lego --email ops@example.org --accept-tos \
+Environment=CERT_FULLCHAIN=/var/lib/lego/certificates/example.org.crt
+Environment=CERT_KEY=/var/lib/lego/certificates/example.org.key
+Environment=UNIT_CERT_NAME=example.org
+ExecStart=/usr/bin/lego run --email ops@example.org --accept-tos \
     --path /var/lib/lego --domains example.org \
-    --http --http.webroot /var/lib/unit-acme \
-    renew --no-random-sleep --renew-hook /usr/local/sbin/lego-freeunit
+    --http --http.webroot /var/lib/unit-acme --no-random-sleep
+ExecStartPost=/usr/local/sbin/freeunit-deploy-hook
 ```
 
 ```ini
@@ -203,7 +226,24 @@ WantedBy=timers.target
 systemctl enable --now lego-renew.timer
 ```
 
-To use cron instead, add this line: `17 3 * * * root /usr/bin/lego ... renew --no-random-sleep --renew-hook /usr/local/sbin/lego-freeunit`.
+To use cron instead, put the same `lego run` command and the upload into a
+script, and run the script one time each day.
+
+### lego 4
+
+Debian 13 and older releases have lego 4. It has other names for the same
+things:
+
+| lego 5 | lego 4 |
+|---|---|
+| `lego run <options>` | `lego <options> run`, then `lego <options> renew` |
+| `--deploy-hook` | `--run-hook` after `run`, `--renew-hook` after `renew` |
+| `LEGO_HOOK_CERT_PATH` | `LEGO_CERT_PATH` |
+| `LEGO_HOOK_CERT_KEY_PATH` | `LEGO_CERT_KEY_PATH` |
+| `LEGO_HOOK_CERT_NAME` | `LEGO_CERT_DOMAIN` |
+
+`--no-random-sleep` goes after `renew`. After an upgrade from lego 4 to
+lego 5, run `lego migrate` one time.
 
 ## Notes
 
