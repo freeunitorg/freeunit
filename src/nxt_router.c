@@ -12447,7 +12447,14 @@ nxt_router_get_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         nxt_alert(task, "get_mmap_handler: app == NULL for reply port %PI:%d",
                   port->pid, port->id);
 
-        /* Best-effort RPC_ERROR; peer-side RPC timeout is the backstop. */
+        /*
+         * Best-effort RPC_ERROR, with the stream of the request and no
+         * payload: libunit drops the message that waits for the segment
+         * (nxt_unit_process_mmap_refused()).  An older libunit alerts on
+         * it and returns an error from its receive path.  Then a module on
+         * nxt_unit_run() quits, and in the other modules the message waits
+         * for ever.
+         */
         (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
                                      -1, msg->port_msg.stream, 0, NULL);
 
@@ -12485,7 +12492,7 @@ nxt_router_send_mmap(nxt_task_t *task, nxt_port_t *port,
         nxt_alert(task, "get_mmap_handler: mmap id is too big (%d)",
                   (int) reply->id);
 
-        /* Best-effort RPC_ERROR; peer-side RPC timeout is the backstop. */
+        /* Best-effort RPC_ERROR, as above. */
         (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR,
                                      -1, reply->stream, 0, NULL);
         return NXT_ERROR;
