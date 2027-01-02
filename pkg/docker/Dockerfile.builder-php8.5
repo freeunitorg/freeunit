@@ -1,9 +1,8 @@
 ARG RUST_VERSION=1.101.0
 
-# Rust comes from the official image, on GHCR because pulls there do not
-# count against the Docker Hub limit.  The toolchain is in the same two
-# directories there.
+# On GHCR, to stay clear of the Docker Hub pull limit.
 FROM ghcr.io/rust-lang/rust:${RUST_VERSION}-slim-trixie AS rust
+RUN chmod -R go-w /usr/local/rustup /usr/local/cargo
 
 FROM php:8.5-cli-trixie
 

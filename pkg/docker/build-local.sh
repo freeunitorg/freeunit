@@ -143,7 +143,7 @@ if ! command -v docker &>/dev/null; then
     err "docker not found in PATH"; exit 1
 fi
 if ! docker buildx version &>/dev/null; then
-    warn "docker buildx not available — falling back to plain 'docker build'"
+    warn "docker buildx not available — falling back to plain 'docker build', which builds only the -b variants"
     USE_BUILDX=false
 else
     USE_BUILDX=true
