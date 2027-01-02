@@ -519,6 +519,9 @@ struct nxt_event_engine_s {
 
     nxt_timers_t               timers;
 
+    /* Bytes that connections have written since the last event poll. */
+    size_t                     written;
+
     nxt_work_queue_cache_t     work_queue_cache;
     nxt_work_queue_t           *current_work_queue;
     nxt_work_queue_t           fast_work_queue;

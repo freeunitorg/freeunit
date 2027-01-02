@@ -7,6 +7,18 @@
 #include <nxt_main.h>
 
 
+/*
+ * The queues of an engine do not empty while its clients take data as fast as
+ * it is written, and the engine polls only when they are empty.  So once this
+ * number of bytes is written since a poll, no new write starts before the next
+ * one.  A write that has started can pass the number by up to its own limit.
+ */
+#ifndef NXT_CONN_WRITE_BUDGET
+#define NXT_CONN_WRITE_BUDGET  (1024 * 1024)
+#endif
+
+
+static void nxt_conn_write_defer(nxt_event_engine_t *engine, nxt_conn_t *c);
 static void nxt_conn_write_timer_handler(nxt_task_t *task, void *obj,
     void *data);
 static ssize_t nxt_conn_io_sendfile(nxt_task_t *task, nxt_sendbuf_t *sb);
@@ -47,6 +59,11 @@ nxt_conn_io_write(nxt_task_t *task, void *obj, void *data)
 
     c->socket.write_handler = nxt_conn_io_write;
     c->socket.error_handler = c->write_state->error_handler;
+
+    if (engine->written >= NXT_CONN_WRITE_BUDGET) {
+        nxt_conn_write_defer(engine, c);
+        return;
+    }
 
     b = c->write;
 
@@ -95,6 +112,8 @@ nxt_conn_io_write(nxt_task_t *task, void *obj, void *data)
     nxt_debug(task, "event conn: %z sent:%O", ret, sb.sent);
 
     if (sb.sent != 0) {
+        engine->written += sb.sent;
+
         if (c->write_state->timer_autoreset) {
             nxt_timer_disable(engine, &c->write_timer);
         }
@@ -107,8 +126,7 @@ nxt_conn_io_write(nxt_task_t *task, void *obj, void *data)
              * Postpone writing until next event poll to allow to
              * process other received events and to get new events.
              */
-            c->write_timer.handler = nxt_conn_write_timer_handler;
-            nxt_timer_add(engine, &c->write_timer, 0);
+            nxt_conn_write_defer(engine, c);
 
         } else if (ret == NXT_AGAIN) {
             /*
@@ -162,6 +180,21 @@ error:
 }
 
 
+/*
+ * The write goes on from the timer only, so the write event must not queue it
+ * as well: a write that runs twice would call its ready handler twice.
+ */
+
+static void
+nxt_conn_write_defer(nxt_event_engine_t *engine, nxt_conn_t *c)
+{
+    nxt_fd_event_block_write(engine, &c->socket);
+
+    c->write_timer.handler = nxt_conn_write_timer_handler;
+    nxt_timer_add(engine, &c->write_timer, 0);
+}
+
+
 static void
 nxt_conn_write_timer_handler(nxt_task_t *task, void *obj, void *data)
 {
@@ -175,7 +208,11 @@ nxt_conn_write_timer_handler(nxt_task_t *task, void *obj, void *data)
     c = nxt_write_timer_conn(timer);
     c->delayed = 0;
 
-    c->io->write(task, c, c->socket.data);
+    /*
+     * The timer runs before the reads of the same event poll, and a write
+     * expects them to be done: a proxied connection could be read twice.
+     */
+    nxt_conn_write(task->thread->engine, c);
 }
 
 
