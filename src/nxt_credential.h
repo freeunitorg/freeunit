@@ -26,5 +26,10 @@ NXT_EXPORT nxt_int_t nxt_credential_setuid(nxt_task_t *task,
 NXT_EXPORT nxt_int_t nxt_credential_setgids(nxt_task_t *task,
     nxt_credential_t *uc);
 
+#if (NXT_TESTS && NXT_HAVE_GETGROUPLIST && !NXT_MACOSX)
+extern int (*nxt_credential_test_getgrouplist)(const char *user, gid_t group,
+    gid_t *groups, int *ngroups);
+#endif
+
 
 #endif /* _NXT_CREDENTIAL_H_INCLUDED_ */

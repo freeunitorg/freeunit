@@ -618,6 +618,10 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_credential_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_base64_test(thr) != NXT_OK) {
         return 1;
     }
