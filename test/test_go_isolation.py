@@ -18,14 +18,12 @@ client = ApplicationGo()
 
 
 def unpriv_creds():
-    nobody_uid = pwd.getpwnam('nobody').pw_uid
-
-    try:
-        nogroup_gid = grp.getgrnam('nogroup').gr_gid
-        nogroup = 'nogroup'
-    except KeyError:
-        nogroup_gid = grp.getgrnam('nobody').gr_gid
-        nogroup = 'nobody'
+    # unitd runs an application as the primary group of its user.  That is
+    # not always "nogroup": Alpine has it, and "nobody" is in "nobody".
+    nobody = pwd.getpwnam('nobody')
+    nobody_uid = nobody.pw_uid
+    nogroup_gid = nobody.pw_gid
+    nogroup = grp.getgrgid(nogroup_gid).gr_name
 
     return (nobody_uid, nogroup_gid, nogroup)
 
@@ -124,44 +122,48 @@ def test_isolation_priv_user(require):
     assert obj['UID'] == nobody_uid, 'uid nobody'
     assert obj['GID'] == nogroup_gid, 'gid nobody'
 
-    client.load(
-        'ns_inspect',
-        user='root',
-        isolation={'namespaces': {'credential': True}},
-    )
+    # unitd refuses to start an application as a user with a supplementary
+    # group that the maps of the namespace do not have.  Alpine puts root in
+    # several.
+    if os.getgrouplist('root', 0) == [0]:
+        client.load(
+            'ns_inspect',
+            user='root',
+            isolation={'namespaces': {'credential': True}},
+        )
 
-    obj = client.getjson()['body']
+        obj = client.getjson()['body']
 
-    assert obj['UID'] == 0, 'uid nobody user=root'
-    assert obj['GID'] == 0, 'gid nobody user=root'
+        assert obj['UID'] == 0, 'uid nobody user=root'
+        assert obj['GID'] == 0, 'gid nobody user=root'
 
-    client.load(
-        'ns_inspect',
-        user='root',
-        group=nogroup,
-        isolation={'namespaces': {'credential': True}},
-    )
+        client.load(
+            'ns_inspect',
+            user='root',
+            group=nogroup,
+            isolation={'namespaces': {'credential': True}},
+        )
 
-    obj = client.getjson()['body']
+        obj = client.getjson()['body']
 
-    assert obj['UID'] == 0, 'uid match user=root group=nogroup'
-    assert obj['GID'] == nogroup_gid, 'gid match user=root group=nogroup'
+        assert obj['UID'] == 0, 'uid match user=root group=nogroup'
+        assert obj['GID'] == nogroup_gid, 'gid match user=root group=nogroup'
 
-    client.load(
-        'ns_inspect',
-        user='root',
-        group='root',
-        isolation={
-            'namespaces': {'credential': True},
-            'uidmap': [{'container': 0, 'host': 0, 'size': 1}],
-            'gidmap': [{'container': 0, 'host': 0, 'size': 1}],
-        },
-    )
+        client.load(
+            'ns_inspect',
+            user='root',
+            group='root',
+            isolation={
+                'namespaces': {'credential': True},
+                'uidmap': [{'container': 0, 'host': 0, 'size': 1}],
+                'gidmap': [{'container': 0, 'host': 0, 'size': 1}],
+            },
+        )
 
-    obj = client.getjson()['body']
+        obj = client.getjson()['body']
 
-    assert obj['UID'] == 0, 'uid match uidmap user=root'
-    assert obj['GID'] == 0, 'gid match gidmap user=root'
+        assert obj['UID'] == 0, 'uid match uidmap user=root'
+        assert obj['GID'] == 0, 'gid match gidmap user=root'
 
     # map 65535 uids
     client.load(

@@ -1,0 +1,142 @@
+name: "Alpine tests"
+
+# The whole pytest suite on Alpine (musl, busybox), split into shards, next to
+# the glibc legs of build-test.yml.  alpine-timing.yml runs only a few files
+# (on 32-bit and on one CPU), so a failure in any other file showed up first
+# in the package build of a distribution.  One x86_64 job builds everything,
+# the shards run the tests.  See .github/scripts/alpine-tests.sh.
+
+on:
+  pull_request:
+    paths:
+      - configure
+      - 'auto/**'
+      - 'go/**'
+      - 'src/**'
+      - 'test/**'
+      - 'pkg/contrib/**'
+      - '.github/workflows/alpine-tests.yml'
+      - '.github/scripts/alpine-tests.sh'
+      - '.github/scripts/restart-tests.txt'
+  push:
+    branches: [ master ]
+    paths:
+      - configure
+      - 'auto/**'
+      - 'go/**'
+      - 'src/**'
+      - 'test/**'
+      - 'pkg/contrib/**'
+      - '.github/workflows/alpine-tests.yml'
+      - '.github/scripts/alpine-tests.sh'
+      - '.github/scripts/restart-tests.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ALPINE_IMAGE: alpine:3.25
+  # The number of shards.  Keep the matrix below in step.
+  SHARDS: 4
+
+jobs:
+
+  build:
+    name: alpine build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Built from source in the build step when the cache has none.
+      - name: Cache cargo-component
+        uses: actions/cache@v6
+        with:
+          path: .ci-bin
+          key: alpine-3.25-cargo-component-0.21.1
+
+      # The crates and the target directories, as build-test.yml caches them.
+      # Cargo rebuilds what a new compiler or new sources make stale.  The
+      # first build of the unitd crates alone took over 6 minutes of 10.
+      - name: Cache the Rust builds
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cargo-home/registry
+            src/otel/target
+            src/wasm-wasi-component/target
+            test/fake_upstream/target
+            test/fake_otlp/target
+          key: alpine-3.25-rust-${{ hashFiles('auto/make', 'auto/modules/wasm-wasi-component', 'src/otel/Cargo.lock', 'src/wasm-wasi-component/Cargo.lock', 'test/fake_upstream/Cargo.lock', 'test/fake_otlp/Cargo.lock') }}
+          restore-keys: |
+            alpine-3.25-rust-
+
+      - name: Build in Alpine
+        run: |
+          docker run --rm -e CARGO_HOME=/src/.cargo-home -e CARGO_INCREMENTAL=0 \
+            -v "$PWD:/src" -w /src "$ALPINE_IMAGE" sh -c \
+            'sh .github/scripts/alpine-tests.sh deps &&
+             sh .github/scripts/alpine-tests.sh build'
+
+      # tar keeps the modes, which upload-artifact does not.
+      - name: Pack the build
+        run: |
+          sudo tar -c -I 'zstd -T0 -3' -f /tmp/alpine-build.tar.zst \
+            --exclude=./.git --exclude=./.cargo-home \
+            --exclude=./src/otel/target \
+            --exclude=./src/wasm-wasi-component/target \
+            --exclude=./test/fake_upstream/target \
+            --exclude=./test/fake_otlp/target .
+          # The cache step reads what root wrote in the container.
+          sudo chown -R "$(id -u):$(id -g)" .
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v7
+        with:
+          name: alpine-build
+          path: /tmp/alpine-build.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test:
+    name: alpine test (shard ${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ 1, 2, 3, 4 ]
+
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: alpine-build
+          path: /tmp
+
+      - name: Unpack the build
+        run: sudo tar -x -I unzstd -f /tmp/alpine-build.tar.zst
+
+      # --privileged for the namespaces of the isolation tests, --init to reap
+      # the processes that unitd leaves behind.  Some tests listen on [::1].
+      - name: Start Alpine
+        run: |
+          docker run -d --name alpine --init --privileged \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            -v "$PWD:/src" -w /src "$ALPINE_IMAGE" sleep infinity
+          docker exec alpine sh .github/scripts/alpine-tests.sh deps
+
+      - name: Run shard ${{ matrix.shard }}
+        timeout-minutes: 20
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          docker exec alpine sh .github/scripts/alpine-tests.sh \
+            test "$SHARD" "$SHARDS"
