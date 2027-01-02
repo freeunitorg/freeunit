@@ -10,9 +10,8 @@
 # dockerfiles row.  Running it twice with the same version changes nothing.
 #
 # It does not write text that needs a person: the rows of kind
-# changelog-md, security-md and changes (the CHANGES date, the two
-# docs/changes.xml stanzas, the unitctl CHANGELOG section and the
-# SECURITY.md table).  It ends with .github/scripts/check-version.sh,
+# security-md and changes (the CHANGES date, the two docs/changes.xml
+# stanzas and the SECURITY.md table).  It ends with .github/scripts/check-version.sh,
 # which names what is still missing.  Edit those files, run the check
 # again, and make the release commit by hand.  This script does not
 # commit.

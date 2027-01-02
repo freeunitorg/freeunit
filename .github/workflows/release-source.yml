@@ -26,7 +26,7 @@ name: "Release source tarball"
 # with git and no release exists yet, this job creates a published
 # release with the tag as its title and a one-line body.  build-deb.yml
 # adds its package section to that body between two marker comments and
-# keeps the rest.  unitctl.yml uses its own unitctl/X.Y.Z tag.
+# keeps the rest.
 #
 # The job uploads only to the published release for the tag.  It stops
 # when the release for the tag is still a draft.  build-deb.yml creates

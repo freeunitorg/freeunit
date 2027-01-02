@@ -147,7 +147,7 @@
       "source": "https://github.com/bytecodealliance/wasmtime/releases"
     },
     "rust": {
-      "role": "Rust toolchain for the Rust crates that FreeUnit ships: src/otel (linked into unitd by --otel) and src/wasm-wasi-component (the wasm-wasi-component module). tools/unitctl moves to its own repository (#1168) and has its own policy there.",
+      "role": "Rust toolchain for the Rust crates that FreeUnit ships: src/otel (linked into unitd by --otel) and src/wasm-wasi-component (the wasm-wasi-component module). unitctl lives in https://github.com/freeunitorg/unitctl and has its own policy there.",
       "floor_core": "1.88",
       "floor_core_crates": [
         "src/otel"

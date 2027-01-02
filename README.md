@@ -114,14 +114,19 @@ $ sudo make unitd-install
 
 ## Getting Started with `unitctl`
 
-[`unitctl`](tools/README.md) streamlines the management of FreeUnit processes
-through an easy-to-use command line interface. Download it from the
-[releases page](https://github.com/freeunitorg/freeunit/releases).
+[`unitctl`](https://github.com/freeunitorg/unitctl) streamlines the
+management of FreeUnit processes through an easy-to-use command line
+interface. Since FreeUnit 1.38 it lives in its own repository and has its
+own version. Download a binary from its
+[releases page](https://github.com/freeunitorg/unitctl/releases):
 
 ```console
-$ tar xzvf unitctl-master-x86_64-unknown-linux-gnu.tar.gz
-# mv unitctl /usr/local/bin/
+$ curl -LO https://github.com/freeunitorg/unitctl/releases/download/vX.Y.Z/unitctl-X.Y.Z-x86_64-unknown-linux-gnu
+# install -m 755 unitctl-X.Y.Z-x86_64-unknown-linux-gnu /usr/local/bin/unitctl
 ```
+
+Until that repository has its first release, take the binaries from
+[unitctl/1.37.4](https://github.com/freeunitorg/freeunit/releases/tag/unitctl/1.37.4).
 
 ## Quick Start: PHP
 

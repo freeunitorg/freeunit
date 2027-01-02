@@ -1,6 +1,0 @@
-{
-  "packageName": "unit-openapi",
-  "packageVersion": "1.37.4",
-  "library": "hyper",
-  "preferUnsignedInt": true
-}
