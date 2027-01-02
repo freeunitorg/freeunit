@@ -42,7 +42,6 @@ nxt_lib_start(const char *app, char **argv, char ***envp)
 {
     int           n = 0;
     nxt_int_t     flags;
-    nxt_bool_t    update;
     nxt_thread_t  *thread;
 #if (NXT_LINUX)
     nxt_uint_t    limit;
@@ -158,13 +157,7 @@ nxt_lib_start(const char *app, char **argv, char ***envp)
     nxt_debug(&nxt_main_task, "pagesize: %ui", nxt_pagesize);
 
     if (argv != NULL) {
-        update = (argv[0] == app);
-
         nxt_process_arguments(&nxt_main_task, argv, envp);
-
-        if (update) {
-            nxt_log_start(nxt_process_argv[0]);
-        }
     }
 
     return NXT_OK;

@@ -62,11 +62,6 @@ nxt_malloc_run_test(nxt_thread_t *thr, nxt_malloc_size_t *last, size_t size,
 
     alignment = 1 << alignment;
 
-#if 0
-    nxt_log_error(NXT_LOG_NOTICE, thr->log,
-                  "malloc: %uz, %uz, %ui", size, alignment, tight);
-#endif
-
     while (last->alignment >= alignment) {
         last--;
     }

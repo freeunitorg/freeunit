@@ -105,7 +105,6 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
 
 import nginx.unit.websocket.WsSession;
-
 import org.eclipse.jetty.http.MimeTypes;
 
 import org.w3c.dom.Document;
@@ -1574,26 +1573,6 @@ public class Context implements ServletContext, InitParams
                 }
             }
         }
-    }
-
-    private static int compareVersion(String ver1, String ver2)
-    {
-        String[] varr1 = ver1.split("\\.");
-        String[] varr2 = ver2.split("\\.");
-
-        int max_len = varr1.length > varr2.length ? varr1.length : varr2.length;
-        for (int i = 0; i < max_len; i++) {
-            int l = i < varr1.length ? Integer.parseInt(varr1[i]) : 0;
-            int r = i < varr2.length ? Integer.parseInt(varr2[i]) : 0;
-
-            int res = l - r;
-
-            if (res != 0) {
-                return res;
-            }
-        }
-
-        return 0;
     }
 
     private void processXmlInitParam(InitParams params, Element elem)

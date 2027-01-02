@@ -25,7 +25,6 @@ enum nxt_fs_flags_s {
     NXT_FS_FLAGS_NOEXEC   = 1 << 1,
     NXT_FS_FLAGS_NOTIME   = 1 << 2,
     NXT_FS_FLAGS_NODEV    = 1 << 3,
-    NXT_FS_FLAGS_RDONLY   = 1 << 4,
 };
 
 

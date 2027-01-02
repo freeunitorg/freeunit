@@ -423,9 +423,6 @@ extern nxt_conn_io_t             nxt_unix_conn_io;
 /* STUB */
 #define nxt_event_conn_t         nxt_conn_t
 #define nxt_event_conn_state_t   nxt_conn_state_t
-#define nxt_event_conn_read      nxt_conn_read
-#define nxt_event_conn_write     nxt_conn_write
-#define nxt_event_conn_close     nxt_conn_close
 
 
 #endif /* _NXT_CONN_H_INCLUDED_ */

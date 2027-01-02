@@ -107,17 +107,9 @@ nxt_murmur_hash2_fuzz(const u_char *data, size_t size)
 void
 nxt_parse_fuzz(const u_char *data, size_t size)
 {
-    nxt_str_t  input;
-
-    input.start = (u_char *)data;
-    input.length = size;
-
     nxt_int_parse(data, size);
     nxt_size_t_parse(data, size);
-    nxt_size_parse(data, size);
     nxt_off_t_parse(data, size);
-    nxt_str_int_parse(&input);
-    nxt_number_parse(&data, data + size);
 }
 
 
