@@ -3,6 +3,12 @@
 # Copyright (C) NGINX, Inc.
 
 
+NXT_TLS_SUMMARY=$NXT_OPENSSL
+
+if [ $NXT_TLS_MODULE = YES ]; then
+    NXT_TLS_SUMMARY="YES (TLS module)"
+fi
+
 cat << END
 
 Unit configuration summary:
@@ -27,7 +33,7 @@ Unit configuration summary:
 
   IPv6 support: .............. $NXT_INET6
   Unix domain sockets support: $NXT_UNIX_DOMAIN
-  TLS support: ............... $NXT_OPENSSL
+  TLS support: ............... $NXT_TLS_SUMMARY
   zlib support: .............. $NXT_ZLIB
   zstd support: .............. $NXT_ZSTD
   brotli support: ............ $NXT_BROTLI

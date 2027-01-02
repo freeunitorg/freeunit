@@ -1,0 +1,45 @@
+# The module takes its name from the major version of the OpenSSL that the
+# release ships; Amazon Linux 2 builds with openssl11.
+ifneq ($(filter centos8 amazonlinux2,$(OSVER)),)
+TLS_OPENSSL_MAJOR ?=		1
+else
+TLS_OPENSSL_MAJOR ?=		3
+endif
+
+TLS_OPENSSL=			tls_openssl$(TLS_OPENSSL_MAJOR)
+
+MODULES+=			$(TLS_OPENSSL)
+
+MODULE_SUFFIX_$(TLS_OPENSSL)=	tls-openssl$(TLS_OPENSSL_MAJOR)
+
+MODULE_SUMMARY_$(TLS_OPENSSL)=	OpenSSL $(TLS_OPENSSL_MAJOR) TLS module for FreeUnit
+
+MODULE_VERSION_$(TLS_OPENSSL)=	$(VERSION)
+MODULE_RELEASE_$(TLS_OPENSSL)=	1
+
+MODULE_CONFARGS_$(TLS_OPENSSL)=	openssl
+MODULE_MAKEARGS_$(TLS_OPENSSL)=	openssl$(TLS_OPENSSL_MAJOR)
+MODULE_INSTARGS_$(TLS_OPENSSL)=	openssl$(TLS_OPENSSL_MAJOR)-install
+
+define MODULE_FILES_$(TLS_OPENSSL)
+%{_libdir}/unit/modules/*
+%{_libdir}/unit/debug-modules/*
+endef
+export MODULE_FILES_$(TLS_OPENSSL)
+
+define MODULE_POST_$(TLS_OPENSSL)
+cat <<BANNER
+----------------------------------------------------------------------
+
+The $(MODULE_SUMMARY_$(TLS_OPENSSL)) has been installed.
+
+Restart the server to load it:
+
+ sudo service unit restart
+
+Online documentation is available at https://docs.freeunit.org
+
+----------------------------------------------------------------------
+BANNER
+endef
+export MODULE_POST_$(TLS_OPENSSL)

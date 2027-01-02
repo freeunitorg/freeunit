@@ -167,25 +167,29 @@ NXT_EXPORT uint8_t nxt_conf_get_boolean(nxt_conf_value_t *value);
 // FIXME reimplement and reorder functions below
 NXT_EXPORT nxt_uint_t nxt_conf_object_members_count(
     const nxt_conf_value_t *value);
-nxt_conf_value_t *nxt_conf_create_object(nxt_mp_t *mp, nxt_uint_t count);
-void nxt_conf_set_member(nxt_conf_value_t *object, const nxt_str_t *name,
+NXT_EXPORT nxt_conf_value_t *nxt_conf_create_object(nxt_mp_t *mp,
+    nxt_uint_t count);
+NXT_EXPORT void nxt_conf_set_member(nxt_conf_value_t *object,
+    const nxt_str_t *name,
     const nxt_conf_value_t *value, uint32_t index);
 nxt_int_t nxt_conf_set_member_dup(nxt_conf_value_t *object, nxt_mp_t *mp,
     const nxt_str_t *name, const nxt_conf_value_t *value, uint32_t index);
 void nxt_conf_set_member_string(nxt_conf_value_t *object,
     const nxt_str_t *name, const nxt_str_t *value, uint32_t index);
-nxt_int_t nxt_conf_set_member_string_dup(nxt_conf_value_t *object,
+NXT_EXPORT nxt_int_t nxt_conf_set_member_string_dup(nxt_conf_value_t *object,
     nxt_mp_t *mp, const nxt_str_t *name, const nxt_str_t *value,
     uint32_t index);
 void nxt_conf_set_member_integer(nxt_conf_value_t *object,
     const nxt_str_t *name, int64_t value, uint32_t index);
-void nxt_conf_set_member_null(nxt_conf_value_t *object, const nxt_str_t *name,
+NXT_EXPORT void nxt_conf_set_member_null(nxt_conf_value_t *object,
+    const nxt_str_t *name,
     uint32_t index);
 
-nxt_conf_value_t *nxt_conf_create_array(nxt_mp_t *mp, nxt_uint_t count);
-void nxt_conf_set_element(nxt_conf_value_t *array, nxt_uint_t index,
+NXT_EXPORT nxt_conf_value_t *nxt_conf_create_array(nxt_mp_t *mp,
+    nxt_uint_t count);
+NXT_EXPORT void nxt_conf_set_element(nxt_conf_value_t *array, nxt_uint_t index,
     const nxt_conf_value_t *value);
-nxt_int_t nxt_conf_set_element_string_dup(nxt_conf_value_t *array,
+NXT_EXPORT nxt_int_t nxt_conf_set_element_string_dup(nxt_conf_value_t *array,
     nxt_mp_t *mp, nxt_uint_t index, const nxt_str_t *value);
 NXT_EXPORT nxt_uint_t nxt_conf_array_elements_count(
     const nxt_conf_value_t *value);

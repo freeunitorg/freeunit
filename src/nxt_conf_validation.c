@@ -98,6 +98,10 @@ static nxt_int_t nxt_conf_vldt_mtypes_extension(nxt_conf_validation_t *vldt,
 static nxt_int_t nxt_conf_vldt_listener(nxt_conf_validation_t *vldt,
     nxt_str_t *name, nxt_conf_value_t *value);
 #if (NXT_TLS)
+#if (NXT_HAVE_TLS_MODULE)
+static nxt_int_t nxt_conf_vldt_tls(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
+#endif
 static nxt_int_t nxt_conf_vldt_certificate(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 #if (NXT_HAVE_OPENSSL_CONF_CMD)
@@ -108,9 +112,15 @@ static nxt_int_t nxt_conf_vldt_certificate_element(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_tls_cache_size(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_tls_session(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_tls_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 #if (NXT_HAVE_OPENSSL_TLSEXT)
+static nxt_int_t nxt_conf_vldt_ticket_key_names(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *tickets);
+static nxt_int_t nxt_conf_vldt_tls_ticket_lifetime(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_ticket_key(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_ticket_key_element(nxt_conf_validation_t *vldt,
@@ -621,7 +631,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_listener_members[] = {
     {
         .name       = nxt_string("tls"),
         .type       = NXT_CONF_VLDT_OBJECT,
+#if (NXT_HAVE_TLS_MODULE)
+        .validator  = nxt_conf_vldt_tls,
+#else
         .validator  = nxt_conf_vldt_object,
+#endif
         .u.members  = nxt_conf_vldt_tls_members,
     },
 #endif
@@ -690,7 +704,7 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_tls_members[] = {
     }, {
         .name       = nxt_string("session"),
         .type       = NXT_CONF_VLDT_OBJECT,
-        .validator  = nxt_conf_vldt_object,
+        .validator  = nxt_conf_vldt_tls_session,
         .u.members  = nxt_conf_vldt_session_members,
     },
 
@@ -718,10 +732,127 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_session_members[] = {
         .validator  = nxt_conf_vldt_unsupported,
         .u.string   = "tickets",
 #endif
+    }, {
+        .name       = nxt_string("ticket_lifetime"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+#if (NXT_HAVE_OPENSSL_TLSEXT)
+        .validator  = nxt_conf_vldt_tls_ticket_lifetime,
+#else
+        .validator  = nxt_conf_vldt_unsupported,
+        .u.string   = "ticket_lifetime",
+#endif
     },
 
     NXT_CONF_VLDT_END
 };
+
+
+/* "ticket_lifetime" rotates the ticket keys, so it needs "tickets". */
+
+static nxt_int_t
+nxt_conf_vldt_tls_session(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
+    void *data)
+{
+    nxt_int_t         ret;
+    nxt_conf_value_t  *tickets;
+
+    static const nxt_str_t  tickets_name = nxt_string("tickets");
+    static const nxt_str_t  lifetime_name = nxt_string("ticket_lifetime");
+
+    ret = nxt_conf_vldt_object(vldt, value, data);
+    if (ret != NXT_OK) {
+        return ret;
+    }
+
+    if (nxt_conf_get_object_member(value, &lifetime_name, NULL) == NULL) {
+        return NXT_OK;
+    }
+
+    tickets = nxt_conf_get_object_member(value, &tickets_name, NULL);
+
+    if (tickets == NULL
+        || (nxt_conf_type(tickets) == NXT_CONF_BOOLEAN
+            ? !nxt_conf_get_boolean(tickets)
+            : nxt_conf_array_elements_count_or_1(tickets) == 0))
+    {
+        return nxt_conf_vldt_error(vldt, "The \"ticket_lifetime\" option "
+                                   "requires \"tickets\" to be enabled.");
+    }
+
+    if (nxt_conf_type(tickets) != NXT_CONF_BOOLEAN
+        && nxt_conf_array_elements_count_or_1(tickets)
+           > NXT_TLS_TICKET_KEYS_MAX)
+    {
+        return nxt_conf_vldt_error(vldt, "With \"ticket_lifetime\" the "
+                                   "\"tickets\" option must not list more "
+                                   "than %d keys.", NXT_TLS_TICKET_KEYS_MAX);
+    }
+
+#if (NXT_HAVE_OPENSSL_TLSEXT)
+    if (nxt_conf_type(tickets) == NXT_CONF_ARRAY) {
+        return nxt_conf_vldt_ticket_key_names(vldt, tickets);
+    }
+#endif
+
+    return NXT_OK;
+}
+
+
+#if (NXT_HAVE_OPENSSL_TLSEXT)
+
+/*
+ * A ticket carries only the name of its key, the first 16 bytes, so the keys
+ * of a ring need different names.  The elements are valid keys already.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_ticket_key_names(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *tickets)
+{
+    u_char      names[NXT_TLS_TICKET_KEYS_MAX][16];
+    nxt_str_t   value;
+    nxt_uint_t  i, n, count;
+
+    count = nxt_conf_array_elements_count(tickets);
+
+    for (n = 0; n < count; n++) {
+        nxt_conf_get_string(nxt_conf_get_array_element(tickets, n), &value);
+
+        /* 22 digits are the 16 bytes; the secrets are not decoded here. */
+        (void) nxt_base64_decode(names[n], value.start, 22);
+
+        for (i = 0; i < n; i++) {
+            if (memcmp(names[i], names[n], 16) == 0) {
+                return nxt_conf_vldt_error(vldt, "With \"ticket_lifetime\" "
+                                           "the \"tickets\" option must not "
+                                           "list two keys with the same name, "
+                                           "the first 16 bytes.");
+            }
+        }
+    }
+
+    return NXT_OK;
+}
+
+
+static nxt_int_t
+nxt_conf_vldt_tls_ticket_lifetime(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    double  lifetime;
+
+    lifetime = nxt_conf_get_number(value);
+
+    if (lifetime < 1 || lifetime > NXT_INT32_T_MAX) {
+        return nxt_conf_vldt_error(vldt, "The \"ticket_lifetime\" number "
+                                   "must be between 1 and %d.",
+                                   NXT_INT32_T_MAX);
+    }
+
+    return NXT_OK;
+}
+
+#endif
 
 
 static nxt_int_t
@@ -3727,6 +3858,36 @@ nxt_conf_vldt_match_patterns_set_member(nxt_conf_validation_t *vldt,
 
 #if (NXT_TLS)
 
+#if (NXT_HAVE_TLS_MODULE)
+
+static nxt_int_t
+nxt_conf_vldt_tls(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
+    void *data)
+{
+    nxt_thread_t  *thread;
+
+    thread = nxt_thread();
+
+    if (thread->runtime->tls == NULL) {
+        /*
+         * A stored configuration passes: the router refuses it and logs
+         * why.  Its certificates were not read without a module, so their
+         * names cannot be checked here.
+         */
+        if (vldt->restored) {
+            return NXT_OK;
+        }
+
+        return nxt_conf_vldt_error(vldt, "The TLS module is not loaded, "
+                                   "so \"tls\" cannot be used.");
+    }
+
+    return nxt_conf_vldt_object(vldt, value, data);
+}
+
+#endif
+
+
 static nxt_int_t
 nxt_conf_vldt_certificate(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
     void *data)
@@ -3793,7 +3954,10 @@ nxt_conf_vldt_object_conf_commands(nxt_conf_validation_t *vldt,
     uint32_t              index;
     nxt_int_t             ret;
     nxt_str_t             name;
+    nxt_thread_t          *thread;
+    nxt_tls_init_t        tls_init;
     nxt_conf_value_t      *member;
+    const nxt_tls_lib_t   *tls;
     nxt_conf_vldt_path_t  seg;
 
     index = 0;
@@ -3825,7 +3989,48 @@ nxt_conf_vldt_object_conf_commands(nxt_conf_validation_t *vldt,
         }
     }
 
-    return NXT_OK;
+    /*
+     * The stored configuration is left to the router: refusing it here at
+     * startup, say after a library upgrade, would drop all of it.
+     */
+    if (vldt->restored) {
+        return NXT_OK;
+    }
+
+    /* Only the library can judge a command: ask it for a dry run. */
+
+    thread = nxt_thread();
+
+    tls = thread->runtime->tls;
+
+    if (tls == NULL || tls->library_init(thread->task) != NXT_OK) {
+        return NXT_ERROR;
+    }
+
+    nxt_memzero(&tls_init, sizeof(nxt_tls_init_t));
+
+    tls_init.check = 1;
+    tls_init.conf_cmds = value;
+
+    ret = tls->server_init(thread->task, vldt->pool, &tls_init, 0);
+
+    if (ret == NXT_DECLINED && tls_init.check_name.start == NULL) {
+        /* The commands together, not one of them, are refused. */
+        ret = nxt_conf_vldt_error(vldt, "The \"conf_commands\" are refused: "
+                                  "%s.", tls_init.check_error);
+
+    } else if (ret == NXT_DECLINED) {
+        seg.prev = vldt->path;
+        seg.seg = tls_init.check_name;
+        vldt->path = &seg;
+
+        ret = nxt_conf_vldt_error(vldt, "The \"%V\" command is refused: %s.",
+                                  &tls_init.check_name, tls_init.check_error);
+
+        vldt->path = seg.prev;
+    }
+
+    return ret;
 }
 
 #endif

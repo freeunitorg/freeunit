@@ -56,6 +56,12 @@ BuildRequires: clang
 BuildRequires: llvm
 
 Provides: unit-r%{version}
+Provides: freeunit-r%{version}
+
+# The weak dependencies need rpm 4.12, Amazon Linux 2 has 4.11.
+%if 0%{?amzn} != 2
+%%RECOMMENDS%%
+%endif
 
 %description
 FreeUnit is a community-maintained LTS fork of NGINX Unit — a runtime and

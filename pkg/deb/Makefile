@@ -57,6 +57,10 @@ MODULES=
 # MODULE_PREINSTALL_* recipes, so the filename must track $(BRAND).
 MODULE_CONFIG_PUT = sudo curl -X PUT --data-binary @$(BRAND).config --unix-socket $(RUNDIR)/control.$(RUNTIME).sock http://localhost/config
 
+# TLS_MODULE=YES builds unitd without a TLS library and puts the OpenSSL code
+# into a package of its own.  The default keeps OpenSSL in unitd.
+TLS_MODULE ?= NO
+
 # Ubuntu 24.04
 ifeq ($(CODENAME),noble)
 include Makefile.php
@@ -158,6 +162,14 @@ include Makefile.jsc11
 include Makefile.wasm
 endif
 
+ifeq ($(TLS_MODULE),YES)
+include Makefile.tls-openssl
+CONFIGURE_ARGS_TLS = --tls-module
+UNIT_RECOMMENDS = $(BRAND)-$(MODULE_SUFFIX_$(TLS_OPENSSL))
+else
+CONFIGURE_ARGS_TLS = --openssl
+endif
+
 CONFIGURE_ARGS_COMMON=\
 	--prefix=/usr \
 	--statedir=/var/lib/$(RUNTIME) \
@@ -170,7 +182,7 @@ CONFIGURE_ARGS_COMMON=\
 	--user=$(RUNTIME) \
 	--group=$(RUNTIME) \
 	--tests \
-	--openssl
+	$(CONFIGURE_ARGS_TLS)
 
 CONFIGURE_ARGS=\
 	$(CONFIGURE_ARGS_COMMON) \
@@ -229,6 +241,8 @@ debuild/$(SRCDIR)/debian:
 		-e "s#%%HOMEPAGE%%#$(HOMEPAGE)#g" \
 		-e "s#%%PACKAGE_VENDOR%%#$(PACKAGE_VENDOR)#g" \
 		-e "s#%%UNIT_VERSION%%#$(VERSION)#g" \
+		-e "s#%%RECOMMENDS%%#$(UNIT_RECOMMENDS)#g" \
+		-e "/^Recommends: *$$/d" \
 	> $$D/control ; \
 	cat debian/rules.in | sed \
 		-e "s#%%PACKAGE%%#$(BRAND)#g" \

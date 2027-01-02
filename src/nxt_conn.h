@@ -277,12 +277,12 @@ void nxt_conn_accept_error(nxt_task_t *task, nxt_listen_event_t *lev,
 
 void nxt_conn_wait(nxt_conn_t *c);
 
-void nxt_conn_io_read(nxt_task_t *task, void *obj, void *data);
+NXT_EXPORT void nxt_conn_io_read(nxt_task_t *task, void *obj, void *data);
 ssize_t nxt_conn_io_recvbuf(nxt_conn_t *c, nxt_buf_t *b);
 ssize_t nxt_conn_io_recv(nxt_conn_t *c, void *buf, size_t size,
     nxt_uint_t flags);
 
-void nxt_conn_io_write(nxt_task_t *task, void *obj, void *data);
+NXT_EXPORT void nxt_conn_io_write(nxt_task_t *task, void *obj, void *data);
 ssize_t nxt_conn_io_sendbuf(nxt_task_t *task, nxt_sendbuf_t *sb);
 ssize_t nxt_conn_io_writev(nxt_task_t *task, nxt_sendbuf_t *sb,
     nxt_iobuf_t *iob, nxt_uint_t niob);

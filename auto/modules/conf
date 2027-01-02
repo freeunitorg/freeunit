@@ -5,6 +5,10 @@
 
 case "$nxt_module" in
 
+   openssl)
+       . auto/modules/openssl
+   ;;
+
    python)
        . auto/modules/python
    ;;

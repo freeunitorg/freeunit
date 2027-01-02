@@ -93,6 +93,13 @@ typedef struct {
 } nxt_router_engine_conf_t;
 
 
+/* The message NXT_PORT_MSG_DATA_LAST from the controller. */
+typedef struct {
+    size_t                 size;       /* Of the configuration. */
+    nxt_bool_t             restored;   /* Not a change that a client waits. */
+} nxt_router_conf_msg_t;
+
+
 typedef struct {
 #if (NXT_TLS)
     nxt_queue_t            tls;        /* of nxt_router_tlssock_t */
@@ -108,6 +115,8 @@ typedef struct {
     uint32_t               new_threads;
     uint32_t               stream;
     uint32_t               count;
+
+    nxt_bool_t             restored;   /* See nxt_router_conf_msg_t. */
 
     nxt_event_engine_t     *engine;
     nxt_port_t             *port;
