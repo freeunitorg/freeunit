@@ -134,8 +134,8 @@ def test_php_isolation_rootfs_credential_without_mount(is_su, require,
 
     assert 'error' in resp, 'explicit mount false rejected'
 
-    # Without "credential" the config is fine -- the prototype keeps the
-    # main process' privileges and mounts in the parent mount namespace.
+    # Without "credential" the config is fine: the prototype keeps the
+    # privileges of the main process and changes the root with chroot().
     assert 'success' in client.conf(
         {'rootfs': temp_dir, 'namespaces': {'credential': False}},
         'applications/phpinfo/isolation',

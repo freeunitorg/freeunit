@@ -36,6 +36,19 @@ bytes.
 </para>
 </change>
 
+<change type="change">
+<para>
+an application with a "rootfs" and without "mount" in "namespaces" does not
+start when it has something to mount and the host refuses a mount namespace.
+The log says what to allow or to turn off.  1.37.4 made these mounts on the
+host then, and warned that this is deprecated.  Before the upgrade, look for
+that warning in the log.  If it is there, allow
+unshare(CLONE_NEWNS) and mount(MS_REC|MS_SLAVE), or turn off "procfs", "tmpfs"
+and "language_deps" in "automount".  unitd in a plain chroot cannot make such
+a namespace.
+</para>
+</change>
+
 <change type="feature">
 <para>
 the source tarball and the Debian packages attached to a release have a build

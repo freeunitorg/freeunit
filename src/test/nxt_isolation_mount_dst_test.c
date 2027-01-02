@@ -10,11 +10,13 @@
  * branch.  This test runs each case twice: once as unitd runs it, and once
  * with the second branch forced through nxt_isolation_test_mount_dst_open().
  *
- * The walk of the unmount creates nothing and refuses each symlink in both
- * branches.  No walk returns the rootfs.
+ * The walk of the unmount creates nothing, never calls openat2() and refuses
+ * each symlink.  Only a system without mount namespaces unmounts, so Linux
+ * runs this walk only here.  No walk returns the rootfs.
  *
- * The walk needs no privileges, so the test runs as any user.  The overlap
- * test at the end mounts, and is skipped where it cannot.
+ * The walk needs no privileges, so the test runs as any user.  The last
+ * check runs nxt_isolation_prepare_rootfs() for a host path that appears
+ * after unitd has found nothing to mount.
  *
  * The rootfs of each case:
  *
@@ -34,9 +36,8 @@
 
 #include <dirent.h>
 #include <ftw.h>
-
-#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
-#include <sched.h>
+#if !(NXT_HAVE_CLONE_NEWNS)
+#include <sys/file.h>
 #endif
 
 
@@ -86,10 +87,6 @@ nxt_isolation_mount_dst_test_log_handler(nxt_uint_t level, nxt_log_t *log,
     u_char                         *p, *end;
     va_list                        args;
     nxt_isolation_mount_dst_ctx_t  *ctx;
-
-    if (level != NXT_LOG_ALERT) {
-        return;
-    }
 
     ctx = log->ctx;
 
@@ -195,7 +192,7 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
     NXT_TEST_CHECK(ctx->log, rootfs_fd != -1,
                    "mount dst test: open rootfs failed %E", nxt_errno);
 
-    log.level = NXT_LOG_INFO;
+    log.level = NXT_LOG_ALERT;
     log.ident = 0;
     log.handler = nxt_isolation_mount_dst_test_log_handler;
     log.ctx_handler = NULL;
@@ -211,7 +208,7 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
                                             tc->create, ctx->fallback,
                                             &openat2_used, &fd);
 
-    use_openat2 = !ctx->fallback && ctx->have_openat2;
+    use_openat2 = tc->create && !ctx->fallback && ctx->have_openat2;
     refused = (tc->comp != NULL && (!tc->openat2_only || !use_openat2));
 
     NXT_TEST_CHECK(ctx->log, nxt_isolation_mount_dst_test_empty(tmp_fd,
@@ -243,7 +240,7 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
             } else {
                 (void) nxt_sprintf(want_msg, want_msg + sizeof(want_msg),
                                    "component \"%s\" %s%Z", tc->comp,
-                                   (use_openat2 && tc->create)
+                                   use_openat2
                                    ? "escapes rootfs or is not a directory: "
                                    : "is a symlink or not a directory");
             }
@@ -288,6 +285,440 @@ nxt_isolation_mount_dst_test_run(nxt_isolation_mount_dst_ctx_t *ctx,
 
     return NXT_OK;
 }
+
+
+#if !(NXT_HAVE_CLONE_NEWNS)
+
+/*
+ * Without mount namespaces, as on FreeBSD, the main process unmounts what the
+ * prototype mounted.  This checks that code on real mounts, so it needs the
+ * privilege to mount.  Without it the test says that it is skipped.
+ */
+
+#define NXT_UNMOUNT_TEST_ROUNDS   200
+#define NXT_UNMOUNT_TEST_SKIPPED  2
+
+
+/* Whether a file system is mounted at "path". */
+
+static nxt_bool_t
+nxt_isolation_unmount_test_mounted(const u_char *path)
+{
+    u_char       parent[512];
+    struct stat  st, parent_st;
+
+    (void) nxt_sprintf(parent, parent + sizeof(parent), "%s/..%Z", path);
+
+    return (stat((const char *) path, &st) == 0
+            && stat((const char *) parent, &parent_st) == 0
+            && st.st_dev != parent_st.st_dev);
+}
+
+
+/* A mount that unitd did not make. */
+
+static nxt_int_t
+nxt_isolation_unmount_test_mount(nxt_task_t *task, u_char *path)
+{
+    int             fd;
+    nxt_int_t       ret;
+    nxt_fs_mount_t  mnt;
+
+    fd = open((const char *) path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd == -1) {
+        return NXT_ERROR;
+    }
+
+    nxt_memzero(&mnt, sizeof(mnt));
+
+    mnt.src = (u_char *) "tmpfs";
+    mnt.dst = path;
+    mnt.type = NXT_FS_TMP;
+    mnt.name = (u_char *) "tmpfs";
+    mnt.data = (u_char *) "";
+
+    ret = nxt_fs_mount(task, &mnt, fd);
+
+    close(fd);
+
+    return ret;
+}
+
+
+/* Adds a mount of a tmpfs, or of the directory "src", at rootfs/rel. */
+
+static nxt_fs_mount_t *
+nxt_isolation_unmount_test_add(nxt_process_t *process, nxt_mp_t *mp,
+    const char *rel, u_char *src)
+{
+    u_char          *dst;
+    nxt_fs_mount_t  *mnt;
+
+    mnt = nxt_array_zero_add(process->isolation.mounts);
+    dst = nxt_mp_alloc(mp, 512);
+
+    if (mnt == NULL || dst == NULL) {
+        return NULL;
+    }
+
+    (void) nxt_sprintf(dst, dst + 512, "%s/%s%Z", process->isolation.rootfs,
+                       rel);
+
+    mnt->src = (src != NULL) ? src : (u_char *) "tmpfs";
+    mnt->dst = dst;
+    mnt->type = (src != NULL) ? NXT_FS_BIND : NXT_FS_TMP;
+    mnt->name = (u_char *) "tmpfs";
+    mnt->data = (u_char *) "";
+
+    return mnt;
+}
+
+
+/* The number of mounts of the list that are there. */
+
+static nxt_uint_t
+nxt_isolation_unmount_test_count(nxt_process_t *process)
+{
+    nxt_uint_t      i, n;
+    nxt_fs_mount_t  *mnt;
+
+    mnt = process->isolation.mounts->elts;
+    n = 0;
+
+    for (i = 0; i < process->isolation.mounts->nelts; i++) {
+        n += nxt_isolation_unmount_test_mounted(mnt[i].dst);
+    }
+
+    return n;
+}
+
+
+/* Takes away all that is mounted at the destinations of the list. */
+
+static void
+nxt_isolation_unmount_test_clean(nxt_process_t *process)
+{
+    nxt_uint_t      i, pass;
+    nxt_fs_mount_t  *mnt;
+
+    mnt = process->isolation.mounts->elts;
+
+    for (pass = 0; pass < 4; pass++) {
+        for (i = process->isolation.mounts->nelts; i > 0; i--) {
+            if (nxt_isolation_unmount_test_mounted(mnt[i - 1].dst)) {
+                nxt_fs_unmount(mnt[i - 1].dst);
+            }
+        }
+    }
+}
+
+
+/* The prototype: what it changes in the list does not reach this process. */
+
+static nxt_bool_t
+nxt_isolation_unmount_test_start(nxt_task_t *task, nxt_process_t *process)
+{
+    int    status;
+    pid_t  pid;
+
+    pid = fork();
+
+    if (pid == 0) {
+        _exit(nxt_isolation_prepare_rootfs(task, process) != NXT_OK);
+    }
+
+    return (pid != -1 && waitpid(pid, &status, 0) == pid && status == 0);
+}
+
+
+/*
+ * One restart: the mounts of the old prototype are there, a child mounts the
+ * same ones as the new prototype does, and this process unmounts the old ones
+ * as the main process does.  "shift" ns are between the two.  The child must
+ * succeed, and one mount must stay at each directory.
+ */
+
+static nxt_bool_t
+nxt_isolation_unmount_test_round(nxt_task_t *task, nxt_process_t *process,
+    nxt_nsec_t shift)
+{
+    int             status;
+    pid_t           pid;
+    nxt_uint_t      i;
+    nxt_bool_t      ok;
+    nxt_fs_mount_t  *mnt;
+
+    if (nxt_isolation_prepare_rootfs(task, process) != NXT_OK) {
+        return 0;
+    }
+
+    pid = fork();
+
+    if (pid == 0) {
+        _exit(nxt_isolation_prepare_rootfs(task, process) != NXT_OK);
+    }
+
+    nxt_nanosleep(shift);
+
+    nxt_isolation_test_unmount_all(task, process);
+
+    ok = (pid != -1 && waitpid(pid, &status, 0) == pid && status == 0);
+
+    mnt = process->isolation.mounts->elts;
+
+    for (i = process->isolation.mounts->nelts; i > 0; i--) {
+        ok &= nxt_isolation_unmount_test_mounted(mnt[i - 1].dst);
+        nxt_fs_unmount(mnt[i - 1].dst);
+        ok &= !nxt_isolation_unmount_test_mounted(mnt[i - 1].dst);
+    }
+
+    nxt_isolation_unmount_test_clean(process);
+
+    return ok;
+}
+
+
+static int
+nxt_isolation_unmount_test_child(void *data)
+{
+    int                            ret, lock_fd;
+    char                           dir[256];
+    u_char                         rootfs[288], other[288], path[320];
+    u_char                         theirs[320], skip[320], nothing[288];
+    nxt_mp_t                       *mp;
+    nxt_log_t                      log;
+    nxt_task_t                     task;
+    nxt_uint_t                     i, failed;
+    const char                     *what;
+    nxt_process_t                  process;
+    nxt_fs_mount_t                 *mnt;
+    nxt_isolation_mount_dst_ctx_t  *ctx;
+
+    ctx = data;
+
+    (void) nxt_sprintf((u_char *) dir, (u_char *) dir + sizeof(dir),
+                       "%s/nxt_isolation_unmount_test.XXXXXX%Z", ctx->tmpdir);
+
+    if (mkdtemp(dir) == NULL) {
+        nxt_log_alert(ctx->log, "unmount test: mkdtemp(\"%s\") failed %E",
+                      dir, nxt_errno);
+        return 1;
+    }
+
+    (void) nxt_sprintf(rootfs, rootfs + sizeof(rootfs), "%s/r%Z", dir);
+    (void) nxt_sprintf(other, other + sizeof(other), "%s/other%Z", dir);
+    (void) nxt_sprintf(theirs, theirs + sizeof(theirs), "%s/other/x%Z", dir);
+    (void) nxt_sprintf(skip, skip + sizeof(skip), "%s/r/skip%Z", dir);
+    (void) nxt_sprintf(path, path + sizeof(path), "%s/r/link%Z", dir);
+    (void) nxt_sprintf(nothing, nothing + sizeof(nothing), "%s/nothing%Z",
+                       dir);
+
+    log.level = NXT_LOG_WARN;
+    log.ident = 0;
+    log.handler = nxt_isolation_mount_dst_test_log_handler;
+    log.ctx_handler = NULL;
+    log.ctx = ctx;
+
+    nxt_memzero(&task, sizeof(task));
+    task.thread = nxt_thread();
+    task.log = &log;
+    task.thread->log = &log;
+
+    nxt_memzero(&process, sizeof(process));
+    process.name = "unmount test";
+    process.isolation.rootfs = rootfs;
+
+    ret = 1;
+    what = "setup";
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+
+    if (mp == NULL
+        || mkdir((char *) rootfs, 0755) != 0
+        || mkdir((char *) skip, 0755) != 0
+        || mkdir((char *) other, 0755) != 0
+        || mkdir((char *) theirs, 0755) != 0
+        || symlink((char *) other, (char *) path) != 0)
+    {
+        goto done;
+    }
+
+    /* Mounts of someone else, which unitd must not unmount. */
+
+    if (nxt_isolation_unmount_test_mount(&task, theirs) != NXT_OK
+        || nxt_isolation_unmount_test_mount(&task, skip) != NXT_OK)
+    {
+        ret = NXT_UNMOUNT_TEST_SKIPPED;
+        goto done;
+    }
+
+    /*
+     * The unmount in the main process.  The prototype mounts no language
+     * dependency that is turned off, here "off", and no host path that is
+     * not there, here "skip".  The unmount leaves the mount of someone else
+     * at "skip", and does not go through a symlink of the rootfs, where the
+     * prototype mounted nothing.
+     */
+
+    what = "the unmount";
+
+    process.isolation.mounts = nxt_array_create(mp, 8, sizeof(nxt_fs_mount_t));
+
+    if (process.isolation.mounts == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "lib", NULL) == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "tmp", NULL) == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "lib/site", NULL)
+           == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "skip", nothing)
+           == NULL)
+    {
+        goto done;
+    }
+
+    mnt = nxt_isolation_unmount_test_add(&process, mp, "off", NULL);
+    if (mnt == NULL) {
+        goto done;
+    }
+
+    mnt->deps = 1;
+
+    if (!nxt_isolation_test_check_mounts(&task, &process)
+        || !nxt_isolation_unmount_test_start(&task, &process)
+        || nxt_isolation_unmount_test_count(&process) != 4
+        || nxt_isolation_unmount_test_mounted(mnt->dst)
+        || nxt_isolation_unmount_test_add(&process, mp, "link/x", NULL)
+           == NULL)
+    {
+        goto done;
+    }
+
+    nxt_isolation_test_unmount_all(&task, &process);
+
+    /* "skip" and "link/x" are left, and both are mounts of someone else. */
+
+    if (nxt_isolation_unmount_test_count(&process) != 2
+        || !nxt_isolation_unmount_test_mounted(skip)
+        || !nxt_isolation_unmount_test_mounted(theirs))
+    {
+        goto done;
+    }
+
+    /*
+     * A start that fails unmounts what it mounted, and no other directory:
+     * not that of a host path that is not there.
+     */
+
+    what = "the failed start";
+
+    process.isolation.mounts = nxt_array_create(mp, 8, sizeof(nxt_fs_mount_t));
+
+    if (process.isolation.mounts == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "lib", NULL) == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "skip", nothing)
+           == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "tmp", NULL) == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "link/x", NULL)
+           == NULL
+        || nxt_isolation_prepare_rootfs(&task, &process) != NXT_ERROR
+        || nxt_isolation_unmount_test_count(&process) != 2
+        || !nxt_isolation_unmount_test_mounted(skip)
+        || !nxt_isolation_unmount_test_mounted(theirs))
+    {
+        goto done;
+    }
+
+    process.isolation.mounts = nxt_array_create(mp, 8, sizeof(nxt_fs_mount_t));
+
+    if (process.isolation.mounts == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "lib", NULL) == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "tmp", NULL) == NULL
+        || nxt_isolation_unmount_test_add(&process, mp, "lib/site", NULL)
+           == NULL)
+    {
+        goto done;
+    }
+
+    /* Someone else holds the lock: unitd says so and unmounts. */
+
+    what = "the held lock";
+
+    if (nxt_isolation_prepare_rootfs(&task, &process) != NXT_OK) {
+        goto done;
+    }
+
+    lock_fd = open((char *) rootfs, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (lock_fd == -1 || flock(lock_fd, LOCK_EX) != 0) {
+        goto done;
+    }
+
+    ctx->msg[0] = '\0';
+
+    nxt_isolation_test_unmount_all(&task, &process);
+
+    close(lock_fd);
+
+    if (nxt_isolation_unmount_test_count(&process) != 0
+        || strstr((char *) ctx->msg, "flock(rootfs ") == NULL)
+    {
+        goto done;
+    }
+
+    /* The restarts. */
+
+    what = "the restarts";
+    failed = 0;
+
+    for (i = 0; i < NXT_UNMOUNT_TEST_ROUNDS; i++) {
+        failed += !nxt_isolation_unmount_test_round(&task, &process,
+                                                    (i % 40) * 10000);
+    }
+
+    nxt_log_error(NXT_LOG_NOTICE, ctx->log, "unmount test: %ui of %d "
+                  "restarts lost a mount or failed", failed,
+                  NXT_UNMOUNT_TEST_ROUNDS);
+
+    /*
+     * Either process can be stopped for longer than the other one waits for
+     * the lock, so a small number of restarts can fail.
+     */
+
+    if (failed > NXT_UNMOUNT_TEST_ROUNDS / 50) {
+        goto done;
+    }
+
+    ret = 0;
+
+done:
+
+    if (ret == 1) {
+        nxt_log_alert(ctx->log, "unmount test failed: %s", what);
+    }
+
+    if (mp != NULL && process.isolation.mounts != NULL) {
+        nxt_isolation_unmount_test_clean(&process);
+    }
+
+    /* The mounts of someone else. */
+
+    if (nxt_isolation_unmount_test_mounted(skip)) {
+        nxt_fs_unmount(skip);
+    }
+
+    if (nxt_isolation_unmount_test_mounted(theirs)) {
+        nxt_fs_unmount(theirs);
+    }
+
+    (void) nftw(dir, nxt_isolation_mount_dst_test_remove, 16,
+                FTW_DEPTH | FTW_PHYS | FTW_MOUNT);
+
+    if (mp != NULL) {
+        nxt_mp_destroy(mp);
+    }
+
+    return ret;
+}
+
+#endif
 
 
 static int
@@ -354,201 +785,108 @@ nxt_isolation_mount_dst_test_have_openat2(void)
 #endif
 
 
-#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
-
-#define NXT_OVERLAP_TEST_ROUNDS   200
-#define NXT_OVERLAP_TEST_SKIPPED  2
-
-
-/* As a language directory in another one, the last mount is in the first. */
-static const char  *nxt_overlap_dirs[] = { "lib", "tmp", "lib/site" };
-
-
-static void
-nxt_isolation_overlap_test_log_handler(nxt_uint_t level, nxt_log_t *log,
-    const char *fmt, ...)
-{
-    /* A restart that fails is counted, not logged. */
-}
-
-
-/* The number of mounts at "path". */
-
-static nxt_uint_t
-nxt_isolation_overlap_test_count(const char *path)
-{
-    char        line[4096], point[4096];
-    FILE        *f;
-    nxt_uint_t  n;
-
-    f = fopen("/proc/self/mountinfo", "re");
-    if (f == NULL) {
-        return 0;
-    }
-
-    n = 0;
-
-    while (fgets(line, sizeof(line), f) != NULL) {
-        if (sscanf(line, "%*s %*s %*s %*s %4095s", point) == 1
-            && nxt_strcmp(point, path) == 0)
-        {
-            n++;
-        }
-    }
-
-    fclose(f);
-
-    return n;
-}
-
+#if (NXT_HAVE_CLONE_NEWNS)
 
 /*
- * One restart: the mounts of the old prototype are there, a child mounts the
- * same ones as the new prototype does, and this process unmounts the old ones
- * as the main process does.  "shift" ns are between the two.  The child must
- * succeed, and one mount must stay at each directory.
+ * The main process asks for no mount namespace when no host path of the
+ * mounts exists.  Then a path appears before the prototype mounts.  A mount
+ * would stay on the host, so the prototype must make none, and start.
  */
 
-static nxt_bool_t
-nxt_isolation_overlap_test_round(nxt_task_t *task, nxt_process_t *process,
-    nxt_nsec_t shift)
-{
-    int             status;
-    pid_t           pid;
-    nxt_uint_t      i;
-    nxt_bool_t      ok;
-    nxt_fs_mount_t  *mnt;
-
-    if (nxt_isolation_prepare_rootfs(task, process) != NXT_OK) {
-        return 0;
-    }
-
-    pid = fork();
-
-    if (pid == 0) {
-        _exit(nxt_isolation_prepare_rootfs(task, process) != NXT_OK);
-    }
-
-    nxt_nanosleep(shift);
-
-    nxt_isolation_test_unmount_all(task, process);
-
-    ok = (pid != -1 && waitpid(pid, &status, 0) == pid && status == 0);
-
-    mnt = process->isolation.mounts->elts;
-
-    for (i = 0; i < process->isolation.mounts->nelts; i++) {
-        ok &= (nxt_isolation_overlap_test_count((char *) mnt[i].dst) == 1);
-    }
-
-    while (i > 0) {
-        i--;
-        while (umount2((char *) mnt[i].dst, MNT_DETACH) == 0) { /* void */ }
-    }
-
-    return ok;
-}
-
-
 static int
-nxt_isolation_overlap_test_child(void *data)
+nxt_isolation_late_path_test_child(void *data)
 {
-    char                           *tmpdir;
-    u_char                         *p, rootfs[256];
+    char                           dir[256];
+    u_char                         rootfs[288], src[288], dst[320];
     nxt_mp_t                       *mp;
     nxt_log_t                      log;
+    nxt_int_t                      ret;
     nxt_task_t                     task;
-    nxt_uint_t                     i, failed;
+    nxt_bool_t                     made, has_mounts;
+    struct stat                    st;
     nxt_process_t                  process;
     nxt_fs_mount_t                 *mnt;
     nxt_isolation_mount_dst_ctx_t  *ctx;
 
     ctx = data;
 
-    /* The mount points of /proc/self/mountinfo have no symlink. */
-    tmpdir = realpath(ctx->tmpdir, NULL);
-    if (tmpdir == NULL) {
+    (void) nxt_sprintf((u_char *) dir, (u_char *) dir + sizeof(dir),
+                       "%s/nxt_isolation_late_path_test.XXXXXX%Z",
+                       ctx->tmpdir);
+
+    if (mkdtemp(dir) == NULL) {
+        nxt_log_alert(ctx->log, "late path test: mkdtemp(\"%s\") failed %E",
+                      dir, nxt_errno);
         return 1;
     }
 
-    if (unshare(CLONE_NEWNS) != 0
-        || mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0
-        || mount("test", tmpdir, "tmpfs", 0, "") != 0)
-    {
-        nxt_log_error(NXT_LOG_NOTICE, ctx->log, "mount overlap test skipped: "
-                      "cannot mount %E", nxt_errno);
-        return NXT_OVERLAP_TEST_SKIPPED;
-    }
+    (void) nxt_sprintf(rootfs, rootfs + sizeof(rootfs), "%s/r%Z", dir);
+    (void) nxt_sprintf(src, src + sizeof(src), "%s/src%Z", dir);
+    (void) nxt_sprintf(dst, dst + sizeof(dst), "%s/r/lib%Z", dir);
 
-    /* The mount of "test", and all below it, goes with this process. */
-
-    (void) nxt_sprintf(rootfs, rootfs + sizeof(rootfs), "%s/r%Z", tmpdir);
-
-    if (mkdir((char *) rootfs, 0755) != 0) {
-        return 1;
-    }
-
-    log.level = NXT_LOG_ALERT;
+    log.level = NXT_LOG_WARN;
     log.ident = 0;
-    log.handler = nxt_isolation_overlap_test_log_handler;
+    log.handler = nxt_isolation_mount_dst_test_log_handler;
     log.ctx_handler = NULL;
-    log.ctx = NULL;
+    log.ctx = ctx;
 
     nxt_memzero(&task, sizeof(task));
     task.thread = nxt_thread();
     task.log = &log;
-    task.thread->log = &log;
 
     nxt_memzero(&process, sizeof(process));
-    process.name = "overlap test";
+    process.name = "late path test";
     process.isolation.rootfs = rootfs;
-    process.isolation.automount.language_deps = 1;
+
+    ret = NXT_ERROR;
+    made = 1;
+    has_mounts = 1;
 
     mp = nxt_mp_create(1024, 128, 256, 32);
-    if (mp == NULL) {
-        return 1;
-    }
 
-    process.isolation.mounts = nxt_array_create(mp, 4, sizeof(nxt_fs_mount_t));
-    if (process.isolation.mounts == NULL) {
-        return 1;
-    }
+    if (mp != NULL && mkdir((char *) rootfs, 0755) == 0) {
+        process.isolation.mounts = nxt_array_create(mp, 1,
+                                                    sizeof(nxt_fs_mount_t));
+        if (process.isolation.mounts != NULL) {
+            mnt = nxt_array_zero_add(process.isolation.mounts);
 
-    for (i = 0; i < nxt_nitems(nxt_overlap_dirs); i++) {
-        mnt = nxt_array_zero_add(process.isolation.mounts);
-        p = nxt_mp_alloc(mp, sizeof(rootfs));
-        if (mnt == NULL || p == NULL) {
-            return 1;
+            if (mnt != NULL) {
+                mnt->src = src;
+                mnt->dst = dst;
+                mnt->name = src;
+                mnt->type = NXT_FS_BIND;
+
+                has_mounts = nxt_isolation_test_check_mounts(&task, &process);
+
+                if (mkdir((char *) src, 0755) == 0) {
+                    ret = nxt_isolation_prepare_rootfs(&task, &process);
+                }
+
+                /* The walk of the mount makes the destination. */
+                made = (stat((char *) dst, &st) == 0);
+
+                if (made) {
+                    (void) umount2((char *) dst, MNT_DETACH);
+                }
+            }
         }
-
-        (void) nxt_sprintf(p, p + sizeof(rootfs), "%s/%s%Z", rootfs,
-                           nxt_overlap_dirs[i]);
-
-        mnt->src = (u_char *) "tmpfs";
-        mnt->dst = p;
-        mnt->type = NXT_FS_TMP;
-        mnt->name = (u_char *) "tmpfs";
-        mnt->data = (u_char *) "";
     }
 
-    failed = 0;
-
-    for (i = 0; i < NXT_OVERLAP_TEST_ROUNDS; i++) {
-        failed += !nxt_isolation_overlap_test_round(&task, &process,
-                                                    (i % 40) * 10000);
+    if (mp != NULL) {
+        nxt_mp_destroy(mp);
     }
 
-    /*
-     * Either process can be stopped for longer than the other one waits for
-     * the lock, so a small number of restarts can fail.  Without the lock 5 or
-     * more fail with one CPU, and 40 or more with two.
-     */
+    (void) nftw(dir, nxt_isolation_mount_dst_test_remove, 16,
+                FTW_DEPTH | FTW_PHYS);
 
-    nxt_log_error(NXT_LOG_NOTICE, ctx->log, "mount overlap test: %ui of %d "
-                  "restarts lost a mount or failed", failed,
-                  NXT_OVERLAP_TEST_ROUNDS);
-
-    if (failed > NXT_OVERLAP_TEST_ROUNDS / 50) {
+    if (ret != NXT_OK
+        || made
+        || has_mounts
+        || strstr((char *) ctx->msg, "host path not found") == NULL)
+    {
+        nxt_log_alert(ctx->log, "late path test: result %d, destination %s, "
+                      "the log is \"%s\"", (int) ret,
+                      made ? "made" : "not made", ctx->msg);
         return 1;
     }
 
@@ -561,9 +899,6 @@ nxt_isolation_overlap_test_child(void *data)
 nxt_int_t
 nxt_isolation_mount_dst_test(nxt_thread_t *thr)
 {
-#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
-    int                            ret;
-#endif
     nxt_uint_t                     i, fallback;
     nxt_isolation_mount_dst_ctx_t  ctx;
 
@@ -604,21 +939,37 @@ nxt_isolation_mount_dst_test(nxt_thread_t *thr)
         }
     }
 
-    nxt_log_error(NXT_LOG_NOTICE, thr->log, "mount destination test passed");
+#if !(NXT_HAVE_CLONE_NEWNS)
+    ctx.msg[0] = '\0';
 
-#if (NXT_HAVE_LINUX_MOUNT && NXT_HAVE_LINUX_UMOUNT2 && NXT_HAVE_CLONE_NEWNS)
-    ret = nxt_test_in_child(thr, "mount overlap test",
-                            nxt_isolation_overlap_test_child, &ctx);
+    switch (nxt_test_in_child(thr, "unmount without mount namespaces",
+                              nxt_isolation_unmount_test_child, &ctx))
+    {
+    case 0:
+        break;
 
-    if (ret == NXT_OVERLAP_TEST_SKIPPED) {
-        return NXT_OK;
+    case NXT_UNMOUNT_TEST_SKIPPED:
+        nxt_log_error(NXT_LOG_NOTICE, thr->log, "unmount test skipped: "
+                      "cannot mount");
+        break;
+
+    default:
+        return NXT_ERROR;
     }
-
-    NXT_TEST_CHECK(thr->log, ret == 0,
-                   "mount overlap test failed: the child gave %d", ret);
-
-    nxt_log_error(NXT_LOG_NOTICE, thr->log, "mount overlap test passed");
 #endif
+
+#if (NXT_HAVE_CLONE_NEWNS)
+    ctx.msg[0] = '\0';
+
+    if (nxt_test_in_child(thr, "late host path",
+                          nxt_isolation_late_path_test_child, &ctx)
+        != 0)
+    {
+        return NXT_ERROR;
+    }
+#endif
+
+    nxt_log_error(NXT_LOG_NOTICE, thr->log, "mount destination test passed");
 
     return NXT_OK;
 }

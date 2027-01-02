@@ -1,7 +1,5 @@
-import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -66,7 +64,7 @@ def test_python_isolation_rootfs_no_setuid(
 ):
     """A "rootfs" is configured, and unitd is not root and cannot change the
     user of the application.  The application starts as the user of unitd,
-    the main process stays, and no mount is left."""
+    the main process stays, and no mount is on the host."""
 
     require({'privileged_user': True})
 
@@ -88,17 +86,13 @@ def test_python_isolation_rootfs_no_setuid(
 
         assert client.get()['status'] == 200, 'rootfs without CAP_SETUID'
 
+        assert not mounts(rootfs), 'no mount on the host'
+
         assert 'success' in client.conf({"listeners": {}, "applications": {}})
 
-        for _ in range(50):
-            if not mounts(rootfs):
-                break
-
-            time.sleep(0.1)
-
-        assert not mounts(rootfs), 'no mount left'
-
-        os.kill(int(unit_instance['pid']), 0)
+        # kill(pid, 0) would also succeed for a process that has crashed and
+        # is not reaped.
+        assert unit_instance['process'].poll() is None, 'main process stays'
 
     finally:
         # The cleanup of the temporary directory must not go through a bind
