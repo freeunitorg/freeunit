@@ -282,7 +282,7 @@ fi
 
 if [ $NXT_TLS = YES ]; then
     nxt_have=NXT_TLS . auto/have
-    NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_TLS_SRCS"
+    NXT_LIB_SRCS="$NXT_LIB_SRCS $NXT_LIB_TLS_SRCS src/nxt_router_tls.c"
 fi
 
 
