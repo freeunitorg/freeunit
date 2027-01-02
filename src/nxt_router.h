@@ -49,6 +49,10 @@ typedef struct {
     nxt_router_access_log_t  *access_log;
     /* The live logs of all configurations; under the lock. */
     nxt_queue_t              access_logs;
+
+    /* The totals of the engines that a "listen_threads" decrease removed. */
+    uint64_t                 retired_conns;
+    uint64_t                 retired_requests;
 } nxt_router_t;
 
 
