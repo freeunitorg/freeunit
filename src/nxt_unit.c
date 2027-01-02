@@ -125,6 +125,8 @@ static int nxt_unit_process_req_body(nxt_unit_ctx_t *ctx,
 static int nxt_unit_request_check_response_port(nxt_unit_request_info_t *req,
     nxt_unit_port_id_t *port_id);
 static int nxt_unit_send_req_headers_ack(nxt_unit_request_info_t *req);
+static void nxt_unit_request_hold(nxt_unit_request_info_t *req);
+static void nxt_unit_request_unhold(nxt_unit_request_info_t *req);
 static void nxt_unit_req_headers_fail(nxt_unit_ctx_t *ctx,
     nxt_unit_recv_msg_t *recv_msg);
 static int nxt_unit_process_websocket(nxt_unit_ctx_t *ctx,
@@ -157,7 +159,8 @@ static nxt_unit_mmap_buf_t *nxt_unit_request_preread(
 static ssize_t nxt_unit_buf_read(nxt_unit_buf_t **b, uint64_t *len, void *dst,
     size_t size);
 static nxt_port_mmap_header_t *nxt_unit_mmap_get(nxt_unit_ctx_t *ctx,
-    nxt_unit_port_t *port, nxt_chunk_id_t *c, int *n, int min_n, int probe);
+    nxt_unit_port_t *port, nxt_chunk_id_t *c, int *n, int min_n, int probe,
+    int nowait);
 static int nxt_unit_send_oosm(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port);
 static int nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx);
 static nxt_unit_mmap_t *nxt_unit_mmap_at(nxt_unit_mmaps_t *mmaps, uint32_t i);
@@ -168,7 +171,7 @@ static int nxt_unit_send_mmap(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     int fd);
 static int nxt_unit_get_outgoing_buf(nxt_unit_request_info_t *req,
     uint32_t size, uint32_t min_size, nxt_unit_mmap_buf_t *mmap_buf,
-    char *local_buf);
+    char *local_buf, int nowait);
 static int nxt_unit_incoming_mmap(nxt_unit_ctx_t *ctx, pid_t pid, int fd);
 
 static void nxt_unit_awake_ctx(nxt_unit_ctx_t *ctx,
@@ -196,6 +199,8 @@ static nxt_unit_process_t *nxt_unit_process_get(nxt_unit_ctx_t *ctx, pid_t pid);
 static nxt_unit_process_t *nxt_unit_process_find(nxt_unit_impl_t *lib,
     pid_t pid, int remove);
 static nxt_unit_process_t *nxt_unit_process_pop_first(nxt_unit_impl_t *lib);
+static nxt_unit_buf_t *nxt_unit_response_buf_alloc_impl(
+    nxt_unit_request_info_t *req, uint32_t size, int *nb_rc);
 static int nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx);
 static nxt_bool_t nxt_unit_port_socket_ready(nxt_unit_port_t *port);
 static int nxt_unit_read_buf(nxt_unit_ctx_t *ctx, nxt_unit_read_buf_t *rbuf);
@@ -262,6 +267,8 @@ static ssize_t nxt_unit_sendmsg(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     int flags);
 static int nxt_unit_ctx_port_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_unit_read_buf_t *rbuf);
+static int nxt_unit_ctx_port_wait(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
+    nxt_unit_read_buf_t *rbuf, int router_fd);
 nxt_inline void nxt_unit_rbuf_cpy(nxt_unit_read_buf_t *dst,
     nxt_unit_read_buf_t *src);
 static int nxt_unit_shared_port_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
@@ -418,6 +425,9 @@ struct nxt_unit_request_info_impl_s {
     uint8_t                  websocket;
     uint8_t                  in_hash;
 
+    /* The mark in the request is set, see nxt_unit_request_hold(). */
+    uint8_t                  held;
+
     /* In the awaiting_req list of a port.  lib->mutex protects it. */
     uint8_t                  port_wait;
 
@@ -488,7 +498,7 @@ struct nxt_unit_ctx_impl_s {
     /*
      * The requests that nxt_unit_app_queue_recv() took and counted against
      * "request_limit", and that are not in active_req yet.  A graceful quit
-     * waits for them.  Used only with run_shared.
+     * waits for them.
      */
     nxt_atomic_t                  claimed;
 
@@ -2089,6 +2099,7 @@ nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
     req_impl->state = NXT_UNIT_RS_START;
     req_impl->websocket = 0;
     req_impl->in_hash = 0;
+    req_impl->held = 0;
     /*
      * The frames of a websocket can wait in the router for a slow client.
      * In plain memory they wait in the router's heap; in shared memory each
@@ -2139,6 +2150,10 @@ nxt_unit_process_req_headers(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg,
                 nxt_unit_request_done(req, NXT_UNIT_ERROR);
 
                 return NXT_UNIT_ERROR;
+            }
+
+            if (lib->callbacks.data_handler == NULL) {
+                nxt_unit_request_hold(req);
             }
         }
 
@@ -2268,6 +2283,8 @@ nxt_unit_process_req_body(nxt_unit_ctx_t *ctx, nxt_unit_recv_msg_t *recv_msg)
     }
 
     if (req->content_fd != -1 || l == req->content_length) {
+        nxt_unit_request_unhold(req);
+
         lib->callbacks.request_handler(req);
 
         nxt_unit_ctx_detached_done(ctx);
@@ -2471,6 +2488,56 @@ nxt_unit_send_req_headers_ack(nxt_unit_request_info_t *req)
     }
 
     return NXT_UNIT_OK;
+}
+
+
+/*
+ * An application without a data handler gets a request when its body is
+ * complete.  Until then libunit holds the request, and meanwhile the context
+ * can take another one from the shared queue and run it.  If the process
+ * dies there, no application code has seen the held request.  The mark in
+ * the shared memory of the request tells this to the router, which sends
+ * the request to another process instead of answering 503.
+ *
+ * Call it before the acknowledgement is sent: another thread can read the
+ * body at once (nxt_unit_process_req_headers()).
+ */
+
+static void
+nxt_unit_request_hold(nxt_unit_request_info_t *req)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
+
+    req_impl->held = 1;
+
+    /* A release store: see nxt_port_mmap_buf_held() in the router. */
+    nxt_atomic_store_release(&req->request->tls,
+                             req->request->tls | NXT_UNIT_REQUEST_HELD);
+}
+
+
+/*
+ * Application code can see the request from here on, or its memory is
+ * released: the router must not send it again.  The store comes before the
+ * call of the request handler in program order, and the router reads the
+ * mark only after the kernel has reported the death of the process.
+ */
+
+static void
+nxt_unit_request_unhold(nxt_unit_request_info_t *req)
+{
+    nxt_unit_request_info_impl_t  *req_impl;
+
+    req_impl = nxt_container_of(req, nxt_unit_request_info_impl_t, req);
+
+    if (req_impl->held) {
+        req_impl->held = 0;
+
+        nxt_atomic_store(&req->request->tls,
+                         req->request->tls & ~NXT_UNIT_REQUEST_HELD);
+    }
 }
 
 
@@ -2815,6 +2882,8 @@ nxt_unit_request_info_release(nxt_unit_request_info_t *req)
     req->response = NULL;
     req->response_buf = NULL;
 
+    nxt_unit_request_unhold(req);
+
     if (req_impl->in_hash) {
         nxt_unit_request_hash_find(req->ctx, req_impl->stream, 1);
     }
@@ -3116,10 +3185,12 @@ nxt_unit_request_group_dup_fields(nxt_unit_request_info_t *req)
 }
 
 
-int
-nxt_unit_response_init(nxt_unit_request_info_t *req,
-    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size)
+static int
+nxt_unit_response_init_impl(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size,
+    int nonblocking)
 {
+    int                           rc;
     uint32_t                      buf_size;
     nxt_unit_buf_t                *buf;
     nxt_unit_request_info_impl_t  *req_impl;
@@ -3169,9 +3240,12 @@ nxt_unit_response_init(nxt_unit_request_info_t *req,
         req_impl->state = NXT_UNIT_RS_START;
     }
 
-    buf = nxt_unit_response_buf_alloc(req, buf_size);
+    rc = NXT_UNIT_ERROR;
+
+    buf = nxt_unit_response_buf_alloc_impl(req, buf_size,
+                                           nonblocking ? &rc : NULL);
     if (nxt_slow_path(buf == NULL)) {
-        return NXT_UNIT_ERROR;
+        return rc;
     }
 
 init_response:
@@ -3190,6 +3264,24 @@ init_response:
     req_impl->state = NXT_UNIT_RS_RESPONSE_INIT;
 
     return NXT_UNIT_OK;
+}
+
+
+int
+nxt_unit_response_init(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size)
+{
+    return nxt_unit_response_init_impl(req, status, max_fields_count,
+                                       max_fields_size, 0);
+}
+
+
+int
+nxt_unit_response_init_nb(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size)
+{
+    return nxt_unit_response_init_impl(req, status, max_fields_count,
+                                       max_fields_size, 1);
 }
 
 
@@ -3515,8 +3607,9 @@ nxt_unit_response_is_sent(nxt_unit_request_info_t *req)
 }
 
 
-nxt_unit_buf_t *
-nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
+static nxt_unit_buf_t *
+nxt_unit_response_buf_alloc_impl(nxt_unit_request_info_t *req, uint32_t size,
+    int *nb_rc)
 {
     int                           rc;
     nxt_unit_mmap_buf_t           *mmap_buf;
@@ -3544,7 +3637,13 @@ nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
 
     nxt_unit_mmap_buf_insert_tail(&req_impl->outgoing_buf, mmap_buf);
 
-    rc = nxt_unit_get_outgoing_buf(req, size, size, mmap_buf, NULL);
+    /*
+     * Non-blocking mode if "nb_rc" is given.  The buffer is of the full size
+     * in both modes.  One of up to NXT_UNIT_MAX_PLAIN_SIZE is a plain one
+     * without free shared memory and never waits.
+     */
+    rc = nxt_unit_get_outgoing_buf(req, size, size, mmap_buf, NULL,
+                                   nb_rc != NULL);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
         nxt_unit_mmap_buf_release(mmap_buf);
 
@@ -3553,7 +3652,23 @@ nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
         return NULL;
     }
 
+    /* Non-blocking mode: no shared memory for now. */
+    if (nxt_slow_path(mmap_buf->buf.start == NULL)) {
+        nxt_unit_buf_free(&mmap_buf->buf);
+
+        *nb_rc = NXT_UNIT_AGAIN;
+
+        return NULL;
+    }
+
     return &mmap_buf->buf;
+}
+
+
+nxt_unit_buf_t *
+nxt_unit_response_buf_alloc(nxt_unit_request_info_t *req, uint32_t size)
+{
+    return nxt_unit_response_buf_alloc_impl(req, size, NULL);
 }
 
 
@@ -3920,6 +4035,7 @@ nxt_unit_read_buf_get(nxt_unit_ctx_t *ctx)
 
     if (nxt_fast_path(rbuf != NULL)) {
         nxt_socket_msg_oob_reset(&rbuf->oob);
+        rbuf->claimed = 0;
     }
 
     return rbuf;
@@ -4121,7 +4237,7 @@ nxt_unit_response_write_nb(nxt_unit_request_info_t *req, const void *start,
         min_part_size = nxt_min(min_part_size, PORT_MMAP_CHUNK_SIZE);
 
         rc = nxt_unit_get_outgoing_buf(req, part_size, min_part_size,
-                                       &mmap_buf, local_buf);
+                                       &mmap_buf, local_buf, 0);
         if (nxt_slow_path(rc != NXT_UNIT_OK)) {
             return -rc;
         }
@@ -4223,7 +4339,7 @@ nxt_unit_response_write_cb(nxt_unit_request_info_t *req,
         buf_size = nxt_min(read_info->buf_size, PORT_MMAP_DATA_SIZE);
 
         rc = nxt_unit_get_outgoing_buf(req, buf_size, buf_size,
-                                       &mmap_buf, local_buf);
+                                       &mmap_buf, local_buf, 0);
         if (nxt_slow_path(rc != NXT_UNIT_OK)) {
             return rc;
         }
@@ -5330,7 +5446,7 @@ nxt_unit_websocket_sendv(nxt_unit_request_info_t *req, uint8_t opcode,
     alloc_size = nxt_min(buf_size, PORT_MMAP_DATA_SIZE);
 
     rc = nxt_unit_get_outgoing_buf(req, alloc_size, alloc_size,
-                                   &mmap_buf, local_buf);
+                                   &mmap_buf, local_buf, 0);
     if (nxt_slow_path(rc != NXT_UNIT_OK)) {
         return rc;
     }
@@ -5372,7 +5488,7 @@ nxt_unit_websocket_sendv(nxt_unit_request_info_t *req, uint8_t opcode,
                 alloc_size = nxt_min(buf_size, PORT_MMAP_DATA_SIZE);
 
                 rc = nxt_unit_get_outgoing_buf(req, alloc_size, alloc_size,
-                                               &mmap_buf, local_buf);
+                                               &mmap_buf, local_buf, 0);
                 if (nxt_slow_path(rc != NXT_UNIT_OK)) {
                     return rc;
                 }
@@ -5500,7 +5616,7 @@ nxt_unit_websocket_done(nxt_unit_websocket_frame_t *ws)
 
 static nxt_port_mmap_header_t *
 nxt_unit_mmap_get(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
-    nxt_chunk_id_t *c, int *n, int min_n, int probe)
+    nxt_chunk_id_t *c, int *n, int min_n, int probe, int nowait)
 {
     int                     res, nchunks, i;
     uint32_t                outgoing_size, live;
@@ -5592,28 +5708,44 @@ retry:
             return NULL;
         }
 
-        if (min_n == 0) {
-            *n = 0;
-        }
-
         if (nxt_slow_path(nxt_atomic_load(&lib->outgoing.allocated_chunks)
                           + min_n
                           >= live * PORT_MMAP_CHUNK_COUNT))
         {
             /* Memory allocated by application, but not send to router. */
+
+            /*
+             * A caller that does not wait tries again: other requests can
+             * hold these chunks, unless "min_n" never fits.
+             */
+            if (min_n == 0
+                || (nowait && (uint32_t) min_n <= live * PORT_MMAP_CHUNK_COUNT))
+            {
+                *n = 0;
+            }
+
             return NULL;
         }
 
         /* Notify router about OOSM condition. */
 
         res = nxt_unit_send_oosm(ctx, port);
-        if (nxt_slow_path(res != NXT_UNIT_OK)) {
+
+        /*
+         * Return if caller does not wait: "*n" is zeroed for "no memory for
+         * now".  It stays for a failed send, so that the caller gets an
+         * error, unless the send can succeed later.
+         */
+
+        if (min_n == 0 || nowait) {
+            if (res != NXT_UNIT_ERROR) {
+                *n = 0;
+            }
+
             return NULL;
         }
 
-        /* Return if caller can handle OOSM condition. Non-blocking mode. */
-
-        if (min_n == 0) {
+        if (nxt_slow_path(res != NXT_UNIT_OK)) {
             return NULL;
         }
 
@@ -5671,8 +5803,15 @@ nxt_unit_send_oosm(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port)
     msg.nf = 0;
     msg.mf = 0;
 
+    errno = 0;
+
     res = nxt_unit_port_send(ctx, lib->router_port, &msg, sizeof(msg), NULL);
     if (nxt_slow_path(res != sizeof(msg))) {
+        /* A full socket, unlike a router that is gone, is no lasting error. */
+        if (errno == NXT_EAGAIN || errno == ENOBUFS) {
+            return NXT_UNIT_AGAIN;
+        }
+
         return NXT_UNIT_ERROR;
     }
 
@@ -5689,6 +5828,7 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
     nxt_unit_ctx_impl_t  *ctx_impl;
     nxt_unit_read_buf_t  *rbuf;
 
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
     ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
 
     /*
@@ -5714,7 +5854,8 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
         }
 
         do {
-            res = nxt_unit_ctx_port_recv(ctx, ctx_impl->read_port, rbuf);
+            res = nxt_unit_ctx_port_wait(ctx, ctx_impl->read_port, rbuf,
+                                         lib->router_port->out_fd);
         } while (res == NXT_UNIT_AGAIN);
 
         if (res == NXT_UNIT_ERROR) {
@@ -5771,8 +5912,6 @@ nxt_unit_wait_shm_ack(nxt_unit_ctx_t *ctx)
     /* Read from the port once the handler has returned. */
 
     if (nxt_slow_path(lost)) {
-        lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
-
         if (ctx != &lib->main_ctx.ctx) {
             nxt_unit_send_quit(ctx, &lib->main_ctx, NXT_QUIT_NORMAL);
         }
@@ -6133,7 +6272,8 @@ nxt_unit_test_shm_probe_failures(unsigned int failures)
 
 static int
 nxt_unit_get_outgoing_buf(nxt_unit_request_info_t *req, uint32_t size,
-    uint32_t min_size, nxt_unit_mmap_buf_t *mmap_buf, char *local_buf)
+    uint32_t min_size, nxt_unit_mmap_buf_t *mmap_buf, char *local_buf,
+    int nowait)
 {
     int                           nchunks, min_nchunks, plain_ok;
     uint32_t                      now;
@@ -6185,13 +6325,13 @@ nxt_unit_get_outgoing_buf(nxt_unit_request_info_t *req, uint32_t size,
     }
 
     hdr = nxt_unit_mmap_get(ctx, req->response_port, &c, &nchunks,
-                            min_nchunks, plain_ok);
+                            min_nchunks, plain_ok, nowait);
     if (nxt_slow_path(hdr == NULL)) {
         if (plain_ok) {
             goto plain;
         }
 
-        if (nxt_fast_path(min_nchunks == 0 && nchunks == 0)) {
+        if (nxt_fast_path(nchunks == 0)) {
             mmap_buf->hdr = NULL;
             mmap_buf->buf.start = NULL;
             mmap_buf->buf.free = NULL;
@@ -6952,6 +7092,7 @@ nxt_unit_process_lhq_pid(nxt_lvlhsh_query_t *lhq, pid_t *pid)
     lhq->key.length = sizeof(*pid);
     lhq->key.start = (u_char *) pid;
     lhq->proto = &lvlhsh_processes_proto;
+    lhq->pool = NULL;
 }
 
 
@@ -7098,6 +7239,7 @@ static int
 nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx)
 {
     int                  rc;
+    uint8_t              claimed;
     nxt_unit_read_buf_t  *rbuf;
 
     rbuf = nxt_unit_read_buf_get(ctx);
@@ -7112,7 +7254,18 @@ nxt_unit_run_once_impl(nxt_unit_ctx_t *ctx)
         return rc;
     }
 
+    claimed = rbuf->claimed;
+
     rc = nxt_unit_process_read_msg(ctx, rbuf);
+
+    /*
+     * The request is in active_req now, or its buffer is in pending_rbuf.
+     * Both hold off a graceful quit.
+     */
+    if (nxt_slow_path(claimed)) {
+        nxt_unit_claim_done(ctx);
+    }
+
     if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
         return NXT_UNIT_ERROR;
     }
@@ -7385,6 +7538,12 @@ nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx)
         lnk = nxt_queue_first(&ctx_impl->pending_rbuf);
         nxt_queue_remove(lnk);
 
+        /*
+         * A request in this buffer is in neither queue until it is
+         * processed: count it, so that no other thread completes a quit.
+         */
+        nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+
         pthread_mutex_unlock(&ctx_impl->mutex);
 
         rbuf = nxt_queue_link_data(lnk, nxt_unit_read_buf_t, link);
@@ -7397,6 +7556,8 @@ nxt_unit_process_pending_rbuf(nxt_unit_ctx_t *ctx)
         } else {
             nxt_unit_read_buf_release(ctx, rbuf);
         }
+
+        nxt_atomic_fetch_add(&ctx_impl->claimed, -1);
     }
 
     if (processed && !ctx_impl->ready) {
@@ -7466,6 +7627,10 @@ nxt_unit_process_ready_req(nxt_unit_ctx_t *ctx)
                 nxt_unit_request_done(req, NXT_UNIT_ERROR);
 
                 continue;
+            }
+
+            if (lib->callbacks.data_handler == NULL) {
+                nxt_unit_request_hold(req);
             }
         }
 
@@ -7904,6 +8069,7 @@ static int
 nxt_unit_process_port_msg_impl(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port)
 {
     int                  rc;
+    uint8_t              claimed;
     uint64_t             now;
     nxt_unit_impl_t      *lib;
     nxt_unit_read_buf_t  *rbuf;
@@ -7980,7 +8146,14 @@ recv:
         return rc;
     }
 
+    claimed = rbuf->claimed;
+
     rc = nxt_unit_process_read_msg(ctx, rbuf);
+
+    if (nxt_slow_path(claimed)) {
+        nxt_unit_claim_done(ctx);
+    }
+
     if (nxt_slow_path(rc == NXT_UNIT_ERROR)) {
         return NXT_UNIT_ERROR;
     }
@@ -8988,22 +9161,31 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
     if (quit_param == NXT_QUIT_GRACEFUL) {
         pthread_mutex_lock(&ctx_impl->mutex);
 
-        quit = nxt_queue_is_empty(&ctx_impl->active_req)
+        quit = ctx_impl->online
+               && nxt_queue_is_empty(&ctx_impl->active_req)
                && nxt_queue_is_empty(&ctx_impl->pending_rbuf)
                && nxt_atomic_load(&ctx_impl->wait_items) == 0
                && nxt_atomic_load(&ctx_impl->claimed) == 0
                && ctx_impl->detached == NXT_UNIT_DETACHED_NONE;
 
-        pthread_mutex_unlock(&ctx_impl->mutex);
-
     } else {
-        quit = 1;
+        pthread_mutex_lock(&ctx_impl->mutex);
+
+        quit = ctx_impl->online;
         ctx_impl->quit_param = NXT_QUIT_GRACEFUL;
     }
 
+    /*
+     * Threads that end requests can be here at the same time.  Only one of
+     * them takes the context offline.
+     */
     if (quit) {
         ctx_impl->online = 0;
+    }
 
+    pthread_mutex_unlock(&ctx_impl->mutex);
+
+    if (quit) {
         if (cb->quit != NULL) {
             cb->quit(ctx);
         }
@@ -9019,6 +9201,9 @@ nxt_unit_quit(nxt_unit_ctx_t *ctx, uint8_t quit_param)
 
             if (cb->close_handler) {
                 nxt_unit_req_debug(req, "close_handler");
+
+                /* The application sees the request from here on. */
+                nxt_unit_request_unhold(req);
 
                 cb->close_handler(req);
 
@@ -9659,6 +9844,9 @@ retry:
                           fd, (int) buf_size, strerror(err), err);
         }
 
+        /* Logging may change it, and a caller looks at it. */
+        errno = err;
+
     } else {
         nxt_unit_debug(ctx, "sendmsg(%d, %d, %d): %d", fd, (int) buf_size,
                        (oob != NULL ? (int) oob->size : 0), (int) n);
@@ -9668,11 +9856,57 @@ retry:
 }
 
 
+/*
+ * Waits until "fd" is readable, or until the router is gone.  Only the router
+ * holds the read end of its port, so when it exits, for any reason, the write
+ * end hangs up in every process and thread, and stays so.
+ */
+
+static int
+nxt_unit_router_poll(nxt_unit_ctx_t *ctx, int fd, int router_fd)
+{
+    struct pollfd  fds[2];
+
+    fds[0].fd = fd;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+
+    fds[1].fd = router_fd;
+    fds[1].events = 0;
+    fds[1].revents = 0;
+
+    if (poll(fds, 2, -1) == -1) {
+        return (errno == EINTR) ? NXT_UNIT_AGAIN : NXT_UNIT_ERROR;
+    }
+
+    /* The messages sent before the router exited come first. */
+
+    if (fds[0].revents != 0) {
+        return NXT_UNIT_OK;
+    }
+
+    nxt_unit_debug(ctx, "the router is gone, revents %04X", fds[1].revents);
+
+    return NXT_UNIT_ERROR;
+}
+
+
 static int
 nxt_unit_ctx_port_recv(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
     nxt_unit_read_buf_t *rbuf)
 {
+    return nxt_unit_ctx_port_wait(ctx, port, rbuf, -1);
+}
+
+
+/* With "router_fd" set, returns NXT_UNIT_ERROR also when the router is gone. */
+
+static int
+nxt_unit_ctx_port_wait(nxt_unit_ctx_t *ctx, nxt_unit_port_t *port,
+    nxt_unit_read_buf_t *rbuf, int router_fd)
+{
     int                   res, read;
+    nxt_unit_impl_t       *lib;
     nxt_unit_ctx_impl_t   *ctx_impl;
     nxt_unit_port_impl_t  *port_impl;
 
@@ -9733,7 +9967,23 @@ retry:
         return NXT_UNIT_AGAIN;
     }
 
-    if (nxt_slow_path(ctx_impl->detached_retries > 0 && port->in_fd != -1)) {
+    lib = nxt_container_of(ctx->unit, nxt_unit_impl_t, unit);
+
+    /*
+     * The messages of an application with its own port_recv() need not come
+     * through "in_fd": poll() could miss them.
+     */
+    if (nxt_slow_path(router_fd != -1 && port->in_fd != -1
+                      && lib->callbacks.port_recv == NULL))
+    {
+        res = nxt_unit_router_poll(ctx, port->in_fd, router_fd);
+        if (res != NXT_UNIT_OK) {
+            return res;
+        }
+
+    } else if (nxt_slow_path(ctx_impl->detached_retries > 0
+                             && port->in_fd != -1))
+    {
         res = nxt_unit_detached_poll(ctx, port->in_fd);
         if (res != NXT_UNIT_OK) {
             return res;
@@ -10045,16 +10295,14 @@ retry:
             if (lib->request_limit != 0) {
                 ctx_impl = nxt_container_of(ctx, nxt_unit_ctx_impl_t, ctx);
 
-                if (ctx_impl->run_shared) {
-                    /*
-                     * Other threads use the context.  When request_count
-                     * reaches the limit, one that ends a request can quit
-                     * the context at once.  So hold off a quit first, until
-                     * this request is in active_req.
-                     */
-                    nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
-                    rbuf->claimed = 1;
-                }
+                /*
+                 * Another thread can use the context.  When request_count
+                 * reaches the limit, one that ends a request can quit the
+                 * context at once.  So hold off a quit first, until this
+                 * request is in active_req.
+                 */
+                nxt_atomic_fetch_add(&ctx_impl->claimed, 1);
+                rbuf->claimed = 1;
 
                 count = nxt_atomic_fetch_add(&lib->request_count, 1) + 1;
 

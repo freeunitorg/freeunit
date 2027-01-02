@@ -99,7 +99,7 @@ static nxt_int_t nxt_controller_conf_default(void);
 static void nxt_controller_conf_init_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg, void *data);
 static void nxt_controller_flush_requests(nxt_task_t *task);
-static nxt_int_t nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp,
+static nxt_int_t nxt_controller_conf_send(nxt_task_t *task,
     nxt_conf_value_t *conf, nxt_port_rpc_handler_t handler, void *data);
 
 static void nxt_controller_conn_init(nxt_task_t *task, void *obj, void *data);
@@ -292,7 +292,10 @@ nxt_controller_prefork(nxt_task_t *task, nxt_process_t *process, nxt_mp_t *mp)
         return NXT_ERROR;
     }
 
-    if (ret == NXT_OK) {
+    if (ret == NXT_DONE) {
+        nxt_controller_stored_refused(task);
+
+    } else if (ret == NXT_OK) {
         ret = nxt_controller_file_read(task, rt->ver, &ver, mp);
         if (nxt_slow_path(ret == NXT_ERROR)) {
             return NXT_ERROR;
@@ -382,9 +385,13 @@ nxt_controller_file_read(nxt_task_t *task, const char *name, nxt_str_t *str,
     } else if (file.error != NXT_ENOENT) {
         nxt_alert(task, "cannot read \"%s\": open() failed %E", name,
                   file.error);
+
+    } else {
+        return NXT_DECLINED;
     }
 
-    return NXT_DECLINED;
+    /* The file is there, but what it holds is not known. */
+    return NXT_DONE;
 
 fail:
 
@@ -732,7 +739,7 @@ nxt_controller_send_current_conf(nxt_task_t *task)
     conf = nxt_controller_conf.root;
 
     if (conf != NULL) {
-        rc = nxt_controller_conf_send(task, nxt_controller_conf.pool, conf,
+        rc = nxt_controller_conf_send(task, conf,
                                       nxt_controller_conf_init_handler, NULL);
 
         if (nxt_fast_path(rc == NXT_OK)) {
@@ -990,7 +997,7 @@ nxt_controller_flush_requests(nxt_task_t *task)
 
 
 static nxt_int_t
-nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
+nxt_controller_conf_send(nxt_task_t *task, nxt_conf_value_t *conf,
     nxt_port_rpc_handler_t handler, void *data)
 {
     void           *mem;
@@ -998,6 +1005,7 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
     size_t         size;
     uint32_t       stream;
     nxt_fd_t       fd;
+    nxt_mp_t       *mp;
     nxt_int_t      rc;
     nxt_buf_t      *b;
     nxt_port_t     *router_port, *controller_port;
@@ -1017,6 +1025,12 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
         return NXT_ERROR;
     }
 
+    /*
+     * The buffer can wait on the router's port after the pool of the
+     * configuration or of the request is destroyed.
+     */
+    mp = task->thread->engine->mem_pool;
+
     b = nxt_buf_mem_alloc(mp, sizeof(size_t), 0);
     if (nxt_slow_path(b == NULL)) {
         return NXT_ERROR;
@@ -1024,6 +1038,7 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
 
     fd = nxt_shm_open(task, size);
     if (nxt_slow_path(fd == -1)) {
+        nxt_mp_free(mp, b);
         return NXT_ERROR;
     }
 
@@ -1062,9 +1077,24 @@ nxt_controller_conf_send(nxt_task_t *task, nxt_mp_t *mp, nxt_conf_value_t *conf,
 fail:
 
     nxt_fd_close(fd);
+    nxt_mp_free(mp, b);
 
     return NXT_ERROR;
 }
+
+
+#if (NXT_TESTS)
+
+nxt_int_t
+nxt_controller_conf_send_test(nxt_task_t *task, nxt_conf_value_t *conf)
+{
+    nxt_controller_router_ready = 1;
+
+    return nxt_controller_conf_send(task, conf,
+                                    nxt_controller_conf_init_handler, NULL);
+}
+
+#endif
 
 
 nxt_int_t
@@ -2128,7 +2158,7 @@ nxt_controller_process_config(nxt_task_t *task, nxt_controller_request_t *req,
             goto alloc_fail;
         }
 
-        rc = nxt_controller_conf_send(task, mp, value,
+        rc = nxt_controller_conf_send(task, value,
                                       nxt_controller_conf_handler, req);
 
         if (nxt_slow_path(rc != NXT_OK)) {
@@ -2228,7 +2258,7 @@ nxt_controller_process_config(nxt_task_t *task, nxt_controller_request_t *req,
             goto alloc_fail;
         }
 
-        rc = nxt_controller_conf_send(task, mp, value,
+        rc = nxt_controller_conf_send(task, value,
                                       nxt_controller_conf_handler, req);
 
         if (nxt_slow_path(rc != NXT_OK)) {
@@ -2660,6 +2690,11 @@ nxt_controller_process_cert(nxt_task_t *task,
             goto cert_not_found;
         }
 
+        /* What a refused conf.json names is not known for sure: keep all. */
+        if (nxt_controller_stored_lost) {
+            goto cert_refused_stored;
+        }
+
         del = nxt_mp_get(c->mem_pool, sizeof(nxt_controller_cert_delete_t));
         if (nxt_slow_path(del == NULL)) {
             goto alloc_fail;
@@ -2748,6 +2783,17 @@ cert_in_stored:
     resp.status = 400;
     resp.title = (u_char *) "Certificate is used in the stored configuration.";
     nxt_str_set(&resp.detail, "The running configuration is not stored.");
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+cert_refused_stored:
+
+    resp.status = 400;
+    resp.title = (u_char *) "The stored configuration was not applied.";
+    nxt_str_set(&resp.detail, "A certificate cannot be deleted until a change "
+                "of the configuration is stored.");
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);
@@ -2894,8 +2940,7 @@ nxt_controller_cert_apply(nxt_task_t *task, nxt_controller_cert_store_t *store)
         && nxt_controller_router_ready
         && rt->port_by_type[NXT_PROCESS_ROUTER] != NULL)
     {
-        rc = nxt_controller_conf_send(task, req->conn->mem_pool,
-                                      nxt_controller_conf.root,
+        rc = nxt_controller_conf_send(task, nxt_controller_conf.root,
                                       nxt_controller_cert_apply_handler,
                                       store);
 
@@ -3182,6 +3227,10 @@ nxt_controller_process_script(nxt_task_t *task,
             goto script_not_found;
         }
 
+        if (nxt_controller_stored_lost) {
+            goto script_refused_stored;
+        }
+
         del = nxt_mp_get(c->mem_pool, sizeof(nxt_controller_script_delete_t));
         if (nxt_slow_path(del == NULL)) {
             goto alloc_fail;
@@ -3263,6 +3312,17 @@ script_in_stored:
     resp.status = 400;
     resp.title = (u_char *) "JS module is used in the stored configuration.";
     nxt_str_set(&resp.detail, "The running configuration is not stored.");
+    resp.offset = -1;
+
+    nxt_controller_response(task, req, &resp);
+    return;
+
+script_refused_stored:
+
+    resp.status = 400;
+    resp.title = (u_char *) "The stored configuration was not applied.";
+    nxt_str_set(&resp.detail, "A JS module cannot be deleted until a change "
+                "of the configuration is stored.");
     resp.offset = -1;
 
     nxt_controller_response(task, req, &resp);
@@ -3587,7 +3647,8 @@ nxt_controller_process_control(nxt_task_t *task,
         goto not_found;
     }
 
-    b = nxt_buf_mem_alloc(req->conn->mem_pool, path->length, 0);
+    /* As in nxt_controller_conf_send(): the connection can close first. */
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, path->length, 0);
     if (nxt_slow_path(b == NULL)) {
         goto alloc_fail;
     }
@@ -3604,6 +3665,7 @@ nxt_controller_process_control(nxt_task_t *task,
                                            nxt_controller_app_restart_handler,
                                            router_port->pid, req);
     if (nxt_slow_path(stream == 0)) {
+        nxt_mp_free(task->thread->engine->mem_pool, b);
         goto alloc_fail;
     }
 
@@ -3611,6 +3673,7 @@ nxt_controller_process_control(nxt_task_t *task,
                                -1, stream, 0, b);
     if (nxt_slow_path(rc != NXT_OK)) {
         nxt_port_rpc_cancel(task, controller_port, stream);
+        nxt_mp_free(task->thread->engine->mem_pool, b);
 
         goto fail;
     }

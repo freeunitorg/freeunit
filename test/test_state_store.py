@@ -42,6 +42,7 @@ from conftest import unit_run, unit_stop
 from unit.applications.proto import ApplicationProto
 from unit.applications.tls import ApplicationTLS
 from unit.log import Log
+from unit.option import option
 from unit import port as port_map
 from unit.utils import waitforsocket
 
@@ -602,6 +603,92 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
 
         assert 'success' in client.conf('[]', 'routes'), 'second change'
         assert len(Log.findall(replaced)) == 1, 'said once'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+@pytest.mark.parametrize('reason', ['json', 'invalid', 'unreadable'])
+@pytest.mark.parametrize(
+    'module, path', [('openssl', 'certificates'), ('njs', 'js_modules')]
+)
+def test_state_store_refused_keeps_file(
+    requires_restart, skip_alert, module, path, reason
+):
+    """A refused conf.json may name a certificate or a JS module, so a
+    DELETE keeps it until a change of the configuration replaces the file."""
+
+    if not option.available['modules'].get(module):
+        pytest.skip(f'requires {module}')
+
+    skip_alert(
+        r'failed to restore previous configuration',
+        r'the previous configuration is invalid',
+        r'cannot read ',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    listener = {'pass': 'blah'}
+    invalid = {'listeners': {'*:8080': listener}}
+
+    if path == 'certificates':
+        listener['tls'] = {'certificate': 'default'}
+
+    else:
+        invalid['settings'] = {'js_module': 'default'}
+
+    logged = {
+        'json': r'failed to restore previous configuration: file is corrupted',
+        'invalid': r'the previous configuration is invalid',
+        'unreadable': r'cannot read ".+conf\.json"',
+    }[reason]
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        if path == 'certificates':
+            client_tls.certificate()
+        else:
+            client.conf(
+                'export default {f: () => "routes"};', '/js_modules/default'
+            )
+
+        assert 'default' in client.conf_get(f'/{path}'), 'uploaded'
+
+        unit_stop()
+
+        conf_json.unlink(missing_ok=True)
+
+        if reason == 'unreadable':
+            conf_json.mkdir()
+
+        elif reason == 'json':
+            conf_json.write_text('{"listeners": {')
+
+        else:
+            conf_json.write_text(json.dumps(invalid))
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(logged), 'reason'
+        assert Log.wait_for_record(
+            r'\[warn\].+unitd runs with an empty configuration'
+        ), 'refused'
+        assert client.conf_delete(f'/{path}/default')['error'] == (
+            'The stored configuration was not applied.'
+        ), 'kept'
+        assert 'default' in client.conf_get(f'/{path}'), 'still listed'
+
+        # A change cannot be stored over a directory.
+        if reason == 'unreadable':
+            conf_json.rmdir()
+
+        assert 'success' in client.conf('[]', 'routes'), 'change'
+        assert 'success' in client.conf_delete(f'/{path}/default')
 
     finally:
         unit_stop()

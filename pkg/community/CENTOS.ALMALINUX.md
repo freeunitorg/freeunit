@@ -37,7 +37,7 @@ dnf install -y epel-release
 
 dnf install -y gcc make git openssl-devel pcre2-devel \
     zlib-devel libzstd-devel brotli-devel
-# For OpenTelemetry support: Rust >= 1.95 (rustup.rs)
+# For OpenTelemetry support: Rust >= 1.88 (rustup.rs)
 ```
 
 ### PHP version options
@@ -146,9 +146,9 @@ make -j$(nproc)
 > The release tags have no `v` prefix, except the tag `v1.35.1`.
 > The `master` branch contains the unreleased changes.
 
-> **Note:** `--otel` requires Rust >= 1.95
+> **Note:** `--otel` requires Rust >= 1.88
 > (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
-> The official builds use Rust 1.95.0.
+> The official builds use Rust 1.101.0.
 > If you do not need OpenTelemetry support, remove `--otel`.
 >
 > `--user` / `--group` are omitted because the systemd service runs unitd directly.

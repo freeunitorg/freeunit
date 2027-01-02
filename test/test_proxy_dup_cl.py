@@ -22,8 +22,8 @@ keep-alive. That is fixed: peer_closed now only *sets* a separate r->truncated
 (which drives the terminal-chunk omission) and never clears r->inconsistent,
 so a complete-but-ambiguous body disables keepalive while keeping its terminal
 chunk. test_proxy_dup_cl_keepalive_disabled below asserts that directly. The
-first two tests drive `Connection: close` and assert the primary defense on
-the wire: zero conflicting Content-Length headers reach the client and the
+first test drives `Connection: close` and asserts the primary defense on the
+wire: zero conflicting Content-Length headers reach the client and the
 relayed body framing is unambiguous.
 
 Driven by the `dup-cl` mode of the Rust mock upstream (test/fake_upstream/):
@@ -58,7 +58,6 @@ DUP_CL_SECOND = 6
 BODY = (PATTERN * (DUP_CL_FIRST // len(PATTERN) + 1))[:DUP_CL_FIRST]
 
 # Reserved fake_upstream ports for these cases (see test/fake_upstream/README.md).
-UPSTREAM_DUP_CL_PORT = port_map.port(7984)
 UPSTREAM_DUP_CL_RAW_PORT = port_map.port(7983)
 UPSTREAM_DUP_CL_KA_PORT = port_map.port(7979)
 
@@ -115,44 +114,14 @@ def _conf_proxy(port):
 
 
 @_skipif_no_fake_upstream
-def test_proxy_dup_cl(skip_alert):
-    # The router logs a warning about the duplicate upstream Content-Length;
-    # it is [warn] not [alert], but suppress it defensively.
-    skip_alert(r'upstream sent duplicate Content-Length')
-
-    proc = _run(UPSTREAM_DUP_CL_PORT, 'dup-cl')
-    try:
-        _conf_proxy(UPSTREAM_DUP_CL_PORT)
-
-        resp = client.get(port=8080)
-
-        assert resp['status'] == 200, f'unexpected status: {resp}'
-
-        # Neither conflicting Content-Length may reach the client: both
-        # upstream fields are skipped and FreeUnit re-frames the body itself
-        # (read-to-EOF, emitted as Transfer-Encoding: chunked).
-        assert 'Content-Length' not in resp['headers'], (
-            f'conflicting upstream Content-Length must not be forwarded: {resp}'
-        )
-        assert (
-            resp['headers'].get('Transfer-Encoding') == 'chunked'
-        ), f'body must be re-framed by FreeUnit: {resp}'
-
-        # The body itself is relayed intact (the harness de-chunks it).
-        assert resp['body'] == BODY, f'body not relayed intact: {resp}'
-    finally:
-        proc.terminate()
-        proc.wait()
-
-
-@_skipif_no_fake_upstream
 def test_proxy_dup_cl_raw(skip_alert):
-    # Same upstream, but read the raw response ourselves: the parsed-headers
-    # dict above cannot distinguish "one Content-Length" from "two", so count
-    # the occurrences on the wire and check the re-framed chunked body ends
-    # with a proper terminal chunk (unambiguous framing, no bytes left over
-    # for a smuggled response). The request carries `Connection: close`, so
-    # the exchange is bounded by EOF.
+    # Neither conflicting Content-Length may reach the client: both upstream
+    # fields are skipped and FreeUnit re-frames the body itself.  Read the raw
+    # response: the parsed-headers dict of the client does not serve here, so
+    # count the occurrences on the wire and check the re-framed chunked body
+    # ends with a proper terminal chunk (unambiguous framing, no bytes left
+    # over for a smuggled response). The request carries `Connection: close`,
+    # so the exchange is bounded by EOF.
     skip_alert(r'upstream sent duplicate Content-Length')
 
     proc = _run(UPSTREAM_DUP_CL_RAW_PORT, 'dup-cl')

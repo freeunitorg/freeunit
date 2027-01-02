@@ -384,8 +384,10 @@ def test_discovery_large_record(discovery):
 
 
 def test_discovery_too_large_record(discovery):
+    # What is left after the limit is larger than a pipe (64 KiB on Linux).
+    # The child waits to write it, so the parent must stop the child.
     discovery.module_dep('a', '90.1', 'depa', 'dep_a')
-    discovery.module('b', '90.' + '2' * (300 * 1024))
+    discovery.module('b', '90.' + '2' * (400 * 1024))
 
     log = discovery.start()
 

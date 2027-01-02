@@ -147,6 +147,7 @@ nxt_int_t nxt_conn_sendfile_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_response_parse_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_frag_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_release_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_blocking_test(nxt_thread_t *thr);
 nxt_int_t nxt_process_use_test(nxt_thread_t *thr);
 nxt_int_t nxt_nncq_bound_test(nxt_thread_t *thr);
 nxt_int_t nxt_nncq_wrap_test(nxt_thread_t *thr);

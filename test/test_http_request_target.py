@@ -53,21 +53,7 @@ def recv_to_close(sock):
     return bytes(data)
 
 
-@pytest.mark.parametrize('version', ['1.0', '1.1'])
-@pytest.mark.parametrize(
-    'target',
-    [
-        '/pa th',
-        '/pa  th',
-        '/?q=a b',
-        '/./pa th',
-        '//pa th',
-        '/pa%20 th',
-        '/#a b',
-        '/ HTTP/1.0',
-    ],
-)
-def test_http_request_target_raw_space(target, version):
+def check_invalid_target(target, version='1.1'):
     with socket.create_connection(
         ('127.0.0.1', port_map.port(8080)), timeout=10
     ) as sock:
@@ -78,13 +64,31 @@ def test_http_request_target_raw_space(target, version):
         )
         response = recv_to_close(sock)
 
-    assert response.startswith((b'HTTP/1.0 400 ', b'HTTP/1.1 400 ')), response
-    assert response.count(b'HTTP/1.') == 1, response
+    case = (target, version, response)
+
+    assert response.startswith((b'HTTP/1.0 400 ', b'HTTP/1.1 400 ')), case
+    assert response.count(b'HTTP/1.') == 1, case
+
+    return response
 
 
-@pytest.mark.parametrize(
-    'target',
-    [
+def test_http_request_target_raw_space():
+    for target in [
+        '/pa th',
+        '/pa  th',
+        '/?q=a b',
+        '/./pa th',
+        '//pa th',
+        '/pa%20 th',
+        '/#a b',
+        '/ HTTP/1.0',
+    ]:
+        for version in ['1.0', '1.1']:
+            check_invalid_target(target, version)
+
+
+def test_http_request_target_control_character():
+    for target in [
         '/pa\tth',
         '/\t',
         '/?q=a\x0bb',
@@ -92,17 +96,9 @@ def test_http_request_target_raw_space(target, version):
         '/pa\x01th',
         '/#a\x1bb',
         '/pa\x7fth',
-    ],
-)
-def test_http_request_target_control_character(target):
-    with socket.create_connection(
-        ('127.0.0.1', port_map.port(8080)), timeout=10
-    ) as sock:
-        sock.sendall(request(target) + request('/probe', connection='close'))
-        response = recv_to_close(sock)
-
-    assert response.startswith(b'HTTP/1.1 400 '), response
-    assert response.count(b'HTTP/1.') == 1, response
+    ]:
+        response = check_invalid_target(target)
+        assert response.startswith(b'HTTP/1.1 400 '), (target, response)
 
 
 def test_http_request_target_encoded_control_and_utf8():

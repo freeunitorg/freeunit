@@ -360,6 +360,7 @@ free_port:
 static nxt_int_t
 nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 {
+    nxt_port_t          *port;
     nxt_process_t       *p;
     nxt_runtime_t       *rt;
     nxt_process_init_t  *init;
@@ -382,6 +383,7 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
     nxt_port_reset_next_id();
 
     nxt_event_engine_thread_adopt(task->thread->engine);
+    task->thread->engine->inherited = 1;
 
     rt = task->thread->runtime;
 
@@ -438,6 +440,10 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
         }
 
         nxt_port_mmaps_destroy(&p->incoming, 0);
+
+        nxt_process_port_each(p, port) {
+            nxt_port_child_reset(task, port);
+        } nxt_process_port_loop;
 
     } nxt_runtime_process_loop;
 
@@ -1218,6 +1224,7 @@ nxt_process_whoami_timeout(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
 {
+    nxt_int_t      ret;
     nxt_pid_t      pid, isolated_pid;
     nxt_buf_t      *buf;
     nxt_port_t     *port;
@@ -1252,8 +1259,20 @@ nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     if (process->parent_port != rt->port_by_type[NXT_PROCESS_MAIN]) {
         port = process->parent_port;
 
-        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_PROCESS_CREATED,
-                                     -1, 0, 0, NULL);
+        ret = nxt_port_socket_write(task, port, NXT_PORT_MSG_PROCESS_CREATED,
+                                    -1, 0, 0, NULL);
+
+        /*
+         * The application starts below and does not return to the engine,
+         * so a message which waits on the port has to leave now.  Without
+         * the message the parent does not know of the start.
+         */
+        if (nxt_slow_path(ret != NXT_OK
+                          || nxt_port_socket_flush(task, port) != NXT_OK))
+        {
+            nxt_process_quit(task, 1);
+            return;
+        }
 
         nxt_log(task, NXT_LOG_INFO, "%s started", process->name);
     }
@@ -1778,14 +1797,14 @@ nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process)
             continue;
         }
 
-        nxt_port_close(task, port);
+        nxt_port_close_exited(task, port);
 
         nxt_runtime_port_remove(task, port);
 
     } nxt_process_port_loop;
 
     if (main_port != NULL) {
-        nxt_port_close(task, main_port);
+        nxt_port_close_exited(task, main_port);
         nxt_runtime_port_remove(task, main_port);
     }
 

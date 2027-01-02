@@ -1,6 +1,6 @@
 # Fast local build — uses pre-built builder image (no apt/Rust download).
 # Build builder first:
-#   docker build -t ghcr.io/freeunitorg/freeunit-builder:php8.5-rust1.95.0 \
+#   docker build -t ghcr.io/freeunitorg/freeunit-builder:php8.5-rust1.101.0 \
 #     -f ../Dockerfile.builder-php8.5 ..
 # Then build this variant:
 #   ../build-local.sh -b php-8.5
@@ -8,9 +8,12 @@
 # The FreeUnit release this image builds.  The default is the release
 # version.  build-local.sh passes its -v value with
 # --build-arg UNIT_VERSION=<version>.
-ARG UNIT_VERSION=1.37.3
+ARG RUST_VERSION=1.101.0
+ARG UNIT_VERSION=1.37.4
 
-FROM ghcr.io/freeunitorg/freeunit-builder:php8.5-rust1.95.0 AS build
+FROM ghcr.io/freeunitorg/freeunit-builder:php8.5-rust${RUST_VERSION} AS build
+ARG RUST_VERSION
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 ARG UNIT_VERSION
 ARG SOURCE_DATE_EPOCH
 

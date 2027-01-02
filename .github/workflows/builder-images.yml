@@ -1,0 +1,194 @@
+name: Builder images
+
+# The builder images of the local Docker builds (pkg/docker/local/ and
+# "build-local.sh -b").  They carry the build tools and the Rust release of
+# rust-toolchain.toml, which is in their tag:
+#   ghcr.io/freeunitorg/freeunit-builder:trixie-rust<X.Y.Z>
+#   ghcr.io/freeunitorg/freeunit-builder:php8.5-rust<X.Y.Z>
+#
+# So a new Rust release needs new images, and this workflow publishes them
+# when the change reaches master.  It never replaces a tag that exists.  To
+# rebuild an image, delete its tag first.
+#
+# If the first publication fails with "denied" (the package does not exist
+# yet), run the workflow by hand with "first_publish" set.
+#
+# Triggers:
+#   push to master  build and publish the tags that are missing.
+#   pull request    build the images, publish nothing.
+#   dispatch        as a push, when run on master.
+#
+# The package must be public on GHCR once, after the first publication.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/builder-images.yml
+      - .github/scripts/ghcr-tag-state.sh
+      - pkg/docker/Dockerfile.builder-*
+      - rust-toolchain.toml
+  pull_request:
+    paths:
+      - .github/workflows/builder-images.yml
+      - .github/scripts/ghcr-tag-state.sh
+      - pkg/docker/Dockerfile.builder-*
+      - rust-toolchain.toml
+  workflow_dispatch:
+    inputs:
+      first_publish:
+        description: The package does not exist yet
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/freeunit-builder
+  FIRST_PUBLISH: ${{ inputs.first_publish || false }}
+
+jobs:
+  setup:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      publish: ${{ steps.list.outputs.publish }}
+      rust: ${{ steps.list.outputs.rust }}
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A pull request builds both images.  Elsewhere only the images whose
+      # tag is missing are built.
+      - name: List the images to build
+        id: list
+        run: |
+          set -eu
+          rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          test -n "$rust"
+
+          publish=false
+          if [ "$GITHUB_REF" = refs/heads/master ] \
+             && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            publish=true
+          fi
+
+          names=
+          for name in trixie php8.5; do
+            if [ "$publish" = true ]; then
+              state=$(.github/scripts/ghcr-tag-state.sh \
+                        "$IMAGE:$name-rust$rust")
+              if [ "$state" = exists ]; then
+                echo "$IMAGE:$name-rust$rust exists, kept"
+                continue
+              fi
+            fi
+            names="$names $name"
+          done
+
+          {
+            echo "publish=$publish"
+            echo "rust=$rust"
+            echo "names=$(printf '%s\n' $names | jq -R 'select(. != "")' | jq -cs .)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: setup
+    if: needs.setup.outputs.names != '[]'
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.setup.outputs.names) }}
+        arch:
+          - name: amd64
+            platform: linux/amd64
+            runner: ubuntu-26.04
+          - name: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.setup.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: pkg/docker
+          file: pkg/docker/Dockerfile.builder-${{ matrix.name }}
+          platforms: ${{ matrix.arch.platform }}
+          pull: true
+          push: ${{ needs.setup.outputs.publish == 'true' }}
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ matrix.name }}-rust${{ needs.setup.outputs.rust }}-${{ matrix.arch.name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+  merge:
+    needs: [setup, build]
+    if: needs.setup.outputs.publish == 'true' && needs.setup.outputs.names != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.setup.outputs.names) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the multi-arch tag
+        env:
+          TAG: ${{ matrix.name }}-rust${{ needs.setup.outputs.rust }}
+        run: |
+          set -eux
+          # Look again: on a partial re-run the list of the setup job is
+          # the old one, and the tag may be published by now.
+          state=$(.github/scripts/ghcr-tag-state.sh "$IMAGE:$TAG")
+          if [ "$state" = exists ]; then
+            echo "- kept \`$IMAGE:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          docker buildx imagetools create -t "$IMAGE:$TAG" \
+            "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          docker buildx imagetools inspect --raw "$IMAGE:$TAG" | jq -e '
+            [.manifests[].platform | "\(.os)/\(.architecture)"]
+            | contains(["linux/amd64", "linux/arm64"])'
+          echo "- published \`$IMAGE:$TAG\`" >> "$GITHUB_STEP_SUMMARY"

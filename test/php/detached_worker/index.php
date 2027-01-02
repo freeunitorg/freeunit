@@ -10,7 +10,7 @@
  *   ran=PATH     append the worker pid to PATH before answering -- proves
  *                the request executed, and how many times: a request that
  *                was cancelled while parked must not execute at all.
- *   hold=N       hold the worker for N seconds and then answer normally,
+ *   hold=PATH    hold the worker until PATH exists and then answer normally,
  *                with no fastcgi_finish_request().  The router's
  *                "limits": {"timeout"} deadline fires while the script still
  *                runs and nothing else ever reports that the worker is busy,
@@ -23,7 +23,9 @@
  *                ends that state -- unless the answer settles first, in which
  *                case the port is parked and the report takes it back out.
  *   sleep=N      hold the worker for N seconds after answering.
- *   done=PATH    write PATH after the sleep -- proves the detached work ran
+ *   until=PATH   hold the worker after answering until PATH exists, so the
+ *                test decides when the detached work ends.
+ *   done=PATH    write PATH after that -- proves the detached work ran
  *                to completion rather than being killed part-way.
  *   after=exit   call exit() once the detached work is done.
  *   after=fatal  raise a fatal error once the detached work is done.
@@ -32,16 +34,28 @@
  * partially written file cannot read as a complete one.
  */
 
+/* A test that fails does not leave the worker behind: the wait has an end. */
+
+function wait_for_file($path)
+{
+    $end = microtime(true) + 40;
+
+    while (!file_exists($path) && microtime(true) < $end) {
+        usleep(20000);
+        clearstatcache();
+    }
+}
+
 $ran = isset($_GET['ran']) ? (string) $_GET['ran'] : '';
 
 if ($ran !== '') {
     file_put_contents($ran, (string) getmypid() . "\n", FILE_APPEND);
 }
 
-$hold = isset($_GET['hold']) ? (int) $_GET['hold'] : 0;
+$hold = isset($_GET['hold']) ? (string) $_GET['hold'] : '';
 
-if ($hold > 0) {
-    sleep($hold);
+if ($hold !== '') {
+    wait_for_file($hold);
 
     $done = isset($_GET['done']) ? (string) $_GET['done'] : '';
 
@@ -68,6 +82,12 @@ $sleep = isset($_GET['sleep']) ? (int) $_GET['sleep'] : 0;
 
 if ($sleep > 0) {
     sleep($sleep);
+}
+
+$until = isset($_GET['until']) ? (string) $_GET['until'] : '';
+
+if ($until !== '') {
+    wait_for_file($until);
 }
 
 $done = isset($_GET['done']) ? (string) $_GET['done'] : '';

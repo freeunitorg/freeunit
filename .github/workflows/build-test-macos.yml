@@ -22,13 +22,13 @@ concurrency:
 jobs:
   # The C test programs on arm64 macOS, which has 16 KiB pages (issue 595,
   # https://github.com/freeunitorg/freeunit/issues/595).  macos-15 is pinned
-  # so that an image change is a deliberate commit.  No modules, no pytest,
-  # no sudo.
+  # so that an image change is a deliberate commit.  No pytest.  Modules
+  # and sudo only in the last step.
   c-tests-macos:
     runs-on: macos-15
     # A healthy run takes a few minutes.  A hung leg used to hold a macOS
     # runner for up to 30.
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     env:
       # The default macOS TMPDIR is long; a unix socket path under it can
@@ -328,3 +328,90 @@ jobs:
                   exit 1
                   ;;
           esac
+
+      # As root, discovery loads each language module in a forked process.
+      # If main got a thread before the fork, the Objective-C runtime aborts
+      # a process which loads a framework, as the Homebrew Python and Ruby
+      # do.  The bundle upload covers the shared memory read of main, which
+      # differs on macOS.
+      - name: Upload a certificate and run a Python application as root
+        run: |
+          set -eu
+
+          ./configure python --config="$(brew --prefix)/bin/python3-config"
+          ./configure ruby
+          gmake -j3 all
+
+          dir=/tmp/unit-root
+          sudo rm -rf "$dir"
+          mkdir -p "$dir/state" "$dir/app" "$dir/modules"
+          cp build/lib/unit/modules/*.unit.so "$dir/modules/"
+
+          # The application reads a file which only a supplementary group of
+          # its user opens: neither its user nor its group does.
+          sudo dseditgroup -o create fuci
+          sudo dseditgroup -o edit -a nobody -t user fuci
+          sudo dsmemberutil flushcache
+
+          printf 'ok' > "$dir/fixture"
+          sudo chgrp fuci "$dir/fixture"
+          sudo chmod 640 "$dir/fixture"
+
+          printf '%s\n' \
+              'import os' \
+              'def application(env, start_response):' \
+              '    with open("/tmp/unit-root/fixture") as f:' \
+              '        data = f.read()' \
+              '    body = f"{os.geteuid()} {os.getegid()} {data}".encode()' \
+              '    start_response("200", [("Content-Length", str(len(body)))])' \
+              '    return [body]' > "$dir/app/wsgi.py"
+
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=ci \
+              -keyout "$dir/key.pem" -out "$dir/cert.pem" 2> /dev/null
+          cat "$dir/cert.pem" "$dir/key.pem" > "$dir/bundle.pem"
+          chmod -R a+rX "$dir/app" "$dir/modules" "$dir/bundle.pem"
+          chmod a+rx "$dir"
+
+          api() {
+              sudo curl -sS -m 10 --fail-with-body \
+                  --unix-socket "$dir/control.unit.sock" "$@"
+          }
+
+          cleanup() {
+              rc=$?
+              [ "$rc" -eq 0 ] || sudo cat "$dir/unit.log" || true
+              sudo kill "$(sudo cat "$dir/unit.pid")" || true
+              sudo dseditgroup -o delete fuci || true
+          }
+          trap cleanup EXIT
+
+          sudo ./build/sbin/unitd --statedir "$dir/state" \
+              --pid "$dir/unit.pid" --log "$dir/unit.log" \
+              --control "unix:$dir/control.unit.sock" --tmpdir "$dir" \
+              --modulesdir "$dir/modules"
+
+          i=0
+          until api http://localhost/certificates > /dev/null 2>&1; do
+              i=$((i + 1))
+              [ "$i" -lt 100 ] || { echo "no control API"; exit 1; }
+              sleep 0.2
+          done
+
+          # A module whose discovery was aborted is not listed.
+          modules=$(api http://localhost/status/modules)
+          for m in python ruby; do
+              case "$modules" in
+                  *"\"$m\""*) ;;
+                  *) echo "module $m is not loaded: $modules"; exit 1 ;;
+              esac
+          done
+
+          api -X PUT --data-binary @"$dir/bundle.pem" \
+              http://localhost/certificates/ci
+
+          config=$(printf '{"listeners":{"127.0.0.1:8393":{"pass":"applications/py","tls":{"certificate":"ci"}}},"applications":{"py":{"type":"python","path":"%s","module":"wsgi","user":"nobody","group":"nobody"}}}' "$dir/app")
+
+          api -X PUT -d "$config" http://localhost/config
+
+          body=$(curl -sS -m 10 -k https://127.0.0.1:8393/)
+          [ "$body" = "$(id -u nobody) $(id -g nobody) ok" ] || { echo "unexpected answer: $body"; exit 1; }

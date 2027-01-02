@@ -259,11 +259,11 @@ def test_proxy_header():
 def test_proxy_fragmented():
     sock = client.http(b"""GET / HTT""", raw=True, no_recv=True)
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("P/1.0\r\nHost: localhos".encode())
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("t\r\n\r\n".encode())
 
@@ -274,7 +274,7 @@ def test_proxy_fragmented():
 def test_proxy_fragmented_close():
     sock = client.http(b"""GET / HTT""", raw=True, no_recv=True)
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("P/1.0\r\nHo".encode())
 
@@ -284,21 +284,21 @@ def test_proxy_fragmented_close():
 def test_proxy_fragmented_body():
     sock = client.http(b"""GET / HTT""", raw=True, no_recv=True)
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("P/1.0\r\nHost: localhost\r\n".encode())
     sock.sendall("Content-Length: 30000\r\n".encode())
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("\r\n".encode())
     sock.sendall(("X" * 10000).encode())
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall(("X" * 10000).encode())
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall(("X" * 10000).encode())
 
@@ -312,12 +312,12 @@ def test_proxy_fragmented_body():
 def test_proxy_fragmented_body_close():
     sock = client.http(b"""GET / HTT""", raw=True, no_recv=True)
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("P/1.0\r\nHost: localhost\r\n".encode())
     sock.sendall("Content-Length: 30000\r\n".encode())
 
-    time.sleep(1)
+    time.sleep(0.2)
 
     sock.sendall("\r\n".encode())
     sock.sendall(("X" * 10000).encode())
@@ -386,7 +386,15 @@ def test_proxy_delayed():
     assert resp['status'] == 200, 'status'
     assert resp['body'] == body, 'body'
 
-    resp = post_http10(
+
+def test_proxy_delayed_close():
+    assert 'success' in client.conf(
+        {"pass": "applications/delayed"}, 'listeners/*:8081'
+    ), 'delayed configure'
+
+    body = '0123456789' * 1000
+
+    sock = post_http10(
         headers={
             'Host': 'localhost',
             'Content-Length': str(len(body)),
@@ -394,44 +402,20 @@ def test_proxy_delayed():
             'X-Delay': '1',
         },
         body=body,
-    )
-
-    assert resp['status'] == 200, 'status'
-    assert resp['body'] == body, 'body'
-
-
-def test_proxy_delayed_close():
-    assert 'success' in client.conf(
-        {"pass": "applications/delayed"}, 'listeners/*:8081'
-    ), 'delayed configure'
-
-    sock = post_http10(
-        headers={
-            'Host': 'localhost',
-            'Content-Length': '10000',
-            'X-Parts': '3',
-            'X-Delay': '1',
-        },
-        body='0123456789' * 1000,
         no_recv=True,
     )
 
+    # The client closes before the application sends the second part.
     assert re.search('200 OK', sock.recv(100).decode()), 'first'
     sock.close()
 
-    sock = post_http10(
-        headers={
-            'Host': 'localhost',
-            'Content-Length': '10000',
-            'X-Parts': '3',
-            'X-Delay': '1',
-        },
-        body='0123456789' * 1000,
-        no_recv=True,
+    resp = post_http10(
+        headers={'Host': 'localhost', 'Content-Length': str(len(body))},
+        body=body,
     )
 
-    assert re.search('200 OK', sock.recv(100).decode()), 'second'
-    sock.close()
+    assert resp['status'] == 200, 'second status'
+    assert resp['body'] == body, 'second body'
 
 
 @pytest.mark.skip('not yet')

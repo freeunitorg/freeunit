@@ -232,7 +232,8 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           PLATFORM: ${{ matrix.arch.platform }}
         run: |
-          base_ref=$(awk '/^FROM /{print $2; exit}' "pkg/docker/Dockerfile.${VARIANT}")
+          # The last FROM; the first one is the Rust stage.
+          base_ref=$(awk '/^FROM /{ref=$2} END{print ref}' "pkg/docker/Dockerfile.${VARIANT}")
           # A first component with a "." or ":" is a registry host, as in
           # ghcr.io/freeunitorg/php-nts (the NTS PHP base, "nts_base" in
           # pkg/eol.json).  The other names are Docker Hub names.

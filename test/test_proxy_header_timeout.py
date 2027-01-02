@@ -209,6 +209,7 @@ def settled_rss(pid):
 @pytest.mark.skipif(
     sys.platform != 'linux', reason='reads the router /proc/<pid>/status'
 )
+@pytest.mark.slow
 def test_proxy_header_timeout_releases_buffer():
     if option.configure_flag['asan']:
         pytest.skip('AddressSanitizer holds freed memory, so the RSS grows')

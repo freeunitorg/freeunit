@@ -12,10 +12,12 @@ Each test starts a unitd of its own, ends all its processes at once with
 SIGKILL, and starts the next one in the same directory.
 """
 
+import glob
 import json
 import os
 import signal
 import socket
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,6 @@ import pytest
 from unit import port as port_map
 from unit.http import HTTP1
 from unit.unitd import Unitd
-from unit.utils import waitforfiles
 from unit.utils import waitforsocket
 
 client = HTTP1()
@@ -49,6 +50,50 @@ def write_state(unitd, conf):
 def kill(unitd):
     """Ends every process of unitd at once: nothing is cleaned up."""
     assert unitd.quit(signal.SIGKILL) == -signal.SIGKILL, 'killed'
+
+    # quit() waits for main only.  A router that is still ending holds the
+    # listener, takes a connection and resets it.
+    unitd.wait_for(lambda: not running(unitd.process.pid), 'processes left')
+
+
+def running(group):
+    """True while a thread of this process group has not ended."""
+    try:
+        os.killpg(group, 0)
+
+    except ProcessLookupError:
+        return False
+
+    # killpg() counts zombies too, so look at the threads in /proc.
+    # glob.glob() skips a process that ends during the scan.  Path.glob()
+    # does that only on newer Python.
+    entries = glob.glob('/proc/[0-9]*/task/[0-9]*/stat')
+
+    for entry in entries:
+        try:
+            stat = Path(entry).read_text(errors='ignore')
+
+        except OSError:
+            continue
+
+        # After the last ")": the state, the parent and the group.
+        fields = stat[stat.rfind(')') + 1 :].split()
+
+        if int(fields[2]) == group and fields[0] not in ('Z', 'X'):
+            return True
+
+    if entries:
+        return False
+
+    # Without the Linux /proc layout, ask ps.  A zombie has the state "Z".
+    output = subprocess.check_output(
+        ['ps', '-A', '-o', 'pgid=', '-o', 'state='], text=True, timeout=10
+    )
+
+    return any(
+        fields[0] == str(group) and not fields[1].startswith('Z')
+        for fields in map(str.split, output.splitlines())
+    )
 
 
 def test_unclean_exit_control_socket(unitd):
@@ -201,7 +246,19 @@ def start_twice(unitd, *args, **kwargs):
 
     unitd.start(*args, **kwargs)
 
-    assert waitforfiles(unitd.listener), unitd.read_log()
+    # The socket file is there after the bind() of main, before the listen()
+    # of the router.
+    def connects():
+        with socket.socket(socket.AF_UNIX) as sock:
+            try:
+                sock.connect(unitd.listener)
+
+            except OSError:
+                return False
+
+        return True
+
+    unitd.wait_for(connects, 'listener')
     assert unitd.get()['status'] == 204, 'first'
 
     kill(unitd)

@@ -1,13 +1,16 @@
 # Fast local build — uses pre-built builder image (no apt/Rust download).
-# Builder: ghcr.io/freeunitorg/freeunit-builder:trixie-rust1.95.0
+# Builder: ghcr.io/freeunitorg/freeunit-builder:trixie-rust1.101.0
 # (same as minimal — wasmtime Rust build is included in that builder)
 
 # The FreeUnit release this image builds.  The default is the release
 # version.  build-local.sh passes its -v value with
 # --build-arg UNIT_VERSION=<version>.
-ARG UNIT_VERSION=1.37.3
+ARG RUST_VERSION=1.101.0
+ARG UNIT_VERSION=1.37.4
 
-FROM ghcr.io/freeunitorg/freeunit-builder:trixie-rust1.95.0 AS build
+FROM ghcr.io/freeunitorg/freeunit-builder:trixie-rust${RUST_VERSION} AS build
+ARG RUST_VERSION
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 ARG UNIT_VERSION
 ARG SOURCE_DATE_EPOCH
 
