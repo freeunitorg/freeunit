@@ -164,15 +164,17 @@ made its waits as short as the check allows.
 
 `test/run-parallel.py` splits the test files between several pytest processes
 and gives each process its own base port. Arguments after `--` go to pytest,
-except `--port` and `--junitxml`, which the processes cannot share:
+except `--port` and `--junitxml`, which the processes cannot share. Use
+`--first-port`, `--junit-prefix` and `--files` for those and for a part of the
+suite:
 
 ```bash
 test/run-parallel.py -j 4 -- -m "not slow"
 ```
 
 Do not use more processes than CPUs. Some tests measure time and fail on an
-overloaded machine. The first process always has base port 8080, so start one
-`run-parallel.py` per host or network namespace.
+overloaded machine. The first process has base port 8080 unless `--first-port`
+says otherwise, so start one `run-parallel.py` per host or network namespace.
 
 To find a process by its title, use `unit_ps()` from `conftest.py` in place of
 `ps`. It returns only the processes of the `unitd` of the test.

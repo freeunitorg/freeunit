@@ -31,6 +31,7 @@ def test_port_map_set_base():
 
         # The highest output stays below the ephemeral range.
         assert max(map(port_map.port, port_map.LITERALS)) < 32768
+        assert port_map.MAX_BASE + port_map._FREE[-1] < 32768
 
         for base in (7080, port_map.MAX_BASE + port_map.STEP, 8081, 7999,
                      18081, 18580):

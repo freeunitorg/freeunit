@@ -334,12 +334,6 @@ def _echo_body(data):
     return m.group(1) if m is not None else ''
 
 
-def _get_free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
 def _run_proxy_server(handler, port):
     run_process(_serve_loop, port, handler)
     waitforsocket(port)
@@ -405,7 +399,7 @@ def _fake_get(body: bytes, **kwargs):
 @_skipif_no_fake_upstream
 def test_proxy_chunked_to_content_length():
     """Chunked request → Content-Length for backends that require it. (Issue #1278)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('requires-cl', port)
     try:
         _configure_proxy(port, 'requires-cl backend')
@@ -421,7 +415,7 @@ def test_proxy_chunked_to_content_length():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_no_duplicate_transfer_encoding():
     """Proxied request must not carry Transfer-Encoding after conversion. (Issue #1088)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('no-te', port)
     try:
         _configure_proxy(port, 'no-te backend')
@@ -437,7 +431,7 @@ def test_proxy_chunked_no_duplicate_transfer_encoding():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_cl_matches_body():
     """Content-Length value must equal actual dechunked body size. (Issue #445, #58)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -452,7 +446,7 @@ def test_proxy_chunked_cl_matches_body():
 
 def test_app_response_chunked_not_duplicated():
     """App's Transfer-Encoding: chunked response is not duplicated. (Issue #1088)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     _run_proxy_server(_handler_sends_chunked, port)
     _configure_proxy(port, 'chunked-response backend')
 
@@ -464,7 +458,7 @@ def test_app_response_chunked_not_duplicated():
 @_skipif_no_fake_upstream
 def test_chunked_large_body():
     """Large chunked request (64 KB > body_buffer_size) → correct Content-Length. (Issue #445)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend for large body')
@@ -507,7 +501,7 @@ def _chunked_request(method='GET', body=b'', **kwargs):
 @_skipif_no_fake_upstream
 def test_proxy_chunked_multi_chunk():
     """5+ chunks of varying size → correct Content-Length. (memmove path, Issue #445)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -529,7 +523,7 @@ def test_proxy_chunked_multi_chunk():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_empty_body():
     """Empty chunked body (0\\r\\n\\r\\n) → Content-Length: 0. (Issue #58)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -548,7 +542,7 @@ def test_proxy_chunked_empty_body():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_extensions():
     """Chunk extensions (;ext=val) stripped during dechunk. (Issue #1278)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -569,7 +563,7 @@ def test_proxy_chunked_extensions():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_post():
     """POST with chunked body → Content-Length. (Issue #58)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -586,7 +580,7 @@ def test_proxy_chunked_post():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_put():
     """PUT with chunked body → Content-Length. (Issue #58)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -603,7 +597,7 @@ def test_proxy_chunked_put():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_delete():
     """DELETE with chunked body → Content-Length. (Issue #58)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -624,7 +618,7 @@ def test_proxy_chunked_delete():
 @_skipif_no_fake_upstream
 def test_proxy_chunked_concurrent():
     """10 concurrent chunked requests → all succeed. (race on buffer chain/mp_pool)"""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_upstream('strict', port)
     try:
         _configure_proxy(port, 'strict backend')
@@ -678,7 +672,7 @@ def _handler_counts_content_length(data):
 
 def test_proxy_chunked_request_one_content_length():
     """A chunked request body goes upstream with exactly one Content-Length."""
-    port = _get_free_port()
+    port = port_map.free_port()
     _run_proxy_server(_handler_counts_content_length, port)
     _configure_proxy(port, 'counting backend')
 

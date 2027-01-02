@@ -48,9 +48,12 @@ environment, because a forkserver or spawn child of
 port(7978)`` then gets the same value in the child.
 """
 
+import itertools
 import json
 import os
+import random
 import re
+import socket
 
 # Every number the map knows.  A port() call with a literal outside this set
 # passes it through unmapped, so port_lint.py refuses one, and
@@ -111,6 +114,36 @@ def set_base(base):
 def base():
     """The session base port, for a test that speaks in absolute terms."""
     return _BASE
+
+
+# free_port() gives ports above the mapped band of the base and below the
+# band of the next one.  The top of the range keeps the ports of the last base
+# below the ephemeral range.
+_FREE = range(400, 32768 - MAX_BASE)
+_next_free = itertools.count(random.randrange(len(_FREE)))
+
+
+def free_port():
+    """A port for a helper of one test that needs no fixed number.
+
+    A port that the system picks for port 0 is free for every run on the
+    host, so two parallel runs can get the same one before either helper
+    binds it.  This one is in the band of the run.
+    """
+    for _ in _FREE:
+        number = _BASE + _FREE[next(_next_free) % len(_FREE)]
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                # All addresses: some helpers bind the wildcard, which fails
+                # if any address has a listener on this port.
+                s.bind(('', number))
+            except OSError:
+                continue
+
+        return number
+
+    raise RuntimeError('no free port in the band of the run')
 
 
 def port(original):

@@ -6,8 +6,9 @@ import time
 
 import pytest
 
-from test_otel import PARENT_ID, TRACE_ID, _get_free_port
+from test_otel import PARENT_ID, TRACE_ID
 from unit.applications.lang.python import ApplicationPython
+from unit import port as port_map
 
 prerequisites = {'modules': {'python': 'all'}}
 
@@ -23,7 +24,7 @@ def seen(app, traceparent=None, otel=True):
     if otel:
         conf = app.conf_get()
         conf.setdefault('settings', {})['telemetry'] = {
-            'endpoint': f'http://127.0.0.1:{_get_free_port()}/v1/traces',
+            'endpoint': f'http://127.0.0.1:{port_map.free_port()}/v1/traces',
             'protocol': 'http',
             'sampling_ratio': 1.0,
             'batch_size': 1,

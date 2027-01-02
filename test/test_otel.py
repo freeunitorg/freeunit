@@ -48,12 +48,6 @@ TRACE_ID = '0af7651916cd43dd8448eb211c80319c'
 PARENT_ID = 'b7ad6b7169203331'
 
 
-def _get_free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
 def _run_fake_otlp(
     port, requests=None, dump=None, protocol='http', status=None
 ):
@@ -296,7 +290,7 @@ def _get_until_header(header, retries=150, delay=0.1, **kwargs):
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_otel_span_exported_with_service_name(tmp_path, protocol):
     """A traced request exports a span carrying service.name=FreeUnit."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, requests=1, dump=dump, protocol=protocol)
     try:
@@ -349,7 +343,7 @@ def test_otel_span_application_type(tmp_path, protocol):
     if not option.available['modules'].get('python'):
         pytest.skip('no python module')
 
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, requests=1, dump=dump, protocol=protocol)
     try:
@@ -396,7 +390,7 @@ def test_otel_span_application_no_body(tmp_path):
     if not option.available['modules'].get('php'):
         pytest.skip('no php module')
 
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, requests=1, dump=dump)
     try:
@@ -454,7 +448,7 @@ def test_otel_span_5xx_status(tmp_path, protocol):
     (nxt_otel_rs_set_error); that enum is not asserted here (it is a protobuf
     enum, not a literal).
     """
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     # Run forever and accumulate every export into the dump, so the readiness
     # phase (200 spans) does not consume a one-shot budget before the 503 span.
@@ -516,7 +510,7 @@ def test_otel_span_5xx_status(tmp_path, protocol):
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_otel_traceparent_in_response(protocol):
     """FreeUnit injects a traceparent header into the response."""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_otlp(port, protocol=protocol)  # run forever, absorb exports
     try:
         _configure_or_skip(port, protocol=protocol)
@@ -538,7 +532,7 @@ def test_otel_traceparent_inherited(tmp_path, protocol):
     and by extension forwarded to any peer/app) carries FreeUnit's own span
     id as parent-id -- not the client's original parent-id -- so that a
     downstream span is a child of FreeUnit's span, not a sibling of it."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, requests=1, dump=dump, protocol=protocol)
     try:
@@ -595,7 +589,7 @@ def test_otel_traceparent_inherited_split_header(tmp_path):
 
     The span is created late, but it must start when the request arrived:
     its duration must cover the gap between the two writes."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, dump=dump)
     try:
@@ -651,7 +645,7 @@ def test_otel_split_header_400_span(tmp_path):
     The error comes before nxt_http_request_start(), so the span does not
     exist yet. nxt_otel_request_error_path() must start it from the fields
     parsed so far."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, dump=dump)
     try:
@@ -700,7 +694,7 @@ def test_otel_bad_chunk_400_span(tmp_path):
     complete when the bad chunk arrives, so the span is in HEADER state.
     nxt_otel_request_error_path() must add the request attributes before it
     ends the span."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, dump=dump)
     try:
@@ -760,7 +754,7 @@ def test_otel_body_disconnect_span(tmp_path):
     the span must not start before the header is complete. The span is in
     HEADER state at the close. nxt_h1p_conn_request_error() must add the
     attributes before the pool cleanup ends the span."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, dump=dump)
     try:
@@ -803,7 +797,7 @@ def test_otel_header_timeout_408_span(tmp_path):
     The span does not exist when the timer fires: nxt_otel_request_error_path()
     must start it from the fields parsed so far, and its start must be the
     arrival of the request, not the creation of the span."""
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = str(tmp_path / 'otlp_dump.bin')
     proc = _run_fake_otlp(port, dump=dump)
     try:
@@ -857,7 +851,7 @@ def test_otel_header_timeout_408_span(tmp_path):
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_otel_sampling_zero_exports_nothing(protocol):
     """sampling_ratio=0 → a new root trace is not sampled and never exported."""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_otlp(port, requests=1, protocol=protocol)
     try:
         _configure_or_skip(port, sampling_ratio=0.0, protocol=protocol)
@@ -885,7 +879,7 @@ def test_otel_sampling_zero_still_propagates(protocol):
     peer and the application whatever the sampling decision was, so a
     downstream service can join -- or knowingly decline to join -- the trace.
     """
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_otlp(port, protocol=protocol)  # run forever, absorb exports
     try:
         _configure_or_skip(port, sampling_ratio=0.0, protocol=protocol)
@@ -912,7 +906,7 @@ def test_otel_traceparent_malformed(protocol):
     (200) AND still traced with a fresh root span (a new traceparent is injected
     into the response), not served with telemetry silently disabled.
     """
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_otlp(port, protocol=protocol)  # run forever, absorb exports
     try:
         _configure_or_skip(port, protocol=protocol)
@@ -1069,12 +1063,12 @@ def test_otel_traceparent_malformed_not_forwarded(tmp_path, protocol):
     downstream reader keying on the first is misled. Regression guard for the
     field->skip part of the fix in nxt_otel_parse_traceparent.
     """
-    upstream_port = _get_free_port()
+    upstream_port = port_map.free_port()
     capture = tmp_path / 'forwarded.txt'
     run_process(_run_capture_server, upstream_port, str(capture))
     waitforsocket(upstream_port)
 
-    collector_port = _get_free_port()
+    collector_port = port_map.free_port()
     proc = _run_fake_otlp(collector_port, protocol=protocol)
     try:
         _configure_proxy_or_skip(collector_port, upstream_port, protocol)
@@ -1125,12 +1119,12 @@ def test_otel_traceparent_duplicate_valid_preserved(tmp_path, protocol, order):
     valid = f'00-{TRACE_ID}-{PARENT_ID}-01'
     traceparent = [valid, 'x'] if order == 'valid_first' else ['x', valid]
 
-    upstream_port = _get_free_port()
+    upstream_port = port_map.free_port()
     capture = tmp_path / 'forwarded.txt'
     run_process(_run_capture_server, upstream_port, str(capture))
     waitforsocket(upstream_port)
 
-    collector_port = _get_free_port()
+    collector_port = port_map.free_port()
     proc = _run_fake_otlp(collector_port, protocol=protocol)
     try:
         _configure_proxy_or_skip(collector_port, upstream_port, protocol)
@@ -1179,12 +1173,12 @@ def test_otel_tracestate_dropped_on_restart(tmp_path, protocol):
     the stale vendor state must not seed the new root span, be forwarded
     downstream, or be echoed back — only the fresh traceparent survives.
     """
-    upstream_port = _get_free_port()
+    upstream_port = port_map.free_port()
     capture = tmp_path / 'forwarded.txt'
     run_process(_run_capture_server, upstream_port, str(capture))
     waitforsocket(upstream_port)
 
-    collector_port = _get_free_port()
+    collector_port = port_map.free_port()
     proc = _run_fake_otlp(collector_port, protocol=protocol)
     try:
         _configure_proxy_or_skip(collector_port, upstream_port, protocol)
@@ -1226,12 +1220,12 @@ def test_otel_tracestate_dropped_on_restart(tmp_path, protocol):
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_otel_tracestate_preserved_on_inherit(tmp_path, protocol):
     """Inbound tracestate rides along when the traceparent is inherited."""
-    upstream_port = _get_free_port()
+    upstream_port = port_map.free_port()
     capture = tmp_path / 'forwarded.txt'
     run_process(_run_capture_server, upstream_port, str(capture))
     waitforsocket(upstream_port)
 
-    collector_port = _get_free_port()
+    collector_port = port_map.free_port()
     proc = _run_fake_otlp(collector_port, protocol=protocol)
     try:
         _configure_proxy_or_skip(collector_port, upstream_port, protocol)
@@ -1392,7 +1386,7 @@ def test_otel_status_absent_without_telemetry():
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_otel_status_counts_exported_spans(protocol):
     """A span that reaches the collector is counted in /status (issue #219)."""
-    port = _get_free_port()
+    port = port_map.free_port()
     proc = _run_fake_otlp(port, protocol=protocol)
     try:
         _configure_or_skip(port, protocol=protocol)
@@ -1413,7 +1407,7 @@ def test_otel_status_counts_failed_spans():
     was a log line at exit.
     """
     # Nothing is listening here: the export is refused, not merely slow.
-    port = _get_free_port()
+    port = port_map.free_port()
     _configure_or_skip(port)
 
     assert _get_until_header('traceparent')['status'] == 200
@@ -1434,7 +1428,7 @@ def test_otel_export_not_retried(tmp_path, protocol):
     With batch_size 1 each failed span is one batch, so the collector must
     see exactly one request per failed span.
     """
-    port = _get_free_port()
+    port = port_map.free_port()
     dump = tmp_path / 'otlp_dump.bin'
     proc = _run_fake_otlp(port, dump=str(dump), protocol=protocol, status=503)
     try:
