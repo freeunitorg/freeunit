@@ -447,6 +447,14 @@ def test_tls_ticket_rotation_invalid():
     # More keys than a rotating listener keeps a record of.
     check(rotation([KEY1] * 9, 60))
 
+    # A ticket names its key by the first 16 bytes: which key would it be?
+    check(rotation([KEY1, KEY2, same_name(KEY2)], 60))
+    check(rotation([KEY1, KEY1], 60))
+
+    assert 'success' in client.conf(
+        {"tickets": [KEY1, same_name(KEY2)]}, 'listeners/*:8080/tls/session'
+    ), 'without rotation such a list works as before'
+
     assert 'success' in client.conf(
         rotation([KEY1, KEY2], 60), 'listeners/*:8080/tls/session'
     )

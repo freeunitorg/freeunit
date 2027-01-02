@@ -117,6 +117,8 @@ static nxt_int_t nxt_conf_vldt_tls_session(nxt_conf_validation_t *vldt,
 static nxt_int_t nxt_conf_vldt_tls_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 #if (NXT_HAVE_OPENSSL_TLSEXT)
+static nxt_int_t nxt_conf_vldt_ticket_key_names(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *tickets);
 static nxt_int_t nxt_conf_vldt_tls_ticket_lifetime(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_ticket_key(nxt_conf_validation_t *vldt,
@@ -786,11 +788,52 @@ nxt_conf_vldt_tls_session(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
                                    "than %d keys.", NXT_TLS_TICKET_KEYS_MAX);
     }
 
+#if (NXT_HAVE_OPENSSL_TLSEXT)
+    if (nxt_conf_type(tickets) == NXT_CONF_ARRAY) {
+        return nxt_conf_vldt_ticket_key_names(vldt, tickets);
+    }
+#endif
+
     return NXT_OK;
 }
 
 
 #if (NXT_HAVE_OPENSSL_TLSEXT)
+
+/*
+ * A ticket carries only the name of its key, the first 16 bytes, so the keys
+ * of a ring need different names.  The elements are valid keys already.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_ticket_key_names(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *tickets)
+{
+    u_char      key[80], names[NXT_TLS_TICKET_KEYS_MAX][16];
+    nxt_str_t   value;
+    nxt_uint_t  i, n, count;
+
+    count = nxt_conf_array_elements_count(tickets);
+
+    for (n = 0; n < count; n++) {
+        nxt_conf_get_string(nxt_conf_get_array_element(tickets, n), &value);
+
+        (void) nxt_base64_decode(key, value.start, value.length);
+        nxt_memcpy(names[n], key, 16);
+
+        for (i = 0; i < n; i++) {
+            if (memcmp(names[i], names[n], 16) == 0) {
+                return nxt_conf_vldt_error(vldt, "With \"ticket_lifetime\" "
+                                           "the \"tickets\" option must not "
+                                           "list two keys with the same name, "
+                                           "the first 16 bytes.");
+            }
+        }
+    }
+
+    return NXT_OK;
+}
+
 
 static nxt_int_t
 nxt_conf_vldt_tls_ticket_lifetime(nxt_conf_validation_t *vldt,

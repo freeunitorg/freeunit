@@ -8161,9 +8161,10 @@ components:
             newest one at least once per lifetime, else a generated key takes
             over. An expired key that is removed and then listed again counts
             as a new one, so do not list a leaked key again. The first 16
-            bytes name a key: a new key replaces an old one of the same name
-            at once. A key that left `tickets` still decrypts for the rest of
-            its two lifetimes; only a restart revokes a leaked key at once. A
+            bytes name a key: two listed keys must have different names, and
+            a new key replaces an old one of the same name at once. A key
+            that left `tickets` still decrypts for the rest of its two
+            lifetimes; only a restart revokes a leaked key at once. A
             listener keeps at most 16 keys; the oldest one that is not listed
             gives way. With this option `timeout` also limits the lifetime of
             a ticket; keep it at or below this value. Without this option
