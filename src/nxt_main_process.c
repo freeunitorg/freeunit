@@ -74,6 +74,8 @@ static void nxt_main_port_socket_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_main_port_socket_unlink_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
+static nxt_int_t nxt_main_bind(nxt_socket_t s, nxt_sockaddr_t *sa,
+    nxt_bool_t file, nxt_bool_t staged);
 static nxt_int_t nxt_main_listening_socket(nxt_sockaddr_t *sa,
     nxt_listening_socket_t *ls);
 static void nxt_main_port_modules_handler(nxt_task_t *task,
@@ -2416,16 +2418,44 @@ nxt_main_left_socket_remove(nxt_sockaddr_t *sa)
 #endif
 
 
+/* The file of a Unix socket gets the mode 0666. */
+
+static nxt_int_t
+nxt_main_bind(nxt_socket_t s, nxt_sockaddr_t *sa, nxt_bool_t file,
+    nxt_bool_t staged)
+{
+#if (NXT_HAVE_UNIX_DOMAIN)
+    if (file) {
+        return nxt_file_socket_bind(s, &sa->u.sockaddr, sa->socklen, 0666,
+                                    (uid_t) -1, (gid_t) -1, staged);
+    }
+#endif
+
+    return (bind(s, &sa->u.sockaddr, sa->socklen) == 0) ? NXT_OK : NXT_ERROR;
+}
+
+
 static nxt_int_t
 nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 {
     int               ret;
-    mode_t            mask;
     nxt_err_t         err;
     nxt_socket_t      s;
+    nxt_bool_t        file, staged;
 
     const socklen_t   length = sizeof(int);
     static const int  enable = 1;
+
+    file = 0;
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    file = (sa->u.sockaddr.sa_family == AF_UNIX
+            && sa->u.sockaddr_un.sun_path[0] != '\0');
+#endif
+
+    staged = 0;
+
+again:
 
     s = socket(sa->u.sockaddr.sa_family, sa->type, 0);
 
@@ -2470,27 +2500,27 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
 #endif
 
-    /*
-     * bind() creates the file of a Unix socket with the mode 0666.  The
-     * mask has no effect on a socket of another family.
-     */
-    mask = umask(0111);
-
-    ret = bind(s, &sa->u.sockaddr, sa->socklen);
+    ret = nxt_main_bind(s, sa, file, staged);
     err = nxt_errno;
 
 #if (NXT_LINUX)
 
-    if (ret != 0 && err == EADDRINUSE && nxt_main_left_socket_remove(sa)) {
-        ret = bind(s, &sa->u.sockaddr, sa->socklen);
+    if (ret == NXT_ERROR && err == EADDRINUSE
+        && nxt_main_left_socket_remove(sa))
+    {
+        ret = nxt_main_bind(s, sa, file, staged);
         err = nxt_errno;
     }
 
 #endif
 
-    (void) umask(mask);
+    if (ret == NXT_DECLINED) {
+        (void) close(s);
+        staged = 1;
+        goto again;
+    }
 
-    if (ret != 0) {
+    if (ret != NXT_OK) {
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
@@ -2533,16 +2563,8 @@ nxt_main_listening_socket(nxt_sockaddr_t *sa, nxt_listening_socket_t *ls)
 
 #if (NXT_HAVE_UNIX_DOMAIN)
 
-    if (sa->u.sockaddr.sa_family == AF_UNIX
-        && sa->u.sockaddr_un.sun_path[0] != '\0')
-    {
+    if (file) {
         nxt_thread_t  *thr;
-
-        /* The socket works without this too, so a failure is only logged. */
-
-        (void) nxt_file_socket_access((nxt_file_name_t *)
-                                          sa->u.sockaddr_un.sun_path,
-                                      0666, (uid_t) -1, (gid_t) -1);
 
         thr = nxt_thread();
         nxt_runtime_listen_socket_add(thr->runtime, sa);
