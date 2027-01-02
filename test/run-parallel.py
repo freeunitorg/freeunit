@@ -6,11 +6,12 @@ test/README.md), so all of them can share one host or one container:
 
     test/run-parallel.py                        # one process per CPU
     test/run-parallel.py -j 4 -- -m "not slow"  # 4 processes, no slow tests
+    test/run-parallel.py --files test/test_tls.py test/test_usr1.py
 
 Arguments after "--" go to every pytest process.  The output of each process
 goes to a file; the log of a process that fails is printed at the end.  Do not
 start more processes than there are CPUs: some tests measure time.
-Do not name test files after "--": every process would run them.
+Name test files with --files, not after "--": every process would run them.
 """
 
 import argparse
@@ -81,16 +82,44 @@ def main():
         '-j',
         '--jobs',
         type=int,
-        default=min(cpus(), len(PORTS)),
         help='number of processes (default: the number of CPUs)',
+    )
+    parser.add_argument(
+        '--files',
+        nargs='+',
+        type=Path,
+        help='test files in test/ to split (default: all of them)',
+    )
+    parser.add_argument(
+        '--first-port',
+        type=int,
+        default=PORTS[0],
+        help='base port of the first process (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--junit-prefix',
+        help='write a JUnit report to PREFIX-<port>.xml from each process',
+    )
+    parser.add_argument(
+        '--log-dir',
+        type=Path,
+        help='directory for the output of each process (default: a new one)',
     )
     parser.add_argument(
         'args', nargs='*', help='arguments for pytest, after "--"'
     )
     args = parser.parse_args()
 
-    if not 1 <= args.jobs <= len(PORTS):
-        parser.error(f'--jobs must be from 1 to {len(PORTS)}')
+    if args.first_port not in PORTS:
+        parser.error('--first-port must be 8080 plus a multiple of 1000')
+
+    ports = PORTS[PORTS.index(args.first_port) :]
+
+    if args.jobs is None:
+        args.jobs = min(cpus(), len(ports))
+
+    if not 1 <= args.jobs <= len(ports):
+        parser.error(f'--jobs must be from 1 to {len(ports)}')
 
     if any(arg.startswith('--port') for arg in args.args):
         parser.error('each process has its own --port')
@@ -98,23 +127,47 @@ def main():
     if any(arg.startswith(('--junitxml', '--junit-xml')) for arg in args.args):
         parser.error('all processes would write to one --junitxml file')
 
-    shards = split(sorted(TESTS.glob('test_*.py')), args.jobs)
+    files = sorted(TESTS.glob('test_*.py'))
+
+    if args.files:
+        files = sorted({path.resolve() for path in args.files})
+        unknown = [
+            path
+            for path in files
+            if path.parent != TESTS or not path.is_file()
+        ]
+
+        if unknown:
+            parser.error(f'not a test file in {TESTS}: {unknown[0]}')
+
+    shards = split(files, args.jobs)
 
     # A shell starts a background job with SIGINT ignored, and the pytest
     # processes would inherit that.
     signal.signal(signal.SIGINT, signal.default_int_handler)
 
-    logs = Path(tempfile.mkdtemp(prefix='unit-tests-'))
+    logs = args.log_dir or Path(tempfile.mkdtemp(prefix='unit-tests-'))
+    logs.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     running = []
 
-    for port, shard in zip(PORTS, shards):
+    for port, shard in zip(ports, shards):
         log = logs / f'{port}.log'
+        junit = []
+        report = None
+
+        if args.junit_prefix:
+            report = Path(f'{args.junit_prefix}-{port}.xml')
+            report.unlink(missing_ok=True)
+            junit = [f'--junitxml={report.resolve()}']
 
         with open(log, 'wb') as out:
             process = subprocess.Popen(
                 [
                     *(sys.executable, '-m', 'pytest', '--port', str(port)),
+                    # One cache each, or a run loses the failures of another.
+                    *('-o', f'cache_dir=.pytest_cache/{port}'),
+                    *junit,
                     *args.args,
                     *(f'test/{path.name}' for path in shard),
                 ],
@@ -123,7 +176,7 @@ def main():
                 stderr=subprocess.STDOUT,
             )
 
-        running.append((process, log))
+        running.append((process, log, report))
 
     codes = []
     failed = []
@@ -133,7 +186,7 @@ def main():
     def stop(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
-        for process, _ in running:
+        for process, _, _ in running:
             process.send_signal(signal.SIGINT)
 
         raise KeyboardInterrupt
@@ -141,15 +194,23 @@ def main():
     signal.signal(signal.SIGTERM, stop)
 
     try:
-        for process, log in running:
+        for process, log, report in running:
             codes.append(process.wait())
 
-            # 5: the arguments select no test in the files of this process.
-            if codes[-1] not in (0, 5):
+            if report is None:
+                # 5: the arguments select no test in the files of this
+                # process.
+                ok = codes[-1] in (0, 5)
+            else:
+                # A caller that wants reports, such as CI, names the tests
+                # by file: each process must run some and say which.
+                ok = codes[-1] == 0 and report.is_file()
+
+            if not ok:
                 failed.append(log)
 
     except KeyboardInterrupt:
-        for process, _ in running:
+        for process, _, _ in running:
             process.wait()
 
         return 130
@@ -158,7 +219,7 @@ def main():
         print(f'===== {log}')
         print(log.read_text(encoding='utf-8', errors='replace'))
 
-    for _, log in running:
+    for _, log, _ in running:
         lines = log.read_text(encoding='utf-8', errors='replace').splitlines()
         print(f'{log}: {lines[-1] if lines else "no output"}')
 

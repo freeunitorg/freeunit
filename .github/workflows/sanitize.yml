@@ -257,12 +257,17 @@ jobs:
             # test_php_script_open checks the debug record that says a fixed
             # script ran from OPcache without an open; it skips that check
             # without --debug.
+            #
+            # test_process_abrupt_teardown and test_process_shm_oosm need a
+            # --debug build too, and PHP: this is their only leg.
             pytest_opts: ""
             tests: >-
               test/test_php_application.py
               test/test_php_targets.py
               test/test_php_script_open.py
               test/test_app_lifecycle.py
+              test/test_process_abrupt_teardown.py
+              test/test_process_shm_oosm.py
           # Go is where the app-side port-fd double-close actually manifested
           # (a flaky "close(N) failed: Bad file descriptor" in the go isolation
           # leg) and it is the only module that registers libunit add_port /

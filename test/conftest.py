@@ -199,7 +199,7 @@ def pytest_generate_tests(metafunc):
 
         for version in versions:
             option.generated_tests[
-                f'{metafunc.function.__name__} [{version}]'
+                f'{metafunc.function.__name__}[{version}]'
             ] = f'{app_type} {version}'
 
     # take available module from option and generate tests for each version

@@ -13,6 +13,7 @@ on:
       - '.github/workflows/build-test.yml'
       - '.github/scripts/check-test-hooks.sh'
       - '.github/scripts/test-matrix.sh'
+      - 'rust-toolchain.toml'
   push:
     branches: master
     paths:
@@ -26,6 +27,7 @@ on:
       - '.github/workflows/build-test.yml'
       - '.github/scripts/check-test-hooks.sh'
       - '.github/scripts/test-matrix.sh'
+      - 'rust-toolchain.toml'
   # The weekly run tests every Python version.  A pull request and a master
   # push test the oldest and the newest one; see .github/scripts/test-matrix.sh.
   # The path filters above do not apply to this event.
@@ -243,7 +245,6 @@ jobs:
       # The release of rust-toolchain.toml, which the runner image may lack.
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-        if: steps.metadata.outputs.module == 'core'
 
       # --otel makes "Make unit" run "cargo rustc" on src/otel.  ccache
       # covers only C.  In run 36318226905 that cargo build took 44.5 s of
@@ -337,7 +338,7 @@ jobs:
           # env carries the same value into the otel cache key.
           CARGO_ENCODED_RUSTFLAGS: ${{ env.RUST_ENCODED_FLAGS }}
         run: |
-          make -j$(nproc) -k || make
+          make -j$(nproc) -k
 
       - name: Assert encoded Rust flags preserve path remapping
         run: |
@@ -468,6 +469,14 @@ jobs:
           # test_<module>* glob below would otherwise leave the app-process
           # libunit port/fd lifecycle covered in the python leg only.
           testpath="test/test_${module}* test/test_app_lifecycle.py"
+
+          # These need PHP, so the python legs skip them.
+          if [ "$module" = "php" ]; then
+            testpath="${testpath} test/test_http_no_body_status.py"
+            testpath="${testpath} test/test_process_teardown_churn.py"
+            testpath="${testpath} test/test_otel_traceparent_app_php.py"
+            testpath="${testpath} test/test_otel.py::test_otel_span_application_no_body"
+          fi
 
           # A Python leg runs its interpreter-specific suites whole.  That is
           # what the Python versions are for.  It also takes a share of the
@@ -1081,7 +1090,7 @@ jobs:
       ##
 
       - name: Cache Cargo artifacts
-        if: steps.metadata.outputs.module == 'python'
+        if: contains(fromJSON('["python","php"]'), steps.metadata.outputs.module)
         uses: actions/cache@v6
         with:
           path: |
@@ -1089,12 +1098,14 @@ jobs:
             ~/.cargo/git
             test/fake_upstream/target
             test/fake_otlp/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('test/fake_upstream/Cargo.lock', 'test/fake_otlp/Cargo.lock') }}
+          # A php leg builds fake_otlp only.  Its own key, so that it does not
+          # save a python entry without fake_upstream.
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.metadata.outputs.module == 'php' && 'otlp-' || '' }}${{ hashFiles('test/fake_upstream/Cargo.lock', 'test/fake_otlp/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - name: Install Rust toolchain
-        if: steps.metadata.outputs.module == 'python'
+        if: contains(fromJSON('["python","php"]'), steps.metadata.outputs.module)
         run: rustup toolchain install --no-self-update
 
       - name: Build fake_upstream
@@ -1104,7 +1115,7 @@ jobs:
           sudo cp test/fake_upstream/target/release/fake_upstream /usr/local/bin/
 
       - name: Build fake_otlp
-        if: steps.metadata.outputs.module == 'python'
+        if: contains(fromJSON('["python","php"]'), steps.metadata.outputs.module)
         run: |
           cargo build --release --manifest-path test/fake_otlp/Cargo.toml
           sudo cp test/fake_otlp/target/release/fake_otlp /usr/local/bin/
@@ -1128,8 +1139,8 @@ jobs:
           sudo apt install -y python3-pytest
 
       - name: Run ${{ steps.metadata.outputs.module }} tests
-        # The longest legs, Python, need a little over 12 minutes (12:10 was
-        # measured on a slow runner).  The rest is room for new tests.
+        # The python legs run their files in one pytest process per CPU.  The
+        # limit leaves room for a slow runner and for new tests.
         timeout-minutes: 20
         # GitHub runners are UTC, where localtime() and gmtime() agree, so a
         # UTC-only run cannot tell a correct HTTP-date from one rendered in
@@ -1173,14 +1184,22 @@ jobs:
             #
             # The python legs also write a JUnit report, uploaded below, so
             # the heavy= shard table can be recomputed from measured times.
-            junit=
+            # run-parallel.py gives each process its own base port, the first
+            # one off-base as above.  /usr/bin/python3 has the apt pytest.
             if [ "${{ steps.metadata.outputs.module }}" == "python" ]; then
-              junit="--junitxml=$RUNNER_TEMP/junit-python-${{ steps.metadata.outputs.version }}.xml"
+              sudo env UNIT_PYTHONHOME="${UNIT_PYTHONHOME:-}" \
+                       TZ="${TZ:-}" \
+                /usr/bin/python3 test/run-parallel.py --first-port 18080 \
+                --log-dir "$RUNNER_TEMP/unit-tests" \
+                --junit-prefix "$RUNNER_TEMP/junit-python-${{ steps.metadata.outputs.version }}" \
+                --files ${{ steps.metadata.outputs.testpath }} \
+                -- --print-log --unsafe
+            else
+              sudo env UNIT_PYTHONHOME="${UNIT_PYTHONHOME:-}" \
+                       JAVA_HOME="${JAVA_HOME:-}" TZ="${TZ:-}" \
+                pytest-3 --print-log --unsafe ${port} \
+                ${{ steps.metadata.outputs.testpath }}
             fi
-            sudo env UNIT_PYTHONHOME="${UNIT_PYTHONHOME:-}" \
-                     JAVA_HOME="${JAVA_HOME:-}" TZ="${TZ:-}" \
-              pytest-3 --print-log --unsafe ${port} ${junit} \
-              ${{ steps.metadata.outputs.testpath }}
           fi
 
       # Per-test times of the python legs, for the heavy= table above.
@@ -1190,7 +1209,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: junit-python-${{ steps.metadata.outputs.version }}
-          path: ${{ runner.temp }}/junit-python-${{ steps.metadata.outputs.version }}.xml
+          path: |
+            ${{ runner.temp }}/junit-python-${{ steps.metadata.outputs.version }}-*.xml
+            ${{ runner.temp }}/unit-tests/*.log
           retention-days: 14
           if-no-files-found: ignore
 

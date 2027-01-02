@@ -33,6 +33,7 @@ import time
 
 import pytest
 
+from conftest import unit_ps
 from unit.control import Control
 from unit.log import Log
 from unit.option import option
@@ -82,14 +83,11 @@ def _serving_conf():
 def _stuck_pids():
     """Pids of the workers this module started, if any are still alive."""
 
-    res = subprocess.run(
-        ['pgrep', '-f', STUCK_ARG],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    return [int(p) for p in res.stdout.split()]
+    return [
+        int(line.split()[0])
+        for line in unit_ps('ax', '-o', 'pid=,args=').splitlines()
+        if STUCK_ARG in line
+    ]
 
 
 def _stuck_protos():
@@ -100,14 +98,12 @@ def _stuck_protos():
     marker in _stuck_pids() is the worker's, not the prototype's.
     """
 
-    res = subprocess.run(
-        ['pgrep', '-f', 'unit: "stuck" prototype'],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    return [int(p) for p in res.stdout.split()]
+    # Only this unitd: a parallel run has other applications named "stuck".
+    return [
+        int(line.split()[0])
+        for line in unit_ps('ax', '-o', 'pid=,args=').splitlines()
+        if 'unit: "stuck" prototype' in line
+    ]
 
 
 def _wait_gone(seconds=10):
