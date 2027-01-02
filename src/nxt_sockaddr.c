@@ -550,7 +550,7 @@ nxt_sockaddr_parse_optport(nxt_mp_t *mp, nxt_str_t *addr)
         return NULL;
     }
 
-    if (addr->length > 6 && memcmp(addr->start, "unix:", 5) == 0) {
+    if (addr->length > 5 && memcmp(addr->start, "unix:", 5) == 0) {
         sa = nxt_sockaddr_unix_parse(mp, addr);
 
     } else if (addr->start[0] == '[' || nxt_inet6_probe(addr)) {
@@ -611,6 +611,11 @@ nxt_sockaddr_unix_parse(nxt_mp_t *mp, nxt_str_t *addr)
      *   (Null bytes in the name have no special significance.)
      */
     if (path[0] == '@') {
+        if (nxt_slow_path(length == 1)) {
+            nxt_thread_log_error(NXT_LOG_ERR, "invalid address \"%V\"", addr);
+            return NULL;
+        }
+
         socklen--;
 #if !(NXT_LINUX)
         nxt_thread_log_error(NXT_LOG_ERR,
@@ -675,6 +680,8 @@ nxt_sockaddr_inet6_parse(nxt_mp_t *mp, nxt_str_t *addr)
 
         end = memchr(start, ']', length);
         if (nxt_slow_path(end == NULL)) {
+            nxt_thread_log_error(NXT_LOG_ERR, "invalid IPv6 address in \"%V\"",
+                                 addr);
             return NULL;
         }
 

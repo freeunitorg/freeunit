@@ -67,7 +67,9 @@ or UNIX-domain format.
 .Cm none
 disables the control API.
 .It Fl Fl control-mode Ar mode
-Sets the permission of the UNIX-domain control socket.
+Sets the permission of the UNIX-domain control socket:
+an octal number from 0001 to 0777.
+Another value gives a warning that shows the mode that is used.
 .It Fl Fl control-user Ar user
 Sets the owner of the UNIX-domain control socket.
 .It Fl Fl control-group Ar group

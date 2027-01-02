@@ -7,6 +7,10 @@
 #include <nxt_main.h>
 
 
+#if (NXT_HAVE_UNIX_DOMAIN)
+static nxt_int_t nxt_listen_socket_file_check(nxt_task_t *task,
+    const char *name);
+#endif
 static u_char *nxt_listen_socket_log_handler(void *ctx, u_char *pos,
     u_char *last);
 
@@ -113,6 +117,14 @@ nxt_listen_socket_create(nxt_task_t *task, nxt_mp_t *mp,
         nxt_memcpy(p, ".tmp", 4);
 
         nxt_sockaddr_text(sa);
+
+        if (nxt_listen_socket_file_check(task, orig_sa->u.sockaddr_un.sun_path)
+            != NXT_OK
+            || nxt_listen_socket_file_check(task, sa->u.sockaddr_un.sun_path)
+               != NXT_OK)
+        {
+            goto fail;
+        }
 
         (void) unlink(sa->u.sockaddr_un.sun_path);
 
@@ -313,6 +325,31 @@ nxt_listen_socket_remote_size(nxt_listen_socket_t *ls)
         break;
     }
 }
+
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+/*
+ * The new socket replaces the file of an old one.  A regular file with data
+ * is not a socket file: the path is a mistake, and the data must stay.
+ */
+
+static nxt_int_t
+nxt_listen_socket_file_check(nxt_task_t *task, const char *name)
+{
+    struct stat  st;
+
+    if (lstat(name, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) {
+        return NXT_OK;
+    }
+
+    nxt_alert(task, "\"%s\" is a file with data, it is not replaced by a "
+              "socket", name);
+
+    return NXT_ERROR;
+}
+
+#endif
 
 
 static u_char *
