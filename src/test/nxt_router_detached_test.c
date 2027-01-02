@@ -4,7 +4,7 @@
 
 /*
  * Regression test for the sender check in nxt_router_detached_handler()
- * (src/nxt_router_app.c).
+ * (src/nxt_router_port.c).
  *
  * Every application worker holds a copy of the router port, and the pid in
  * a port message is chosen by the sender.  A detached edge that named

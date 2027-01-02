@@ -19,7 +19,7 @@
  *                                    is 0 and the count is 1
  *     -> nxt_router_app_start_failed()  gives that one slot back
  *
- * The handler is private to src/nxt_router.c; it is reached the way the
+ * The handler is private to src/nxt_router_port.c; it is reached the way the
  * port dispatcher reaches it, through the router's published handler table
  * in nxt_router_process.
  *

@@ -4,7 +4,7 @@
  */
 
 /*
- * nxt_router_prepare_msg() (src/nxt_router.c) stores the method and header
+ * nxt_router_prepare_msg() (src/nxt_router_request.c) stores the method and header
  * name lengths as uint8_t.  A 251..255-byte name plus the "HTTP_" prefix,
  * or a method over 255 bytes, used to wrap and be stored truncated; now they
  * are refused with 431 and 501.  The limits themselves are pinned, and so

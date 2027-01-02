@@ -3,7 +3,7 @@
  */
 
 /*
- * nxt_router_response_header_parse() (src/nxt_router.c) decodes a response
+ * nxt_router_response_header_parse() (src/nxt_router_request.c) decodes a response
  * buffer the application wrote.  Every count, length and sptr in it must be
  * checked against the buffer, not followed.
  */

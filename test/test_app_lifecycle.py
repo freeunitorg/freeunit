@@ -238,7 +238,7 @@ class LifecycleApp:
     def oversized_request(self, pool):
         """One POST the router's `pool` existing segments cannot serve.
 
-        nxt_router_prepare_msg() (src/nxt_router.c) copies the whole in-memory
+        nxt_router_prepare_msg() (src/nxt_router_request.c) copies the whole in-memory
         body into the router's outgoing segments for this application, filling
         a segment that has room and creating another when none has.  A body of
         `pool` whole segments is therefore always one chunk too large for the
