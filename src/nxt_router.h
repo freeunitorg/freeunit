@@ -30,15 +30,6 @@ typedef struct nxt_http_comp_ctx_s             nxt_http_comp_ctx_t;
 
 #define NXT_HTTP_ACTION_ERROR  ((nxt_http_action_t *) -1)
 
-/*
- * The id of an application's shared port: the one whose queue every worker of
- * the application reads, as opposed to a single worker's own port.  A request
- * message still sitting in that queue can be retracted; one sent to a worker
- * port cannot.
- */
-#define NXT_SHARED_PORT_ID  0xFFFFu
-
-
 typedef struct {
     nxt_thread_spinlock_t    lock;
     nxt_queue_t              engines;

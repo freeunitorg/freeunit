@@ -4,7 +4,7 @@
 
 /*
  * Regression test for descriptor ownership in
- * nxt_port_process_ready_handler() (src/nxt_port.c).
+ * nxt_port_process_ready_handler() (src/nxt_process.c).
  *
  * PROCESS_READY normally carries the queue descriptor of the process that
  * announces itself, and the handler hands it to that process's port.  A
