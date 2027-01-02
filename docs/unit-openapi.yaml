@@ -8030,6 +8030,21 @@ components:
           description: "Used to filter the shared files."
           $ref: "#/components/schemas/stringArray"
 
+        precompressed:
+          description: "Codings of the precompressed files (`.br`, `.gz`,
+            `.zst`) that are served instead of the original file, chosen by
+            `Accept-Encoding`.  The order decides among equal weights.  A
+            single name can be given as a string."
+          oneOf:
+            - type: string
+              enum: ["br", "gzip", "zstd"]
+            - type: array
+              minItems: 1
+              uniqueItems: true
+              items:
+                type: string
+                enum: ["br", "gzip", "zstd"]
+
         chroot:
           type: string
           description: "Directory pathname that restricts the shareable paths."

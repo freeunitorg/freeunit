@@ -98,6 +98,12 @@ extern const nxt_http_comp_operations_t  nxt_http_comp_brotli_ops;
 #endif
 
 
+/* The number of codings that "precompressed" knows. */
+#define NXT_HTTP_COMP_PRECOMPRESSED_MAX  3
+
+
+extern nxt_int_t nxt_http_comp_precompressed_order(nxt_http_request_t *r,
+    const nxt_str_t *codings, nxt_uint_t ncodings, nxt_uint_t *order);
 extern nxt_int_t nxt_http_comp_compress_app_response(nxt_task_t *task,
     nxt_http_request_t *r, nxt_buf_t **b);
 extern nxt_int_t nxt_http_comp_static_response_length(nxt_task_t *task,
