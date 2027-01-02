@@ -71,9 +71,20 @@ pub async fn wait_for_sockets(cli: &UnitCtl) -> Result<Vec<ControlSocket>, Unitc
                 }
             } else {
                 let sock = res.unwrap();
-                if let Err(e) = UnitClient::new(sock.clone()).status().await {
-                    eprintln!("Unable to access status endpoint: {}", *e);
-                    continue;
+                // A stopped controller accepts the connection into the
+                // backlog and never answers.  Bound each attempt by the
+                // interval between attempts, so the loop goes on.
+                let attempt_time = wait_time.max(Duration::from_secs(1));
+                match tokio::time::timeout(attempt_time, UnitClient::new(sock.clone()).status()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("Unable to access status endpoint: {}", *e);
+                        continue;
+                    }
+                    Err(_) => {
+                        eprintln!("Status endpoint did not answer within {}s", attempt_time.as_secs());
+                        continue;
+                    }
                 }
                 mapped.push(sock);
                 break;
@@ -146,4 +157,51 @@ async fn wait_for_unavailable_tcp_socket() {
         UnitctlError::WaitTimeoutError => {}
         _ => panic!("Expected WaitTimeoutError"),
     }
+}
+
+/// A controller that accepts the connection and never answers must not
+/// hold the wait loop past its bound.
+#[cfg(unix)]
+#[tokio::test]
+async fn wait_for_silent_unix_socket() {
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("silent.sock");
+    let listener = UnixListener::bind(&path).expect("bind socket file");
+
+    // Accept every connection and keep it open without an answer.
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let control_socket = ControlSocket::try_from(format!("unix:{}", path.display())).expect("parse unix:path");
+    let cli = UnitCtl {
+        control_socket_addresses: Some(vec![control_socket]),
+        wait_time_seconds: Some(1u8),
+        wait_max_tries: Some(2u8),
+        command: crate::unitctl::Commands::Status {
+            output_format: crate::output_format::OutputFormat::JsonPretty,
+        },
+    };
+
+    // Two attempts of 1 s each and one sleep of 1 s.  The outer bound only
+    // stops the test from hanging when the loop has no bound of its own.
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), wait_for_sockets(&cli)).await;
+    let elapsed = started.elapsed();
+    match result {
+        Ok(Err(UnitctlError::WaitTimeoutError)) => {}
+        Ok(Err(error)) => panic!("expected WaitTimeoutError, got {}", error),
+        Ok(Ok(_)) => panic!("expected WaitTimeoutError, got a socket"),
+        Err(_) => panic!("wait_for_sockets() did not return within 10s"),
+    }
+    assert!(elapsed < Duration::from_secs(6), "wait took {:?}", elapsed);
 }
