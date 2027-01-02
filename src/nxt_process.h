@@ -63,6 +63,7 @@ typedef struct {
     nxt_thread_mutex_t  mutex;
     uint32_t            size;
     uint32_t            cap;
+    uint32_t            rover;
     nxt_port_mmap_t     *elts;
 } nxt_port_mmaps_t;
 
