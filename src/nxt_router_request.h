@@ -70,6 +70,7 @@ typedef struct {
      */
     nxt_port_t              *abandoned_port;
     nxt_app_t               *abandoned_app;
+    uint8_t                 abandoned_deadline;  /* 1 bit */
 
     nxt_bool_t              rpc_cancel;
 

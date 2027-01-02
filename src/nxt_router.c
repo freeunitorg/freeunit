@@ -479,6 +479,8 @@ static void nxt_router_app_unlink(nxt_task_t *task, nxt_app_t *app);
 
 static void nxt_router_app_port_release(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, nxt_apr_action_t action);
+static void nxt_router_app_abandon_running(nxt_task_t *task,
+    nxt_request_rpc_data_t *req_rpc_data);
 static void nxt_router_app_abandoned_settle(nxt_task_t *task,
     nxt_request_rpc_data_t *req_rpc_data);
 static nxt_bool_t nxt_router_app_start_reserve(nxt_app_t *app,
@@ -7395,6 +7397,11 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     }
 
     if (r->error) {
+        /* The client is gone; the worker runs on until its last message. */
+        if (msg->port_msg.last == 0) {
+            nxt_router_app_abandon_running(task, req_rpc_data);
+        }
+
         nxt_request_rpc_data_unlink(task, req_rpc_data);
         return;
     }
@@ -7756,6 +7763,11 @@ fail:
     r->out = NULL;
 
     nxt_sendbuf_drain(task, &task->thread->engine->fast_work_queue, out);
+
+    /* The response was refused; the worker runs on until its last message. */
+    if (msg->port_msg.last == 0) {
+        nxt_router_app_abandon_running(task, req_rpc_data);
+    }
 
     nxt_request_rpc_data_unlink(task, req_rpc_data);
 }
@@ -9016,6 +9028,22 @@ nxt_router_app_port_busy(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port,
 
 
 /*
+ * Whether a process has no work but requests that the router gave up on.
+ * Called with app->mutex held.
+ */
+
+static nxt_bool_t
+nxt_router_app_port_abandoned(nxt_port_t *port)
+{
+    return port->detached_router != 0
+           && port->process->detached_deadline == 0
+           && port->detached_app == 0
+           && port->active_requests == 0
+           && port->active_websockets == 0;
+}
+
+
+/*
  * Hand a port back to the idle economy, if it is really idle.  Called with
  * app->mutex held; answers whether the caller must post app->adjust_idle_work
  * once it has dropped the lock, which is how the reaper's timer gets armed.
@@ -9069,6 +9097,34 @@ nxt_router_app_port_idle(nxt_task_t *task, nxt_app_t *app, nxt_port_t *port)
         }
 
         nxt_atomic_fetch_add(&app->idle_processes, 1);
+
+        /*
+         * An abandoned process counts against "spare" too, so one more idle
+         * process can make it the one to stop.
+         */
+        if (nxt_atomic_load(&app->detached_processes) != 0
+            && app->adjust_idle_work.data == NULL)
+        {
+            adjust_idle_timer = 1;
+            app->adjust_idle_work.data = app;
+            app->adjust_idle_work.next = NULL;
+        }
+
+    } else if (nxt_router_app_port_abandoned(port)) {
+        /*
+         * The process runs only requests that the router gave up on.  It is
+         * not idle, but it may never end them: "idle_timeout", or
+         * NXT_ROUTER_IDLE_QUIT_WAIT after a QUIT, counts from now.  See
+         * nxt_router_app_abandoned_expire().
+         */
+
+        port->idle_start = task->thread->engine->timers.now;
+
+        if (port->pair[1] != -1 && app->adjust_idle_work.data == NULL) {
+            adjust_idle_timer = 1;
+            app->adjust_idle_work.data = app;
+            app->adjust_idle_work.next = NULL;
+        }
 
     } else if (nxt_atomic_load(&port->quit_sent) != 0
                && port->active_requests == 0
@@ -9143,6 +9199,10 @@ nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
 
     port->detached_router++;
 
+    if (req_rpc_data->abandoned_deadline) {
+        port->process->detached_deadline++;
+    }
+
     nxt_port_inc_use(port);
 
     /*
@@ -9199,6 +9259,38 @@ nxt_router_app_abandon(nxt_task_t *task, nxt_app_t *app,
 
 
 /*
+ * The router gives up on a request while a worker can still be running it:
+ * the deadline passed, the client went away, or the response could not be
+ * passed on.  The acknowledgement moved the request's port off the shared
+ * queue and onto the worker; until the worker's last message, which sets
+ * NXT_APR_GOT_RESPONSE, the port has to stay out of the idle economy, so the
+ * request is abandoned before the unlink releases its slot (#996).  An
+ * upgraded WebSocket has given its accounting back already: the upgrade set
+ * NXT_APR_WEBSOCKET_CLOSE beside the websocket state, so it is not abandoned.
+ */
+
+static void
+nxt_router_app_abandon_running(nxt_task_t *task,
+    nxt_request_rpc_data_t *req_rpc_data)
+{
+    nxt_port_t  *port;
+
+    port = req_rpc_data->app_port;
+
+    if (port != NULL
+        && port->id != NXT_SHARED_PORT_ID
+        && req_rpc_data->apr_action == NXT_APR_REQUEST_FAILED
+        && req_rpc_data->abandoned_port == NULL)
+    {
+        /* The request is still linked, so it holds the application. */
+        nxt_assert(req_rpc_data->app != NULL);
+
+        nxt_router_app_abandon(task, req_rpc_data->app, req_rpc_data, port);
+    }
+}
+
+
+/*
  * A worker the router gave up on has answered, or is gone.  Its port rejoins
  * the idle economy if the router's own mark is the only thing holding it out
  * -- an application START edge clears that mark and its FINISH edge is what
@@ -9232,6 +9324,15 @@ nxt_router_app_abandoned_settle(nxt_task_t *task,
 
     if (port->detached_router != 0) {
         port->detached_router--;
+
+        if (req_rpc_data->abandoned_deadline) {
+            port->process->detached_deadline--;
+
+            if (nxt_router_app_port_abandoned(port)) {
+                /* Not idle, but "idle_timeout" counts from now. */
+                adjust_idle_timer = nxt_router_app_port_idle(task, app, port);
+            }
+        }
 
         /*
          * The port is free only once no reason is left: this was the last
@@ -10585,7 +10686,7 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
             continue;
         }
 
-        expired = expired && port->detached == 0;
+        expired = expired && port->process->detached_deadline == 0;
 
         wait = expired ? NXT_ROUTER_IDLE_QUIT_WAIT : NXT_ROUTER_IDLE_REQ_WAIT;
 
@@ -10625,6 +10726,72 @@ nxt_router_app_quit_expire(nxt_task_t *task, nxt_app_t *app,
 }
 
 
+/*
+ * A process that runs only requests that the router gave up on is not idle,
+ * but such a request may never end.  So the process is stopped as an idle one
+ * is: "idle_timeout" ms after its last other work, and only while the idle
+ * and the abandoned processes are more than "spare".  One that ran past
+ * "limits": {"timeout"} stays; see detached_deadline.  The graceful QUIT lets
+ * a request that does end run to its end, up to NXT_ROUTER_IDLE_QUIT_WAIT ms
+ * more; see nxt_router_app_quit_expire().
+ *
+ * Called with app->mutex held.  Answers the process to stop, or NULL, and in
+ * "next" when to look again (0: never).
+ */
+
+static nxt_port_t *
+nxt_router_app_abandoned_expire(nxt_app_t *app, nxt_msec_t threshold,
+    nxt_msec_int_t *next)
+{
+    uint32_t        n;
+    nxt_port_t      *port, *oldest;
+    nxt_msec_int_t  delay, waited;
+
+    n = 0;
+    oldest = NULL;
+    *next = 0;
+
+    if (nxt_atomic_load(&app->detached_processes) == 0) {
+        return NULL;
+    }
+
+    nxt_queue_each(port, &app->ports, nxt_port_t, app_link) {
+
+        if (nxt_atomic_load(&port->quit_sent) != 0
+            || !nxt_router_app_port_abandoned(port))
+        {
+            continue;
+        }
+
+        n++;
+
+        if (oldest == NULL
+            || (nxt_msec_int_t) (port->idle_start - oldest->idle_start) < 0)
+        {
+            oldest = port;
+        }
+
+    } nxt_queue_loop;
+
+    if (oldest == NULL
+        || nxt_atomic_load(&app->idle_processes) + n <= app->spare_processes)
+    {
+        return NULL;
+    }
+
+    /* As for an idle process in nxt_router_adjust_idle_timer(). */
+    waited = nxt_msec_diff(threshold, oldest->idle_start);
+    delay = app->idle_timeout - nxt_max(waited, 0);
+
+    if (delay > 0) {
+        *next = delay;
+        return NULL;
+    }
+
+    return oldest;
+}
+
+
 static void
 nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
 {
@@ -10633,7 +10800,7 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
     nxt_bool_t          queued, start_process, requests_wait, freed;
     nxt_port_t          *port, *quit_port;
     nxt_msec_t          threshold;
-    nxt_msec_int_t      waited, delay, quit_delay;
+    nxt_msec_int_t      waited, delay, quit_delay, abandoned_delay;
     nxt_queue_link_t    *lnk;
     nxt_event_engine_t  *engine;
 
@@ -10796,6 +10963,54 @@ nxt_router_adjust_idle_timer(nxt_task_t *task, void *obj, void *data)
             nxt_router_app_quit_slot_free(app, port);
             freed = 1;
         }
+    }
+
+    for ( ;; ) {
+        port = nxt_router_app_abandoned_expire(app, threshold,
+                                               &abandoned_delay);
+        if (port == NULL) {
+            break;
+        }
+
+        (void) nxt_atomic_cmp_set(&port->quit_sent, 0, 1);
+
+        port->idle_start = engine->timers.now;
+
+        /* As for an idle process above. */
+        requests_wait = nxt_router_app_requests_wait(app);
+
+        nxt_thread_mutex_unlock(&app->mutex);
+
+        nxt_log(task, NXT_LOG_INFO, "app '%V' process %PI still runs a request "
+                "that the router gave up on; send QUIT", &app->name, port->pid);
+
+        ret = nxt_router_app_idle_quit(task, port);
+
+        nxt_thread_mutex_lock(&app->mutex);
+
+        if (nxt_slow_path(ret != NXT_OK)) {
+            nxt_alert(task, "app '%V' could not send QUIT to process %PI",
+                      &app->name, port->pid);
+
+            (void) nxt_atomic_cmp_set(&port->quit_sent, 1, 0);
+
+            /* Its request can have ended without the mutex. */
+            if (nxt_router_app_port_idle(task, app, port)) {
+                app->adjust_idle_work.data = NULL;
+            }
+
+            abandoned_delay = 1000;
+            break;
+        }
+
+        if (requests_wait) {
+            nxt_router_app_quit_slot_free(app, port);
+            freed = 1;
+        }
+    }
+
+    if (abandoned_delay != 0 && (delay <= 0 || abandoned_delay < delay)) {
+        delay = abandoned_delay;
     }
 
     quit_delay = nxt_router_app_quit_expire(task, app, threshold, &freed,
@@ -11223,6 +11438,12 @@ nxt_router_http_request_done(nxt_task_t *task, void *obj, void *data)
     nxt_debug(task, "router http request done (rpc_data %p)", r->req_rpc_data);
 
     if (r->req_rpc_data != NULL) {
+        /*
+         * Still linked: the client closed before the worker's last message,
+         * through the discard of nxt_http_request_error_handler().
+         */
+        nxt_router_app_abandon_running(task, r->req_rpc_data);
+
         nxt_request_rpc_data_unlink(task, r->req_rpc_data);
     }
 
@@ -11970,34 +12191,9 @@ nxt_router_app_timeout(nxt_task_t *task, void *obj, void *data)
                 req_rpc_data->stream);
     }
 
-    /*
-     * The acknowledgement moves the request's port off the shared queue and
-     * onto the worker that took it; nxt_router_msg_retract() reads the same
-     * fact.  A request a worker is running is not the router's to release:
-     * its port has to stay out of the idle economy until the worker answers
-     * or closes.  See nxt_router_app_abandon().
-     *
-     * An upgraded stream is not such a request.  Its accounting was already
-     * given back by NXT_APR_UPGRADE, so no worker is running it and there is
-     * no slot to hold; what does keep the port out of the idle economy is the
-     * session count, and that one is settled by the unlink below, because the
-     * upgrade left NXT_APR_WEBSOCKET_CLOSE as the action.  The mark would
-     * instead report the worker "detached" for as long as the connection
-     * lives.  The websocket state is the upgrade itself -- it is assigned
-     * beside that release, and nowhere else -- so a handshake still in flight
-     * or one that failed, both of which do hold their accounting, still reach
-     * the abandon.
-     */
-    if (req_rpc_data->app_port != NULL
-        && req_rpc_data->app_port->id != NXT_SHARED_PORT_ID
-        && r->state != &nxt_http_websocket)
-    {
-        /* The request is still linked, so it holds the application. */
-        nxt_assert(req_rpc_data->app != NULL);
+    req_rpc_data->abandoned_deadline = 1;
 
-        nxt_router_app_abandon(task, req_rpc_data->app, req_rpc_data,
-                               req_rpc_data->app_port);
-    }
+    nxt_router_app_abandon_running(task, req_rpc_data);
 
     nxt_http_request_error(task, r, NXT_HTTP_SERVICE_UNAVAILABLE);
 
@@ -12218,6 +12414,10 @@ nxt_router_detached_apply(nxt_task_t *task, nxt_pid_t pid, uint8_t state)
              * transition for it.
              */
 
+            adjust_idle_timer = nxt_router_app_port_idle(task, app, port);
+
+        } else if (port->detached_router != 0) {
+            /* Not idle, but "idle_timeout" counts from now. */
             adjust_idle_timer = nxt_router_app_port_idle(task, app, port);
         }
     }

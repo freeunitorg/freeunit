@@ -242,6 +242,7 @@ nxt_router_detached_test(nxt_thread_t *thr)
     nxt_task_t          *task;
     nxt_port_t          *port;
     nxt_bool_t          app_mutex, hashed;
+    nxt_process_t       process;
     nxt_runtime_t       *rt, *saved_rt;
     nxt_event_engine_t  engine, *saved_engine;
 
@@ -313,6 +314,12 @@ nxt_router_detached_test(nxt_thread_t *thr)
     port->pair[1] = -1;
     port->socket.fd = -1;
     port->app = app;
+
+    /* The router reads the record of the process; the port is not linked. */
+
+    nxt_memzero(&process, sizeof(nxt_process_t));
+    process.pid = pid;
+    port->process = &process;
 
     if (nxt_slow_path(nxt_port_hash_add(&rt->ports, port) != NXT_OK)) {
         goto done;
@@ -394,6 +401,7 @@ done:
 
     if (port != NULL) {
         port->app = NULL;
+        port->process = NULL;
         nxt_port_use(task, port, -1);
     }
 
