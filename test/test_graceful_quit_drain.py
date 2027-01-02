@@ -522,3 +522,108 @@ def test_sigquit_open_websocket(unit_pid, skip_alert, temp_dir):
             'websocket.disconnect',
             'lifespan.shutdown',
         ]
+
+
+def test_sigquit_websocket_second_thread(unit_pid, skip_alert, temp_dir):
+    if any(
+        version.parse(v) < version.parse('3.5')
+        for v in option.available['modules']['python']
+    ):
+        pytest.skip('ASGI needs Python 3.5')
+
+    # The drain does not end while a WebSocket is open, so it runs into its
+    # limit.  The application must hear of it on the thread that serves the
+    # WebSocket, also when the main thread has already quit.
+    skip_alert(r'last message send failed')
+
+    app_dir = f'{temp_dir}/ws_threads'
+    os.mkdir(app_dir)
+    public_dir(app_dir)
+
+    with open(f'{app_dir}/asgi.py', 'w', encoding='utf-8') as f:
+        f.write(
+            'import threading, time\n'
+            'def log(s):\n'
+            f"    with open('{app_dir}/log', 'a') as f:\n"
+            "        f.write(s + '\\n')\n"
+            'async def application(scope, receive, send):\n'
+            "    main = threading.current_thread() is threading.main_thread()\n"
+            "    if scope['type'] == 'http':\n"
+            '        if main:\n'
+            "            log('main is busy')\n"
+            '            time.sleep(3)\n'
+            "        await send({'type': 'http.response.start', 'status': 200,"
+            " 'headers': [(b'content-length', b'0')]})\n"
+            "        await send({'type': 'http.response.body', 'body': b''})\n"
+            '        return\n'
+            '    while True:\n'
+            "        kind = (await receive())['type']\n"
+            "        if kind.startswith('lifespan'):\n"
+            "            await send({'type': kind + '.complete'})\n"
+            "            if kind == 'lifespan.shutdown':\n"
+            '                return\n'
+            "        elif kind == 'websocket.connect':\n"
+            "            log('ws ' + str(main))\n"
+            "            await send({'type': 'websocket.accept'})\n"
+            "        elif kind == 'websocket.disconnect':\n"
+            "            log('ws disconnect')\n"
+            '            return\n'
+        )
+
+    assert 'success' in client.conf(
+        {
+            'listeners': {'*:8080': {'pass': 'applications/ws_threads'}},
+            'applications': {
+                'ws_threads': {
+                    'type': client.get_application_type(),
+                    'processes': 1,
+                    'threads': 2,
+                    'path': app_dir,
+                    'working_directory': app_dir,
+                    'module': 'asgi',
+                    'protocol': 'asgi',
+                }
+            },
+        }
+    )
+
+    def read():
+        with open(f'{app_dir}/log', encoding='utf-8') as f:
+            return f.read().split('\n')
+
+    # Block the main thread with a request, so the other thread takes the
+    # upgrade.  A request that the other thread takes is answered at once.
+    open(f'{app_dir}/log', 'w').close()
+    os.chmod(f'{app_dir}/log', 0o666)
+
+    for _ in range(100):
+        http = _connect()
+        _send(http, 'x', close=True)
+        time.sleep(0.1)
+
+        if 'main is busy' in read():
+            break
+
+        _recv_until_eof(http)
+        http.close()
+
+    assert 'main is busy' in read(), 'a request on the main thread'
+
+    resp, sock, _ = ApplicationWebsocket().upgrade()
+    assert resp['status'] == 101, 'upgrade'
+    assert 'ws False' in read(), 'WebSocket on the second thread'
+
+    # The main thread is idle again.
+    _recv_until_eof(http)
+    http.close()
+
+    os.kill(unit_pid, signal.SIGQUIT)
+
+    try:
+        assert unit_instance['process'].wait(15) == 0, 'exit code'
+
+    except subprocess.TimeoutExpired:
+        pytest.fail('unitd still runs after a graceful quit')
+
+    finally:
+        sock.close()

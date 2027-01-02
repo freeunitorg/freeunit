@@ -2383,7 +2383,16 @@ nxt_router_quit_drain_listener(nxt_event_engine_t *engine,
     /* No further accept of the current batch is queued. */
     lev->socket.read_ready = 0;
 
-    nxt_timer_delete(engine, &lev->timer);
+    /* An accept that is already queued must not arm the retry again. */
+    lev->quit = 1;
+
+    /*
+     * Delete only the retry timer of nxt_conn_accept_close_idle().  A
+     * reconfiguration uses the same timer to close a removed listener.
+     */
+    if (lev->timer.handler != nxt_router_listen_socket_close) {
+        nxt_timer_delete(engine, &lev->timer);
+    }
 }
 
 
@@ -2496,6 +2505,7 @@ nxt_router_quit_drain_timer(nxt_task_t *task, void *obj, void *data)
 static void
 nxt_router_quit_websockets(nxt_task_t *task)
 {
+    nxt_bool_t     websockets;
     nxt_port_t     *port;
     nxt_process_t  *process;
     nxt_runtime_t  *rt;
@@ -2505,13 +2515,32 @@ nxt_router_quit_websockets(nxt_task_t *task)
 
     nxt_runtime_process_each(rt, process) {
 
+        websockets = 0;
+
         nxt_process_port_each(process, port) {
 
             if (port->type == NXT_PROCESS_APP
                 && nxt_atomic_load(&port->active_websockets) != 0)
             {
-                nxt_runtime_port_send_quit(task, rt, port);
+                websockets = 1;
                 break;
+            }
+
+        } nxt_process_port_loop;
+
+        if (!websockets) {
+            continue;
+        }
+
+        /*
+         * The count is kept on the main port, but the WebSocket can belong
+         * to another libunit context.  The main context can be gone after
+         * the graceful quit, so each context is told on its own port.
+         */
+        nxt_process_port_each(process, port) {
+
+            if (port->type == NXT_PROCESS_APP) {
+                nxt_runtime_port_send_quit(task, rt, port);
             }
 
         } nxt_process_port_loop;

@@ -332,7 +332,9 @@ nxt_conn_accept_close_idle(nxt_task_t *task, nxt_listen_event_t *lev)
                        nxt_conn_accept_close_idle_handler, &engine->task,
                        NULL, NULL);
 
-    nxt_timer_add(engine, &lev->timer, 100);
+    if (!lev->quit) {
+        nxt_timer_add(engine, &lev->timer, 100);
+    }
 
     /*
      * Alert only when an armed listener stops accepting.  The timer retries
