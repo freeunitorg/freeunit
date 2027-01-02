@@ -803,7 +803,7 @@ nxt_router_idle_quit_test_run(void *data)
     nxt_mp_t            *mp;
     nxt_app_t           *app;
     nxt_bool_t          graceful;
-    nxt_uint_t          quits;
+    nxt_uint_t          quits, readers;
     nxt_task_t          *task;
     nxt_port_t          *main_port, *ctx_port;
     nxt_thread_t        *thr;
@@ -1087,17 +1087,12 @@ nxt_router_idle_quit_test_run(void *data)
 
     /*
      * 2. The other context took a request from the shared queue before it
-     * read the QUIT.  The acknowledgement handler counts the request on the
-     * main port and holds the port of the context; the response releases
-     * both.
+     * read the QUIT.  The acknowledgement counts the request on the main
+     * port and holds the port of the context; the response releases both.
      */
 
-    nxt_port_inc_use(ctx_port);
-
-    nxt_thread_mutex_lock(&app->mutex);
-    main_port->active_requests++;
-    app->active_requests++;
-    nxt_thread_mutex_unlock(&app->mutex);
+    app->active_requests = 1;
+    nxt_router_test_app_port_take(task, app, ctx_port);
 
     nxt_router_test_app_port_release(task, app, ctx_port,
                                      NXT_APR_GOT_RESPONSE);
@@ -1228,10 +1223,8 @@ nxt_router_idle_quit_test_run(void *data)
      * wait is over: the process keeps its slot.
      */
 
-    nxt_thread_mutex_lock(&app->mutex);
-    main_port->active_requests++;
-    app->active_requests++;
-    nxt_thread_mutex_unlock(&app->mutex);
+    app->active_requests = 1;
+    nxt_router_test_app_port_take(task, app, ctx_port);
 
     engine.timers.now += NXT_ROUTER_IDLE_QUIT_WAIT;
 
@@ -1255,8 +1248,6 @@ nxt_router_idle_quit_test_run(void *data)
      * The request ends, after the deadline of the QUIT.  The wait starts
      * again from now.
      */
-
-    nxt_port_inc_use(ctx_port);
 
     nxt_router_test_app_port_release(task, app, ctx_port,
                                      NXT_APR_GOT_RESPONSE);
@@ -1304,6 +1295,25 @@ nxt_router_idle_quit_test_run(void *data)
                       nxt_port_hash_find(&app->port_hash, process->pid, 0)
                       == main_port,
                       app->pending_processes, nxt_router_test_app_starts);
+        failed = 1;
+    }
+
+    /*
+     * The process takes that request after all.  Its ports do not count as
+     * readers any more, so the request does until its response.
+     */
+
+    nxt_router_test_app_port_take(task, app, ctx_port);
+    readers = app->port_hash_count;
+
+    nxt_router_test_app_port_release(task, app, ctx_port,
+                                     NXT_APR_GOT_RESPONSE);
+
+    if (readers != 1 || app->port_hash_count != 0) {
+        nxt_log_alert(thr->log, "router idle quit test: step 5: a request of "
+                      "a process without a slot: readers %ui, after the "
+                      "response %uA; expected 1, 0", readers,
+                      app->port_hash_count);
         failed = 1;
     }
 

@@ -1,0 +1,35 @@
+id: worker-state-owner
+language: c
+severity: error
+message: >-
+  Only src/nxt_router_app.c changes the state of application processes: the
+  counters of nxt_app_t for them, and the fields of nxt_port_t that say what a
+  process does. Call a function of that file, or add one there. See
+  src/nxt_router_int.h.
+note: >-
+  The rule goes by the name of the field. It does not see a write through a
+  pointer to the field, nor a change of the queues and of app->port_hash. The
+  counter of the application and the counter of the port have the same name,
+  active_requests: nxt_router_request.c changes the first one, with
+  nxt_atomic_fetch_add(), so only the plain forms match for it. "app_stat" is
+  the copy for /status, and "ctx_impl" is a context of libunit.
+rule:
+  any:
+    - pattern: $P->$FIELD++
+    - pattern: $P->$FIELD--
+    - pattern: $P->$FIELD += $V
+    - pattern: $P->$FIELD -= $V
+    - pattern: $P->$FIELD = $V
+    - pattern: nxt_atomic_fetch_add(&$P->$COUNTER, $V)
+    - pattern: nxt_atomic_xchg(&$P->$COUNTER, $V)
+    - pattern: nxt_atomic_cmp_set(&$P->$COUNTER, $O, $V)
+constraints:
+  P:
+    not:
+      regex: "^(app_stat|ctx_impl)$"
+  FIELD:
+    regex: "^(processes|(pending|unaccounted|idle|lingering|detached)_processes|port_hash_count|proto_port|proto_port_requests|active_requests|active_websockets|main_app_port|detached|detached_app|detached_router|quit_sent|idle_start)$"
+  COUNTER:
+    regex: "^(processes|(pending|unaccounted|idle|lingering|detached)_processes|port_hash_count|quit_sent)$"
+ignores:
+  - "**/nxt_router_app.c"

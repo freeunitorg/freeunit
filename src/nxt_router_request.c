@@ -791,16 +791,11 @@ nxt_router_response_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg,
                 goto fail;
             }
 
-            nxt_thread_mutex_lock(&app->mutex);
-
-            app_port->main_app_port->active_websockets++;
-
-            nxt_thread_mutex_unlock(&app->mutex);
-
             nxt_router_app_port_release(task, app, app_port, NXT_APR_UPGRADE);
 
             /*
-             * The count above is undone by this action, and only by it:
+             * The release above counted the session on the worker's port.
+             * That count is undone by this action, and only by it:
              * nxt_request_rpc_data_unlink() is the one path that runs for a
              * websocket that ends, whichever side ends it, and ->app_port is
              * still this port when it does.
@@ -909,7 +904,7 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
     nxt_app_t           *app;
     nxt_buf_t           *b, *next;
     nxt_bool_t          start_process, unlinked, held;
-    nxt_port_t          *app_port, *main_app_port;
+    nxt_port_t          *app_port;
     nxt_http_request_t  *r;
 
     held = 0;
@@ -942,18 +937,7 @@ nxt_router_req_headers_ack_handler(nxt_task_t *task,
         return;
     }
 
-    main_app_port = app_port->main_app_port;
-
-    start_process = nxt_router_app_port_busy(task, app, main_app_port, "ack");
-
-    main_app_port->active_requests++;
-
-    if (nxt_slow_path(nxt_router_port_slot_free(main_app_port))) {
-        /* See nxt_router_app_quit_slot_free(). */
-        nxt_atomic_fetch_add(&app->port_hash_count, 1);
-    }
-
-    nxt_port_inc_use(app_port);
+    start_process = nxt_router_app_port_take(task, app, app_port);
 
     nxt_router_app_check(app);
     nxt_thread_mutex_unlock(&app->mutex);

@@ -298,5 +298,11 @@
     "file": "src/wasm/nxt_wasm.c",
     "function": "nxt_wasm_do_send_headers",
     "text": "rh->nfields"
+  },
+  {
+    "ruleId": "worker-state-owner",
+    "file": "src/nxt_port_socket.c",
+    "function": "nxt_port_socket_send",
+    "text": "nxt_atomic_cmp_set(&port->quit_sent, 0, 1)"
   }
 ]

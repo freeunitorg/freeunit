@@ -612,7 +612,9 @@ extern nxt_uint_t  nxt_router_test_senders_refused;
 void nxt_router_test_detached_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 
-/* The port release, for the websocket accounting test. */
+/* An acknowledged request and its release, for the tests of the counters. */
+void nxt_router_test_app_port_take(nxt_task_t *task, nxt_app_t *app,
+    nxt_port_t *port);
 void nxt_router_test_app_port_release(nxt_task_t *task, nxt_app_t *app,
     nxt_port_t *port, nxt_apr_action_t action);
 
