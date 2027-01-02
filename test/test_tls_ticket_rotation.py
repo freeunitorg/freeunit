@@ -46,6 +46,12 @@ def rotation(tickets, lifetime):
     return {"tickets": tickets, "ticket_lifetime": lifetime}
 
 
+def same_name(key):
+    """The secrets of a key under the name of KEY1."""
+    raw = base64.b64decode(KEY1)[:16] + base64.b64decode(key)[16:]
+    return base64.b64encode(raw).decode()
+
+
 @pytest.fixture(autouse=True)
 def setup_method_fixture():
     client.certificate()
@@ -179,10 +185,6 @@ def test_tls_ticket_rotation_same_name(version):
     # A new key is listed under the name of the old one, its first 16 bytes.
     # The new secrets are in effect, not those of the old key.
 
-    def same_name(key):
-        raw = base64.b64decode(KEY1)[:16] + base64.b64decode(key)[16:]
-        return base64.b64encode(raw).decode()
-
     new_key = same_name(KEY2)
 
     configure(
@@ -208,6 +210,32 @@ def test_tls_ticket_rotation_same_name(version):
 
     _, reused = client.get_session(ctx, new, port=8081)
     assert reused, 'the new secrets issue'
+
+
+def test_tls_ticket_rotation_same_name_back():
+    # The old key comes back in place of the new key of the same name.  The
+    # new key is dropped then: its tickets do not work again once the old
+    # key is two lifetimes old.
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+
+    configure({port_map.port(8080): rotation(KEY1, 2)})
+    client.get_session(ctx)
+
+    time.sleep(1)
+
+    configure({port_map.port(8080): rotation(same_name(KEY2), 2)})
+    sess, _ = client.get_session(ctx)
+
+    configure({port_map.port(8080): rotation(KEY1, 2)})
+
+    _, reused = client.get_session(ctx, sess)
+    assert not reused, 'the old key is back'
+
+    time.sleep(3.2)
+
+    _, reused = client.get_session(ctx, sess)
+    assert not reused, 'the new key stays dropped'
 
 
 def test_tls_ticket_rotation_configured_key_stale(wait_for_record):

@@ -1313,6 +1313,24 @@ nxt_tls_ticket_configured(nxt_tls_tickets_t *tickets,
 }
 
 
+/* True if the configuration lists a key of the same name. */
+
+nxt_inline nxt_bool_t
+nxt_tls_ticket_name_taken(nxt_tls_tickets_t *tickets,
+    const nxt_tls_ticket_t *ticket)
+{
+    nxt_uint_t  i;
+
+    for (i = 0; i < tickets->count; i++) {
+        if (memcmp(tickets->tickets[i].name, ticket->name, 16) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 /*
  * Gives the configuration a reference to the ring of its listener.  The
  * ring itself does not change here: see nxt_tls_ticket_ring_apply().
@@ -1498,15 +1516,37 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
                     (ring->ndead - n) * sizeof(nxt_tls_ticket_t));
     ring->ndead = n;
 
+    /*
+     * A ticket carries only the name of its key.  So an old key whose name
+     * the configuration gives to a new one is dropped: a name stands for
+     * one key, and which one does not depend on the order in the ring.
+     */
+
+    n = 0;
+
     for (i = 0; i < ring->count; i++) {
         key = &ring->keys[i];
 
         configured = nxt_tls_ticket_configured(tickets, &key->ticket);
 
+        if (!configured && nxt_tls_ticket_name_taken(tickets, &key->ticket)) {
+            OPENSSL_cleanse(key, sizeof(nxt_tls_ticket_ring_key_t));
+            continue;
+        }
+
         /* A generated key was never configured, so it is never retired. */
         key->retired = !configured && (key->configured || key->retired);
         key->configured = configured;
+
+        if (n != i) {
+            ring->keys[n] = *key;
+            OPENSSL_cleanse(key, sizeof(nxt_tls_ticket_ring_key_t));
+        }
+
+        n++;
     }
+
+    ring->count = n;
 
     /* tickets[0] is the newest configured key: it is added last. */
 
