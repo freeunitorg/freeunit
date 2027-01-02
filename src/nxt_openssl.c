@@ -1460,7 +1460,6 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
      * serve a ticket with it yet.  nxt_tls_ticket_ring_lock() prunes by
      * the new lifetime after this.
      */
-    ring->expired_issuer = 0;
     nxt_tls_ticket_ring_prune(ring, nxt_min(tickets->time, now));
 
     if (tickets->count == 0) {
@@ -1600,19 +1599,26 @@ static void
 nxt_tls_ticket_ring_push(nxt_tls_ticket_ring_t *ring, nxt_tls_ticket_t *ticket,
     uint64_t born, nxt_bool_t configured)
 {
-    nxt_uint_t                 i;
+    nxt_uint_t                 i, n;
     nxt_tls_ticket_ring_key_t  *key;
 
     if (ring->count == NXT_TLS_TICKET_RING_KEYS) {
         /*
-         * The last key that the configuration does not list gives way; its
-         * tickets get a full handshake.  There is one: at most
+         * The oldest key that the configuration does not list gives way;
+         * its tickets get a full handshake.  There is one: at most
          * NXT_TLS_TICKET_KEYS_MAX keys are listed.
          */
-        i = NXT_TLS_TICKET_RING_KEYS - 1;
+        i = 0;
 
-        while (i != 0 && ring->keys[i].configured) {
-            i--;
+        for (n = 1; n < NXT_TLS_TICKET_RING_KEYS; n++) {
+            key = &ring->keys[n];
+
+            if (!key->configured
+                && (ring->keys[i].configured
+                    || key->born <= ring->keys[i].born))
+            {
+                i = n;
+            }
         }
 
         nxt_tls_ticket_ring_bury(ring, &ring->keys[i]);

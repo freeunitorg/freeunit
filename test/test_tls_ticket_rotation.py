@@ -208,6 +208,33 @@ def test_tls_ticket_rotation_configured_key_stale(wait_for_record):
     ), 'the stale key is logged'
 
 
+def test_tls_ticket_rotation_expired_key_still_listed(wait_for_record):
+    # The listed key has expired, and two configurations that still list it
+    # come before the next handshake.  The warning is not lost.
+
+    configure({port_map.port(8080): rotation(KEY1, 1)})
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+
+    _, reused = client.get_session(ctx)
+    assert not reused, 'new'
+
+    time.sleep(2.2)
+
+    for status in (201, 202):
+        assert 'success' in client.conf(
+            [{"action": {"return": status}}], 'routes'
+        ), 'another configuration'
+
+    assert 'success' in client.conf(
+        [{"action": {"return": 200}}], 'routes'
+    ), 'the last configuration'
+
+    client.get_session(ctx)
+
+    assert wait_for_record(r'older than "ticket_lifetime"') is not None
+
+
 def test_tls_ticket_rotation_configured_to_generated(findall):
     # The configured key has expired when the configuration changes to
     # generated keys.  That is no reason for a warning.
