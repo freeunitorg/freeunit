@@ -4,6 +4,7 @@
  */
 
 #include <nxt_main.h>
+#include <nxt_cgroup.h>
 #include "nxt_tests.h"
 
 
