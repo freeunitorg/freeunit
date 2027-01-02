@@ -17,7 +17,8 @@ const Readable = require('stream').Readable;
 function ServerResponse(req) {
     EventEmitter.call(this);
 
-    this.headers = {};
+    /* Without a prototype, so that every name is a plain key. */
+    this.headers = Object.create(null);
 
     this.server = req.server;
     this._request = req;
@@ -45,7 +46,7 @@ ServerResponse.prototype.destroy = function destroy(error) {
 };
 
 ServerResponse.prototype._finish = function _finish() {
-    this.headers = {};
+    this.headers = Object.create(null);
     this.headers_len = 0;
     this.headers_count = 0;
     this.finished = true;
@@ -66,6 +67,12 @@ ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
 ServerResponse.prototype.setHeader = function setHeader(name, value) {
     if (typeof name !== 'string') {
         throw new TypeError('Name argument must be a string');
+    }
+
+    /* As in Node.js: these characters are not part of a header. */
+    if (/[\r\n\0]/.test(name) || [].concat(value).some((v) => /[\r\n\0]/.test(v))) {
+        throw new TypeError('Invalid character in header "'
+                            + name.replace(/[\r\n\0]/g, '?') + '"');
     }
 
     let value_len = 0
@@ -108,6 +115,8 @@ ServerResponse.prototype.setHeader = function setHeader(name, value) {
     this.headers[lc_name] = [name, value];
     this.headers_len += value_len + (name_len * count);
     this.headers_count += count;
+
+    return this;
 };
 
 /* As in Node.js: a value is added to the values that the header has already. */
@@ -115,15 +124,12 @@ ServerResponse.prototype.appendHeader = function appendHeader(name, value) {
     const entry = typeof name === 'string'
                   && this.headers[name.toLowerCase()];
 
-    /* Not an array for "constructor" and "__proto__", which are not headers. */
-    if (Array.isArray(entry)) {
+    if (entry) {
         name = entry[0];
         value = [].concat(entry[1], value);
     }
 
-    this.setHeader(name, value);
-
-    return this;
+    return this.setHeader(name, value);
 };
 
 ServerResponse.prototype.getHeader = function getHeader(name) {
@@ -228,12 +234,27 @@ function writeHead(statusCode, reason, obj) {
             this.statusMessage = http.STATUS_CODES[statusCode] || 'unknown';
         }
 
-        obj = reason;
+        /* Also writeHead(status, undefined, headers). */
+        obj = obj || reason;
     }
 
     this.statusCode = statusCode;
 
-    if (obj) {
+    if (Array.isArray(obj)) {
+        /* Names and values by turns; a name can occur more than once. */
+        if (obj.length % 2 !== 0) {
+            throw new TypeError('The array of headers must have an even length');
+        }
+
+        for (let i = 0; i < obj.length; i += 2) {
+            this.removeHeader(obj[i]);
+        }
+
+        for (let i = 0; i < obj.length; i += 2) {
+            this.appendHeader(obj[i], obj[i + 1]);
+        }
+
+    } else if (obj) {
         var k;
         var keys = Object.keys(obj);
 
@@ -387,7 +408,12 @@ ServerResponse.prototype._end = unit_lib.response_end;
 
 ServerResponse.prototype.end = function end(chunk, encoding, callback) {
     if (!this.finished) {
-        if (typeof encoding === 'function') {
+        if (typeof chunk === 'function') {
+            callback = chunk;
+            chunk = null;
+            encoding = null;
+
+        } else if (typeof encoding === 'function') {
             callback = encoding;
             encoding = null;
         }
