@@ -373,3 +373,37 @@ def test_go_application_body_after_headers_ack():
         t.join()
 
     assert len(answered) == 12000, f'{12000 - len(answered)} without an answer'
+
+
+def test_go_application_limits_requests():
+    """A process that reaches "requests" exits, and another one takes over.
+
+    The goroutine that ended the last request stopped the context, but the
+    main one waited for a message for ever.  The process stayed, and with one
+    process the application answered nothing more.  How soon that happened
+    depended on which goroutine took the request."""
+
+    client.load('empty', processes=1)
+
+    assert 'success' in client.conf(
+        {'requests': 3}, 'applications/empty/limits'
+    )
+
+    for i in range(60):
+        with socket.create_connection(
+            ('127.0.0.1', port_map.port(8080)), timeout=10
+        ) as sock:
+            sock.sendall(
+                b'GET / HTTP/1.1\r\nHost: localhost\r\n'
+                b'Connection: close\r\n\r\n'
+            )
+
+            try:
+                resp = sock.recv(1024)
+
+            except socket.timeout:
+                pytest.fail(f'no answer to request {i + 1}')
+
+        # Not only 200: the router can lose the last response of a process
+        # that exits, in each language, and then answers 500 or 503.
+        assert resp.startswith(b'HTTP/1.1 '), resp

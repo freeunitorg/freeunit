@@ -56,6 +56,8 @@ static void nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data);
 static void nxt_process_whoami_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data);
+static void nxt_process_whoami_timeout(nxt_task_t *task, void *obj,
+    void *data);
 static nxt_int_t nxt_process_send_created(nxt_task_t *task,
     nxt_process_t *process);
 static nxt_int_t nxt_process_send_ready(nxt_task_t *task,
@@ -104,6 +106,15 @@ uint8_t  nxt_proc_remove_notify_matrix[NXT_PROCESS_MAX][NXT_PROCESS_MAX] = {
     { 0, 0, 0, 1, 0, 0 },
     { 1, 0, 0, 1, 0, 0 },
 };
+
+
+/*
+ * Main answers WHOAMI at once.  If it had no free descriptor for the port of
+ * a worker, it has lost the message, and it has no other way to the worker.
+ */
+#define NXT_PROCESS_WHOAMI_TIMEOUT  10000
+
+static nxt_timer_t  nxt_process_whoami_timer;
 
 
 static const nxt_port_handlers_t  nxt_process_whoami_port_handlers = {
@@ -349,6 +360,7 @@ free_port:
 static nxt_int_t
 nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 {
+    nxt_port_t          *port;
     nxt_process_t       *p;
     nxt_runtime_t       *rt;
     nxt_process_init_t  *init;
@@ -371,6 +383,7 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
     nxt_port_reset_next_id();
 
     nxt_event_engine_thread_adopt(task->thread->engine);
+    task->thread->engine->inherited = 1;
 
     rt = task->thread->runtime;
 
@@ -427,6 +440,10 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
         }
 
         nxt_port_mmaps_destroy(&p->incoming, 0);
+
+        nxt_process_port_each(p, port) {
+            nxt_port_child_reset(task, port);
+        } nxt_process_port_loop;
 
     } nxt_runtime_process_loop;
 
@@ -1129,6 +1146,7 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
     nxt_int_t              ret;
     nxt_port_t             *my_port, *main_port;
     nxt_runtime_t          *rt;
+    nxt_event_engine_t     *engine;
     nxt_port_msg_whoami_t  whoami;
 
     rt = task->thread->runtime;
@@ -1174,13 +1192,39 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
         return NXT_ERROR;
     }
 
+    if (fd != -1) {
+        engine = task->thread->engine;
+
+        nxt_process_whoami_timer.bias = NXT_TIMER_DEFAULT_BIAS;
+        nxt_process_whoami_timer.work_queue = &engine->fast_work_queue;
+        nxt_process_whoami_timer.handler = nxt_process_whoami_timeout;
+        nxt_process_whoami_timer.task = &engine->task;
+        nxt_process_whoami_timer.log = engine->task.log;
+
+        nxt_timer_add(engine, &nxt_process_whoami_timer,
+                      NXT_PROCESS_WHOAMI_TIMEOUT);
+    }
+
     return NXT_OK;
+}
+
+
+static void
+nxt_process_whoami_timeout(nxt_task_t *task, void *obj, void *data)
+{
+    /* The parent sees the exit and ends the start with an error. */
+
+    nxt_alert(task, "no answer to WHOAMI in %d ms, exiting",
+              NXT_PROCESS_WHOAMI_TIMEOUT);
+
+    nxt_process_quit(task, 1);
 }
 
 
 static void
 nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
 {
+    nxt_int_t      ret;
     nxt_pid_t      pid, isolated_pid;
     nxt_buf_t      *buf;
     nxt_port_t     *port;
@@ -1188,6 +1232,10 @@ nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     nxt_runtime_t  *rt;
 
     process = data;
+
+    if (nxt_process_whoami_timer.enabled) {
+        nxt_timer_disable(task->thread->engine, &nxt_process_whoami_timer);
+    }
 
     buf = msg->buf;
 
@@ -1211,8 +1259,20 @@ nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     if (process->parent_port != rt->port_by_type[NXT_PROCESS_MAIN]) {
         port = process->parent_port;
 
-        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_PROCESS_CREATED,
-                                     -1, 0, 0, NULL);
+        ret = nxt_port_socket_write(task, port, NXT_PORT_MSG_PROCESS_CREATED,
+                                    -1, 0, 0, NULL);
+
+        /*
+         * The application starts below and does not return to the engine,
+         * so a message which waits on the port has to leave now.  Without
+         * the message the parent does not know of the start.
+         */
+        if (nxt_slow_path(ret != NXT_OK
+                          || nxt_port_socket_flush(task, port) != NXT_OK))
+        {
+            nxt_process_quit(task, 1);
+            return;
+        }
 
         nxt_log(task, NXT_LOG_INFO, "%s started", process->name);
     }
@@ -1229,6 +1289,10 @@ nxt_process_whoami_error(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     nxt_process_t  *process;
 
     process = data;
+
+    if (nxt_process_whoami_timer.enabled) {
+        nxt_timer_disable(task->thread->engine, &nxt_process_whoami_timer);
+    }
 
     /*
      * Main refused the message and logged why, or main is gone.  The
@@ -1733,14 +1797,14 @@ nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process)
             continue;
         }
 
-        nxt_port_close(task, port);
+        nxt_port_close_exited(task, port);
 
         nxt_runtime_port_remove(task, port);
 
     } nxt_process_port_loop;
 
     if (main_port != NULL) {
-        nxt_port_close(task, main_port);
+        nxt_port_close_exited(task, main_port);
         nxt_runtime_port_remove(task, main_port);
     }
 

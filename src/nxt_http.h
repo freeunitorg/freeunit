@@ -200,6 +200,10 @@ typedef struct {
      * seven bytes of padding.
      */
     uint8_t                         num_inline_fields;
+    /* A read of the upstream runs, or its result is not handled yet. */
+    uint8_t                         reading;          /* 1 bit  */
+    /* body buffers read from the upstream and not sent yet */
+    uint32_t                        num_buffers;
 } nxt_http_peer_t;
 
 

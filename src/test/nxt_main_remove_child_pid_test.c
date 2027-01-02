@@ -54,7 +54,7 @@ nxt_main_rcp_port(nxt_task_t *task, nxt_runtime_t *rt, nxt_pid_t pid,
     port = nxt_runtime_process_port_create(task, rt, pid, 0, type);
     if (port != NULL) {
         port->pair[0] = -1;
-        port->pair[1] = -1;
+        port->pair[1] = dup(0);
         port->socket.fd = -1;
     }
 
@@ -414,6 +414,26 @@ nxt_main_remove_child_pid_test(nxt_thread_t *thr)
         goto done;
     }
 
+    /* The record of a router that has exited can stay.  It is not told. */
+
+    nxt_port_close(task, router_port);
+
+    ret = nxt_main_rcp_report(thr, task, mp, proto_pid,
+                              NXT_MAIN_RCP_OTHER_NS_PID, 1);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    ret = NXT_ERROR;
+    other_port = NULL;
+
+    if (nxt_slow_path(!nxt_queue_is_empty(&router_port->messages))) {
+        nxt_log_alert(thr->log, "main remove child pid test: a message was "
+                      "queued to a closed port");
+        nxt_port_test_run_error_handler(task, router_port);
+        goto done;
+    }
+
     nxt_log_error(NXT_LOG_NOTICE, thr->log,
                   "main remove child pid test passed");
 
@@ -422,8 +442,8 @@ nxt_main_remove_child_pid_test(nxt_thread_t *thr)
 done:
 
     /*
-     * The ports carry pools of their own; nxt_port_close() is a no-op on the
-     * -1 descriptors and nxt_runtime_port_remove() drops the last reference.
+     * The ports carry pools of their own; nxt_runtime_port_remove() drops the
+     * last reference.
      * nxt_runtime_process_free() unlinks a child still in a children queue.
      */
 

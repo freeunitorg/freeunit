@@ -7,6 +7,7 @@ def application(environ, start_response):
         [
             ('Content-Length', '0'),
             ('X-Encoding', sys.getfilesystemencoding()),
+            ('X-Version', f'{sys.version_info[0]}.{sys.version_info[1]}'),
         ],
     )
     return []

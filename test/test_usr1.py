@@ -3,6 +3,7 @@ import signal
 import time
 from pathlib import Path
 
+import pytest
 from unit.applications.lang.python import ApplicationPython
 from unit.log import Log
 from unit.utils import waitforfiles
@@ -10,6 +11,32 @@ from unit.utils import waitforfiles
 prerequisites = {'modules': {'python': 'any'}}
 
 client = ApplicationPython()
+
+
+def move_log(log_old):
+    # Call it inside the "try" which has keep_old_log() in its "finally".
+    Log.pos[log_old] = Log.pos.get('unit.log', 0)
+    os.rename(Log.get_path(), Log.get_path(log_old))
+    Log.set_pos(0)
+
+
+def keep_old_log(log_old):
+    # unitd writes to a new unit.log, and the two files are not joined.  The
+    # teardown reads the old one too, from the offset saved for it.
+    if not Path(Log.get_path(log_old)).is_file():
+        return
+
+    try:
+        # Not rename(): a late reopen may make unit.log meanwhile.
+        os.link(Log.get_path(log_old), Log.get_path())
+
+    except FileExistsError:
+        Log.earlier.append(log_old)
+
+    else:
+        # The test failed before the reopen: unitd still writes to this file.
+        Log.set_pos(Log.pos.pop(log_old))
+        os.unlink(Log.get_path(log_old))
 
 
 def test_usr1_access_log(search_in_file, temp_dir, unit_pid, wait_for_record):
@@ -46,6 +73,7 @@ def test_usr1_access_log(search_in_file, temp_dir, unit_pid, wait_for_record):
     assert search_in_file(r'/usr1', log_new) is None, 'rename new 2'
 
 
+@pytest.mark.slow
 def test_usr1_access_log_not_current(temp_dir, unit_pid, wait_for_record):
     # A request of the old configuration keeps its log open, and the next
     # configuration with the same path uses that log again.
@@ -75,7 +103,7 @@ def test_usr1_access_log_not_current(temp_dir, unit_pid, wait_for_record):
             'Host': 'localhost',
             'Content-Length': '0',
             'X-Parts': '1',
-            'X-Delay': '4',
+            'X-Delay': '8',
             'Connection': 'close',
         },
         url='/long',
@@ -109,15 +137,12 @@ def test_usr1_access_log_not_current(temp_dir, unit_pid, wait_for_record):
 def test_usr1_unit_log(search_in_file, temp_dir, unit_pid, wait_for_record):
     client.load('log_body')
 
-    log_new = 'new.log'
+    log_new = f'unit.log.usr1.{time.time_ns()}'
     log_path = f'{temp_dir}/unit.log'
-    log_path_new = f'{temp_dir}/{log_new}'
-
-    Path(log_path).rename(log_path_new)
-
-    Log.swap(log_new)
 
     try:
+        move_log(log_new)
+
         body = 'body_for_a_log_new\n'
         assert client.post(body=body)['status'] == 200
 
@@ -128,6 +153,15 @@ def test_usr1_unit_log(search_in_file, temp_dir, unit_pid, wait_for_record):
 
         assert waitforfiles(log_path), 'reopen'
 
+        # The worker gets the new log by a message: poll for it.
+        for _ in range(50):
+            assert client.post(body='body_for_a_probe\n')['status'] == 200
+
+            if wait_for_record('body_for_a_probe', wait=1) is not None:
+                break
+        else:
+            assert False, 'the worker did not reopen the log'
+
         body = 'body_for_a_log_unit\n'
         assert client.post(body=body)['status'] == 200
 
@@ -135,15 +169,7 @@ def test_usr1_unit_log(search_in_file, temp_dir, unit_pid, wait_for_record):
         assert search_in_file(body, log_new) is None, 'rename new 2'
 
     finally:
-        # merge two log files into unit.log to check alerts
-
-        path_log = Path(log_path)
-        log = path_log.read_text(encoding='utf-8', errors='ignore') + Path(
-            log_path_new
-        ).read_text(encoding='utf-8', errors='ignore')
-        path_log.write_text(log, encoding='utf-8', errors='ignore')
-
-        Log.swap(log_new)
+        keep_old_log(log_new)
 
 
 def test_usr1_process_starts(
@@ -161,10 +187,20 @@ def test_usr1_process_starts(
     os.mkdir(app_dir)
 
     Path(f'{app_dir}/wsgi.py').write_text(
-        """import sys
+        """import os
+import sys
 import time
 
-time.sleep(2)
+# The import goes on until the test has sent the signal.
+print('slow_start_import', file=sys.stderr, flush=True)
+
+for _ in range(300):
+    if os.path.exists('go'):
+        break
+
+    time.sleep(0.1)
+else:
+    raise TimeoutError('no "go" file')
 
 
 def application(environ, start_response):
@@ -194,26 +230,25 @@ def application(environ, start_response):
     def headers(record):
         return {'Host': 'localhost', 'X-Log': record, 'Connection': 'close'}
 
-    log_new = 'new.log'
+    log_new = f'unit.log.usr1_starts.{time.time_ns()}'
     log_path = f'{temp_dir}/unit.log'
-    log_path_new = f'{temp_dir}/{log_new}'
 
     sock = client.get(headers=headers('first_request'), no_recv=True)
 
-    # The process of the request imports the application meanwhile.
-    time.sleep(1)
-
-    Path(log_path).rename(log_path_new)
-    Log.swap(log_new)
-
     try:
+        # The process of the request imports the application meanwhile.
+        assert wait_for_record('slow_start_import') is not None, 'import'
+
+        move_log(log_new)
+
         os.kill(unit_pid, signal.SIGUSR1)
 
         assert waitforfiles(log_path), 'reopen'
 
-        # The process is ready 1 s after the signal.
+        # Main has handled the signal before it can see the process ready.
+        Path(f'{app_dir}/go').touch()
+
         resp = client.recvall(sock, read_timeout=4)
-        sock.close()
 
         assert resp.startswith(b'HTTP/1.1 200'), 'first request'
 
@@ -223,12 +258,7 @@ def application(environ, start_response):
         assert search_in_file('second_request', log_new) is None, 'old log'
 
     finally:
-        # merge two log files into unit.log to check alerts
-
-        path_log = Path(log_path)
-        log = path_log.read_text(encoding='utf-8', errors='ignore') + Path(
-            log_path_new
-        ).read_text(encoding='utf-8', errors='ignore')
-        path_log.write_text(log, encoding='utf-8', errors='ignore')
-
-        Log.swap(log_new)
+        # Do not leave the import waiting if the test failed.
+        Path(f'{app_dir}/go').touch()
+        sock.close()
+        keep_old_log(log_new)

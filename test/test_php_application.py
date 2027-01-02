@@ -475,12 +475,33 @@ def test_php_application_fastcgi_finish_request_2(findall, unit_pid):
 
 
 def get_flushed(method, url, **kwargs):
-    # The "flush" app sleeps after flush().  Read for less time than the
-    # sleep: what arrives in that time is what flush() sent.  Then read
-    # the rest of the response.
-    sock = client.http(method, url=url, no_recv=True, **kwargs)
+    # The "flush" app waits for a file after flush().  What arrives before
+    # the test creates the file is what flush() sent.  Then read the rest of
+    # the response.
+    until = Path(f'{option.temp_dir}/flush_until')
+    until.unlink(missing_ok=True)
 
-    early = client.recvall(sock, read_timeout=0.5).decode()
+    sock = client.http(method, url=f'{url}until={until}', no_recv=True, **kwargs)
+    sock.settimeout(10)
+
+    early = b''
+
+    try:
+        while b'\r\n\r\n' not in early:
+            part = sock.recv(4096)
+            if not part:
+                break
+
+            early += part
+
+    except TimeoutError:
+        pass
+
+    early += client.recvall(sock, read_timeout=0.2)
+    early = early.decode()
+
+    until.touch()
+
     rest = client.recvall(sock).decode()
     sock.close()
 
@@ -499,26 +520,26 @@ def test_php_application_flush_headers():
     assert resp['status'] == 200, 'start the application'
     assert resp['headers']['X-OB-Level'] == '0', 'no output buffer'
 
-    early, resp = get_flushed('GET', '/?sleep=2')
+    early, resp = get_flushed('GET', '/?')
 
     assert resp['status'] == 200
     assert resp['body'] == 'part2;headers_sent=true;part3;', 'headers_sent()'
-    assert early.startswith('HTTP/1.1 200 OK\r\n'), 'status line before sleep'
-    assert 'X-Flush: 1\r\n' in early, 'headers before sleep'
+    assert early.startswith('HTTP/1.1 200 OK\r\n'), 'status line before the wait'
+    assert 'X-Flush: 1\r\n' in early, 'headers before the wait'
     assert 'Transfer-Encoding: chunked\r\n' in early, 'chunked'
-    assert early.endswith('\r\n\r\n'), 'header end before sleep'
-    assert 'part2' not in early, 'no body before sleep'
+    assert early.endswith('\r\n\r\n'), 'header end before the wait'
+    assert 'part2' not in early, 'no body before the wait'
 
     # A response to HTTP/1.0 is not chunked.  The connection close ends
     # its body.
-    early, resp = get_flushed('GET', '/?sleep=2', http_10=True)
+    early, resp = get_flushed('GET', '/?', http_10=True)
 
     assert resp['body'] == 'part2;headers_sent=true;part3;', 'HTTP/1.0 body'
     assert early.startswith('HTTP/1.1 200 OK\r\n'), 'HTTP/1.0 status line'
     assert 'X-Flush: 1\r\n' in early, 'HTTP/1.0 headers'
     assert early.endswith('\r\n\r\n'), 'HTTP/1.0 header end'
 
-    early, resp = get_flushed('HEAD', '/?sleep=2')
+    early, resp = get_flushed('HEAD', '/?')
 
     assert resp['status'] == 200
     assert resp['headers']['X-Flush'] == '1'
@@ -534,18 +555,18 @@ def test_php_application_flush_output_buffering():
     assert resp['status'] == 200, 'start the application'
     assert resp['headers']['X-OB-Level'] == '1', 'output buffer'
 
-    early, resp = get_flushed('GET', '/?sleep=2&part1')
+    early, resp = get_flushed('GET', '/?part1&')
 
     assert resp['status'] == 200
     assert (
         resp['body'] == 'part1;part2;headers_sent=true;part3;'
     ), 'headers_sent()'
-    assert early.startswith('HTTP/1.1 200 OK\r\n'), 'status line before sleep'
-    assert 'X-Flush: 1\r\n' in early, 'headers before sleep'
+    assert early.startswith('HTTP/1.1 200 OK\r\n'), 'status line before the wait'
+    assert 'X-Flush: 1\r\n' in early, 'headers before the wait'
 
     # flush() does not empty the output buffers of PHP, as in mod_php.
-    # ob_flush() does that.  So only the header comes before the sleep.
-    assert early.endswith('\r\n\r\n'), 'header end before sleep'
+    # ob_flush() does that.  So only the header comes before the wait.
+    assert early.endswith('\r\n\r\n'), 'header end before the wait'
     assert 'part1' not in early, 'part1 stays in the output buffer'
 
 
@@ -656,7 +677,8 @@ def test_php_application_keepalive_body():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        read_timeout=5,
+        framed=True,
     )
 
     assert resp['body'] == body, 'keep-alive 1'

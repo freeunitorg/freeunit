@@ -815,9 +815,12 @@ nxt_runtime_thread_pool_create(nxt_thread_t *thr, nxt_runtime_t *rt,
                                          thr->engine,
                                          nxt_runtime_thread_pool_exit);
 
-    if (nxt_fast_path(thread_pool != NULL)) {
-        *tp = thread_pool;
+    if (nxt_slow_path(thread_pool == NULL)) {
+        nxt_array_remove_last(rt->thread_pools);
+        return NXT_ERROR;
     }
+
+    *tp = thread_pool;
 
     return NXT_OK;
 }
@@ -1551,7 +1554,19 @@ nxt_runtime_log_files_create(nxt_task_t *task, nxt_runtime_t *rt)
 
     file = nxt_list_first(rt->log_files);
 
-    return nxt_file_stderr(file);
+    ret = nxt_file_stderr(file);
+    if (ret != NXT_OK) {
+        return ret;
+    }
+
+    /* Only now a notice about a refused size goes to the log. */
+    nxt_list_each(file, rt->log_files) {
+
+        nxt_file_pipe_grow(task, file);
+
+    } nxt_list_loop;
+
+    return NXT_OK;
 }
 
 

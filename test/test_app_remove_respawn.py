@@ -19,6 +19,8 @@ with a sanitizer build at 7.5 to 9 ms.
 
 import time
 
+import pytest
+
 from unit.applications.lang.python import ApplicationPython
 
 prerequisites = {'modules': {'python': 'any'}}
@@ -32,7 +34,14 @@ PAUSE_STEP = 0.0005
 PAUSE_STEPS = 25
 
 
-def test_app_remove_respawn_race(findall):
+@pytest.mark.slow
+def test_app_remove_respawn_race(findall, skip_alert):
+    # A replacement worker can exit before main reads its WHOAMI, and its
+    # prototype with it.  Main then reports that the parent is gone and sends
+    # no answer.  A prototype that quits waits for its workers first, so no
+    # worker is left waiting for that answer.
+    skip_alert(r'whoami: parent process \d+ not found$')
+
     client.load('threads', processes=1, limits={'requests': 2})
 
     conf = client.conf_get()

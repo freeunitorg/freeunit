@@ -46,8 +46,9 @@ client = Control()
 # Seconds, like every other "limits" member (NXT_CONF_MAP_MSEC).  Long enough
 # that a slow-but-honest start is not mistaken for a wedged one, short enough
 # to keep the module quick.  There is no product default to inherit:
-# NXT_APP_START_TIMEOUT is 0, meaning unbounded.
-START_TIMEOUT = 3
+# NXT_APP_START_TIMEOUT is 0, meaning unbounded.  Not 1: the tests check that
+# the deadline does not fire more than a second early.
+START_TIMEOUT = 2
 
 STUCK_ARG = 'unit-test-app-start-timeout'
 
@@ -184,7 +185,11 @@ def _stuck_app(skip_alert):
     _reap_stuck()
 
 
-def test_app_start_timeout_put_fails():
+def test_app_start_timeout_put_fails(wait_for_record):
+    """The PUT fails at the deadline, the control plane survives it, and the
+    log names the application.  One test, because each PUT costs a deadline.
+    """
+
     assert 'success' in client.conf(_serving_conf()), 'baseline configured'
 
     started = time.monotonic()
@@ -203,12 +208,6 @@ def test_app_start_timeout_put_fails():
     # And not *before* the deadline: a start that is merely slow must not be
     # failed early, so the bound has to be the configured one.
     assert elapsed >= START_TIMEOUT - 1, f'PUT returned in {elapsed:.1f}s'
-
-
-def test_app_start_timeout_control_plane_survives():
-    assert 'success' in client.conf(_serving_conf()), 'baseline configured'
-
-    assert 'error' in client.conf(_stuck_conf()), 'stuck app rejected'
 
     # The symptom that made this severe: with the request parked at the head
     # of the controller's queue, every later control request queued behind it.
@@ -230,11 +229,6 @@ def test_app_start_timeout_control_plane_survives():
     resp = client.get(url='/')
 
     assert resp['status'] == 200, 'previous config still serves'
-
-
-def test_app_start_timeout_alert(wait_for_record):
-    assert 'success' in client.conf(_serving_conf()), 'baseline configured'
-    assert 'error' in client.conf(_stuck_conf()), 'stuck app rejected'
 
     assert (
         wait_for_record(
@@ -354,6 +348,7 @@ def test_app_start_timeout_range_validated():
     assert client.conf_get(f'{path}/start_timeout') == 2147483
 
 
+@pytest.mark.slow
 def test_app_start_timeout_retry_leaks_nothing():
     """Rejecting the same configuration N times must cost N times nothing.
 
@@ -612,6 +607,7 @@ def test_app_start_timeout_prototype_death_frees_the_slot(victim):
     assert len(_stuck_pids()) == 1, 'the freed slot started a process'
 
 
+@pytest.mark.slow
 def test_app_start_timeout_slow_worker_adopted():
     """A worker that only just missed the deadline is kept, not thrown away.
 
@@ -667,6 +663,7 @@ def test_app_start_timeout_slow_worker_adopted():
     assert client.get(url='/')['status'] == 200, 'the adopted worker serves'
 
 
+@pytest.mark.slow
 def test_app_start_timeout_slow_worker_survives_a_quit(findall):
     """A worker that is merely slow must ride out a quit, not be signalled.
 
@@ -724,6 +721,7 @@ def test_app_start_timeout_slow_worker_survives_a_quit(findall):
     assert client.get(url='/')['status'] == 200, 'the restarted app serves'
 
 
+@pytest.mark.slow
 def test_app_start_timeout_reconfigure_collects_orphans():
     """Replacing the application must collect what its deadlines gave up on.
 

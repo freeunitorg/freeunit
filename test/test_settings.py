@@ -250,6 +250,7 @@ def test_settings_server_version():
     assert client.get()['headers']['Server'].startswith('Unit/')
 
 
+@pytest.mark.slow
 def test_settings_header_read_timeout():
     client.load('empty')
 
@@ -353,6 +354,7 @@ def test_settings_header_read_timeout_update():
     assert resp['status'] == 408, 'status header read timeout update'
 
 
+@pytest.mark.slow
 def test_settings_body_read_timeout():
     client.load('empty')
 
@@ -397,6 +399,7 @@ Connection: close
     assert req()['status'] == 200, 'status body read timeout 2'
 
 
+@pytest.mark.slow
 def test_settings_body_read_timeout_update():
     client.load('empty')
 
@@ -416,29 +419,49 @@ Connection: close
         raw=True,
     )
 
-    time.sleep(2)
+    # Each gap is about 2 s: the 1 s read above and this sleep.  The body
+    # takes longer than the timeout, and each gap is shorter.
+    time.sleep(1)
 
     (resp, sock) = client.http(
         b"""012""", start=True, sock=sock, read_timeout=1, raw=True
     )
 
-    time.sleep(2)
+    time.sleep(1)
 
     (resp, sock) = client.http(
         b"""345""", start=True, sock=sock, read_timeout=1, raw=True
     )
 
-    time.sleep(2)
+    time.sleep(1)
 
     resp = client.http(b"""6789""", sock=sock, raw=True)
 
     assert resp['status'] == 200, 'status body read timeout update'
 
 
+def wait_for_close(timeout=5):
+    # The router closes the connection when send_timeout fires.  The client
+    # must not read before that: each read lets the router write more.  The
+    # limit is by the clock: the default send_timeout is 30 s, and slow
+    # requests to /status must not let the wait reach it.
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        if Status.get('/connections/closed') == 1:
+            return
+
+        time.sleep(0.1)
+
+    pytest.fail('send_timeout did not close the connection')
+
+
 def test_settings_send_timeout(temp_dir):
     client.load('body_generate')
 
-    def req(addr, data_len):
+    def req(addr, data_len, expect_close=False):
+        Status.init()
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(addr)
 
@@ -453,7 +476,12 @@ Connection: close
 
         data = sock.recv(16).decode()
 
-        time.sleep(3)
+        if expect_close:
+            wait_for_close()
+
+        else:
+            # Longer than the old value, 1 s.
+            time.sleep(2)
 
         data += client.recvall(sock).decode()
 
@@ -475,7 +503,7 @@ Connection: close
 
     assert 'success' in client.conf({'http': {'send_timeout': 1}}, 'settings')
 
-    data = req(addr, data_len)
+    data = req(addr, data_len, expect_close=True)
     assert re.search(r'200 OK', data), 'send timeout status'
     assert len(data) < data_len, 'send timeout data '
 
@@ -498,7 +526,9 @@ def test_settings_send_timeout_recovery(temp_dir):
     # normal request on the same listener.
     client.load('body_generate')
 
-    def req(addr, data_len):
+    def req(addr, data_len, expect_close=False):
+        Status.init()
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
         # A router that stops serving after an abort is exactly what this test
@@ -518,7 +548,8 @@ Connection: close
 
         data = sock.recv(16).decode()
 
-        time.sleep(3)
+        if expect_close:
+            wait_for_close()
 
         data += client.recvall(sock).decode()
 
@@ -542,7 +573,7 @@ Connection: close
 
     try:
         for i in range(3):
-            data = req(addr, data_len)
+            data = req(addr, data_len, expect_close=True)
             assert re.search(r'200 OK', data), f'aborted status {i}'
             assert len(data) < data_len, f'aborted data {i}'
 
@@ -772,6 +803,7 @@ def test_settings_body_min_rate_burst_then_slow(wait_for_record):
 
 
 @pytest.mark.parametrize('timeout', [2, 0])
+@pytest.mark.slow
 def test_settings_body_min_rate_normal_body(timeout):
     # A body that is sent faster than the floor must not be stopped, also
     # with body_read_timeout 0, when each read is checked.  The second
@@ -915,7 +947,9 @@ def test_settings_body_min_rate_expect_wait():
         min_rate_reset()
 
 
-@pytest.mark.parametrize('timeout', [3, 0])
+@pytest.mark.parametrize(
+    'timeout', [pytest.param(3, marks=pytest.mark.slow), 0]
+)
 def test_settings_send_min_rate_slow_read(timeout, system, wait_for_record):
     # A client reads a large response slower than send_min_rate, but fast
     # enough that the router can write some data before each send_timeout.
@@ -1033,7 +1067,10 @@ def test_settings_send_min_rate_fast_read(timeout):
         sock.settimeout(10)
 
         for close in (False, True):
-            time.sleep(3)
+            if close:
+                # An idle time longer than the grace time.
+                time.sleep(3)
+
             sock.sendall(
                 b'GET / HTTP/1.1\r\n'
                 b'Host: localhost\r\n'
@@ -1164,6 +1201,7 @@ def test_settings_send_min_rate_gap_longer_than_grace(search_in_file):
         min_rate_reset()
 
 
+@pytest.mark.slow
 def test_settings_send_min_rate_stream_slow_read(
     system, temp_dir, wait_for_record
 ):
@@ -1448,6 +1486,7 @@ def test_settings_timeout_stored(
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+@pytest.mark.slow
 def test_settings_idle_timeout():
     client.load('empty')
 
@@ -1484,6 +1523,7 @@ def test_settings_idle_timeout():
     assert req()['status'] == 200, 'status idle timeout 2'
 
 
+@pytest.mark.slow
 def test_settings_idle_timeout_2():
     client.load('empty')
 
@@ -1731,8 +1771,8 @@ def test_settings_log_route(findall, search_in_file, wait_for_record):
     url = '/disable_logging'
     assert client.get(url=url)['status'] == 200
 
-    time.sleep(1)
-
+    # The router logs the request line before it sends the response, so
+    # there is nothing to wait for.
     check_no_record(template_req_line(url))
 
     # total

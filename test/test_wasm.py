@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 import pytest
 
@@ -65,6 +66,16 @@ def test_wasm_access_filesystem_denied():
         assert resp['status'] == 404, url
 
 
+def test_wasm_access_filesystem_missing(wait_for_record):
+    missing = f'{option.temp_dir}/missing'
+
+    client.load('hello', access_filesystem=[missing])
+
+    assert client.get()['status'] == 200
+    record = rf'failed to open directory \({re.escape(missing)}\)'
+    assert wait_for_record(record) is not None
+
+
 def test_wasm_malloc_handler_real_malloc():
     client.load('hello', malloc_handler='malloc')
 
@@ -117,6 +128,18 @@ def test_wasm_handler_not_function(handler, wait_for_record):
     assert wait_for_record(record) is not None
 
 
+def test_wasm_module_directory(wait_for_record):
+    client.load('hello')
+
+    assert 'success' in client.conf(
+        f'"{option.temp_dir}"', 'applications/hello/module'
+    )
+
+    # A crash of the process is an alert, which fails the teardown check.
+    assert client.get()['status'] == 503
+    assert wait_for_record(r'module is not a regular file') is not None
+
+
 def test_wasm_request_end_twice(findall, skip_alert):
     skip_alert(r'wasm trap|trap|unreachable')
 
@@ -163,4 +186,4 @@ def test_wasm_request_init_ends_response(findall):
         assert resp['status'] == 200, 'status'
         assert resp['body'] == 'init\n', 'body'
 
-    assert findall(r'\[alert\]') == [], 'no late use'
+    assert findall(r'\[alert\]|WASMTIME ERROR') == [], 'no late use'

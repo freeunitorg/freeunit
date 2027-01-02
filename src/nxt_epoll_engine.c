@@ -71,6 +71,7 @@ static void nxt_epoll_change(nxt_event_engine_t *engine, nxt_fd_event_t *ev,
     int op, uint32_t events);
 static void nxt_epoll_commit_changes(nxt_event_engine_t *engine);
 static void nxt_epoll_error_handler(nxt_task_t *task, void *obj, void *data);
+static void nxt_epoll_hangup_handler(nxt_task_t *task, void *obj, void *data);
 #if (NXT_HAVE_SIGNALFD)
 static nxt_int_t nxt_epoll_add_signal(nxt_event_engine_t *engine);
 static void nxt_epoll_signalfd_handler(nxt_task_t *task, void *obj, void *data);
@@ -451,9 +452,10 @@ nxt_epoll_close(nxt_event_engine_t *engine, nxt_fd_event_t *ev)
  * is about to be freed is not dereferenced by nxt_epoll_commit_changes().
  *
  * The change is dropped rather than committed: the descriptor is closed, or
- * is about to be, and close() removes it from the epoll set on its own.
- * Committing instead would epoll_ctl() a descriptor number that may already
- * name somebody else's file.
+ * is about to be.  Committing instead would epoll_ctl() a descriptor number
+ * that may already name somebody else's file.  The close removes the
+ * descriptor from the epoll set only if nothing else holds the file: see
+ * nxt_fd_event_forget().
  */
 
 static void
@@ -724,6 +726,74 @@ nxt_epoll_commit_changes(nxt_event_engine_t *engine)
     } while (change < end);
 
     engine->u.epoll.nchanges = 0;
+}
+
+
+/*
+ * The kernel is asked, not the state of the event: the state can say
+ * "inactive" for a descriptor which is in the set, see
+ * nxt_epoll_error_handler().  ENOENT is the answer for one which is not.
+ * "closing" is set if the caller closes the descriptor next.
+ */
+
+nxt_bool_t
+nxt_epoll_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev,
+    nxt_bool_t closing)
+{
+    struct epoll_event  event;
+
+    nxt_memzero(&event, sizeof(struct epoll_event));
+
+    if (epoll_ctl(engine->u.epoll.fd, EPOLL_CTL_DEL, ev->fd, &event) == 0
+        || nxt_errno == NXT_ENOENT)
+    {
+        return 1;
+    }
+
+    /*
+     * EBADF and EPERM answer for a number which is not the descriptor of the
+     * event any more, and do not tell that its entry is gone.  After EBADF
+     * the close fails too, and its alert is enough: libunit has closed the
+     * descriptors of a worker which could not start.
+     */
+
+    if (nxt_errno != NXT_EBADF || !closing) {
+        nxt_alert(ev->task, "epoll_ctl(%d, %d, %d) failed %E",
+                  engine->u.epoll.fd, EPOLL_CTL_DEL, ev->fd, nxt_errno);
+    }
+
+    return 0;
+}
+
+
+/*
+ * For an error or a hangup that epoll reports.  The descriptor is removed from
+ * the set before the owner can free what the set points to.
+ */
+
+static void
+nxt_epoll_hangup_handler(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_fd_event_t      *ev;
+    nxt_event_engine_t  *engine;
+
+    ev = obj;
+    engine = task->thread->engine;
+
+    /*
+     * The owner can have closed the descriptor while this handler waited: it
+     * has removed the event then, and the number is not its own any more.
+     */
+
+    if (!engine->inherited
+        && (ev->read != NXT_EVENT_INACTIVE || ev->write != NXT_EVENT_INACTIVE
+            || ev->changing))
+    {
+        nxt_epoll_cancel_changes(engine, ev);
+        (void) nxt_epoll_fd_delete(engine, ev, 0);
+    }
+
+    nxt_epoll_error_handler(task, ev, data);
 }
 
 
@@ -1120,7 +1190,7 @@ nxt_epoll_poll(nxt_event_engine_t *engine, nxt_msec_t timeout)
             continue;
         }
 
-        nxt_work_queue_add(&engine->fast_work_queue, nxt_epoll_error_handler,
+        nxt_work_queue_add(&engine->fast_work_queue, nxt_epoll_hangup_handler,
                            ev->task, ev, ev->data);
     }
 }

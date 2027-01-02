@@ -42,6 +42,7 @@ from conftest import unit_run, unit_stop
 from unit.applications.proto import ApplicationProto
 from unit.applications.tls import ApplicationTLS
 from unit.log import Log
+from unit.option import option
 from unit import port as port_map
 from unit.utils import waitforsocket
 
@@ -375,33 +376,11 @@ def restart_and_get_timeout(statedir):
     return client.conf_get('settings/http/header_read_timeout')
 
 
-def test_state_store_survives_exit(requires_restart):
-    """A configuration answered with 200 is stored even when SIGTERM
-    reaches main while the store runs."""
-
-    unit_stop()
-
-    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
-
-    try:
-        temp_dir = put_and_terminate(statedir, 1)
-
-        stored = stored_timeout(statedir)
-        loaded = restart_and_get_timeout(statedir)
-
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-        assert stored == 30, 'stored before exit'
-        assert loaded == 30, 'loaded on restart'
-
-    finally:
-        unit_stop()
-        shutil.rmtree(statedir, ignore_errors=True)
-
-
-def test_state_store_many_at_exit(requires_restart):
-    """Four accepted configurations leave the last one on disk when SIGTERM
-    follows the last answer, and no store child outlives main.
+@pytest.mark.parametrize('count', [1, 4])
+def test_state_store_at_exit(requires_restart, count):
+    """A configuration answered with 200 is stored when SIGTERM follows the
+    last answer: the only one, or the last of four.  No store child outlives
+    main.
 
     Every answer waits for its store, so no store waits in line here.  The
     C test nxt_main_store_test() covers a store that waits behind another,
@@ -410,17 +389,18 @@ def test_state_store_many_at_exit(requires_restart):
     unit_stop()
 
     statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    expected = 30 + count - 1
 
     try:
-        temp_dir = put_and_terminate(statedir, 4)
+        temp_dir = put_and_terminate(statedir, count)
 
         stored = stored_timeout(statedir)
         loaded = restart_and_get_timeout(statedir)
 
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-        assert stored == 33, 'the last store won'
-        assert loaded == 33, 'loaded on restart'
+        assert stored == expected, 'the last store won'
+        assert loaded == expected, 'loaded on restart'
 
     finally:
         unit_stop()
@@ -600,7 +580,7 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
         '"routes": []}',
     }[reason]
 
-    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was refused'
+    replaced = r'\[warn\].+ has replaced ".+conf\.json", which was not applied'
 
     try:
         conf_json.write_text(content)
@@ -611,8 +591,9 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
         unit_run(state_dir=str(statedir))
 
         assert Log.wait_for_record(
-            r'\[warn\].+unitd runs with an empty configuration, .+ '
-            r'replaces ".+conf\.json"'
+            r'\[warn\].+unitd runs with an empty configuration, because the '
+            r'stored one was not applied, .+ replaces ".+conf\.json", so '
+            r'correct the cause'
         ), 'the log says what runs'
         assert conf_json.read_text() == content, 'the start keeps the file'
         assert not Log.findall(replaced), 'nothing replaced yet'
@@ -622,6 +603,92 @@ def test_state_store_refused_logged(requires_restart, skip_alert, reason):
 
         assert 'success' in client.conf('[]', 'routes'), 'second change'
         assert len(Log.findall(replaced)) == 1, 'said once'
+
+    finally:
+        unit_stop()
+        shutil.rmtree(statedir, ignore_errors=True)
+
+
+@pytest.mark.parametrize('reason', ['json', 'invalid', 'unreadable'])
+@pytest.mark.parametrize(
+    'module, path', [('openssl', 'certificates'), ('njs', 'js_modules')]
+)
+def test_state_store_refused_keeps_file(
+    requires_restart, skip_alert, module, path, reason
+):
+    """A refused conf.json may name a certificate or a JS module, so a
+    DELETE keeps it until a change of the configuration replaces the file."""
+
+    if not option.available['modules'].get(module):
+        pytest.skip(f'requires {module}')
+
+    skip_alert(
+        r'failed to restore previous configuration',
+        r'the previous configuration is invalid',
+        r'cannot read ',
+    )
+
+    unit_stop()
+
+    statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
+    conf_json = statedir / 'conf.json'
+    listener = {'pass': 'blah'}
+    invalid = {'listeners': {'*:8080': listener}}
+
+    if path == 'certificates':
+        listener['tls'] = {'certificate': 'default'}
+
+    else:
+        invalid['settings'] = {'js_module': 'default'}
+
+    logged = {
+        'json': r'failed to restore previous configuration: file is corrupted',
+        'invalid': r'the previous configuration is invalid',
+        'unreadable': r'cannot read ".+conf\.json"',
+    }[reason]
+
+    try:
+        unit_run(state_dir=str(statedir))
+
+        if path == 'certificates':
+            client_tls.certificate()
+        else:
+            client.conf(
+                'export default {f: () => "routes"};', '/js_modules/default'
+            )
+
+        assert 'default' in client.conf_get(f'/{path}'), 'uploaded'
+
+        unit_stop()
+
+        conf_json.unlink(missing_ok=True)
+
+        if reason == 'unreadable':
+            conf_json.mkdir()
+
+        elif reason == 'json':
+            conf_json.write_text('{"listeners": {')
+
+        else:
+            conf_json.write_text(json.dumps(invalid))
+
+        unit_run(state_dir=str(statedir))
+
+        assert Log.wait_for_record(logged), 'reason'
+        assert Log.wait_for_record(
+            r'\[warn\].+unitd runs with an empty configuration'
+        ), 'refused'
+        assert client.conf_delete(f'/{path}/default')['error'] == (
+            'The stored configuration was not applied.'
+        ), 'kept'
+        assert 'default' in client.conf_get(f'/{path}'), 'still listed'
+
+        # A change cannot be stored over a directory.
+        if reason == 'unreadable':
+            conf_json.rmdir()
+
+        assert 'success' in client.conf('[]', 'routes'), 'change'
+        assert 'success' in client.conf_delete(f'/{path}/default')
 
     finally:
         unit_stop()
@@ -713,7 +780,7 @@ def test_state_store_refused_not_stored(requires_restart, skip_alert):
                 r'the last one, which was not stored, was refused'
             ), 'the log says what was refused'
 
-        assert not Log.findall(r'correct this file'), 'conf.json is not named'
+        assert not Log.findall(r'correct the cause'), 'conf.json is not named'
 
     finally:
         unit_stop()

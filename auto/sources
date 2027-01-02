@@ -191,12 +191,15 @@ NXT_TEST_SRCS=" \
     src/test/nxt_http_comp_select_test.c \
     src/test/nxt_conf_parse_test.c \
     src/test/nxt_port_fail_test.c \
+    src/test/nxt_port_reserve_test.c \
+    src/test/nxt_port_rpc_unshare_test.c \
     src/test/nxt_fd_event_change_test.c \
     src/test/nxt_signalfd_test.c \
     src/test/nxt_poll_engine_test.c \
     src/test/nxt_port_use_unless_zero_test.c \
     src/test/nxt_port_mmap_range_test.c \
     src/test/nxt_port_mmap_read_test.c \
+    src/test/nxt_port_mmap_reclaim_test.c \
     src/test/nxt_port_mmaps_max_test.c \
     src/test/nxt_port_mmap_size_test.c \
     src/test/nxt_port_ready_test.c \
@@ -249,6 +252,7 @@ NXT_TEST_SRCS=" \
     src/test/nxt_router_response_parse_test.c \
     src/test/nxt_port_frag_test.c \
     src/test/nxt_port_release_test.c \
+    src/test/nxt_port_blocking_test.c \
     src/test/nxt_process_use_test.c \
     src/test/nxt_nncq_bound_test.c \
     src/test/nxt_nncq_wrap_test.c \

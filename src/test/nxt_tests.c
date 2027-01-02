@@ -408,8 +408,8 @@ nxt_complex_uri_test(nxt_thread_t *thr)
 static nxt_int_t (*const nxt_security_tests[])(nxt_thread_t *) = {
     nxt_checked_test, nxt_port_mmap_read_test,
     nxt_router_response_parse_test, nxt_port_frag_test,
-    nxt_port_release_test, nxt_process_use_test, nxt_nncq_bound_test,
-    nxt_nncq_wrap_test,
+    nxt_port_release_test, nxt_port_blocking_test, nxt_process_use_test,
+    nxt_nncq_bound_test, nxt_nncq_wrap_test,
     nxt_app_queue_test, nxt_size_bound_test, nxt_mp_cluster_cache_test,
     nxt_casecmp_test, nxt_http_comp_name_test, nxt_http_date_range_test,
     nxt_complex_uri_test,
@@ -682,6 +682,14 @@ main(int argc, char **argv)
         return 1;
     }
 
+    if (nxt_port_reserve_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_port_rpc_unshare_test(thr) != NXT_OK) {
+        return 1;
+    }
+
     if (nxt_fd_event_change_test(thr) != NXT_OK) {
         return 1;
     }
@@ -703,6 +711,10 @@ main(int argc, char **argv)
     }
 
     if (nxt_port_mmaps_max_test(thr) != NXT_OK) {
+        return 1;
+    }
+
+    if (nxt_port_mmap_reclaim_test(thr) != NXT_OK) {
         return 1;
     }
 

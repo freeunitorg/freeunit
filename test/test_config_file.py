@@ -38,6 +38,23 @@ def unitd():
     instance.stop()
 
 
+def wait_listening(unitd):
+    """Waits until the listener takes connections.  The socket file is there
+    after the bind() of main, before the listen() of the router."""
+
+    def connects():
+        with socket.socket(socket.AF_UNIX) as sock:
+            try:
+                sock.connect(unitd.listener)
+
+            except OSError:
+                return False
+
+        return True
+
+    unitd.wait_for(connects, 'listener')
+
+
 def start(unitd, conf, control=True):
     """Starts unitd on conf, written to unitd.config unless it is None."""
     if conf is not None:
@@ -57,7 +74,7 @@ def test_config_file_no_control_no_pid_no_state(unitd):
 
     start(unitd, unitd.returning(204), control=False)
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['status'] == 204, 'configuration from the file'
 
     assert unitd.process.poll() is None, 'running'
@@ -81,7 +98,7 @@ def test_config_file_utf8_bom(unitd):
 
     start(unitd, None)
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['status'] == 204, 'a BOM is skipped as by the API'
 
 
@@ -93,7 +110,7 @@ def test_config_file_ignores_state(unitd):
 
     start(unitd, unitd.returning(204))
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['status'] == 204, 'the file wins over conf.json'
 
 
@@ -102,7 +119,8 @@ def test_config_file_read_only_api(unitd):
 
     start(unitd, conf)
 
-    assert waitforfiles(unitd.listener, unitd.control), unitd.read_log()
+    assert waitforfiles(unitd.control), unitd.read_log()
+    wait_listening(unitd)
 
     resp = unitd.get('/config', addr=unitd.control)
     assert resp['status'] == 200, 'GET /config'
@@ -129,7 +147,12 @@ def child_pid(main_pid, name):
     children = Path(f'/proc/{main_pid}/task/{main_pid}/children').read_text()
 
     for pid in children.split():
-        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+        try:
+            cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+
+        except OSError:
+            continue  # exited after "children" was read
+
         if name in cmdline:
             return int(pid)
 
@@ -156,7 +179,8 @@ def test_config_file_controller_restart_keeps_config(unitd):
 
     start(unitd, conf)
 
-    assert waitforfiles(unitd.listener, unitd.control), unitd.read_log()
+    assert waitforfiles(unitd.control), unitd.read_log()
+    wait_listening(unitd)
 
     old = controller_pid(unitd.process.pid)
     assert old is not None, 'controller'
@@ -267,7 +291,7 @@ def test_config_file_restart(unitd):
 
     start(unitd, unitd.returning(204), control=False)
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['status'] == 204, 'the file'
 
     # What a container runtime does to stop unitd: SIGTERM to main alone.
@@ -276,7 +300,7 @@ def test_config_file_restart(unitd):
 
     start(unitd, unitd.returning(200), control=False)
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['status'] == 200, 'the edited file'
 
     assert unitd.alerts(skip=STOPPED_EARLY) == [], 'no alert so far'
@@ -296,7 +320,7 @@ def test_config_file_router_restart(unitd):
 
     start(unitd, unitd.returning(204), control=False)
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['status'] == 204, 'before'
 
     old = child_pid(unitd.process.pid, b'router')
@@ -454,7 +478,7 @@ def test_config_file_application(unitd, require):
 
     start(unitd, python_app(unitd), control=False)
 
-    assert waitforfiles(unitd.listener), f'listener\n{unitd.read_log()}'
+    wait_listening(unitd)
     assert unitd.get()['body'] == 'ok', 'application'
 
     assert unitd.alerts() == [], 'no alert'
