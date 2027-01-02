@@ -179,6 +179,8 @@ nxt_int_t nxt_conf_set_member_string_dup(nxt_conf_value_t *object,
     uint32_t index);
 void nxt_conf_set_member_integer(nxt_conf_value_t *object,
     const nxt_str_t *name, int64_t value, uint32_t index);
+void nxt_conf_set_member_number(nxt_conf_value_t *object,
+    const nxt_str_t *name, const nxt_str_t *value, uint32_t index);
 void nxt_conf_set_member_null(nxt_conf_value_t *object, const nxt_str_t *name,
     uint32_t index);
 

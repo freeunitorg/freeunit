@@ -384,6 +384,30 @@ nxt_conf_set_member_integer(nxt_conf_value_t *object, const nxt_str_t *name,
 }
 
 
+/* "value" is the text of a JSON number; a longer one is stored as null. */
+
+void
+nxt_conf_set_member_number(nxt_conf_value_t *object, const nxt_str_t *name,
+    const nxt_str_t *value, uint32_t index)
+{
+    nxt_conf_object_member_t  *member;
+
+    member = &object->u.object->members[index];
+
+    nxt_conf_set_string(&member->name, name);
+
+    if (value->length > NXT_CONF_MAX_NUMBER_LEN) {
+        member->value.type = NXT_CONF_VALUE_NULL;
+        return;
+    }
+
+    nxt_memcpy(member->value.u.number, value->start, value->length);
+    member->value.u.number[value->length] = '\0';
+
+    member->value.type = NXT_CONF_VALUE_NUMBER;
+}
+
+
 void
 nxt_conf_set_member_null(nxt_conf_value_t *object, const nxt_str_t *name,
     uint32_t index)

@@ -33,6 +33,7 @@ struct nxt_router_access_log_format_s {
     nxt_tstr_t                      *tstr;
     nxt_uint_t                      nmembers;
     nxt_router_access_log_member_t  *member;
+    uint8_t                         semconv;  /* 1 bit */
 };
 
 
@@ -45,6 +46,14 @@ struct nxt_router_access_log_format_s {
 
 static nxt_router_access_log_format_t *nxt_router_access_log_format_create(
     nxt_task_t *task, nxt_router_conf_t *rtcf, nxt_conf_value_t *value);
+static nxt_int_t nxt_router_access_log_semconv_create(nxt_router_conf_t *rtcf,
+    nxt_router_access_log_format_t *format);
+static nxt_int_t nxt_router_access_log_semconv(nxt_task_t *task,
+    nxt_http_request_t *r, nxt_router_access_log_ctx_t *ctx,
+    nxt_router_access_log_format_t *format);
+static nxt_int_t nxt_router_access_log_redact(nxt_mp_t *mp, nxt_str_t *query);
+static nxt_int_t nxt_router_access_log_print(nxt_http_request_t *r,
+    nxt_router_access_log_ctx_t *ctx, nxt_conf_value_t *value);
 static void nxt_router_access_log_warn(nxt_task_t *task,
     const nxt_str_t *field, nxt_str_t *str);
 static void nxt_router_access_log_writer(nxt_task_t *task,
@@ -245,6 +254,8 @@ nxt_router_access_log_format_create(nxt_task_t *task, nxt_router_conf_t *rtcf,
         "[$time_local] \"$request_line\" $status $body_bytes_sent "
         "\"$header_referer\" \"$header_user_agent\"");
 
+    static const nxt_str_t  json_format = nxt_string("json");
+
     format = nxt_mp_zalloc(rtcf->mem_pool,
                            sizeof(nxt_router_access_log_format_t));
     if (nxt_slow_path(format == NULL)) {
@@ -293,6 +304,17 @@ nxt_router_access_log_format_create(nxt_task_t *task, nxt_router_conf_t *rtcf,
 
         } else {
             nxt_conf_get_string(value, &str);
+
+            if (nxt_strstr_eq(&str, &json_format)) {
+                if (nxt_slow_path(nxt_router_access_log_semconv_create(rtcf,
+                                                                       format)
+                                  != NXT_OK))
+                {
+                    return NULL;
+                }
+
+                return format;
+            }
 
             nxt_router_access_log_warn(task, NULL, &str);
         }
@@ -388,6 +410,9 @@ nxt_router_access_log_writer(nxt_task_t *task, nxt_http_request_t *r,
 
     if (format->tstr != NULL) {
         ret = nxt_router_access_log_text(task, r, ctx, format->tstr);
+
+    } else if (format->semconv) {
+        ret = nxt_router_access_log_semconv(task, r, ctx, format);
 
     } else {
         ret = nxt_router_access_log_json(task, r, ctx, format);
@@ -707,8 +732,6 @@ static nxt_int_t
 nxt_router_access_log_json(nxt_task_t *task, nxt_http_request_t *r,
     nxt_router_access_log_ctx_t *ctx, nxt_router_access_log_format_t *format)
 {
-    u_char                          *p;
-    size_t                          size;
     nxt_int_t                       ret;
     nxt_str_t                       str;
     nxt_uint_t                      i;
@@ -766,6 +789,17 @@ nxt_router_access_log_json(nxt_task_t *task, nxt_http_request_t *r,
         nxt_conf_set_member_string(value, &member->name, &str, i);
     }
 
+    return nxt_router_access_log_print(r, ctx, value);
+}
+
+
+static nxt_int_t
+nxt_router_access_log_print(nxt_http_request_t *r,
+    nxt_router_access_log_ctx_t *ctx, nxt_conf_value_t *value)
+{
+    u_char  *p;
+    size_t  size;
+
     /*
      * The record and "\n".  nxt_conf_json_length() reports an unrepresentable
      * length as SIZE_MAX; nxt_size_add() refuses the addition rather than
@@ -791,6 +825,371 @@ nxt_router_access_log_json(nxt_task_t *task, nxt_http_request_t *r,
     *p++ = '\n';
 
     ctx->text.length = p - ctx->text.start;
+
+    return NXT_OK;
+}
+
+
+/*
+ * The "json" format shorthand: one record with the names of the OpenTelemetry
+ * semantic conventions, and "unit." ones where the conventions have none.  The
+ * names and the types are a stable part of the configuration interface.  A
+ * value the request does not have is left out.
+ */
+
+/* The "$variables" the shorthand takes, so "if" and the record agree. */
+static const nxt_str_t  nxt_router_access_log_vars[] = {
+    nxt_string("$request_id"),
+    nxt_string("$request_time"),
+};
+
+
+static nxt_int_t
+nxt_router_access_log_semconv_create(nxt_router_conf_t *rtcf,
+    nxt_router_access_log_format_t *format)
+{
+    nxt_uint_t                      i, n;
+    nxt_router_access_log_member_t  *member;
+
+    n = nxt_nitems(nxt_router_access_log_vars);
+
+    member = nxt_mp_zalloc(rtcf->mem_pool,
+                           n * sizeof(nxt_router_access_log_member_t));
+    if (nxt_slow_path(member == NULL)) {
+        return NXT_ERROR;
+    }
+
+    for (i = 0; i < n; i++) {
+        member[i].tstr = nxt_tstr_compile(rtcf->tstr_state,
+                                          &nxt_router_access_log_vars[i],
+                                          NXT_TSTR_LOGGING);
+        if (nxt_slow_path(member[i].tstr == NULL)) {
+            return NXT_ERROR;
+        }
+    }
+
+    format->member = member;
+    format->semconv = 1;
+
+    return NXT_OK;
+}
+
+
+typedef enum {
+    NXT_ACCESS_LOG_STRING = 0,
+    NXT_ACCESS_LOG_STRING_ARRAY,
+    NXT_ACCESS_LOG_INTEGER,
+    NXT_ACCESS_LOG_NUMBER,
+} nxt_router_access_log_type_t;
+
+
+typedef struct {
+    nxt_str_t                     name;
+    nxt_str_t                     str;
+    int64_t                       num;
+    nxt_router_access_log_type_t  type;
+} nxt_router_access_log_attr_t;
+
+
+#define NXT_ACCESS_LOG_ATTRS  16
+
+
+static void
+nxt_router_access_log_str(nxt_router_access_log_attr_t *attr, nxt_uint_t *n,
+    const char *name, const u_char *start, size_t length)
+{
+    nxt_router_access_log_attr_t  *a;
+
+    if (start == NULL || length == 0) {
+        return;
+    }
+
+    a = &attr[(*n)++];
+
+    a->name.start = (u_char *) name;
+    a->name.length = nxt_strlen(name);
+    a->str.start = (u_char *) start;
+    a->str.length = length;
+    a->type = NXT_ACCESS_LOG_STRING;
+}
+
+
+static void
+nxt_router_access_log_int(nxt_router_access_log_attr_t *attr, nxt_uint_t *n,
+    const char *name, int64_t num)
+{
+    nxt_router_access_log_attr_t  *a;
+
+    a = &attr[(*n)++];
+
+    a->name.start = (u_char *) name;
+    a->name.length = nxt_strlen(name);
+    a->num = num;
+    a->type = NXT_ACCESS_LOG_INTEGER;
+}
+
+
+static nxt_int_t
+nxt_router_access_log_semconv(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_router_access_log_ctx_t *ctx, nxt_router_access_log_format_t *format)
+{
+    u_char                        *p, *query;
+    u_char                        timestamp[32];
+    size_t                        length;
+    struct tm                     tm;
+    nxt_int_t                     ret;
+    nxt_str_t                     str, var[2];
+    nxt_uint_t                    i, n;
+    nxt_off_t                     bytes;
+    nxt_conf_value_t              *value, *array;
+    nxt_router_conf_t             *rtcf;
+    nxt_realtime_t                now;
+    nxt_router_access_log_attr_t  attr[NXT_ACCESS_LOG_ATTRS];
+
+    rtcf = r->conf->socket_conf->router_conf;
+
+    ret = nxt_tstr_query_init(&r->tstr_query, rtcf->tstr_state,
+                              &r->tstr_cache, r, r->mem_pool);
+    if (nxt_slow_path(ret != NXT_OK)) {
+        return NXT_ERROR;
+    }
+
+    for (i = 0; i < nxt_nitems(nxt_router_access_log_vars); i++) {
+        ret = nxt_tstr_query(task, r->tstr_query, format->member[i].tstr,
+                             &var[i]);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return NXT_ERROR;
+        }
+    }
+
+    n = 0;
+
+    nxt_realtime(&now);
+    nxt_gmtime(now.sec, &tm);
+
+    p = nxt_sprintf(timestamp, timestamp + sizeof(timestamp),
+                    "%4d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                    tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                    tm.tm_hour, tm.tm_min, tm.tm_sec,
+                    (int) (now.nsec / 1000000));
+
+    nxt_router_access_log_str(attr, &n, "timestamp", timestamp, p - timestamp);
+    nxt_router_access_log_str(attr, &n, "severity_text",
+                              (u_char *) "info", 4);
+    nxt_router_access_log_int(attr, &n, "severity_number", 9);
+
+    if (r->method != NULL) {
+        nxt_router_access_log_str(attr, &n, "http.request.method",
+                                  r->method->start, r->method->length);
+    }
+
+    nxt_router_access_log_str(attr, &n, "url.scheme",
+                              (u_char *) (r->tls ? "https" : "http"),
+                              r->tls ? 5 : 4);
+
+    /* The target as received: the path ends at the first "?". */
+    query = NULL;
+    length = r->target.length;
+
+    if (length != 0) {
+        query = memchr(r->target.start, '?', length);
+
+        if (query != NULL) {
+            length = query - r->target.start;
+        }
+    }
+
+    nxt_router_access_log_str(attr, &n, "url.path", r->target.start, length);
+
+    if (query != NULL) {
+        query++;
+
+        str.start = query;
+        str.length = r->target.start + r->target.length - query;
+
+        if (nxt_slow_path(nxt_router_access_log_redact(r->mem_pool, &str)
+                          != NXT_OK))
+        {
+            return NXT_ERROR;
+        }
+
+        nxt_router_access_log_str(attr, &n, "url.query", str.start,
+                                  str.length);
+    }
+
+    /* "HTTP/1.1" -> "1.1" */
+    if (r->version.length > 5 && memcmp(r->version.start, "HTTP/", 5) == 0) {
+        nxt_router_access_log_str(attr, &n, "network.protocol.version",
+                                  r->version.start + 5, r->version.length - 5);
+    }
+
+    nxt_router_access_log_str(attr, &n, "server.address",
+                              r->host.start, r->host.length);
+
+    if (r->remote != NULL) {
+        nxt_router_access_log_str(attr, &n, "client.address",
+                                  nxt_sockaddr_address(r->remote),
+                                  r->remote->address_length);
+    }
+
+    if (r->user_agent != NULL) {
+        nxt_router_access_log_str(attr, &n, "user_agent.original",
+                                  r->user_agent->value,
+                                  r->user_agent->value_length);
+    }
+
+    if (r->referer != NULL && r->referer->value_length != 0) {
+        nxt_router_access_log_str(attr, &n, "http.request.header.referer",
+                                  r->referer->value, r->referer->value_length);
+        attr[n - 1].type = NXT_ACCESS_LOG_STRING_ARRAY;
+    }
+
+    nxt_router_access_log_int(attr, &n, "http.response.status_code",
+                              r->status);
+
+    bytes = nxt_http_proto[r->protocol].body_bytes_sent(task, r->proto);
+    nxt_router_access_log_int(attr, &n, "http.response.body.size", bytes);
+
+    nxt_router_access_log_str(attr, &n, "unit.request.id",
+                              var[0].start, var[0].length);
+
+    /* "seconds.milliseconds", already the text of a JSON number. */
+    nxt_router_access_log_str(attr, &n, "unit.request.duration",
+                              var[1].start, var[1].length);
+    attr[n - 1].type = NXT_ACCESS_LOG_NUMBER;
+
+    value = nxt_conf_create_object(r->mem_pool, n);
+    if (nxt_slow_path(value == NULL)) {
+        return NXT_ERROR;
+    }
+
+    for (i = 0; i < n; i++) {
+        switch (attr[i].type) {
+
+        case NXT_ACCESS_LOG_INTEGER:
+            nxt_conf_set_member_integer(value, &attr[i].name, attr[i].num, i);
+            continue;
+
+        case NXT_ACCESS_LOG_NUMBER:
+            nxt_conf_set_member_number(value, &attr[i].name, &attr[i].str, i);
+            continue;
+
+        default:
+            break;
+        }
+
+        /* Client bytes may not be UTF-8, see nxt_router_access_log_json(). */
+        ret = nxt_utf8_sanitize(r->mem_pool, &str, &attr[i].str);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return NXT_ERROR;
+        }
+
+        if (attr[i].type == NXT_ACCESS_LOG_STRING) {
+            nxt_conf_set_member_string(value, &attr[i].name, &str, i);
+            continue;
+        }
+
+        array = nxt_conf_create_array(r->mem_pool, 1);
+        if (nxt_slow_path(array == NULL)) {
+            return NXT_ERROR;
+        }
+
+        ret = nxt_conf_set_element_string_dup(array, r->mem_pool, 0, &str);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return NXT_ERROR;
+        }
+
+        nxt_conf_set_member(value, &attr[i].name, array, i);
+    }
+
+    return nxt_router_access_log_print(r, ctx, value);
+}
+
+
+/*
+ * The values of the query keys that the semantic conventions name as
+ * signatures are replaced with "REDACTED".  The keys are matched as received,
+ * case-sensitively.
+ */
+
+static nxt_int_t
+nxt_router_access_log_redact(nxt_mp_t *mp, nxt_str_t *query)
+{
+    u_char      *p, *end, *amp, *eq, *out, *dst;
+    size_t      length;
+    nxt_uint_t  i, found;
+
+    static const nxt_str_t  keys[] = {
+        nxt_string("X-Amz-Signature"),
+        nxt_string("X-Amz-Credential"),
+        nxt_string("X-Amz-Security-Token"),
+        nxt_string("X-Goog-Signature"),
+        nxt_string("AWSAccessKeyId"),
+        nxt_string("Signature"),
+        nxt_string("sig"),
+    };
+
+    out = NULL;
+    dst = NULL;
+    p = query->start;
+    end = p + query->length;
+
+    while (p < end) {
+        amp = memchr(p, '&', end - p);
+        if (amp == NULL) {
+            amp = end;
+        }
+
+        eq = memchr(p, '=', amp - p);
+        found = 0;
+
+        if (eq != NULL && amp - eq > 1) {
+            length = eq - p;
+
+            for (i = 0; i < nxt_nitems(keys); i++) {
+                if (length == keys[i].length
+                    && memcmp(p, keys[i].start, length) == 0)
+                {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+
+        if (found && out == NULL) {
+            /*
+             * A value of one byte or more becomes eight, and a parameter that
+             * is redacted takes at least five bytes with its "&".
+             */
+            out = nxt_mp_nget(mp, query->length * 3 + 8);
+            if (nxt_slow_path(out == NULL)) {
+                return NXT_ERROR;
+            }
+
+            dst = nxt_cpymem(out, query->start, p - query->start);
+        }
+
+        if (out != NULL) {
+            if (found) {
+                dst = nxt_cpymem(dst, p, eq + 1 - p);
+                dst = nxt_cpymem(dst, "REDACTED", 8);
+
+            } else {
+                dst = nxt_cpymem(dst, p, amp - p);
+            }
+
+            if (amp < end) {
+                *dst++ = '&';
+            }
+        }
+
+        p = amp + 1;
+    }
+
+    if (out != NULL) {
+        query->start = out;
+        query->length = dst - out;
+    }
 
     return NXT_OK;
 }
