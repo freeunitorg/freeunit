@@ -6,6 +6,7 @@
 NXT_ISOLATION=NO
 NXT_HAVE_LINUX_NS=NO
 NXT_HAVE_CLONE_NEWUSER=NO
+NXT_HAVE_CLONE_NEWNS=NO
 NXT_HAVE_MOUNT=NO
 NXT_HAVE_UNMOUNT=NO
 NXT_HAVE_ROOTFS=NO
@@ -48,6 +49,10 @@ if [ $nxt_found = yes ]; then
         if [ $nxt_found = yes ]; then
             if [ $flag = "USER" ]; then
                 NXT_HAVE_CLONE_NEWUSER=YES
+            fi
+
+            if [ $flag = "NS" ]; then
+                NXT_HAVE_CLONE_NEWNS=YES
             fi
 
             if [ "$NXT_ISOLATION" = "NO" ]; then
@@ -164,8 +169,16 @@ nxt_feature_test="#include <sys/mount.h>
                   }"
 . auto/feature
 
+# Linux mounts a "rootfs" only in a mount namespace: there is no code to
+# unmount it from the host.
+
 if [ $nxt_found = yes ]; then
-    NXT_HAVE_UNMOUNT=YES
+    if [ $NXT_HAVE_CLONE_NEWNS = YES ]; then
+        NXT_HAVE_UNMOUNT=YES
+
+    else
+        $echo " + no mount namespaces, \"rootfs\" is not supported"
+    fi
 fi
 
 if [ $nxt_found = no ]; then

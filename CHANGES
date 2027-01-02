@@ -25,6 +25,16 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        mode does not accept matches bytes, and a notice is logged. PCRE 1
        and PCRE2 without Unicode support still match bytes.
 
+    *) Change: an application with a "rootfs" and without "mount" in
+       "namespaces" does not start when it has something to mount and the
+       host refuses a mount namespace. The log says what to allow or to turn
+       off. 1.37.4 made these mounts on the host then, and warned that this
+       is deprecated. Before the upgrade, look for that warning in the log.
+       If it is there, allow unshare(CLONE_NEWNS) and
+       mount(MS_REC|MS_SLAVE), or turn off "procfs", "tmpfs" and
+       "language_deps" in "automount". unitd in a plain chroot cannot make
+       such a namespace.
+
     *) Feature: the source tarball and the Debian packages attached to a
        release have a build provenance attestation, which names the
        workflow, the tag and the commit that built each file; "gh
