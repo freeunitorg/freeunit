@@ -226,6 +226,12 @@ nxt_static_assert(_NXT_PORT_MSG_NEW_PORT_REFUSED == 38,
 typedef enum {
     NXT_PORT_QUIT_NORMAL   = 0,
     NXT_PORT_QUIT_GRACEFUL = 1,
+    /*
+     * An application restart: a graceful quit, but a WebSocket connection
+     * does not keep the process.  A libunit that does not know the value
+     * does a normal quit.
+     */
+    NXT_PORT_QUIT_RESTART  = 2,
 } nxt_port_quit_mode_t;
 
 
