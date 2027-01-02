@@ -301,6 +301,31 @@ nxt_main_file_store_test(nxt_thread_t *thr)
                                       (unsigned) (st.st_mode & 07777));
     }
 
+    /* A private store takes nothing from the destination, not even 0644. */
+
+    if (chmod(name, 0644) != 0) {
+        nxt_main_file_store_test_fail(thr, "chmod(\"%s\") failed %E", name,
+                                      nxt_errno);
+    }
+
+    if (nxt_main_file_store_private(task, dir, tmp_name, name,
+                                    (u_char *) "{\"copy\":1}",
+                                    nxt_length("{\"copy\":1}")) != NXT_OK)
+    {
+        nxt_main_file_store_test_fail(thr, "the private store failed");
+    }
+
+    if (nxt_main_file_store_test_holds(name, "{\"copy\":1}") != NXT_OK) {
+        nxt_main_file_store_test_fail(thr, "\"%s\" does not hold what the "
+                                      "private store wrote", name);
+    }
+
+    if (stat(name, &st) != 0 || (st.st_mode & 07777) != 0600) {
+        nxt_main_file_store_test_fail(thr, "\"%s\" came back with mode "
+                                      "0x%04xd, expected 0600 (0x180)", name,
+                                      (unsigned) (st.st_mode & 07777));
+    }
+
     if (chmod(name, 0640) != 0) {
         nxt_main_file_store_test_fail(thr, "chmod(\"%s\") failed %E", name,
                                       nxt_errno);
