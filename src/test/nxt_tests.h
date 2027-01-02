@@ -34,6 +34,10 @@ nxt_rdtsc(void)
 
 
 nxt_int_t nxt_term_parse_test(nxt_thread_t *thr);
+nxt_int_t nxt_time_parse_test(nxt_thread_t *thr);
+#if (NXT_INET6)
+nxt_int_t nxt_inet6_addr_test(nxt_thread_t *thr);
+#endif
 nxt_int_t nxt_msec_diff_test(nxt_thread_t *thr, nxt_msec_less_t);
 
 nxt_int_t nxt_rbtree_test(nxt_thread_t *thr, nxt_uint_t n);
@@ -75,6 +79,7 @@ nxt_int_t nxt_h1proto_fields_test(nxt_thread_t *thr);
 nxt_int_t nxt_http_chunk_parse_test(nxt_thread_t *thr);
 nxt_int_t nxt_http_validate_host_test(nxt_thread_t *thr);
 nxt_int_t nxt_http_request_body_alloc_test(nxt_thread_t *thr);
+nxt_int_t nxt_http_proxy_send_test(nxt_thread_t *thr);
 nxt_int_t nxt_http_comp_select_test(nxt_thread_t *thr);
 nxt_int_t nxt_conf_json_depth_test(nxt_thread_t *thr);
 nxt_int_t nxt_http_route_addr_test(nxt_thread_t *thr);
@@ -82,12 +87,15 @@ nxt_int_t nxt_conf_map_object_test(nxt_thread_t *thr);
 nxt_int_t nxt_conf_map_bound_test(nxt_thread_t *thr);
 nxt_int_t nxt_conf_member_lookup_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_fail_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_reserve_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_rpc_unshare_test(nxt_thread_t *thr);
 nxt_int_t nxt_fd_event_change_test(nxt_thread_t *thr);
 nxt_int_t nxt_signalfd_test(nxt_thread_t *thr);
 nxt_int_t nxt_poll_engine_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_use_unless_zero_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_mmap_range_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_mmap_read_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_mmap_reclaim_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_mmaps_max_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_mmap_size_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_ready_test(nxt_thread_t *thr);
@@ -110,8 +118,10 @@ nxt_int_t nxt_router_detached_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_sender_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_stale_joint_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_websocket_test(nxt_thread_t *thr);
+nxt_int_t nxt_router_idle_quit_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_prepare_msg_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_engine_port_test(nxt_thread_t *thr);
+nxt_int_t nxt_router_restart_port_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_access_log_test(nxt_thread_t *thr);
 nxt_int_t nxt_main_start_process_reply_test(nxt_thread_t *thr);
 nxt_int_t nxt_main_file_store_test(nxt_thread_t *thr);
@@ -123,6 +133,7 @@ nxt_int_t nxt_main_port_gate_test(nxt_thread_t *thr);
 nxt_int_t nxt_app_gate_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_change_file_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_ctrunc_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_read_pending_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_fd_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_rpc_fd_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_queued_fd_test(nxt_thread_t *thr);
@@ -132,9 +143,11 @@ nxt_int_t nxt_cloexec_test(nxt_thread_t *thr);
 nxt_int_t nxt_checked_test(nxt_thread_t *thr);
 nxt_int_t nxt_timer_rearm_test(nxt_thread_t *thr);
 nxt_int_t nxt_conn_close_test(nxt_thread_t *thr);
+nxt_int_t nxt_conn_sendfile_test(nxt_thread_t *thr);
 nxt_int_t nxt_router_response_parse_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_frag_test(nxt_thread_t *thr);
 nxt_int_t nxt_port_release_test(nxt_thread_t *thr);
+nxt_int_t nxt_port_blocking_test(nxt_thread_t *thr);
 nxt_int_t nxt_process_use_test(nxt_thread_t *thr);
 nxt_int_t nxt_nncq_bound_test(nxt_thread_t *thr);
 nxt_int_t nxt_nncq_wrap_test(nxt_thread_t *thr);

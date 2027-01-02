@@ -424,12 +424,16 @@ nxt_port_new_port_mmap(nxt_task_t *task, nxt_port_mmaps_t *mmaps, nxt_int_t n)
         return NULL;
     }
 
-    mmap_handler = nxt_zalloc(sizeof(nxt_port_mmap_handler_t));
+    mmap_handler = nxt_zalloc(sizeof(nxt_port_mmap_handler_t)
+                              + PORT_MMAP_CHUNK_COUNT * sizeof(nxt_atomic_t));
     if (nxt_slow_path(mmap_handler == NULL)) {
         nxt_alert(task, "failed to allocate mmap_handler");
 
         return NULL;
     }
+
+    mmap_handler->holders = nxt_pointer_to(mmap_handler,
+                                           sizeof(nxt_port_mmap_handler_t));
 
     port_mmap = nxt_port_mmap_at(mmaps, mmaps->size);
     if (nxt_slow_path(port_mmap == NULL)) {
@@ -564,9 +568,95 @@ nxt_shm_open(nxt_task_t *task, size_t size)
 }
 
 
+/*
+ * Copies "size" bytes of a segment made by nxt_shm_open() to "dst".  The
+ * segment comes from another process, so it is read with pread() and not
+ * mapped: the sender can shrink a mapped segment, and a read past its end
+ * is SIGBUS.  A short pread() is only an error.
+ *
+ * macOS has no pread() on a shared memory object and fails it with ESPIPE,
+ * so the object is mapped there.  macOS lets an object be sized only once,
+ * so the sender cannot shrink it after the size check.
+ */
+
+nxt_int_t
+nxt_shm_read(nxt_task_t *task, nxt_fd_t fd, void *dst, size_t size)
+{
+    ssize_t      n;
+
+#if (NXT_MACOSX)
+    void         *mem;
+    struct stat  st;
+#endif
+
+    n = pread(fd, dst, size, 0);
+
+    if (nxt_fast_path(n == (ssize_t) size)) {
+        return NXT_OK;
+    }
+
+    if (n != -1) {
+        nxt_alert(task, "pread(%FD) read %z of %uz bytes", fd, n, size);
+        return NXT_ERROR;
+    }
+
+#if (NXT_MACOSX)
+
+    if (nxt_errno == ESPIPE) {
+
+        if (nxt_slow_path(fstat(fd, &st) != 0)) {
+            nxt_alert(task, "fstat(%FD) failed %E", fd, nxt_errno);
+            return NXT_ERROR;
+        }
+
+        /* A pipe or a socket gives ESPIPE too; mmap() refuses those. */
+
+        if (nxt_slow_path(st.st_size < (off_t) size)) {
+            nxt_alert(task, "shared memory %FD is smaller than %uz bytes",
+                      fd, size);
+            return NXT_ERROR;
+        }
+
+        mem = nxt_mem_mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (nxt_slow_path(mem == MAP_FAILED)) {
+            return NXT_ERROR;
+        }
+
+        nxt_memcpy(dst, mem, size);
+        nxt_mem_munmap(mem, size);
+
+        return NXT_OK;
+    }
+
+#endif
+
+    nxt_alert(task, "pread(%FD) failed %E", fd, nxt_errno);
+
+    return NXT_ERROR;
+}
+
+
+/*
+ * Under the mutex of the segments, together with the allocation of the
+ * chunks: nxt_port_mmaps_reclaim() must not see a chunk of a new buffer with
+ * the holder that it had before.
+ */
+
+nxt_inline void
+nxt_port_mmap_hold(nxt_port_mmap_handler_t *mmap_handler, nxt_chunk_id_t c,
+    size_t n, nxt_buf_t *b)
+{
+    while (n != 0) {
+        nxt_atomic_store(&mmap_handler->holders[c], (nxt_atomic_uint_t) b);
+        c++;
+        n--;
+    }
+}
+
+
 static nxt_port_mmap_handler_t *
 nxt_port_mmap_get(nxt_task_t *task, nxt_port_mmaps_t *mmaps, nxt_chunk_id_t *c,
-    nxt_int_t n)
+    nxt_int_t n, nxt_buf_t *b)
 {
     nxt_int_t                i, res, nchunks;
     nxt_free_map_t           *free_map;
@@ -640,6 +730,10 @@ end:
     mmap_handler = nxt_port_new_port_mmap(task, mmaps, n);
 
 unlock_return:
+
+    if (nxt_fast_path(mmap_handler != NULL)) {
+        nxt_port_mmap_hold(mmap_handler, *c, n, b);
+    }
 
     nxt_thread_mutex_unlock(&mmaps->mutex);
 
@@ -734,7 +828,7 @@ nxt_port_mmap_get_buf(nxt_task_t *task, nxt_port_mmaps_t *mmaps, size_t size)
     b->completion_handler = nxt_port_mmap_buf_completion;
     nxt_buf_set_port_mmap(b);
 
-    mmap_handler = nxt_port_mmap_get(task, mmaps, &c, nchunks);
+    mmap_handler = nxt_port_mmap_get(task, mmaps, &c, nchunks, b);
     if (nxt_slow_path(mmap_handler == NULL)) {
         mp = task->thread->engine->mem_pool;
         nxt_mp_free(mp, b);
@@ -762,8 +856,8 @@ nxt_port_mmap_get_buf(nxt_task_t *task, nxt_port_mmaps_t *mmaps, size_t size)
 
 
 nxt_int_t
-nxt_port_mmap_increase_buf(nxt_task_t *task, nxt_buf_t *b, size_t size,
-    size_t min_size)
+nxt_port_mmap_increase_buf(nxt_task_t *task, nxt_port_mmaps_t *mmaps,
+    nxt_buf_t *b, size_t size, size_t min_size)
 {
     size_t                   nchunks, free_size;
     nxt_chunk_id_t           c, start;
@@ -795,6 +889,8 @@ nxt_port_mmap_increase_buf(nxt_task_t *task, nxt_buf_t *b, size_t size,
 
     c = start;
 
+    nxt_thread_mutex_lock(&mmaps->mutex);
+
     /*
      * Try to acquire as much chunks as required.  Not up to the busy
      * sentinel: the peer maps the segment writable and can clear it.
@@ -818,15 +914,304 @@ nxt_port_mmap_increase_buf(nxt_task_t *task, nxt_buf_t *b, size_t size,
             c--;
         }
 
+        nxt_thread_mutex_unlock(&mmaps->mutex);
+
         nxt_debug(task, "failed to increase, %uz chunks busy", nchunks);
 
         return NXT_ERROR;
 
     } else {
+        nxt_port_mmap_hold(mmap_handler, start, c - start, b);
+
+        nxt_thread_mutex_unlock(&mmaps->mutex);
+
         b->mem.end += PORT_MMAP_CHUNK_SIZE * (c - start);
 
         return NXT_OK;
     }
+}
+
+
+/*
+ * The receiver may have released a chunk already, and another engine may have
+ * taken it for a new buffer.  Then the holder is not "b" any more, and the
+ * compare-and-set leaves it alone.
+ */
+
+void
+nxt_port_mmap_buf_sent(nxt_port_t *port, nxt_buf_t *b)
+{
+    nxt_chunk_id_t           c, last;
+    nxt_port_mmap_handler_t  *mmap_handler;
+
+    if (nxt_slow_path(!nxt_buf_is_port_mmap(b) || b->mem.pos == b->mem.start)) {
+        return;
+    }
+
+    mmap_handler = b->parent;
+
+    if (nxt_slow_path(mmap_handler->holders == NULL)) {
+        return;
+    }
+
+    c = nxt_port_mmap_chunk_id(mmap_handler->hdr, b->mem.start);
+    last = nxt_port_mmap_chunk_id(mmap_handler->hdr, b->mem.pos - 1);
+
+    while (c <= last) {
+        (void) nxt_atomic_cmp_set(&mmap_handler->holders[c],
+                                  (nxt_atomic_uint_t) b,
+                                  NXT_PORT_MMAP_HOLDER(port->pid));
+        c++;
+    }
+}
+
+
+/*
+ * The first chunk of "b", not yet passed on, is still of "b": the receiver can
+ * release a chunk, and then it can be taken again.  A released chunk is free,
+ * and a chunk that was taken again has another holder.  The holder is written
+ * before the chunk is filled and sent, so a reader that has seen what a
+ * receiver wrote there, with an acquire load, sees the new holder too.
+ */
+
+nxt_bool_t
+nxt_port_mmap_buf_held(nxt_buf_t *b)
+{
+    nxt_chunk_id_t           c;
+    nxt_port_mmap_handler_t  *mmap_handler;
+
+    mmap_handler = b->parent;
+
+    if (nxt_slow_path(mmap_handler->holders == NULL)) {
+        return 0;
+    }
+
+    c = nxt_port_mmap_chunk_id(mmap_handler->hdr, b->mem.start);
+
+    return nxt_port_mmap_get_chunk_busy(mmap_handler->hdr->free_map, c)
+           && nxt_atomic_load(&mmap_handler->holders[c])
+              == (nxt_atomic_uint_t) b;
+}
+
+
+#if (NXT_LINUX && defined F_OFD_SETLK)
+#define NXT_PORT_MMAP_LOCK  1
+#endif
+
+
+#if (NXT_PORT_MMAP_LOCK)
+
+/* The lock of a process is one byte at the offset of its pid. */
+
+static int
+nxt_port_mmap_lock(nxt_fd_t fd, int cmd, struct flock *fl, short type,
+    nxt_pid_t pid)
+{
+    nxt_memzero(fl, sizeof(struct flock));
+
+    fl->l_type = type;
+    fl->l_whence = SEEK_SET;
+    fl->l_start = pid;
+    fl->l_len = 1;
+
+    return fcntl(fd, cmd, fl);
+}
+
+#endif
+
+
+/*
+ * The pid is checked, because REMOVE_PID comes also for the live workers of a
+ * prototype that died, and they release their chunks.  A new process with the
+ * same pid can have chunks of a segment that it did not map yet.
+ */
+
+nxt_bool_t
+nxt_port_mmap_holder_gone(nxt_port_mmap_handler_t *mmap_handler, nxt_pid_t pid)
+{
+#if (NXT_PORT_MMAP_LOCK)
+    struct flock  fl;
+#endif
+
+    if (kill(pid, 0) == 0 || nxt_errno != ESRCH) {
+        return 0;
+    }
+
+#if (NXT_PORT_MMAP_LOCK)
+
+    /* Without the lock of some process, a live child of it is not seen. */
+
+    return !mmap_handler->unlocked
+           && nxt_port_mmap_lock(mmap_handler->fd, F_OFD_GETLK, &fl, F_WRLCK,
+                                 pid)
+              == 0
+           && fl.l_type == F_UNLCK;
+
+#else
+
+    /* Without the locks nothing shows that no child lives. */
+
+    return 0;
+
+#endif
+}
+
+
+/*
+ * The death of a process does not prove that its chunks are out of use: a
+ * child that it forked has the same mapping, and can go on with the request.
+ *
+ * So each process gets the segment with an open file description of its own,
+ * and that has a lock.  A mapping keeps the description after close(), and
+ * fork() shares it.  The kernel drops the lock with the last descriptor and
+ * the last mapping, in whatever process they are.  The application does not
+ * have to know about this.
+ *
+ * The lock is shared, because a new process can get the pid while a child of
+ * the old one still lives.
+ */
+
+nxt_fd_t
+nxt_port_mmap_fd_dup(nxt_task_t *task, nxt_port_mmap_handler_t *mmap_handler,
+    nxt_pid_t pid)
+{
+#if (NXT_PORT_MMAP_LOCK)
+
+    u_char        name[sizeof("/proc/self/fd/") + NXT_INT_T_LEN];
+    nxt_fd_t      fd;
+    struct flock  fl;
+
+    (void) nxt_sprintf(name, name + sizeof(name), "/proc/self/fd/%FD%Z",
+                       mmap_handler->fd);
+
+    /* Not dup(): that shares the description. */
+
+    fd = open((char *) name, O_RDWR | O_CLOEXEC);
+
+    if (nxt_fast_path(fd != -1
+                      && nxt_port_mmap_lock(fd, F_OFD_SETLK, &fl, F_RDLCK, pid)
+                         == 0))
+    {
+        return fd;
+    }
+
+    if (!mmap_handler->unlocked) {
+        nxt_log(task, NXT_LOG_INFO, "%s(%s) failed %E, a shared memory "
+                "segment keeps the chunks of processes that die",
+                (fd == -1) ? "open" : "fcntl", name, nxt_errno);
+    }
+
+    if (fd != -1) {
+        nxt_fd_close(fd);
+    }
+
+#endif
+
+    mmap_handler->unlocked = 1;
+
+    return -1;
+}
+
+
+/*
+ * A process that dies does not release the chunks that it was sent, and
+ * nobody else does: without this they stay busy until the segments go with
+ * the application.
+ *
+ * A segment keeps the chunks while somebody has the lock of the process: see
+ * nxt_port_mmap_fd_dup().  A process that never got the segment has no lock,
+ * and cannot get the segment any more, because it is dead.
+ *
+ * All holders are checked, not only the process whose death the router has
+ * just learned of: a child can have had its mapping at that time.
+ */
+
+void
+nxt_port_mmaps_reclaim(nxt_task_t *task, nxt_port_mmaps_t *mmaps)
+{
+#if (NXT_PORT_MMAP_LOCK)
+
+    uint32_t                 i;
+    nxt_pid_t                pid, kept[64];
+    nxt_uint_t               k, n, probe;
+    nxt_chunk_id_t           c;
+    nxt_free_map_t           *free_map;
+    nxt_atomic_uint_t        holder, last;
+    nxt_port_mmap_handler_t  *mmap_handler;
+
+    n = 0;
+
+    /* The mutex keeps the allocation of chunks away. */
+
+    nxt_thread_mutex_lock(&mmaps->mutex);
+
+    for (i = 0; i < mmaps->size; i++) {
+        mmap_handler = mmaps->elts[i].mmap_handler;
+
+        if (mmap_handler->unlocked) {
+            continue;
+        }
+
+        free_map = mmap_handler->hdr->free_map;
+        last = 0;
+
+        /*
+         * The holders that keep their chunks.  The chunks of several
+         * processes are interleaved, and each process is to be asked about
+         * once.
+         */
+        nxt_memzero(kept, sizeof(kept));
+
+        for (c = 0; c < PORT_MMAP_CHUNK_COUNT; c++) {
+            holder = nxt_atomic_load(&mmap_handler->holders[c]);
+
+            /* An even value is the buffer of a message that is not sent. */
+
+            if ((holder & 1) == 0
+                || !nxt_port_mmap_get_chunk_busy(free_map, c))
+            {
+                continue;
+            }
+
+            pid = (nxt_pid_t) (holder >> 1);
+
+            k = pid % nxt_nitems(kept);
+
+            /* Pids can collide.  When the table is full, ask again. */
+
+            for (probe = 0;
+                 probe < nxt_nitems(kept) && kept[k] != 0 && kept[k] != pid;
+                 probe++)
+            {
+                k = (k + 1) % nxt_nitems(kept);
+            }
+
+            if (kept[k] == pid) {
+                continue;
+            }
+
+            if (holder != last) {
+                if (!nxt_port_mmap_holder_gone(mmap_handler, pid)) {
+                    kept[k] = pid;
+                    continue;
+                }
+
+                last = holder;
+            }
+
+            nxt_port_mmap_set_chunk_free(free_map, c);
+            n++;
+        }
+    }
+
+    nxt_thread_mutex_unlock(&mmaps->mutex);
+
+    if (n != 0) {
+        nxt_log(task, NXT_LOG_INFO,
+                "released %ui shm chunks of processes that died", n);
+    }
+
+#endif
 }
 
 
@@ -1150,10 +1535,7 @@ nxt_port_broadcast_shm_ack(nxt_task_t *task, nxt_port_t *port, void *data)
     /*
      * A port of a dead process stays in process->ports while an in-flight
      * request still holds a reference to it.  nxt_port_close() sets pair[1]
-     * to -1 but keeps the old number in socket.fd.  A write to that port gets
-     * EBADF, or it goes to the socket of a new worker that got the same
-     * number.  That worker then quits with "too many port socket messages".
-     * So skip a closed port.
+     * to -1, and nobody needs a message there any more.  So skip a closed port.
      *
      * The check does not race.  This handler runs on port->engine.
      * nxt_port_write_enable() sets port->engine to the engine that creates

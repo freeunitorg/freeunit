@@ -7,6 +7,7 @@ on:
       - 'auto/**'
       - 'src/**'
       - 'test/syscalls/**'
+      - test/discovery_module.c
       - '.github/workflows/security-syscalls.yml'
   push:
     branches: master
@@ -15,6 +16,7 @@ on:
       - 'auto/**'
       - 'src/**'
       - 'test/syscalls/**'
+      - test/discovery_module.c
       - '.github/workflows/security-syscalls.yml'
   workflow_dispatch:
 

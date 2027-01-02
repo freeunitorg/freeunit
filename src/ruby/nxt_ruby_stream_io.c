@@ -65,7 +65,7 @@ nxt_ruby_dt_dsize_bind(const void *arg)
 nxt_inline void
 nxt_ruby_dt_dfree_bind(void *arg)
 {
-    nxt_free(arg);
+    nxt_unit_free(NULL, arg);
 }
 
 
@@ -138,10 +138,17 @@ nxt_ruby_stream_io_alloc(VALUE class, nxt_ruby_ctx_t *rctx)
     VALUE               self;
     nxt_ruby_io_bind_t  *bind;
 
-    bind = nxt_zalloc(sizeof(nxt_ruby_io_bind_t));
+    /*
+     * Not nxt_zalloc(): this runs in the Ruby threads of "threads", which
+     * are not nxt threads, and a debug build logs every nxt_malloc() with
+     * the nxt thread's log, which these threads do not have.
+     */
+    bind = nxt_unit_malloc(NULL, sizeof(nxt_ruby_io_bind_t));
     if (nxt_slow_path(bind == NULL)) {
         return Qnil;
     }
+
+    nxt_memzero(bind, sizeof(nxt_ruby_io_bind_t));
 
     bind->rctx = rctx;
     bind->req_seq = rctx->req_seq;

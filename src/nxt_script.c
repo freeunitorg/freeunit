@@ -53,6 +53,8 @@ nxt_script_new(nxt_task_t *task, nxt_str_t *name, u_char *data, size_t size,
     njs_vm_opt_t  opts;
     nxt_script_t  *script;
 
+    error[0] = '\0';
+
     njs_vm_opt_init(&opts);
 
     opts.backtrace = 1;
@@ -167,6 +169,8 @@ nxt_script_info_init(nxt_task_t *task, nxt_array_t *scripts)
         script = nxt_script_get(task, &item[i].name, item[i].fd);
 
         if (nxt_slow_path(script == NULL)) {
+            nxt_alert(task, "the stored script \"%V\" is not loaded",
+                      &item[i].name);
             continue;
         }
 
@@ -416,6 +420,7 @@ nxt_script_store_load(nxt_task_t *task, nxt_mp_t *mp)
         nxt_memzero(&file, sizeof(nxt_file_t));
 
         file.name = buf;
+        file.log_level = NXT_LOG_ERR;
 
         ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                             NXT_FILE_OWNER_ACCESS);
@@ -541,6 +546,7 @@ nxt_script_buf_completion(nxt_task_t *task, void *obj, void *data)
  * Check the name at the start of "b": it ends with a NUL inside the
  * message, and "rest" bytes follow the NUL.  A name is not empty, is at most
  * NXT_SCRIPT_NAME_MAX_LENGTH bytes, has no "/" and does not start with ".".
+ * The message is one buffer.
  * The sender is a process of Unit, but main puts the name into a path.
  */
 static nxt_int_t
@@ -550,7 +556,7 @@ nxt_script_store_name(nxt_buf_t *b, size_t rest, nxt_str_t *name)
     nxt_span_t    span;
     const u_char  *start;
 
-    if (b == NULL) {
+    if (b == NULL || b->next != NULL) {
         return NXT_ERROR;
     }
 
@@ -621,6 +627,9 @@ nxt_script_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         return;
     }
 
+    /* A SCRIPT_GET request has no descriptor.  Close any that came with it. */
+    nxt_port_recv_msg_close_fds(msg);
+
     nxt_memzero(&file, sizeof(nxt_file_t));
 
     file.fd = -1;
@@ -653,6 +662,8 @@ nxt_script_store_get_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     p = nxt_cpymem(file.name, rt->scripts.start, rt->scripts.length);
     p = nxt_cpymem(p, name.start, name.length + 1);
 
+    file.log_level = NXT_LOG_ERR;
+
     ret = nxt_file_open(task, &file, NXT_FILE_RDONLY, NXT_FILE_OPEN,
                         NXT_FILE_OWNER_ACCESS);
 
@@ -666,8 +677,7 @@ error:
 
     if (nxt_port_socket_write(task, port, type, file.fd,
                               msg->port_msg.stream, 0, NULL)
-        != NXT_OK
-        && file.fd != -1)
+        != NXT_OK)
     {
         /*
          * On send failure the port layer never takes ownership of the fd,
@@ -677,8 +687,13 @@ error:
          * the latter would dereference it through "%FN" on a close-failure
          * log path.
          */
-        nxt_fd_close(file.fd);
-        file.fd = -1;
+        if (file.fd != -1) {
+            nxt_fd_close(file.fd);
+            file.fd = -1;
+        }
+
+        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_RPC_ERROR, -1,
+                                     msg->port_msg.stream, 0, NULL);
     }
 }
 
@@ -779,7 +794,6 @@ nxt_script_store_put_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     size_t                size;
     u_char                *mem;
     nxt_str_t             name;
-    nxt_file_t            file;
     nxt_port_t            *port;
     nxt_span_t            span;
     nxt_runtime_t         *rt;
@@ -832,25 +846,13 @@ nxt_script_store_put_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto fail;
     }
 
-    /*
-     * Copy the module with pread() instead of mapping the segment: a
-     * sender can shrink a mapped segment, and a read past its end is
-     * SIGBUS in main.  A short pread() is only an error.
-     */
-
     mem = nxt_malloc(size);
     if (nxt_slow_path(mem == NULL)) {
         goto fail;
     }
 
-    nxt_memzero(&file, sizeof(nxt_file_t));
-    file.fd = msg->fd[0];
-
-    /* nxt_file_read() logs the name when pread() fails; it must not be NULL. */
-    file.name = name.start;
-
-    if (nxt_slow_path(nxt_file_read(&file, mem, size, 0) != (ssize_t) size)) {
-        nxt_alert(task, "script_store_handler: short script read");
+    if (nxt_slow_path(nxt_shm_read(task, msg->fd[0], mem, size) != NXT_OK)) {
+        nxt_alert(task, "script_store_handler: failed to read the script");
         goto fail;
     }
 

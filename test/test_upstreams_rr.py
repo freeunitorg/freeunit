@@ -288,6 +288,8 @@ def test_upstreams_rr_delay():
                 "delayed": {
                     "type": client.get_application_type(),
                     "processes": {"spare": 0},
+                    # The delays overlap.
+                    "threads": 10,
                     "path": delayed_dir,
                     "working_directory": delayed_dir,
                     "module": "wsgi",

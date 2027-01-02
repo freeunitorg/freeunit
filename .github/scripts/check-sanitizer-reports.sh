@@ -18,7 +18,7 @@
 # per-restart temp dir (and with it unit.log) after every test.
 #
 # Usage: check-sanitizer-reports.sh <log-root> [allowlist-file]
-#   <log-root>       directory holding the harness's unit-test-* temp dirs
+#   <log-root>       directory holding the harness's unit-* temp dirs
 #                    (tempfile.mkdtemp(prefix='unit-test-'), i.e. $TMPDIR or /tmp)
 #   [allowlist-file] optional; see .github/sanitizer-allowlist.txt
 
@@ -34,9 +34,14 @@ allowlist=${2:-}
 ubsan_re='[^[:space:]]+:[0-9]+:[0-9]+: runtime error: '
 asan_re='(ERROR|SUMMARY): [A-Za-z]*Sanitizer:'
 
-logs=$(find "$log_root" -maxdepth 2 -name unit.log -type f 2>/dev/null | sort)
+# unit.log.* are the earlier parts of a log which a test made unitd reopen.
+# stderr.log is what a test's own unitd printed before it opened its log.
+# A test may give unitd a log in a directory one level down.
+logs=$(find "$log_root"/unit-* -maxdepth 2 \( -name unit.log -o -name 'unit.log.*' \
+    -o -name stderr.log \) -type f 2>/dev/null | sort)
 
-if [ -z "$logs" ]; then
+# stderr.log alone does not show that the session kept its logs.
+if ! echo "$logs" | grep -q '/unit\.log'; then
     echo "::error::No unit.log found under ${log_root}. The sanitizer gate" \
          "cannot certify this leg: either the test session never started, or" \
          "pytest was invoked without --save-log and the harness removed the" \
@@ -44,7 +49,7 @@ if [ -z "$logs" ]; then
     exit 1
 fi
 
-echo "Scanning $(echo "$logs" | wc -l) unit.log file(s) under ${log_root}:"
+echo "Scanning $(echo "$logs" | wc -l) log file(s) under ${log_root}:"
 echo "$logs" | sed 's/^/  /'
 echo
 
@@ -59,7 +64,7 @@ trap 'rm -f "$findings" "$patterns"' EXIT
 # and the two AddressSanitizer lines -- which come later in the file than the
 # first NUL -- were among the 5 dropped.  Without -a this gate reproduces the
 # exact bug it was written to remove.
-for f in $logs; do
+echo "$logs" | while IFS= read -r f; do
     grep -aEH "$ubsan_re|$asan_re" "$f" 2>/dev/null || true
 done > "$findings"
 
@@ -92,7 +97,7 @@ fi
 
 if [ -n "$known" ]; then
     echo "Known UBSan violations waived by ${allowlist} (tracked, not fixed here):"
-    printf '%s\n' "$known" | sed 's/.*unit\.log://' | sort | uniq -c | sort -rn |
+    printf '%s\n' "$known" | sed -E 's/.*(unit|stderr)\.log(\.[^:]*)?://' | sort | uniq -c | sort -rn |
         sed 's/^/  /'
     echo
 fi
@@ -107,7 +112,7 @@ if [ -n "$hard" ]; then
     printf '%s\n' "$hard" | sed 's/^/  /'
     echo
     echo "Stack frames from the same log(s):"
-    for f in $logs; do
+    echo "$logs" | while IFS= read -r f; do
         grep -aE '^ *#[0-9]+ 0x' "$f" 2>/dev/null | head -40 | sed 's/^/  /'
     done
     echo
@@ -115,7 +120,7 @@ fi
 
 if [ -n "$unknown" ]; then
     echo "UBSan violation(s) not in ${allowlist:-(no allowlist)}:"
-    printf '%s\n' "$unknown" | sed 's/.*unit\.log://' | sort | uniq -c | sort -rn |
+    printf '%s\n' "$unknown" | sed -E 's/.*(unit|stderr)\.log(\.[^:]*)?://' | sort | uniq -c | sort -rn |
         sed 's/^/  /'
     echo
 fi

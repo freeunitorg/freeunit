@@ -130,7 +130,11 @@ jobs:
 
       - name: Build wasmtime (pinned via pkg/contrib)
         if: steps.cache-wasmtime.outputs.cache-hit != 'true'
-        run: make -C pkg/contrib .wasmtime
+        # If the mirror does not have the archive yet, use the Wasmtime
+        # release on GitHub.  SHA512SUMS is checked in both cases.
+        run: |
+          make -C pkg/contrib .wasmtime \
+            WASMTIME_URL='https://github.com/bytecodealliance/wasmtime/releases/download/v$(WASMTIME_VERSION)/wasmtime-v$(WASMTIME_VERSION)-src.tar.gz'
 
       - name: Build wasm language module
         run: |

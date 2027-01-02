@@ -15,6 +15,13 @@ typedef struct {
 } nxt_strverscmp_test_t;
 
 
+typedef struct {
+    const char  *version;
+    nxt_str_t   prefix;
+    nxt_bool_t  res;
+} nxt_strvers_match_test_t;
+
+
 nxt_int_t
 nxt_strverscmp_test(nxt_thread_t *thr)
 {
@@ -48,6 +55,22 @@ nxt_strverscmp_test(nxt_thread_t *thr)
         { "00.",    '>', "000" },
         { "a.0",    '<', "a0" },
         { "b11",    '>', "b0" },
+    };
+
+    /*
+     * In the last three the prefix is longer than the version.  The version
+     * ends at the first null character; what follows must not be read.
+     */
+    static const nxt_strvers_match_test_t  match_tests[] = {
+        { "8.1.2",       nxt_string(""),            1 },
+        { "8.1.2",       nxt_string("8"),           1 },
+        { "8.1.2",       nxt_string("8.1"),         1 },
+        { "8.1.2",       nxt_string("8.1.2"),       1 },
+        { "8.10",        nxt_string("8.1"),         0 },
+        { "8.1.2",       nxt_string("8.2"),         0 },
+        { "8.1.2",       nxt_string("8.1.2.3"),     0 },
+        { "\0" "a1",     nxt_string("\0" "a"),      0 },
+        { "8.1\0" "a1",  nxt_string("8.1\0" "a"),   0 },
     };
 
     nxt_thread_time_update(thr);
@@ -89,6 +112,22 @@ nxt_strverscmp_test(nxt_thread_t *thr)
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log,
                   "nxt_strverscmp() test passed");
+
+    for (i = 0; i < nxt_nitems(match_tests); i++) {
+
+        if (nxt_strvers_match((u_char *) match_tests[i].version,
+                              match_tests[i].prefix.start,
+                              match_tests[i].prefix.length)
+            != match_tests[i].res)
+        {
+            nxt_log_alert(thr->log, "nxt_strvers_match() test %ui failed", i);
+
+            return NXT_ERROR;
+        }
+    }
+
+    nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                  "nxt_strvers_match() test passed");
 
     return NXT_OK;
 }

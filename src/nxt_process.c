@@ -58,6 +58,8 @@ static void nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data);
 static void nxt_process_whoami_error(nxt_task_t *task, nxt_port_recv_msg_t *msg,
     void *data);
+static void nxt_process_whoami_timeout(nxt_task_t *task, void *obj,
+    void *data);
 static nxt_int_t nxt_process_send_created(nxt_task_t *task,
     nxt_process_t *process);
 static nxt_int_t nxt_process_send_ready(nxt_task_t *task,
@@ -106,6 +108,15 @@ uint8_t  nxt_proc_remove_notify_matrix[NXT_PROCESS_MAX][NXT_PROCESS_MAX] = {
     { 0, 0, 0, 1, 0, 0 },
     { 1, 0, 0, 1, 0, 0 },
 };
+
+
+/*
+ * Main answers WHOAMI at once.  If it had no free descriptor for the port of
+ * a worker, it has lost the message, and it has no other way to the worker.
+ */
+#define NXT_PROCESS_WHOAMI_TIMEOUT  10000
+
+static nxt_timer_t  nxt_process_whoami_timer;
 
 
 static const nxt_port_handlers_t  nxt_process_whoami_port_handlers = {
@@ -351,6 +362,7 @@ free_port:
 static nxt_int_t
 nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 {
+    nxt_port_t          *port;
     nxt_process_t       *p;
     nxt_runtime_t       *rt;
     nxt_process_init_t  *init;
@@ -373,6 +385,7 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
     nxt_port_reset_next_id();
 
     nxt_event_engine_thread_adopt(task->thread->engine);
+    task->thread->engine->inherited = 1;
 
     rt = task->thread->runtime;
 
@@ -430,6 +443,10 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 
         nxt_port_mmaps_destroy(&p->incoming, 0);
 
+        nxt_process_port_each(p, port) {
+            nxt_port_child_reset(task, port);
+        } nxt_process_port_loop;
+
     } nxt_runtime_process_loop;
 
     if (init->siblings != NULL) {
@@ -448,43 +465,40 @@ nxt_process_child_fixup(nxt_task_t *task, nxt_process_t *process)
 
 #if (NXT_HAVE_LINUX_NS)
 
+/*
+ * SIGTERM and SIGINT stay blocked during the wait.  The event engine of main
+ * reads them afterwards.  Main has no handler for them here: if they were
+ * unblocked, the signal would kill main and leave its processes behind, or,
+ * when main is PID 1, the kernel would drop it and Unit would not stop.
+ */
 static nxt_int_t
 nxt_process_pipe_timer(nxt_fd_t fd, short event)
 {
-    int                           ret;
-    sigset_t                      mask;
-    struct pollfd                 pfd;
-
-    static const struct timespec  ts = { .tv_sec = 5 };
-
-    /*
-     * Temporarily block the signals we are handling, (except
-     * for SIGINT & SIGTERM) so that ppoll(2) doesn't get
-     * interrupted. After ppoll(2) returns, our old sigmask
-     * will be back in effect and any pending signals will be
-     * delivered.
-     *
-     * This is because while the kernel ppoll syscall updates
-     * the struct timespec with the time remaining if it got
-     * interrupted with EINTR, the glibc wrapper hides this
-     * from us so we have no way of knowing how long to retry
-     * the ppoll(2) for and if we just retry with the same
-     * timeout we could find ourselves in an infinite loop.
-     */
-    pthread_sigmask(SIG_SETMASK, NULL, &mask);
-    sigdelset(&mask, SIGINT);
-    sigdelset(&mask, SIGTERM);
+    int            ret;
+    struct pollfd  pfd;
 
     pfd.fd = fd;
     pfd.events = event;
 
-    ret = ppoll(&pfd, 1, &ts, &mask);
+    ret = poll(&pfd, 1, 5000);
     if (ret <= 0 || (ret == 1 && pfd.revents & POLLERR)) {
         return NXT_ERROR;
     }
 
     return NXT_OK;
 }
+
+
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_pipe_timer(nxt_fd_t fd, short event)
+{
+    return nxt_process_pipe_timer(fd, event);
+}
+
+#endif
 
 
 static void
@@ -883,7 +897,7 @@ nxt_process_setup(nxt_task_t *task, nxt_process_t *process)
     rt     = thread->runtime;
 
     if (process->parent_port == rt->port_by_type[NXT_PROCESS_PROTOTYPE]) {
-        nxt_app_set_logs();
+        nxt_app_set_logs(process);
     }
 
     nxt_random_init(&thread->random);
@@ -1067,6 +1081,16 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, port, init->port_handlers);
 
+    /*
+     * A QUIT that came before the WHOAMI reply has started the exit, and the
+     * event loop ends it.  An application does not return to the event loop,
+     * so it must not start.
+     */
+    if (nxt_slow_path(task->thread->engine->shutdown)) {
+        nxt_debug(task, "%s is exiting, not started", process->name);
+        return NXT_OK;
+    }
+
     ret = init->setup(task, process);
     if (nxt_slow_path(ret != NXT_OK)) {
         return NXT_ERROR;
@@ -1103,15 +1127,29 @@ nxt_process_do_start(nxt_task_t *task, nxt_process_t *process)
 }
 
 
+#if (NXT_TESTS)
+
+/* For src/test/nxt_process_use_test.c. */
+nxt_int_t
+nxt_process_test_do_start(nxt_task_t *task, nxt_process_t *process)
+{
+    return nxt_process_do_start(task, process);
+}
+
+#endif
+
+
 static nxt_int_t
 nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
 {
-    uint32_t       stream;
-    nxt_fd_t       fd;
-    nxt_buf_t      *buf;
-    nxt_int_t      ret;
-    nxt_port_t     *my_port, *main_port;
-    nxt_runtime_t  *rt;
+    uint32_t               stream;
+    nxt_fd_t               fd;
+    nxt_buf_t              *buf;
+    nxt_int_t              ret;
+    nxt_port_t             *my_port, *main_port;
+    nxt_runtime_t          *rt;
+    nxt_event_engine_t     *engine;
+    nxt_port_msg_whoami_t  whoami;
 
     rt = task->thread->runtime;
 
@@ -1122,12 +1160,16 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
 
     nxt_port_enable(task, my_port, &nxt_process_whoami_port_handlers);
 
-    buf = nxt_buf_mem_alloc(main_port->mem_pool, sizeof(nxt_pid_t), 0);
+    buf = nxt_buf_mem_alloc(main_port->mem_pool, sizeof(whoami), 0);
     if (nxt_slow_path(buf == NULL)) {
         return NXT_ERROR;
     }
 
-    buf->mem.free = nxt_cpymem(buf->mem.free, &nxt_ppid, sizeof(nxt_pid_t));
+    nxt_memzero(&whoami, sizeof(whoami));
+    whoami.ppid = nxt_ppid;
+    whoami.own_stderr = process->own_stderr;
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &whoami, sizeof(whoami));
 
     stream = nxt_port_rpc_register_handler(task, my_port,
                                            nxt_process_whoami_ok,
@@ -1152,13 +1194,39 @@ nxt_process_whoami(nxt_task_t *task, nxt_process_t *process)
         return NXT_ERROR;
     }
 
+    if (fd != -1) {
+        engine = task->thread->engine;
+
+        nxt_process_whoami_timer.bias = NXT_TIMER_DEFAULT_BIAS;
+        nxt_process_whoami_timer.work_queue = &engine->fast_work_queue;
+        nxt_process_whoami_timer.handler = nxt_process_whoami_timeout;
+        nxt_process_whoami_timer.task = &engine->task;
+        nxt_process_whoami_timer.log = engine->task.log;
+
+        nxt_timer_add(engine, &nxt_process_whoami_timer,
+                      NXT_PROCESS_WHOAMI_TIMEOUT);
+    }
+
     return NXT_OK;
+}
+
+
+static void
+nxt_process_whoami_timeout(nxt_task_t *task, void *obj, void *data)
+{
+    /* The parent sees the exit and ends the start with an error. */
+
+    nxt_alert(task, "no answer to WHOAMI in %d ms, exiting",
+              NXT_PROCESS_WHOAMI_TIMEOUT);
+
+    nxt_process_quit(task, 1);
 }
 
 
 static void
 nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
 {
+    nxt_int_t      ret;
     nxt_pid_t      pid, isolated_pid;
     nxt_buf_t      *buf;
     nxt_port_t     *port;
@@ -1166,6 +1234,10 @@ nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     nxt_runtime_t  *rt;
 
     process = data;
+
+    if (nxt_process_whoami_timer.enabled) {
+        nxt_timer_disable(task->thread->engine, &nxt_process_whoami_timer);
+    }
 
     buf = msg->buf;
 
@@ -1189,8 +1261,20 @@ nxt_process_whoami_ok(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     if (process->parent_port != rt->port_by_type[NXT_PROCESS_MAIN]) {
         port = process->parent_port;
 
-        (void) nxt_port_socket_write(task, port, NXT_PORT_MSG_PROCESS_CREATED,
-                                     -1, 0, 0, NULL);
+        ret = nxt_port_socket_write(task, port, NXT_PORT_MSG_PROCESS_CREATED,
+                                    -1, 0, 0, NULL);
+
+        /*
+         * The application starts below and does not return to the engine,
+         * so a message which waits on the port has to leave now.  Without
+         * the message the parent does not know of the start.
+         */
+        if (nxt_slow_path(ret != NXT_OK
+                          || nxt_port_socket_flush(task, port) != NXT_OK))
+        {
+            nxt_process_quit(task, 1);
+            return;
+        }
 
         nxt_log(task, NXT_LOG_INFO, "%s started", process->name);
     }
@@ -1207,6 +1291,10 @@ nxt_process_whoami_error(nxt_task_t *task, nxt_port_recv_msg_t *msg, void *data)
     nxt_process_t  *process;
 
     process = data;
+
+    if (nxt_process_whoami_timer.enabled) {
+        nxt_timer_disable(task->thread->engine, &nxt_process_whoami_timer);
+    }
 
     /*
      * Main refused the message and logged why, or main is gone.  The
@@ -1690,17 +1778,37 @@ nxt_process_type(nxt_process_t *process)
 void
 nxt_process_close_ports(nxt_task_t *task, nxt_process_t *process)
 {
-    nxt_port_t  *port;
+    nxt_port_t  *port, *main_port;
 
     nxt_process_use(task, process, 1);
 
+    main_port = NULL;
+
     nxt_process_port_each(process, port) {
 
-        nxt_port_close(task, port);
+        /*
+         * Close the main port of an application process last.  The router
+         * counts each open port of the process as a reader of the shared
+         * queue, and it decides whether to start a replacement when the
+         * main port closes.  The runtime holds the main port until
+         * nxt_runtime_port_remove() below.
+         */
+
+        if (port->main_app_port == port) {
+            main_port = port;
+            continue;
+        }
+
+        nxt_port_close_exited(task, port);
 
         nxt_runtime_port_remove(task, port);
 
     } nxt_process_port_loop;
+
+    if (main_port != NULL) {
+        nxt_port_close_exited(task, main_port);
+        nxt_runtime_port_remove(task, main_port);
+    }
 
     nxt_process_use(task, process, -1);
 }
@@ -1732,6 +1840,12 @@ nxt_process_quit(nxt_task_t *task, nxt_uint_t exit_status)
 }
 
 
+#if (NXT_USE_CMSG_PID)
+static nxt_bool_t nxt_port_router_exited(nxt_runtime_t *rt);
+static void nxt_port_kill_unstarted(nxt_task_t *task, nxt_process_t *process);
+#endif
+
+
 /*
  * Announce a port to every peer the send matrix pairs it with, carrying
  * "stream" so that the announcement doubles as the reply to the start RPC
@@ -1752,13 +1866,10 @@ nxt_process_quit(nxt_task_t *task, nxt_uint_t exit_status)
  * src/nxt_router.c:3365).  Main forks the prototype but never owns the RPC
  * for it.  nxt_router_new_port_handler() then feeds a stream-bearing
  * NEW_PORT to nxt_port_rpc_handler() (src/nxt_router.c:788-791), which is
- * what retires the registration -- when it gets that far.  NXT_OK here means
- * the announcement was queued for the router, not that the router acted on
- * it: nxt_router_new_port_handler() returns at src/nxt_router.c:782 when it
- * cannot map the new port's queue, walking past the RPC dispatch and leaving
- * the start outstanding.  Retiring the stream on a queued write is therefore
- * the best answer available here and not a guarantee; issue #223 is where
- * the router learns to fail the start it refused.
+ * what retires the registration.  NXT_OK here means the announcement was
+ * queued for the router, not that the router acted on it: a router that has
+ * no free descriptor or cannot map the queue of the port refuses the port,
+ * see nxt_port_new_port_refused_handler().
  *
  * Aggregating every peer instead would be wrong in the direction that costs
  * correctness: when the prototype announces a worker it writes to main as
@@ -1774,6 +1885,7 @@ nxt_process_quit(nxt_task_t *task, nxt_uint_t exit_status)
  * main announces the core processes with stream 0 and clearing is a no-op.
  */
 
+/* TODO join with process_ready and move to nxt_main_process.c */
 nxt_inline nxt_int_t
 nxt_port_send_new_port(nxt_task_t *task, nxt_runtime_t *rt,
     nxt_port_t *new_port, uint32_t stream)
@@ -1801,6 +1913,15 @@ nxt_port_send_new_port(nxt_task_t *task, nxt_runtime_t *rt,
 
         port = nxt_process_port_first(process);
 
+        /*
+         * The process has exited, but its record can stay with a message that
+         * was not sent.  An exited router must not decide about a start: a
+         * new one can be here too.
+         */
+        if (port->pair[1] == -1) {
+            continue;
+        }
+
         if (nxt_proc_send_matrix[port->type][new_port->type]) {
             if (nxt_slow_path(nxt_port_send_port(task, port, new_port, stream)
                               != NXT_OK))
@@ -1822,6 +1943,7 @@ nxt_port_send_new_port(nxt_task_t *task, nxt_runtime_t *rt,
 }
 
 
+/* TODO move to nxt_main_process.c */
 void
 nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
@@ -2047,13 +2169,11 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
          * PROCESS_CREATED first (nxt_process.c:918) and the
          * prototype sets the state when it handles it
          * (nxt_application.c:769).  Both messages travel the same
-         * socketpair, so READY cannot overtake CREATED.  It can
-         * however be LOST: if that write hits EAGAIN the message is
-         * buffered on the port (nxt_port_socket.c:331-359) and the
-         * worker then enters init->start and never returns to its
-         * loop to flush it, while libunit makes the descriptor
-         * blocking and sends READY regardless.  The record is then
-         * still CREATING here.
+         * socketpair, so READY cannot overtake CREATED: if that write
+         * hits EAGAIN, the worker waits in nxt_port_socket_flush()
+         * before it enters init->start.  It can however be LOST if
+         * the write fails, for lack of memory, and libunit sends
+         * READY regardless.  The record is then still CREATING here.
          *
          * Advancing it is what guarantees the REMOVE_PID that
          * carries the start stream; leaving it at CREATING would
@@ -2080,33 +2200,8 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
          * carries -- the one the router turns into the start's
          * RPC_ERROR -- was set by the prototype when it forked the
          * worker (nxt_application.c:672) and is untouched here.
-         *
-         * isolated_pid is the pid as this receiver sees it, which
-         * inside a pid namespace is a different number from the
-         * global one; nxt_process.c uses the same identity rule
-         * when it kills a child whose cgroup setup failed.
-         *
-         * The positive test is redundant -- the sender gate above
-         * rejects a non-positive isolated_pid before this arm is
-         * reachable, under the same #if -- and is kept only because
-         * what it guards is kill(0, SIGKILL), which would signal
-         * the caller's whole process group.  A later change that
-         * moved or relaxed that gate would otherwise turn this into
-         * exactly that.
          */
-        if (nxt_fast_path(process->isolated_pid > 0)) {
-            if (kill(process->isolated_pid, SIGKILL) == -1) {
-                /*
-                 * ESRCH is ordinary here: the process may already
-                 * have exited with a SIGCHLD still pending.
-                 */
-                nxt_log(task, (nxt_errno == ESRCH) ? NXT_LOG_INFO
-                                                   : NXT_LOG_ALERT,
-                        "kill(%PI, SIGKILL) failed for a process "
-                        "whose queue could not be mapped %E",
-                        process->isolated_pid, nxt_errno);
-            }
-        }
+        nxt_port_kill_unstarted(task, process);
 
         return;
 #else
@@ -2201,6 +2296,176 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     if (nxt_fast_path(nxt_port_send_new_port(task, rt, port, stream)
                       == NXT_OK))
     {
+        if (stream != 0) {
+            process->announced_stream = stream;
+        }
+
         process->stream = 0;
+        return;
+    }
+
+#if (NXT_USE_CMSG_PID)
+    /*
+     * The router does not know this process, so nothing else ends it.  Its
+     * death ends the start.  A process without a start stream is not killed:
+     * it is a core process, or it has already started.  If the router has
+     * exited, no start waits, and the process gets a QUIT.
+     */
+    if (stream != 0 && !nxt_port_router_exited(rt)) {
+        nxt_alert(task, "process %PI ready: cannot send its port to the "
+                  "router; failing the start", process->pid);
+
+        process->start_failed = 1;
+
+        nxt_port_kill_unstarted(task, process);
+    }
+#endif
+}
+
+
+#if (NXT_USE_CMSG_PID)
+
+/*
+ * Whether the router has exited.  Either its port has been removed, or the
+ * last write to the port has failed for this reason.  A new router has a new
+ * port.
+ */
+
+static nxt_bool_t
+nxt_port_router_exited(nxt_runtime_t *rt)
+{
+    nxt_port_t  *port;
+
+    port = rt->port_by_type[NXT_PROCESS_ROUTER];
+
+    if (port == NULL) {
+        return 1;
+    }
+
+    switch (port->socket.error) {
+
+    case NXT_EPIPE:
+    case NXT_ECONNRESET:
+    case NXT_ECONNREFUSED:
+    case NXT_ENOTCONN:
+        return 1;
+
+    default:
+        return 0;
     }
 }
+
+
+/*
+ * Kills a child whose start has failed.  The REMOVE_PID that reports its
+ * death carries process->stream, and the router ends the start with an error.
+ */
+
+static void
+nxt_port_kill_unstarted(nxt_task_t *task, nxt_process_t *process)
+{
+    /*
+     * isolated_pid is the pid as this process sees it.  Inside a pid
+     * namespace it differs from the global one.  kill(0) would signal the
+     * whole process group of the caller.
+     */
+    if (nxt_slow_path(process->isolated_pid <= 0)) {
+        return;
+    }
+
+    if (kill(process->isolated_pid, SIGKILL) == -1) {
+        /*
+         * ESRCH is ordinary here: the process may already have exited with
+         * a SIGCHLD still pending.
+         */
+        nxt_log(task, (nxt_errno == ESRCH) ? NXT_LOG_INFO : NXT_LOG_ALERT,
+                "kill(%PI, SIGKILL) failed for a process whose start "
+                "failed %E", process->isolated_pid, nxt_errno);
+    }
+}
+
+
+/*
+ * The router could not take the port of a child that this process, main or a
+ * prototype, started.  The child runs, but no request can reach it.  It is
+ * killed, and its death ends the start.  An error alone would end the start,
+ * too, but the child would stay, and the router would start one more process
+ * for each request.
+ */
+
+void
+nxt_port_new_port_refused_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+    nxt_pid_t           pid;
+    nxt_port_t          *router_port;
+    nxt_process_t       *process;
+    nxt_runtime_t       *rt;
+    nxt_process_type_t  type;
+
+    nxt_port_recv_msg_close_fds(msg);
+
+    rt = task->thread->runtime;
+    router_port = rt->port_by_type[NXT_PROCESS_ROUTER];
+
+    /*
+     * The router has the pid 0 for a prototype in a pid namespace, see
+     * nxt_proto_start_process_sender_ok().
+     */
+    if (nxt_slow_path(router_port == NULL
+                      || nxt_recv_msg_cmsg_pid(msg)
+                         != (rt->is_pid_isolated ? 0 : router_port->pid)
+                      || msg->port_msg.stream == 0
+                      || nxt_buf_used_size(msg->buf) != sizeof(pid)))
+    {
+        nxt_alert(task, "process %PI sent a bad new port refusal; ignored",
+                  nxt_recv_msg_cmsg_pid(msg));
+        return;
+    }
+
+    nxt_memcpy(&pid, msg->buf->mem.pos, sizeof(pid));
+
+    process = nxt_runtime_process_find(rt, pid);
+
+    if (process == NULL
+        || process->announced_stream != msg->port_msg.stream)
+    {
+        /*
+         * It has exited, and its REMOVE_PID had no stream.  A process that
+         * was announced with another stream is a new one with the same pid.
+         * Streams are 32-bit and wrap, but a late refusal cannot meet the same
+         * number again: the router sends refusals and start requests to this
+         * process over one socket, so the refusal is read before any start
+         * that the router requested after it.
+         */
+
+        (void) nxt_port_socket_write(task, router_port, NXT_PORT_MSG_RPC_ERROR,
+                                     -1, msg->port_msg.stream, 0, NULL);
+        return;
+    }
+
+    type = nxt_process_type(process);
+
+    if (nxt_slow_path(type != NXT_PROCESS_PROTOTYPE
+                      && type != NXT_PROCESS_APP))
+    {
+        nxt_alert(task, "the router refused the port of process %PI, which is "
+                  "not an application process; ignored", pid);
+        return;
+    }
+
+    if (process->start_failed) {
+        /* It has been killed, and the log says why. */
+        return;
+    }
+
+    nxt_alert(task, "the router could not take the port of process %PI; "
+              "failing the start", pid);
+
+    /* nxt_port_process_ready_handler() cleared it. */
+    process->stream = msg->port_msg.stream;
+    process->start_failed = 1;
+
+    nxt_port_kill_unstarted(task, process);
+}
+
+#endif

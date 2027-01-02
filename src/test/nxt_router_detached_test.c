@@ -83,6 +83,12 @@ static const nxt_router_detached_test_state_t
     nxt_router_detached_test_router_mark = { 9, 0, 1, 1, 1 };
 
 
+/* A port with no detached work. */
+
+static const nxt_router_detached_test_state_t
+    nxt_router_detached_test_clean = { 8, 0, 0, 0, 0 };
+
+
 /* A worker whose count has reached the maximum. */
 
 static const nxt_router_detached_test_state_t
@@ -144,6 +150,14 @@ static const nxt_router_detached_test_edge_t
       UINT32_MAX, 1, 9, NXT_RDT_START, NXT_RDT_SELF, 1, 1 },
     { NULL, "a finish below the maximum count",
       UINT32_MAX - 1, 1, 9, NXT_RDT_FINISH, NXT_RDT_SELF, 1, 1 },
+};
+
+
+static const nxt_router_detached_test_edge_t
+    nxt_router_detached_test_busy_edge =
+{
+    &nxt_router_detached_test_clean, "a start on a busy port",
+    1, 1, 9, NXT_RDT_START, NXT_RDT_SELF, 1, 1
 };
 
 
@@ -329,6 +343,43 @@ nxt_router_detached_test(nxt_thread_t *thr)
         {
             goto done;
         }
+    }
+
+    /*
+     * The first start on a port that is busy with a request: one request
+     * waits and the only reader is taken now, so a process has to start.
+     */
+
+    nxt_queue_insert_tail(&app->ports, &port->app_link);
+    app->max_processes = 2;
+    app->max_pending_processes = 2;
+    app->processes = 1;
+    app->port_hash_count = 1;
+    app->active_requests = 1;
+
+    nxt_router_test_app_starts = 0;
+    nxt_router_test_app_start_hold = 1;
+
+    e = &nxt_router_detached_test_busy_edge;
+
+    ret = nxt_router_detached_test_edge(thr, task, port, app, e, pid);
+
+    nxt_router_test_app_start_hold = 0;
+    nxt_queue_remove(&port->app_link);
+
+    if (nxt_slow_path(ret != NXT_OK)) {
+        goto done;
+    }
+
+    if (nxt_slow_path(nxt_router_test_app_starts != 1
+                      || app->pending_processes != 1))
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router detached test: %s: %ui starts, %uA pending",
+                      e->name, nxt_router_test_app_starts,
+                      app->pending_processes);
+        ret = NXT_ERROR;
+        goto done;
     }
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "router detached test passed");

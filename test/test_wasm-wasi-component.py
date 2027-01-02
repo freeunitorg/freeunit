@@ -2,6 +2,7 @@ import subprocess
 import time
 
 import pytest
+from conftest import unit_ps
 from unit.applications.lang.wasm_component import ApplicationWasmComponent
 from unit.log import Log
 
@@ -208,9 +209,7 @@ def _reap_spinning(app):
     -- the same shape as test_app_start_timeout.py's _reap_stuck().
     """
 
-    out = subprocess.run(
-        ['ps', '-eo', 'pid,args'], capture_output=True, text=True, check=False
-    ).stdout
+    out = unit_ps('-eo', 'pid,args')
 
     for line in out.splitlines():
         if f'unit: "{app}" application' in line:
@@ -260,3 +259,32 @@ def test_wasm_component_execution_timeout_unreached():
 
     # And again on a warm worker, where the store is armed per request.
     assert client.get()['status'] == 200, 'warm'
+
+
+def test_wasm_component_limits_requests():
+    # The worker quits after "requests" requests.  The last request ends on
+    # a Tokio thread, which must not leave the worker in place.  With a fixed
+    # number of processes nothing else ever wakes it.
+    client.load('hello_world', limits={"requests": 2})
+    assert 'success' in client.conf('1', 'applications/hello_world/processes')
+
+    for _ in range(6):
+        assert client.get(read_timeout=5)['status'] == 200
+
+
+def test_wasm_component_large_response():
+    # A body larger than the shared memory is sent in parts, as the router
+    # frees it, and arrives whole.
+    client.load('large_response', limits={'shm': 10485760})
+
+    size = 32 * 1024 * 1024
+
+    for _ in range(3):
+        resp = client.get(
+            url=f'/?{size}', read_buffer_size=1024 * 1024, read_timeout=10
+        )
+
+        assert resp['status'] == 200, 'status'
+        # Not compared in the assert: a diff of 32 MiB takes too long.
+        complete = resp['body'] == 'x' * size
+        assert complete, 'body'

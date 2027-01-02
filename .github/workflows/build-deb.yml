@@ -93,16 +93,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install build dependencies (PHP via deb.sury.org when needed)
+      # The core is built and packaged before deb.sury.org is enabled.  Sury
+      # ships a newer libpcre2 than trixie, and a core linked against it
+      # cannot be installed on plain trixie.
+      - name: Install core build dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -eux
           . ./pkg/deb/sury-setup.sh
           apt_retry apt-get update
-          # Enable deb.sury.org only when a requested libphpX.Y-embed runtime is
-          # missing from base apt (honors $SURY: auto|on|off). See sury-setup.sh.
-          setup_sury_if_needed "8.3 8.4 8.5"
           # lsb-release is a real build dep (pkg/deb/Makefile + debian/rules.in
           # derive CODENAME via `lsb_release -cs`); keep it independent of sury.
           # curl is the pkg/contrib downloader (njs/wasmtime/wasi-sysroot) and is
@@ -111,29 +111,21 @@ jobs:
             build-essential debhelper devscripts fakeroot lintian lsb-release \
             libxml2-utils xsltproc pkg-config git curl \
             libssl-dev libpcre2-dev clang llvm \
-            cargo rustc \
-            php8.3-dev libphp8.3-embed \
-            php8.4-dev libphp8.4-embed \
-            php8.5-dev libphp8.5-embed \
-            python3.13-dev
+            cargo rustc
 
-      - name: Build .deb packages
-        env:
-          # The merged 1.35.6 otel stack (tonic 0.14 + icu 2.2) needs rustc >=
-          # 1.88, but Debian trixie's apt rust is 1.85. Pin the same toolchain
-          # pkg/deb/build-local.sh installs; bump deliberately when a dependency
-          # needs newer.
-          RUST_TOOLCHAIN: "1.88.0"
+      - name: Build the core .deb package
         run: |
           set -eux
           # debuild would otherwise gate the build on lintian findings
           echo 'DEBUILD_LINTIAN=no' > "$HOME/.devscripts"
 
-          # Install a pinned stable Rust toolchain via rustup and prepend it to
-          # PATH so it shadows the apt rustc (1.85) during the build, exactly as
-          # pkg/deb/build-local.sh does. The apt cargo/rustc stay only to satisfy
-          # the dpkg build-deps; debuild preserves PATH + RUSTUP_HOME (see
-          # pkg/deb/Makefile), so the newer toolchain reaches the otel crate.
+          # Install the Rust release of rust-toolchain.toml, which Debian
+          # trixie's apt rust is too old for, and prepend it to PATH, exactly
+          # as pkg/deb/build-local.sh does.  The apt cargo/rustc stay only to
+          # satisfy the dpkg build-deps; debuild preserves PATH + RUSTUP_HOME
+          # (see pkg/deb/Makefile), so the toolchain reaches the otel crate.
+          RUST_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          test -n "$RUST_TOOLCHAIN"
           export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
           rustup_init="$(mktemp)"
           curl --proto '=https' -sSf https://sh.rustup.rs -o "$rustup_init"
@@ -142,12 +134,44 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           rustc --version
 
-          # unit*/python313 are make TARGET names (upstream-derived, unaffected by
+          # "unit" is a make TARGET name (upstream-derived, unaffected by
           # brand); BRAND/RUNTIME/RUNDIR are forwarded as make vars so the built
           # package names + on-disk paths match what the smoke and package-QA jobs
           # probe — exactly as pkg/deb/build-local.sh forwards them.
+          make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" unit
+
+      # Only the Debian archive is enabled here: a dependency that plain trixie
+      # cannot satisfy fails the job.
+      - name: Check that the core package installs on plain trixie
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -eux
+          apt-get install --simulate --no-install-recommends \
+            ./pkg/deb/debs/"${BRAND}"_*.deb
+
+      - name: Install module build dependencies (PHP via deb.sury.org when needed)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -eux
+          . ./pkg/deb/sury-setup.sh
+          # Enable deb.sury.org only when a requested libphpX.Y-embed runtime is
+          # missing from base apt (honors $SURY: auto|on|off). See sury-setup.sh.
+          setup_sury_if_needed "8.3 8.4 8.5"
+          apt_retry apt-get install -y --no-install-recommends \
+            php8.3-dev libphp8.3-embed \
+            php8.4-dev libphp8.4-embed \
+            php8.5-dev libphp8.5-embed \
+            python3.13-dev
+
+      - name: Build the module .deb packages
+        run: |
+          set -eux
+          export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
+          export PATH="$CARGO_HOME/bin:$PATH"
           make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" \
-            unit unit-php83 unit-php84 unit-php85 unit-python313
+            unit-php83 unit-php84 unit-php85 unit-python313
           ls -la pkg/deb/debs/
 
       - name: Upload .deb as workflow artifact
@@ -550,7 +574,7 @@ jobs:
           subject-path: debs/*.deb
 
       - name: Attach .deb to GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3   # v3.0.4
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5   # v3.0.6
         with:
           body_path: RELEASE_NOTES.md
           files: |

@@ -12,9 +12,14 @@
 #include <nxt_span.h>
 
 
-static void nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid);
+static void nxt_port_release_work_handler(nxt_task_t *task, void *obj,
+    void *data);
 static void nxt_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
+static void nxt_port_queue_unmap(nxt_port_t *port);
+#if (NXT_USE_CMSG_PID)
+static void nxt_port_replace_handler(nxt_task_t *task, nxt_port_t *router_port,
+    void *data);
+#endif
 
 static nxt_atomic_uint_t nxt_port_last_id = 1;
 
@@ -152,37 +157,151 @@ nxt_port_new(nxt_task_t *task, nxt_port_id_t id, nxt_pid_t pid,
 }
 
 
+/* nxt_port_post() holds the port until its engine has come to this. */
+
+static void
+nxt_port_close_post_handler(nxt_task_t *task, nxt_port_t *port, void *data)
+{
+}
+
+
+/*
+ * The only way a descriptor of a port is closed here.  The event leaves the
+ * set first, while the number is still the port's.  Returns 1 if the set has
+ * nothing of the port left, so no event comes for what waits to be sent.
+ */
+
+static nxt_bool_t
+nxt_port_fd_close(nxt_task_t *task, nxt_port_t *port, nxt_fd_t *fd)
+{
+    nxt_bool_t  gone;
+
+    gone = 0;
+
+    if (port->engine != NULL && port->engine == task->thread->engine
+        && port->socket.fd == *fd)
+    {
+        gone = nxt_fd_event_forget(port->engine, &port->socket);
+    }
+
+    nxt_fd_close(*fd);
+    *fd = -1;
+
+    return gone;
+}
+
+
 void
 nxt_port_close(nxt_task_t *task, nxt_port_t *port)
 {
-    size_t  size;
+    nxt_bool_t  queued, gone;
 
     nxt_debug(task, "port %p %d:%d close, type %d", port, port->pid,
               port->id, port->type);
-
-    if (port->pair[0] != -1) {
-        nxt_port_rpc_close(task, port);
-
-        nxt_fd_close(port->pair[0]);
-        port->pair[0] = -1;
-    }
-
-    if (port->pair[1] != -1) {
-        nxt_fd_close(port->pair[1]);
-        port->pair[1] = -1;
-
-        if (port->app != NULL) {
-            nxt_router_app_port_close(task, port);
-        }
-    }
 
     if (port->queue_fd != -1) {
         nxt_fd_close(port->queue_fd);
         port->queue_fd = -1;
     }
 
+    if (port->main_app_port != NULL) {
+        /*
+         * A port of an application process in the router.  A request on
+         * another engine holds a reference to the port and can be inside
+         * nxt_port_socket_write2() now, with no lock.  So the queue stays
+         * mapped, and the descriptor stays open and its number cannot be
+         * reused, until nxt_port_release() drops them.  The port is closed
+         * for everybody else: pair[1] is -1.  The router never has the read
+         * end of such a port, so pair[0] keeps the descriptor.
+         */
+
+        if (port->pair[1] != -1) {
+            nxt_port_close_app(task, port);
+
+            if (port->app != NULL) {
+                nxt_router_app_port_close(task, port);
+            }
+        }
+
+        return;
+    }
+
+#if (NXT_HAVE_EVENTPORT)
+    /*
+     * The eventport engine makes the event inactive as soon as it has queued
+     * the handler, so the state of the event does not tell.
+     */
+    queued = 1;
+#else
+    queued = nxt_fd_event_is_active(port->socket.write);
+#endif
+
+    gone = 0;
+
+    if (port->pair[0] != -1) {
+        nxt_port_rpc_close(task, port);
+
+        gone |= nxt_port_fd_close(task, port, &port->pair[0]);
+    }
+
+    if (port->pair[1] != -1) {
+        gone |= nxt_port_fd_close(task, port, &port->pair[1]);
+
+        if (port->app != NULL) {
+            nxt_router_app_port_close(task, port);
+        }
+    }
+
+    /*
+     * The write event can have come together with the reason of this close, a
+     * SIGCHLD.  Its handler is in the work queue then and has no reference, so
+     * the port has to stay until that handler has run.  nxt_port_write_close()
+     * can have closed the descriptor before.  nxt_port_release() has no
+     * reference to give.  Another engine gets the work in its locked queue,
+     * and without memory for it the port is left in place.
+     */
+
+    if (port->engine != NULL && nxt_atomic_load(&port->use_count) != 0
+        && queued)
+    {
+        if (port->engine == task->thread->engine) {
+            nxt_port_inc_use(port);
+
+            nxt_work_queue_add(&port->engine->fast_work_queue,
+                               nxt_port_release_work_handler,
+                               &port->engine->task, port, NULL);
+
+        } else if (nxt_port_post(task, port, nxt_port_close_post_handler, NULL)
+                   != NXT_OK)
+        {
+            nxt_port_inc_use(port);
+        }
+    }
+
+    /*
+     * Nothing sends what waits here: not the removed event, and not a retry
+     * timer.  A forked child does not drop them here.
+     */
+
+    if (gone) {
+        nxt_port_drop_waiting(task, port);
+    }
+
+    /* The port can be released with its last static message. */
+
+    nxt_port_queue_unmap(port);
+
+    nxt_port_release_reserved_msgs(task, port);
+}
+
+
+static void
+nxt_port_queue_unmap(nxt_port_t *port)
+{
+    size_t  size;
+
     if (port->queue != NULL) {
-        size = (port->id == (nxt_port_id_t) -1) ? sizeof(nxt_app_queue_t)
+        size = (port->id == NXT_SHARED_PORT_ID) ? sizeof(nxt_app_queue_t)
                                                 : sizeof(nxt_port_queue_t);
         nxt_mem_munmap(port->queue, size);
 
@@ -236,6 +355,23 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
 
     port->app = NULL;
 
+    /* Still open if nxt_router_app_restart_handler() replaced it. */
+
+    if (port->id == NXT_SHARED_PORT_ID && port->pair[1] != -1) {
+        nxt_port_close(task, port);
+    }
+
+    /* Left by nxt_port_close() for the engines that held the port. */
+
+    if (port->main_app_port != NULL) {
+
+        if (port->pair[0] != -1) {
+            (void) nxt_port_fd_close(task, port, &port->pair[0]);
+        }
+
+        nxt_port_queue_unmap(port);
+    }
+
     /*
      * port->socket is embedded in the port, so it dies with the memory pool
      * released at the end of this function.  A change queued for it is held
@@ -247,8 +383,8 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
      *
      * Unlike a connection, a port has no close handler to defer its own
      * teardown behind the next poll (nxt_conn_close_handler() does that with
-     * a zero timer), and it never deletes its event from the engine.  So the
-     * pending change is dropped instead.
+     * a zero timer).  nxt_port_fd_close() removes the event at once or drops
+     * its pending changes.  What is left pending is dropped here.
      *
      * A port with an engine is released on that engine's thread: the only
      * other path through nxt_port_use() carries the last drop across with a
@@ -312,6 +448,12 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
             nxt_alert(task, "port %p %d:%d was linked to a process without "
                       "a process reference", port, port->pid, port->id);
         }
+    }
+
+    /* See nxt_router_new_port_handler(). */
+
+    if (port->main_app_port != NULL && port->main_app_port != port) {
+        nxt_port_use(task, port->main_app_port, -1);
     }
 
     nxt_mp_release(port->mem_pool);
@@ -472,6 +614,148 @@ nxt_port_send_port(nxt_task_t *task, nxt_port_t *port, nxt_port_t *new_port,
 
 
 /*
+ * The router tells main or a prototype that it could not take the port of a
+ * child, see nxt_port_new_port_refused_handler().  If it cannot be told, the
+ * start ends with an error here.  Returns NXT_ERROR if "msg" is not a NEW_PORT
+ * of main or of a prototype for a start.
+ */
+
+nxt_int_t
+nxt_port_refuse_new_port(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+#if (NXT_USE_CMSG_PID)
+    nxt_buf_t                *b;
+    nxt_port_t               *port;
+    nxt_port_msg_new_port_t  new_port_msg;
+
+    if (msg->port->type != NXT_PROCESS_ROUTER
+        || msg->port_msg.stream == 0
+        || nxt_port_new_port_msg(msg, &new_port_msg) != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    port = nxt_runtime_port_find(task->thread->runtime,
+                                 nxt_recv_msg_cmsg_pid(msg), 0);
+
+    if (nxt_slow_path(port == NULL
+                      || (port->type != NXT_PROCESS_MAIN
+                          && port->type != NXT_PROCESS_PROTOTYPE)))
+    {
+        return NXT_ERROR;
+    }
+
+    /*
+     * A port which the router has closed takes no message.  It can stay in
+     * the runtime for a while.
+     */
+    if (nxt_slow_path(port->pair[1] == -1)) {
+        goto fail;
+    }
+
+    b = nxt_buf_mem_ts_alloc(task, task->thread->engine->mem_pool,
+                             sizeof(new_port_msg.pid));
+    if (nxt_slow_path(b == NULL)) {
+        goto fail;
+    }
+
+    b->mem.free = nxt_cpymem(b->mem.free, &new_port_msg.pid,
+                             sizeof(new_port_msg.pid));
+
+    if (nxt_fast_path(nxt_port_socket_write(task, port,
+                                            NXT_PORT_MSG_NEW_PORT_REFUSED, -1,
+                                            msg->port_msg.stream, 0, b)
+                      == NXT_OK))
+    {
+        return NXT_OK;
+    }
+
+    nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                       b->completion_handler, task, b, b->parent);
+
+fail:
+
+    /*
+     * The child stays, but the start must not wait for ever.  The sender is
+     * checked above, so a forged message does not end it.
+     */
+    nxt_port_rpc_error(task, msg->port, msg->port_msg.stream);
+
+    return NXT_OK;
+#else
+    return NXT_ERROR;
+#endif
+}
+
+
+/*
+ * The router has lost a descriptor that a worker sends only once: a segment of
+ * shared memory, or the port of a thread.  The worker does not know it.  Its
+ * later responses in the segment would fail, or the thread would get no
+ * requests, until the worker exits.  So the worker gets a graceful QUIT: it
+ * ends its requests and exits, and the router starts a new one when it needs
+ * it, as after "limits": {"requests"}.
+ */
+
+void
+nxt_port_replace_sender(nxt_task_t *task, nxt_port_recv_msg_t *msg)
+{
+#if (NXT_USE_CMSG_PID)
+    nxt_pid_t   pid;
+    nxt_port_t  *router_port;
+
+    if (msg->port->type != NXT_PROCESS_ROUTER) {
+        return;
+    }
+
+    pid = nxt_recv_msg_cmsg_pid(msg);
+    router_port = task->thread->runtime->port_by_type[NXT_PROCESS_ROUTER];
+
+    /* Only the main thread may read rt->ports. */
+
+    if (nxt_slow_path(nxt_port_post(task, router_port,
+                                    nxt_port_replace_handler,
+                                    (void *) (intptr_t) pid)
+                      != NXT_OK))
+    {
+        nxt_alert(task, "process %PI is not replaced: no memory", pid);
+    }
+#endif
+}
+
+
+#if (NXT_USE_CMSG_PID)
+
+static void
+nxt_port_replace_handler(nxt_task_t *task, nxt_port_t *router_port, void *data)
+{
+    nxt_pid_t   pid;
+    nxt_port_t  *port;
+
+    pid = (nxt_pid_t) (intptr_t) data;
+
+    port = nxt_runtime_port_find(task->thread->runtime, pid, 0);
+
+    if (port == NULL
+        || port->type != NXT_PROCESS_APP
+        || port->pair[1] == -1
+        || port->process->replaced)
+    {
+        return;
+    }
+
+    /*
+     * The router asks the worker to quit and gives its capacity slot back
+     * through the drain accounting, so a replacement can start while this
+     * worker finishes the request it has already taken.
+     */
+    nxt_router_app_port_replace(task, port);
+}
+
+#endif
+
+
+/*
  * Copies the body of a NEW_PORT message.  The sender sets the size.  A body
  * shorter than nxt_port_msg_new_port_t is an error: the missing bytes would
  * come from an earlier message in the same buffer.  The sender also sets the
@@ -608,6 +892,7 @@ nxt_port_new_port_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      */
 }
 
+
 void
 nxt_port_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 {
@@ -643,7 +928,11 @@ nxt_port_mmap_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
         goto fail_close;
     }
 
-    nxt_port_incoming_port_mmap(task, process, msg->fd[0]);
+    if (nxt_slow_path(nxt_port_incoming_port_mmap(task, process, msg->fd[0])
+                      == NULL))
+    {
+        nxt_port_replace_sender(task, msg);
+    }
 
     /*
      * Before fail_close: that label is shared with the process == NULL path,
@@ -667,7 +956,6 @@ void
 nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
     nxt_fd_t fd)
 {
-    nxt_buf_t      *b;
     nxt_port_t     *port;
     nxt_process_t  *process;
 
@@ -675,31 +963,56 @@ nxt_port_change_log_file(nxt_task_t *task, nxt_runtime_t *rt, nxt_uint_t slot,
 
     nxt_runtime_process_each(rt, process) {
 
-        if (nxt_pid == process->pid) {
+        /* A new main log must not replace the file of an application. */
+
+        if (nxt_pid == process->pid || process->own_stderr) {
             continue;
         }
 
         port = nxt_process_port_first(process);
 
-        b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
-                              sizeof(nxt_uint_t), 0);
-        if (nxt_slow_path(b == NULL)) {
+        if (port->type == NXT_PROCESS_APP && port->queue == NULL) {
+            /*
+             * An application process that is starting: the queue of its port
+             * comes with its NEW_PORT.  A message written now goes to the
+             * bare socket, with no READ_SOCKET mark, and libunit suspends
+             * it until it reads the mark of a later message.  It then takes
+             * each message on the socket one mark late, so the first request
+             * waits for a shared memory segment that has arrived already.
+             * nxt_main_new_port_handler() sends the files instead.
+             */
             continue;
         }
 
-        b->mem.free = nxt_cpymem(b->mem.free, &slot, sizeof(nxt_uint_t));
-
-        if (nxt_slow_path(nxt_port_socket_write(task, port,
-                                                NXT_PORT_MSG_CHANGE_FILE,
-                                                fd, 0, 0, b) != NXT_OK))
-        {
-            /* Still ours: the port layer takes the buffer only on NXT_OK. */
-
-            nxt_work_queue_add(&task->thread->engine->fast_work_queue,
-                               b->completion_handler, task, b, b->parent);
-        }
+        nxt_port_send_log_file(task, port, slot, fd);
 
     } nxt_runtime_process_loop;
+}
+
+
+void
+nxt_port_send_log_file(nxt_task_t *task, nxt_port_t *port, nxt_uint_t slot,
+    nxt_fd_t fd)
+{
+    nxt_buf_t  *b;
+
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool,
+                          sizeof(nxt_uint_t), 0);
+    if (nxt_slow_path(b == NULL)) {
+        return;
+    }
+
+    b->mem.free = nxt_cpymem(b->mem.free, &slot, sizeof(nxt_uint_t));
+
+    if (nxt_slow_path(nxt_port_socket_write(task, port,
+                                            NXT_PORT_MSG_CHANGE_FILE,
+                                            fd, 0, 0, b) != NXT_OK))
+    {
+        /* Still ours: the port layer takes the buffer only on NXT_OK. */
+
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           b->completion_handler, task, b, b->parent);
+    }
 }
 
 
@@ -828,6 +1141,13 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
 
     pid = process->pid;
 
+    /*
+     * The process has exited, but its structure can stay while a message to
+     * it is queued.  A refusal of its port that comes now has to be answered
+     * with an error, see nxt_port_new_port_refused_handler().
+     */
+    process->announced_stream = 0;
+
     ptype = nxt_process_type(process);
 
     rt = task->thread->runtime;
@@ -843,6 +1163,11 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
 
         port = nxt_process_port_first(p);
 
+        /* A process that has exited, see nxt_port_send_new_port(). */
+        if (port->pair[1] == -1) {
+            continue;
+        }
+
         if (nxt_proc_remove_notify_matrix[ptype][port->type] == 0) {
             continue;
         }
@@ -851,6 +1176,12 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
                                    sizeof(pid));
 
         if (nxt_slow_path(buf == NULL)) {
+            if (process->stream != 0 && port->type == NXT_PROCESS_ROUTER) {
+                (void) nxt_port_socket_write(task, port,
+                                             NXT_PORT_MSG_RPC_ERROR, -1,
+                                             process->stream, 0, NULL);
+            }
+
             continue;
         }
 
@@ -866,6 +1197,12 @@ nxt_port_remove_notify_others(nxt_task_t *task, nxt_process_t *process)
             nxt_work_queue_add(&task->thread->engine->fast_work_queue,
                                buf->completion_handler, task, buf,
                                buf->parent);
+
+            if (process->stream != 0 && port->type == NXT_PROCESS_ROUTER) {
+                (void) nxt_port_socket_write(task, port,
+                                             NXT_PORT_MSG_RPC_ERROR, -1,
+                                             process->stream, 0, NULL);
+            }
         }
 
     } nxt_runtime_process_loop;
@@ -884,24 +1221,29 @@ nxt_port_remove_pid_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     nxt_memcpy(&pid, buf->mem.pos, sizeof(nxt_pid_t));
 
-    nxt_port_remove_pid(task, msg, pid);
+    msg->u.removed_pid = pid;
+
+    nxt_port_remove_pid(task, msg->port, pid);
 }
 
 
-static void
-nxt_port_remove_pid(nxt_task_t *task, nxt_port_recv_msg_t *msg,
-    nxt_pid_t pid)
+/*
+ * "port" is the port the REMOVE_PID came in on.  The router calls this
+ * directly when it has delayed the message, see
+ * nxt_router_remove_pid_handler().
+ */
+
+void
+nxt_port_remove_pid(nxt_task_t *task, nxt_port_t *port, nxt_pid_t pid)
 {
     nxt_runtime_t  *rt;
     nxt_process_t  *process;
-
-    msg->u.removed_pid = pid;
 
     nxt_debug(task, "port remove pid %PI handler", pid);
 
     rt = task->thread->runtime;
 
-    nxt_port_rpc_remove_peer(task, msg->port, pid);
+    nxt_port_rpc_remove_peer(task, port, pid);
 
     /*
      * Referenced even though this only runs on main engines: the constraint
@@ -979,6 +1321,59 @@ nxt_port_post(nxt_task_t *task, nxt_port_t *port,
     nxt_event_engine_post(port->engine, &pw->work);
 
     return NXT_OK;
+}
+
+
+/*
+ * Drops the works of nxt_port_post() that an engine has not run.  Its thread
+ * must have ended, and its port must belong to the engine of the caller.
+ * If the sender counts the works of "handler", "cancel" is called for each of
+ * them that is dropped.
+ */
+
+void
+nxt_port_post_cancel(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_port_post_handler_t handler, nxt_port_post_handler_t cancel)
+{
+    void                *obj, *data;
+    nxt_bool_t          counted;
+    nxt_task_t          *work_task;
+    nxt_port_t          *port;
+    nxt_port_work_t     *pw;
+    nxt_work_handler_t  work_handler;
+
+    /* The queue belongs to the thread that has ended. */
+    nxt_work_queue_thread_adopt(&engine->fast_work_queue);
+
+    for ( ;; ) {
+        work_handler = nxt_locked_work_queue_pop(&engine->locked_work_queue,
+                                                 &work_task, &obj, &data);
+
+        if (work_handler == NULL) {
+            /* The thread has moved these from the locked queue. */
+
+            if (engine->fast_work_queue.head == NULL) {
+                return;
+            }
+
+            work_handler = nxt_work_queue_pop(&engine->fast_work_queue,
+                                              &work_task, &obj, &data);
+        }
+
+        if (work_handler == nxt_port_post_handler) {
+            pw = obj;
+            port = pw->port;
+            counted = (pw->handler == handler);
+
+            nxt_free(pw);
+
+            if (counted) {
+                cancel(task, port, data);
+            }
+
+            nxt_port_use(task, port, -1);
+        }
+    }
 }
 
 

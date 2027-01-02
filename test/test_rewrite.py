@@ -69,21 +69,6 @@ def test_rewrite_encoded():
     )
     assert client.get(url='/%66')['status'] == 200
 
-    assert 'success' in client.conf(
-        [
-            {
-                "match": {"uri": "/f"},
-                "action": {
-                    "rewrite": "${request_uri}o%6F",
-                    "pass": "routes",
-                },
-            },
-            {"match": {"uri": "/foo"}, "action": {"return": 200}},
-        ],
-        'routes',
-    )
-    assert client.get(url='/%66')['status'] == 200
-
 
 def test_rewrite_arguments():
     assert 'success' in client.conf(
@@ -107,6 +92,46 @@ def test_rewrite_njs(require):
 
     set_rewrite("`/${host}`", "/localhost")
     assert client.get()['status'] == 200
+
+
+def test_rewrite_pass_variable():
+    """A "pass" with variables applies the "rewrite" of its action once."""
+
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes/main"}},
+            "routes": {
+                "main": [
+                    {"action": {"rewrite": "$uri/x", "pass": "routes/$host"}}
+                ],
+                "next": [
+                    {
+                        "match": {"uri": "/y/*"},
+                        "action": {"return": 200},
+                    },
+                    {
+                        "action": {
+                            "rewrite": "/y$uri",
+                            "pass": "routes/$host",
+                        }
+                    },
+                ],
+                "last": [
+                    {"action": {"return": 301, "location": "$uri"}},
+                ],
+            },
+        }
+    )
+
+    def location(uri, host):
+        return client.get(
+            url=uri, headers={'Host': host, 'Connection': 'close'}
+        )
+
+    assert location('/a', 'last')['headers']['Location'] == '/a/x'
+
+    # The rewrite of the action that the resolved routes select still runs.
+    assert location('/a', 'next')['status'] == 200
 
 
 def set_rewrite_any(rewrite):

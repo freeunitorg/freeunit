@@ -38,6 +38,11 @@
  *   - a request nobody claimed is still answered at once, and its retraction
  *     really takes the message out of the queue.
  *
+ * Later legs cover the death of the last process.  The last one has the
+ * application already being freed: its count is zero and the free is posted,
+ * so no replacement may start.  The new process of a start that ends then is
+ * told to quit, and the application takes nothing from it.
+ *
  * The request is a hand-built nxt_http_request_t with no protocol.  The
  * unclaimed request has ->header_sent set: nxt_http_request_error() then
  * stops at its own guard and reduces to nxt_http_request_error_handler(),
@@ -58,6 +63,7 @@
 #include <nxt_http.h>
 #include <nxt_port_memory_int.h>
 #include <nxt_router_request.h>
+#include <nxt_unit_response.h>
 #include <nxt_app_queue.h>
 #include <nxt_event_engine.h>
 #include "nxt_tests.h"
@@ -69,6 +75,7 @@ static nxt_app_t  nxt_router_app_timeout_test_app;
 
 static nxt_uint_t  nxt_router_app_timeout_test_completions;
 static nxt_uint_t  nxt_router_app_timeout_test_alerts;
+static nxt_uint_t  nxt_router_app_timeout_test_frees;
 
 
 typedef struct {
@@ -84,6 +91,31 @@ static void
 nxt_router_app_timeout_test_completion(nxt_task_t *task, void *obj, void *data)
 {
     nxt_router_app_timeout_test_completions++;
+}
+
+
+/*
+ * The free of the application, as posted to app->engine.  It only counts:
+ * the application of this test is not allocated.
+ */
+
+static void
+nxt_router_app_timeout_test_free(nxt_task_t *task, void *obj, void *data)
+{
+    nxt_router_app_timeout_test_frees++;
+}
+
+
+/*
+ * A worker engine drops its reference to the application while
+ * nxt_router_app_port_close() or nxt_router_app_port_ready() runs on the
+ * main engine.
+ */
+
+static void
+nxt_router_app_timeout_test_worker_drop(nxt_task_t *task, nxt_app_t *app)
+{
+    nxt_atomic_fetch_add(&app->use_count, -1);
 }
 
 
@@ -242,6 +274,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
     nxt_buf_t                *header, *body;
     nxt_http_request_t       *r;
     nxt_socket_conf_t        *skcf;
+    nxt_router_conf_t        *rtcf;
     nxt_request_rpc_data_t   *req_rpc_data;
     nxt_socket_conf_joint_t  *joint;
 
@@ -255,6 +288,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
     body = nxt_mp_zalloc(mp, sizeof(nxt_buf_t));
     joint = nxt_mp_zalloc(mp, sizeof(nxt_socket_conf_joint_t));
     skcf = nxt_mp_zalloc(mp, sizeof(nxt_socket_conf_t));
+    rtcf = nxt_mp_zalloc(mp, sizeof(nxt_router_conf_t));
 
     if (rpc_port != NULL) {
         req_rpc_data = nxt_router_test_request_rpc_register(task, rpc_port);
@@ -265,7 +299,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
 
     if (nxt_slow_path(r == NULL || req_rpc_data == NULL
                       || header == NULL || body == NULL
-                      || joint == NULL || skcf == NULL))
+                      || joint == NULL || skcf == NULL || rtcf == NULL))
     {
         return NXT_ERROR;
     }
@@ -282,6 +316,7 @@ nxt_router_app_timeout_test_arm(nxt_task_t *task, nxt_event_engine_t *engine,
     r->proto.any = NULL;
 
     if (rpc_port != NULL) {
+        skcf->router_conf = rtcf;
         joint->socket_conf = skcf;
         r->conf = joint;
 
@@ -380,11 +415,103 @@ nxt_router_app_timeout_test_late(nxt_task_t *task, nxt_port_t *port,
 }
 
 
+/*
+ * The headers of a 101 response from the worker for "stream", through the
+ * same dispatch.
+ */
+
+static nxt_int_t
+nxt_router_app_timeout_test_upgrade(nxt_task_t *task, nxt_mp_t *mp,
+    nxt_port_t *port, uint32_t stream, nxt_bool_t last)
+{
+    nxt_buf_t            *b;
+    nxt_unit_response_t  *resp;
+    nxt_port_recv_msg_t  msg;
+
+    b = nxt_buf_mem_alloc(mp, sizeof(nxt_unit_response_t), 0);
+    if (nxt_slow_path(b == NULL)) {
+        return NXT_ERROR;
+    }
+
+    b->completion_handler = nxt_router_app_timeout_test_completion;
+
+    resp = (nxt_unit_response_t *) b->mem.free;
+    nxt_memzero(resp, sizeof(nxt_unit_response_t));
+    resp->status = NXT_HTTP_SWITCHING_PROTOCOLS;
+    b->mem.free += sizeof(nxt_unit_response_t);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port = port;
+    msg.buf = b;
+    msg.size = sizeof(nxt_unit_response_t);
+
+    msg.port_msg.stream = stream;
+    msg.port_msg.pid = nxt_pid;
+    msg.port_msg.type = _NXT_PORT_MSG_DATA;
+    msg.port_msg.last = last;
+
+    nxt_port_rpc_handler(task, &msg);
+
+    return NXT_OK;
+}
+
+
+/*
+ * The reply to a process start: the process of "port" announces itself for
+ * a start of "generation".  Answers the type of the message the router
+ * wrote back to it, -1 for none, or -2 when no socket pair could be made.
+ * The port writes to the socket pair, as in
+ * src/test/nxt_router_start_proto_gone_test.c.
+ */
+
+static nxt_int_t
+nxt_router_app_timeout_test_ready(nxt_task_t *task, nxt_event_engine_t *engine,
+    nxt_app_t *app, nxt_port_t *port, uint32_t generation)
+{
+    ssize_t  n;
+    int      pair[2];
+    uint8_t  block[256];
+
+    if (nxt_slow_path(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0)) {
+        return -2;
+    }
+
+    port->pair[0] = -1;
+    port->pair[1] = -1;
+    port->socket.fd = pair[1];
+    port->socket.task = task;
+    port->socket.log = task->log;
+    port->socket.write_ready = 1;
+    port->socket.write = NXT_EVENT_INACTIVE;
+    port->max_size = 1024;
+
+    nxt_router_test_app_port_ready(task, app, port, generation);
+    nxt_router_app_timeout_test_run_posted(task, engine);
+
+    n = recv(pair[0], block, sizeof(block), MSG_DONTWAIT);
+
+    port->socket.fd = -1;
+
+    nxt_fd_close(pair[0]);
+    nxt_fd_close(pair[1]);
+
+    if (n < (ssize_t) sizeof(nxt_port_msg_t)) {
+        return -1;
+    }
+
+    return ((nxt_port_msg_t *) block)->type;
+}
+
+
 nxt_int_t
 nxt_router_app_timeout_test(nxt_thread_t *thr)
 {
     nxt_mp_t                           *mp, *req_mp;
     nxt_app_t                          *app;
+    nxt_buf_t                          *last;
     nxt_int_t                          ret;
     nxt_task_t                         *task;
     nxt_port_t                         *shared_port, *engine_port;
@@ -394,15 +521,18 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     nxt_app_queue_t                    *queue;
     nxt_event_engine_t                 engine, *saved_engine;
     nxt_router_app_timeout_test_req_t  claimed, unclaimed, skipped, untimed;
-    nxt_router_app_timeout_test_req_t  acked, requeued, taken, lost;
+    nxt_router_app_timeout_test_req_t  acked, upgraded, requeued, taken, lost;
     nxt_port_t                         *dead_port;
     uint32_t                           cookie;
     uint8_t                            rbuf[NXT_APP_QUEUE_MSG_SIZE];
-    nxt_port_t                         *worker_port;
-    nxt_bool_t                         worker_hashed;
-    nxt_atomic_t                       app_use;
-    nxt_uint_t                         n;
+    nxt_port_t                         *worker_port, *freed_port;
+    nxt_port_t                         *ready_port;
+    nxt_bool_t                         worker_hashed, settled;
+    nxt_atomic_t                       app_use, resend_use;
+    nxt_uint_t                         n, live;
+    nxt_int_t                          reply;
     nxt_log_t                          engine_log;
+    nxt_app_joint_t                    joint;
 
     nxt_thread_time_update(thr);
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "router app timeout test started");
@@ -413,6 +543,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     claimed.stream = 0;
     untimed.stream = 0;
     acked.stream = 0;
+    upgraded.stream = 0;
     requeued.stream = 0;
     taken.stream = 0;
     lost.stream = 0;
@@ -554,7 +685,8 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 
     /*
      * The pool the requests live in.  Retained beyond what the legs release,
-     * so nothing frees a request out from under the assertions that follow.
+     * so nothing frees a request out from under the assertions that follow:
+     * one retain for each of the eleven requests that the legs arm.
      */
 
     req_mp = nxt_mp_create(1024, 128, 256, 32);
@@ -562,7 +694,7 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
         goto done;
     }
 
-    for (n = 0; n < 8; n++) {
+    for (n = 0; n < 11; n++) {
         nxt_mp_retain(req_mp);
     }
 
@@ -1076,6 +1208,159 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
     acked.stream = 0;
 
     /*
+     * An upgrade that comes before the acknowledgement is not an answer:
+     * the session belongs to no worker port yet.  The request gets 503 and
+     * no session is counted.  The same holds for an upgrade in the last
+     * message, where the request has left its port already.  The error
+     * response ends with r->last, so it must be back in place, and not
+     * completed yet: the three completions are the two buffers of the
+     * request and the one of the response.  The shared port is its own main
+     * port here, so that a session counted on it is seen below.
+     */
+
+    shared_port->main_app_port = shared_port;
+
+    for (n = 0; n < 2; n++) {
+        if (nxt_slow_path(nxt_router_app_timeout_test_arm(task, &engine,
+                                                          req_mp, app,
+                                                          engine_port, 0,
+                                                          &upgraded)
+                          != NXT_OK))
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: could not arm a request");
+            goto done;
+        }
+
+        if (nxt_slow_path(!nxt_router_app_timeout_test_claim(queue))) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: the worker could not "
+                          "claim the queued message");
+            goto done;
+        }
+
+        last = nxt_buf_sync_alloc(req_mp, NXT_BUF_SYNC_LAST);
+        if (nxt_slow_path(last == NULL)) {
+            goto done;
+        }
+
+        last->completion_handler = nxt_router_app_timeout_test_completion;
+
+        upgraded.r->last = last;
+        upgraded.r->websocket_handshake = 1;
+
+        nxt_router_app_timeout_test_completions = 0;
+        nxt_router_app_timeout_test_alerts = 0;
+
+        if (nxt_slow_path(nxt_router_app_timeout_test_upgrade(&engine.task,
+                                              req_mp, engine_port,
+                                              upgraded.stream, n)
+                          != NXT_OK))
+        {
+            goto done;
+        }
+
+        if (upgraded.r->status != NXT_HTTP_SERVICE_UNAVAILABLE
+            || upgraded.r->req_rpc_data != NULL
+            || upgraded.r->websocket_upgrade
+            || upgraded.r->last != last
+            || upgraded.r->out != NULL
+            || shared_port->active_websockets != 0
+            || app->active_requests != 0
+            || nxt_router_app_timeout_test_completions != 3
+            || nxt_router_app_timeout_test_alerts != 1)
+        {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: an upgrade before the "
+                          "acknowledgement was not refused (last %ui, "
+                          "status %d, %uD sessions, %uA requests, "
+                          "%ui completions, %ui alerts, r->last %p)",
+                          n, (int) upgraded.r->status,
+                          shared_port->active_websockets,
+                          app->active_requests,
+                          nxt_router_app_timeout_test_completions,
+                          nxt_router_app_timeout_test_alerts,
+                          upgraded.r->last);
+            goto done;
+        }
+
+        upgraded.stream = 0;
+    }
+
+    shared_port->main_app_port = NULL;
+
+    /*
+     * After the acknowledgement the same response is accepted, and the worker
+     * port counts the session until the request ends.
+     */
+
+    if (nxt_slow_path(nxt_router_app_timeout_test_arm(task, &engine, req_mp,
+                                                      app, engine_port, 0,
+                                                      &upgraded)
+                      != NXT_OK))
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: could not arm a request");
+        goto done;
+    }
+
+    upgraded.header->next = NULL;
+    upgraded.r->websocket_handshake = 1;
+
+    if (nxt_slow_path(!nxt_router_app_timeout_test_claim(queue))) {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: the worker could not claim "
+                      "the queued message");
+        goto done;
+    }
+
+    nxt_router_app_timeout_test_alerts = 0;
+
+    nxt_router_app_timeout_test_late(task, engine_port, upgraded.stream,
+                                     _NXT_PORT_MSG_REQ_HEADERS_ACK, 0);
+
+    if (nxt_slow_path(nxt_router_app_timeout_test_upgrade(&engine.task,
+                                              req_mp, engine_port,
+                                              upgraded.stream, 0)
+                      != NXT_OK))
+    {
+        goto done;
+    }
+
+    if (upgraded.r->status != NXT_HTTP_SWITCHING_PROTOCOLS
+        || upgraded.r->req_rpc_data == NULL
+        || !upgraded.r->websocket_upgrade
+        || worker_port->active_websockets != 1
+        || worker_port->active_requests != 0
+        || nxt_router_app_timeout_test_alerts != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: an upgrade after the "
+                      "acknowledgement was not accepted (status %d, "
+                      "%uD sessions, %uD requests, %ui alerts)",
+                      (int) upgraded.r->status,
+                      worker_port->active_websockets,
+                      worker_port->active_requests,
+                      nxt_router_app_timeout_test_alerts);
+        goto done;
+    }
+
+    nxt_router_app_timeout_test_late(task, engine_port, upgraded.stream,
+                                     _NXT_PORT_MSG_RPC_ERROR, 1);
+
+    if (upgraded.r->req_rpc_data != NULL
+        || worker_port->active_websockets != 0)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: the end of an upgraded "
+                      "request left %uD sessions on the worker port",
+                      worker_port->active_websockets);
+        goto done;
+    }
+
+    upgraded.stream = 0;
+
+    /*
      * Leg 7: "timeout": 0, and the last process died before it claimed the
      * request: the router retracted it, and it waits in app->requeue_req
      * for a new process (nxt_router_app_requeue_handler()).  That is a wait
@@ -1293,12 +1578,44 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
         goto done;
     }
 
+    resend_use = app->use_count;
+
     nxt_router_test_app_resend_post(task, app);
+
+    /*
+     * Posted and not yet sent: the request is in neither list, so the idle
+     * timer counts it in resend_pending, which holds the application.
+     */
+
+    if (app->resend_pending != 1 || lost.r->requeue_work.data != app
+        || app->use_count != resend_use + 1)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: a posted resend is not "
+                      "counted (resend_pending %uD, counted %d, use %uD; "
+                      "expected 1, 1, %uD)",
+                      (uint32_t) app->resend_pending,
+                      lost.r->requeue_work.data == app,
+                      (uint32_t) app->use_count, (uint32_t) resend_use + 1);
+        goto done;
+    }
 
     app->pending_processes = 0;
     nxt_router_test_app_starts = 0;
 
     nxt_router_app_timeout_test_run_posted(task, &engine);
+
+    if (app->resend_pending != 0 || lost.r->resend_app != NULL
+        || app->use_count != resend_use)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: a resend that parked the "
+                      "request is still counted (resend_pending %uD, use "
+                      "%uD; expected 0, %uD)",
+                      (uint32_t) app->resend_pending,
+                      (uint32_t) app->use_count, (uint32_t) resend_use);
+        goto done;
+    }
 
     if (lost.r->status != 0 || lost.r->req_rpc_data == NULL
         || !nxt_router_app_timeout_test_linked(&app->ack_waiting_req, lost.r)
@@ -1313,6 +1630,32 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
                                              &app->ack_waiting_req, lost.r),
                       (uint32_t) app->pending_processes,
                       nxt_router_test_app_starts);
+        goto done;
+    }
+
+    /*
+     * A worker takes the request, then a restart posts it again.  It waits
+     * for the acknowledgement and is not sent a second time.
+     */
+
+    (void) nxt_router_app_timeout_test_claim(queue);
+    (void) nxt_router_app_timeout_test_claim(queue);
+
+    nxt_queue_remove(&lost.r->app_link);
+    nxt_queue_insert_tail(&app->requeue_req, &lost.r->app_link);
+
+    nxt_router_test_app_resend_post(task, app);
+    nxt_router_app_timeout_test_run_posted(task, &engine);
+
+    if (!nxt_router_app_timeout_test_linked(&app->ack_waiting_req, lost.r)
+        || nxt_app_queue_depth(queue) != 0 || app->use_count != resend_use)
+    {
+        nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                      "router app timeout test: a request that a worker took "
+                      "was sent again (parked %d, queued %uD)",
+                      (int) nxt_router_app_timeout_test_linked(
+                                             &app->ack_waiting_req, lost.r),
+                      nxt_app_queue_depth(queue));
         goto done;
     }
 
@@ -1335,6 +1678,351 @@ nxt_router_app_timeout_test(nxt_thread_t *thr)
 
     while (nxt_app_queue_recv(queue, rbuf, &cookie) >= 0) {
         /* The message of the request that was answered. */
+    }
+
+    /*
+     * The last process exits after the application lost its last reference:
+     * the free is posted and has not run yet.  The application keeps a spare
+     * process, so it would want a replacement, but the start would take a
+     * reference from zero and its release would free the application before
+     * the posted free does.  Nothing may start, and the count stays at zero.
+     *
+     * The second pass is the same exit with a live application (count 2):
+     * one replacement starts, and the handler gives back the reference it
+     * took, so the count is 2 again.  A return that skips the release fails
+     * it with "use 3".
+     */
+
+    for (live = 0; live < 2; live++) {
+        freed_port = nxt_port_new(task, 0, nxt_pid + 2, NXT_PROCESS_APP);
+        if (nxt_slow_path(freed_port == NULL)) {
+            goto done;
+        }
+
+        freed_port->pair[0] = -1;
+        freed_port->pair[1] = -1;
+        freed_port->socket.fd = -1;
+        freed_port->app = app;
+        freed_port->main_app_port = freed_port;
+
+        if (nxt_slow_path(nxt_port_hash_add(&app->port_hash, freed_port)
+                          != NXT_OK))
+        {
+            freed_port->app = NULL;
+            nxt_port_use(task, freed_port, -1);
+            goto done;
+        }
+
+        app->port_hash_count++;
+        app->processes = 1;
+        app->pending_processes = 0;
+        app->spare_processes = 1;
+
+        app_use = app->use_count;
+        app->use_count = live ? 2 : 0;
+
+        nxt_router_test_app_starts = 0;
+
+        nxt_router_test_app_port_close(task, freed_port);
+        nxt_router_app_timeout_test_run_posted(task, &engine);
+
+        settled = (nxt_router_test_app_starts == live
+                   && app->use_count == (live ? 2 : 0)
+                   && app->pending_processes == live
+                   && app->processes == 0);
+
+        if (!settled) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: the last process of %s "
+                          "exited, and %ui processes started (use %uD, "
+                          "pending %uD, processes %uD)",
+                          live ? "a live application"
+                               : "an application being freed",
+                          nxt_router_test_app_starts,
+                          (uint32_t) app->use_count,
+                          (uint32_t) app->pending_processes,
+                          (uint32_t) app->processes);
+        }
+
+        app->use_count = app_use;
+        app->pending_processes = 0;
+        app->spare_processes = 0;
+
+        freed_port->app = NULL;
+        nxt_port_use(task, freed_port, -1);
+
+        if (!settled) {
+            goto done;
+        }
+    }
+
+    /*
+     * The handler's own release is the last one.  It must post the free to
+     * app->engine, also on that engine, and not free the application
+     * inline: the handler runs inside the port loop of
+     * nxt_process_close_ports(), and an inline free releases the ports in
+     * app->port_hash, which can include the next port of that loop.
+     *
+     * n == 0: the application has one reference, a worker engine's, and the
+     *         worker drops it while the handler holds its own;
+     * n == 1: the exiting process is detached, and its reference is the
+     *         last one.
+     *
+     * Here the posted free only counts.  An inline nxt_router_free_app()
+     * destroys this test's application, which is not allocated, so the
+     * test crashes.
+     */
+
+    nxt_memzero(&joint, sizeof(nxt_app_joint_t));
+
+    joint.use_count = 1;
+    joint.app = app;
+    joint.free_app_work.handler = nxt_router_app_timeout_test_free;
+    joint.free_app_work.task = task;
+    joint.free_app_work.obj = &joint;
+
+    app->joint = &joint;
+    app->engine = &engine;
+
+    for (n = 0; n < 2; n++) {
+        freed_port = nxt_port_new(task, 0, nxt_pid + 2, NXT_PROCESS_APP);
+        if (nxt_slow_path(freed_port == NULL)) {
+            goto done;
+        }
+
+        freed_port->pair[0] = -1;
+        freed_port->pair[1] = -1;
+        freed_port->socket.fd = -1;
+        freed_port->app = app;
+        freed_port->main_app_port = freed_port;
+
+        if (nxt_slow_path(nxt_port_hash_add(&app->port_hash, freed_port)
+                          != NXT_OK))
+        {
+            freed_port->app = NULL;
+            nxt_port_use(task, freed_port, -1);
+            goto done;
+        }
+
+        app->port_hash_count++;
+        app->processes = 1;
+        app->pending_processes = 0;
+        app->spare_processes = 0;
+
+        if (n == 1) {
+            freed_port->detached = 1;
+            freed_port->detached_app = 1;
+            app->detached_processes = 1;
+        }
+
+        app_use = app->use_count;
+        app->use_count = 1;
+
+        nxt_router_test_app_port_close_hook_set(
+            (n == 0) ? nxt_router_app_timeout_test_worker_drop : NULL);
+
+        nxt_router_app_timeout_test_frees = 0;
+        nxt_router_test_app_starts = 0;
+
+        nxt_router_test_app_port_close(task, freed_port);
+
+        nxt_router_test_app_port_close_hook_set(NULL);
+
+        nxt_router_app_timeout_test_run_posted(task, &engine);
+
+        settled = (nxt_router_app_timeout_test_frees == 1
+                   && app->use_count == 0
+                   && app->detached_processes == 0
+                   && nxt_router_test_app_starts == 0);
+
+        if (!settled) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: the handler released the "
+                          "last reference of an application (%s), and the "
+                          "posted free ran %ui times (use %uD, detached %uD, "
+                          "starts %ui)",
+                          (n == 0) ? "a worker dropped its own"
+                                   : "a detached process",
+                          nxt_router_app_timeout_test_frees,
+                          (uint32_t) app->use_count,
+                          (uint32_t) app->detached_processes,
+                          nxt_router_test_app_starts);
+        }
+
+        app->use_count = app_use;
+        app->processes = 0;
+        app->detached_processes = 0;
+
+        freed_port->app = NULL;
+        nxt_port_use(task, freed_port, -1);
+
+        if (!settled) {
+            goto done;
+        }
+    }
+
+    app->engine = NULL;
+    app->joint = NULL;
+
+    /*
+     * A process announces itself for a start after the application lost its
+     * last reference, with the free posted and not run yet.  The start's
+     * registration holds the joint, not the application, so the router
+     * finds the application with a count of zero.  It must take no
+     * reference from zero and nothing from the process: no replacement for
+     * a worker of an earlier generation, no adoption of a worker or of a
+     * prototype of this one.  The process is told to quit.
+     *
+     * n == 0: a worker of an earlier generation, whose replacement would
+     *         take a reference and release it;
+     * n == 1: a worker of this generation, which would be adopted and
+     *         put in app->port_hash;
+     * n == 2: a prototype of this generation, which would become
+     *         app->proto_port;
+     * n == 3: the worker of n == 0 while the application still has a
+     *         reference: the replacement starts, the process quits, and
+     *         the reference taken for the reply is released once;
+     * n == 4: the worker of n == 1 with a reference: it is acknowledged
+     *         and put in app->port_hash, and the reference taken for the
+     *         reply is released once;
+     * n == 5: the prototype of n == 2 with a reference: it becomes
+     *         app->proto_port and gets no message, and the reference
+     *         taken for the reply is released once;
+     * n == 6: the prototype of n == 5 with one reference, a worker
+     *         engine's, which the worker drops while the handler holds its
+     *         own.  The handler's release is the last one and must post
+     *         the free to app->engine, as the close handler's does.  Here
+     *         the posted free only counts; an inline nxt_router_free_app()
+     *         destroys this test's application, which is not allocated,
+     *         and the test crashes.
+     */
+
+    nxt_memzero(&joint, sizeof(nxt_app_joint_t));
+
+    joint.use_count = 1;
+    joint.app = app;
+    joint.free_app_work.handler = nxt_router_app_timeout_test_free;
+    joint.free_app_work.task = task;
+    joint.free_app_work.obj = &joint;
+
+    app->joint = &joint;
+    app->generation = 1;
+    app->proto_port_requests = 0;
+
+    app_use = app->use_count;
+
+    for (n = 0; n < 7; n++) {
+        ready_port = nxt_port_new(task, 0, nxt_pid + 3 + n,
+                                  (n == 2 || n >= 5) ? NXT_PROCESS_PROTOTYPE
+                                                     : NXT_PROCESS_APP);
+        if (nxt_slow_path(ready_port == NULL)) {
+            break;
+        }
+
+        app->use_count = (n == 6) ? 1 : (n >= 3) ? 2 : 0;
+        app->processes = 0;
+        app->pending_processes = 1;
+        app->spare_processes = 1;
+
+        if (n == 6) {
+            app->engine = &engine;
+            nxt_router_test_app_port_ready_hook_set(
+                                      nxt_router_app_timeout_test_worker_drop);
+        }
+
+        nxt_router_app_timeout_test_frees = 0;
+        nxt_router_test_app_starts = 0;
+
+        reply = nxt_router_app_timeout_test_ready(task, &engine, app,
+                                         ready_port,
+                                         (n == 0 || n == 3) ? 0 : 1);
+
+        nxt_router_test_app_port_ready_hook_set(NULL);
+        app->engine = NULL;
+
+        settled = (nxt_router_test_app_starts == (nxt_uint_t) (n == 3)
+                   && app->use_count == ((n == 6) ? 0 : (n >= 3) ? 2 : 0)
+                   && nxt_router_app_timeout_test_frees
+                      == (nxt_uint_t) (n == 6)
+                   && joint.use_count == 1);
+
+        if (n == 4) {
+            settled = (settled
+                       && reply == _NXT_PORT_MSG_PORT_ACK
+                       && ready_port->app == app
+                       && app->proto_port == NULL
+                       && app->port_hash_count == 1
+                       && app->processes == 1);
+
+        } else if (n >= 5) {
+            settled = (settled
+                       && reply == -1
+                       && ready_port->app == app
+                       && app->proto_port == ready_port
+                       && app->port_hash_count == 0
+                       && app->processes == 0);
+
+        } else {
+            settled = (settled
+                       && reply == _NXT_PORT_MSG_QUIT
+                       && ready_port->app == NULL
+                       && app->proto_port == NULL
+                       && app->port_hash_count == 0
+                       && app->processes == 0);
+        }
+
+        if (!settled) {
+            nxt_log_error(NXT_LOG_NOTICE, thr->log,
+                          "router app timeout test: a process announced "
+                          "itself (case %ui) for an application with %s "
+                          "reference: reply %d, %ui processes started "
+                          "(use %uD, joint %uD, frees %ui, adopted %d, "
+                          "prototype %d, hashed %uD, processes %uD)",
+                          n, (n >= 3) ? "a" : "no", (int) reply,
+                          nxt_router_test_app_starts,
+                          (uint32_t) app->use_count, joint.use_count,
+                          nxt_router_app_timeout_test_frees,
+                          (int) (ready_port->app != NULL),
+                          (int) (app->proto_port != NULL),
+                          (uint32_t) app->port_hash_count,
+                          (uint32_t) app->processes);
+        }
+
+        /*
+         * Undo an adoption: the one that cases 4 and 5 expect, or the one
+         * that a router without the check makes.
+         */
+
+        if (ready_port->app != NULL) {
+            if (app->proto_port == ready_port) {
+                app->proto_port = NULL;
+                nxt_port_use(task, ready_port, -1);
+
+            } else {
+                (void) nxt_port_hash_remove(&app->port_hash, ready_port);
+                app->port_hash_count = 0;
+            }
+
+            ready_port->app = NULL;
+        }
+
+        nxt_port_use(task, ready_port, -1);
+        ready_port = NULL;
+
+        if (!settled) {
+            break;
+        }
+    }
+
+    app->use_count = app_use;
+    app->pending_processes = 0;
+    app->spare_processes = 0;
+    app->processes = 0;
+    app->generation = 0;
+    app->joint = NULL;
+
+    if (n != 7) {
+        goto done;
     }
 
     nxt_router_app_timeout_test_tick(task, &engine, 2 * NXT_APP_ACK_TIMEOUT);
@@ -1363,6 +2051,9 @@ done:
     }
 
     if (shared_port != NULL) {
+        /* The upgrade leg makes it its own main port, and can fail then. */
+        shared_port->main_app_port = NULL;
+
         nxt_port_use(task, shared_port, -1);
     }
 
@@ -1378,6 +2069,10 @@ done:
 
         if (acked.stream != 0) {
             nxt_port_rpc_cancel(task, engine_port, acked.stream);
+        }
+
+        if (upgraded.stream != 0) {
+            nxt_port_rpc_cancel(task, engine_port, upgraded.stream);
         }
 
         if (requeued.stream != 0) {

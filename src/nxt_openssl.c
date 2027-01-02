@@ -158,6 +158,8 @@ const nxt_tls_lib_t  nxt_openssl_lib = {
 
     .server_init = nxt_openssl_server_init,
     .server_free = nxt_openssl_server_free,
+
+    .conn_init = nxt_openssl_conn_init,
 };
 
 
@@ -368,8 +370,6 @@ nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
     }
 
     if (last) {
-        conf->conn_init = nxt_openssl_conn_init;
-
         if (bundle->next != NULL) {
             SSL_CTX_set_tlsext_servername_callback(ctx, nxt_openssl_servername);
         }
@@ -827,6 +827,9 @@ nxt_tls_ticket_key_callback(SSL *s, unsigned char *name, unsigned char *iv,
 static void
 nxt_ssl_session_cache(SSL_CTX *ctx, size_t cache_size, time_t timeout)
 {
+    /* Session tickets have this timeout too, also without the cache. */
+    SSL_CTX_set_timeout(ctx, (long) timeout);
+
     if (cache_size == 0) {
         SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
         return;
@@ -835,8 +838,6 @@ nxt_ssl_session_cache(SSL_CTX *ctx, size_t cache_size, time_t timeout)
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
 
     SSL_CTX_sess_set_cache_size(ctx, cache_size);
-
-    SSL_CTX_set_timeout(ctx, (long) timeout);
 }
 
 

@@ -25,6 +25,12 @@ nxt_aix_event_conn_io_send_file(nxt_event_conn_t *c, nxt_buf_t *b, size_t limit)
     struct sf_parms         sfp;
     nxt_sendbuf_coalesce_t  sb;
 
+    /*
+     * nxt_sendbuf_mem_coalesce() ORs into sb.last, so every member
+     * starts zeroed rather than only the ones set below.
+     */
+    nxt_memzero(&sb, sizeof(nxt_sendbuf_coalesce_t));
+
     sb.buf = b;
     sb.iobuf = hd;
     sb.nmax = NXT_IOBUF_MAX;

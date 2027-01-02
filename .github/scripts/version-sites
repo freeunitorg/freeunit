@@ -81,14 +81,20 @@ tools/unitctl/CHANGELOG.md	changelog-md
 SECURITY.md	security-md
 CHANGES	changes	docs/changes.xml
 
-# Pin "rust": the Rust toolchain of the Docker images.  The 29 generated
-# Dockerfiles take it from the template.  The builder images are tagged
-# with it, and the files below name those tags or install the same Rust.
-pkg/docker/template.Dockerfile	pin-source	rust	RUST_VERSION=
-pkg/docker/Dockerfile.builder-trixie	pin	rust	--default-toolchain[ ]
-pkg/docker/Dockerfile.builder-php8.5	pin	rust	--default-toolchain[ ]
+# Pin "rust": the Rust release of rust-toolchain.toml.  The 29 generated
+# Dockerfiles get it through "make dockerfiles".  The builder images are
+# tagged with it, and the files below name those tags or install the same
+# Rust.
+# tools/bump-rust.sh edits the "pin" rows.
+rust-toolchain.toml	pin-source	rust	channel = "
+pkg/community/CENTOS.ALMALINUX.md	pin	rust	official builds use Rust[ ]
+pkg/docker/Dockerfile.builder-trixie	pin	rust	ARG RUST_VERSION=
+pkg/docker/Dockerfile.builder-php8.5	pin	rust	ARG RUST_VERSION=
+pkg/docker/local/Dockerfile.minimal	pin	rust	ARG RUST_VERSION=
 pkg/docker/local/Dockerfile.minimal	pin	rust	freeunit-builder:[a-z0-9.]+-rust
+pkg/docker/local/Dockerfile.php-8.5	pin	rust	ARG RUST_VERSION=
 pkg/docker/local/Dockerfile.php-8.5	pin	rust	freeunit-builder:[a-z0-9.]+-rust
+pkg/docker/local/Dockerfile.wasm	pin	rust	ARG RUST_VERSION=
 pkg/docker/local/Dockerfile.wasm	pin	rust	freeunit-builder:[a-z0-9.]+-rust
 pkg/docker/build-local.sh	pin	rust	freeunit-builder:[a-z0-9.]+-rust
 pkg/docker/README.md	pin	rust	freeunit-builder:[a-z0-9.]+-rust

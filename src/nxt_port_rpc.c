@@ -69,6 +69,18 @@ nxt_port_rpc_test_set_stream_ident(uint32_t stream)
 }
 
 
+/*
+ * The current stream identifier.  The unshare test uses it to see whether a
+ * write from a forked child reaches this process.
+ */
+
+uint32_t
+nxt_port_rpc_test_stream_ident(void)
+{
+    return *nxt_stream_ident;
+}
+
+
 static nxt_bool_t
 nxt_port_rpc_test_should_fail(nxt_uint_t *failures)
 {
@@ -102,6 +114,36 @@ nxt_port_rpc_init(void)
 
     nxt_stream_ident = p;
     *nxt_stream_ident = 1;
+
+    return NXT_OK;
+}
+
+
+/*
+ * Give this process and its children a private copy of the stream counter.
+ * The shared one numbers the requests of the router.  A prototype and its
+ * workers need numbers that are unique only on their own ports.
+ */
+
+nxt_int_t
+nxt_port_rpc_unshare(void)
+{
+    void      *p;
+    uint32_t  stream;
+
+    stream = *nxt_stream_ident;
+
+    /* MAP_FIXED replaces the shared page with the private one. */
+
+    p = nxt_mem_mmap((void *) nxt_stream_ident, sizeof(*nxt_stream_ident),
+                     PROT_READ | PROT_WRITE,
+                     MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+
+    if (nxt_slow_path(p == MAP_FAILED)) {
+        return NXT_ERROR;
+    }
+
+    *nxt_stream_ident = stream;
 
     return NXT_OK;
 }
@@ -438,6 +480,14 @@ nxt_port_rpc_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     last = msg->port_msg.last;
     type = msg->port_msg.type;
 
+    /*
+     * The request goes on after a REQ_HEADERS_ACK, and it uses the data of
+     * the registration.  So this message never ends the registration.
+     */
+    if (type == _NXT_PORT_MSG_REQ_HEADERS_ACK) {
+        last = 0;
+    }
+
     nxt_port_rpc_lhq_stream(&lhq, &stream);
     lhq.pool = port->mem_pool;
 
@@ -623,6 +673,9 @@ nxt_port_rpc_error_msg(nxt_task_t *task, nxt_port_t *port, uint32_t stream)
 {
     nxt_port_recv_msg_t  msg;
 
+    /* A handler can read any field: the reply port, too. */
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
     msg.fd[0] = -1;
     msg.fd[1] = -1;
     msg.buf = &nxt_port_close_dummy_buf;
@@ -631,12 +684,6 @@ nxt_port_rpc_error_msg(nxt_task_t *task, nxt_port_t *port, uint32_t stream)
     msg.port_msg.pid = nxt_pid;
     msg.port_msg.type = _NXT_PORT_MSG_RPC_ERROR;
     msg.port_msg.last = 1;
-    msg.port_msg.mmap = 0;
-    msg.port_msg.nf = 0;
-    msg.port_msg.mf = 0;
-    msg.size = 0;
-    msg.cancelled = 0;
-    msg.u.data = NULL;
 
     nxt_port_rpc_handler(task, &msg);
 }

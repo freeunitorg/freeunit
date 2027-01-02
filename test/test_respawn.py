@@ -27,8 +27,8 @@ def setup_method_fixture(temp_dir):
 
 def pid_by_name(name, ppid):
     output = subprocess.check_output(['ps', 'ax', '-O', 'ppid']).decode()
-    m = re.search(fr'\s*(\d+)\s*{ppid}.*{name}', output)
-    return None if m is None else m.group(1)
+    pids = find_proc(name, ppid, output)
+    return pids[0] if pids else None
 
 
 def kill_pids(*pids):
@@ -48,7 +48,11 @@ def wait_for_process(process, unit_pid):
 
 
 def find_proc(name, ppid, ps_output):
-    return re.findall(fr'{ppid}.*{name}', ps_output)
+    # The line starts with the PID and the PPID.  Match both as whole numbers:
+    # a short PPID, as in a new container, is also a part of other PIDs.
+    return re.findall(
+        fr'^\s*(\d+)\s+{ppid}\s.*{name}', ps_output, re.MULTILINE
+    )
 
 
 def smoke_test(unit_pid):

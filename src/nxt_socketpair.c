@@ -177,7 +177,13 @@ nxt_socketpair_send_ex(nxt_fd_event_t *ev, nxt_fd_t *fd, nxt_iobuf_t *iob,
 #endif
 
         if (nxt_fast_path(err == 0)) {
-            n = nxt_sendmsg(ev->fd, iob, niob, &oob, 0);
+            /*
+             * MSG_DONTWAIT, not only O_NONBLOCK: the processes that hold the
+             * socket share its file status flags, and libunit clears
+             * O_NONBLOCK in them.  A send here must not wait: it would stop
+             * the event loop.
+             */
+            n = nxt_sendmsg(ev->fd, iob, niob, &oob, MSG_DONTWAIT);
 
             err = (n == -1) ? nxt_socket_errno : 0;
         }

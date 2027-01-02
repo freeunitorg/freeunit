@@ -157,18 +157,19 @@ def get(target):
                                            'Connection': 'close'})
 
 
-@pytest.mark.parametrize('target', ['/lower', '/upper', '/mixed', '/ows'])
-def test_proxy_te_chunked(target):
-    resp = get(target)
+def test_proxy_te_chunked():
+    for target in ['/lower', '/upper', '/mixed', '/ows']:
+        resp = get(target)
 
-    assert resp['status'] == 200, 'status'
-    assert resp['body'] == BODY, 'chunked body decoded'
-    assert 'Content-Length' not in resp['headers'], 'no Content-Length'
+        assert resp['status'] == 200, f'{target}: status'
+        assert resp['body'] == BODY, f'{target}: chunked body decoded'
+        assert (
+            'Content-Length' not in resp['headers']
+        ), f'{target}: no Content-Length'
 
 
-@pytest.mark.parametrize(
-    'target',
-    [
+def test_proxy_te_bad_gateway():
+    for target in [
         '/mixed-cl',
         '/lower-cl',
         '/gzip-chunked',
@@ -179,13 +180,13 @@ def test_proxy_te_chunked(target):
         '/chunked-param',
         '/empty',
         '/identity',
-    ],
-)
-def test_proxy_te_bad_gateway(target):
-    resp = get(target)
+    ]:
+        resp = get(target)
 
-    assert resp['status'] == 502, 'status'
-    assert 'hello' not in resp['body'], 'upstream body not relayed'
+        assert resp['status'] == 502, f'{target}: status'
+        assert (
+            'hello' not in resp['body']
+        ), f'{target}: upstream body not relayed'
 
 
 def pipeline(method, target):

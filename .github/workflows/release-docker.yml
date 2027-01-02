@@ -232,7 +232,8 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           PLATFORM: ${{ matrix.arch.platform }}
         run: |
-          base_ref=$(awk '/^FROM /{print $2; exit}' "pkg/docker/Dockerfile.${VARIANT}")
+          # The last FROM; the first one is the Rust stage.
+          base_ref=$(awk '/^FROM /{ref=$2} END{print ref}' "pkg/docker/Dockerfile.${VARIANT}")
           # A first component with a "." or ":" is a registry host, as in
           # ghcr.io/freeunitorg/php-nts (the NTS PHP base, "nts_base" in
           # pkg/eol.json).  The other names are Docker Hub names.
@@ -394,6 +395,15 @@ jobs:
               "${REPO}:${VERSION}-${VARIANT}-amd64" \
               "${REPO}:${VERSION}-${VARIANT}-arm64"
             docker buildx imagetools inspect "${REPO}:${VERSION}-${VARIANT}"
+          done
+
+          # Check both published indexes before removing the per-arch tags.
+          for REPO in "${GHCR_REPO}" "${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}"; do
+            image="${REPO}:${VERSION}-${VARIANT}"
+            docker buildx imagetools inspect --format '{{json .SBOM}}' "${image}" |
+              jq -e 'all(.["linux/amd64", "linux/arm64"].SPDX.packages;
+                type == "array" and length > 0)' ||
+              { echo "::error::Missing or unreadable SPDX package list for ${image}"; exit 1; }
           done
 
   # ---------------------------------------------------------------------------

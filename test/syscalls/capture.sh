@@ -84,6 +84,27 @@ echo 'syscall drift canary' > "$WORK/share/index.txt"
 chmod 711 "$WORK"
 chmod -R a+rX "$WORK/share"
 
+# One stub language module, test/discovery_module.c, so that discovery forks
+# its per-module child (pipe2, fork or clone, poll, wait4) as it does on any
+# real install.  With an empty modules directory that path never runs and
+# its syscalls are missing from the trace.  The stub only registers itself:
+# no application is started from it (README.md).  It is built with the
+# compiler and the flags of the build, as test/test_discovery.py does.
+[ -f build/Makefile ] || die "no build/Makefile: run from a built source tree"
+
+mk_var() {
+    sed -n "s/^$1[ \t]*=//p" build/Makefile | sed 's/\$(EXTRA_CFLAGS)//'
+}
+
+echo '#define TEST_VERSION "1.0"' > "$WORK/version.h"
+
+# shellcheck disable=SC2046
+$(mk_var CC) -shared -fPIC \
+    $(mk_var CFLAGS | sed 's/-Werror//') $(mk_var NXT_INCS) \
+    -include "$WORK/version.h" -o "$WORK/modules/stub.unit.so" \
+    test/discovery_module.c \
+    || die "could not build the stub module"
+
 SOCK=$WORK/control.sock
 TRACE=$WORK/trace.log
 
@@ -208,6 +229,11 @@ STRACE_PID=
 }
 
 [ -s "$TRACE" ] || die "strace produced an empty trace"
+
+# Without this the trace would be short of the discovery path and still
+# compare clean against a baseline that lacks it.
+grep -q 'module: python 1\.0 ' "$WORK/unit.log" \
+    || die "discovery did not register the stub module"
 
 # Two shapes carry a syscall name: a normal entry line, and the resumption of
 # a call that was interrupted by another thread's output.

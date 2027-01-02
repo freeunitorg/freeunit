@@ -15,6 +15,10 @@
 #include "nxt_jni_HeadersEnumeration.h"
 
 
+static jlong nxt_java_Headers_next(nxt_unit_field_t *f, jlong size, jlong ipos,
+    jlong pos);
+
+
 static jclass     nxt_java_HeadersEnumeration_class;
 static jmethodID  nxt_java_HeadersEnumeration_ctor;
 
@@ -88,32 +92,7 @@ static jlong JNICALL
 nxt_java_HeadersEnumeration_nextElementPos(JNIEnv *env, jclass cls,
     jlong headers_ptr, jlong size, jlong ipos, jlong pos)
 {
-    nxt_unit_field_t  *f, *init_field;
-
-    f = nxt_jlong2ptr(headers_ptr);
-
-    init_field = f + ipos;
-
-    if (pos >= size) {
-        return size;
-    }
-
-    f += pos;
-
-    if (f->hash != init_field->hash
-        || f->name_length != init_field->name_length)
-    {
-        return size;
-    }
-
-    if (!nxt_java_strcaseeq(nxt_unit_sptr_get(&f->name),
-                            nxt_unit_sptr_get(&init_field->name),
-                            init_field->name_length))
-    {
-        return size;
-    }
-
-    return pos;
+    return nxt_java_Headers_next(nxt_jlong2ptr(headers_ptr), size, ipos, pos);
 }
 
 
@@ -121,11 +100,11 @@ static jstring JNICALL
 nxt_java_HeadersEnumeration_nextElement(JNIEnv *env, jclass cls,
     jlong headers_ptr, jlong size, jlong ipos, jlong pos)
 {
-    nxt_unit_field_t  *f, *init_field;
+    nxt_unit_field_t  *f;
 
     f = nxt_jlong2ptr(headers_ptr);
 
-    init_field = f + ipos;
+    pos = nxt_java_Headers_next(f, size, ipos, pos);
 
     if (pos >= size) {
         nxt_java_throw_IOException(env, "pos >= size");
@@ -135,14 +114,32 @@ nxt_java_HeadersEnumeration_nextElement(JNIEnv *env, jclass cls,
 
     f += pos;
 
-    if (f->hash != init_field->hash
-        || f->name_length != init_field->name_length)
-    {
-        nxt_java_throw_IOException(env, "f->hash != hash");
-
-        return NULL;
-    }
-
     return nxt_java_newString(env, nxt_unit_sptr_get(&f->value),
                               f->value_length);
+}
+
+
+/*
+ * Returns the position of the next field at "pos" or after it that has the
+ * name of the field at "ipos", or "size".  The fields of a response are in
+ * the order of the calls that added them, and a replaced or removed one stays
+ * there with "skip" set.
+ */
+
+static jlong
+nxt_java_Headers_next(nxt_unit_field_t *f, jlong size, jlong ipos, jlong pos)
+{
+    nxt_unit_field_t  *init_field, *next;
+
+    if (pos >= size) {
+        return size;
+    }
+
+    init_field = f + ipos;
+
+    next = nxt_java_findHeader(f + pos, f + size,
+                               nxt_unit_sptr_get(&init_field->name),
+                               init_field->name_length);
+
+    return next != NULL ? next - f : size;
 }
