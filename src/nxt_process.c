@@ -124,6 +124,42 @@ static const nxt_port_handlers_t  nxt_process_whoami_port_handlers = {
 };
 
 
+/*
+ * The time for nxt_process_t.quit_time.  Not the one of the engine: that is
+ * as old as its last poll, and the kill would come earlier by as much.
+ */
+
+nxt_msec_t
+nxt_process_quit_clock(nxt_task_t *task)
+{
+    nxt_monotonic_time_t  now;
+
+    /* The emulated clock goes on from the previous time. */
+    now = task->thread->time.now;
+
+    nxt_monotonic_time(&now);
+
+    return now.monotonic / 1000000;
+}
+
+
+/*
+ * How long ago "quit_time" was.  The largest "quit_timeout" is near the limit
+ * of nxt_msec_diff(), and a timer can be late, so this has to be unsigned.
+ * Only the last quarter of the range means a time in the future: 0 then.
+ */
+
+nxt_msec_t
+nxt_process_quit_elapsed(nxt_msec_t now, nxt_msec_t quit_time)
+{
+    uint32_t  elapsed;
+
+    elapsed = (uint32_t) (now - quit_time);
+
+    return (elapsed < 0xC0000000) ? elapsed : 0;
+}
+
+
 nxt_process_t *
 nxt_process_new(nxt_runtime_t *rt)
 {

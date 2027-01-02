@@ -1444,6 +1444,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_app_limits_members[] = {
         .name       = nxt_string("start_timeout"),
         .type       = NXT_CONF_VLDT_INTEGER,
     }, {
+        .name       = nxt_string("quit_timeout"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+        .validator  = nxt_conf_vldt_msec,
+        .u.string   = "quit_timeout",
+    }, {
         .name       = nxt_string("requests"),
         .type       = NXT_CONF_VLDT_INTEGER,
         .validator  = nxt_conf_vldt_requests,
@@ -2938,7 +2943,7 @@ nxt_conf_vldt_msec(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
     void *data)
 {
     double      num;
-    const char  *name;
+    const char  *name, *effect;
 
     name = data;
     num = nxt_conf_get_number(value);
@@ -2957,8 +2962,12 @@ nxt_conf_vldt_msec(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
                                    "exceed %d.", name, NXT_INT32_T_MAX / 1000);
     }
 
+    /* nxt_main_start_process_handler() limits this one. */
+    effect = (strcmp(name, "quit_timeout") == 0) ? "the largest number is used"
+                                                 : "the timer fires at once";
+
     return nxt_conf_vldt_restored_range(vldt, name, 0, NXT_INT32_T_MAX / 1000,
-                                        "the timer fires at once");
+                                        effect);
 }
 
 

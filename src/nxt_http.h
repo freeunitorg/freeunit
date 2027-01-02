@@ -276,6 +276,13 @@ struct nxt_http_request_s {
     nxt_buf_t                       *last;
 
     nxt_queue_link_t                app_link;   /* nxt_app_t.ack_waiting_req */
+    /*
+     * The queue that the request was taken from, if the router knows that:
+     * nxt_request_rpc_data_t.queue_number, or 0.  Under the mutex of the
+     * application, for the thread that takes the request out of the list: it
+     * must not read ->req_rpc_data.
+     */
+    uint32_t                        claimed_queue;
     nxt_event_engine_t              *engine;
     nxt_work_t                      err_work;
     nxt_work_t                      requeue_work;

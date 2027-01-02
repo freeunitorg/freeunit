@@ -172,7 +172,7 @@ struct nxt_process_s {
     /*
      * The start stream that was announced to the router with the port.  A
      * refusal of the port has to name it, because the pid alone can belong to
-     * a newer process.
+     * a newer process.  The router keeps it too, for child_quit.
      */
     uint32_t                 announced_stream;
 
@@ -185,6 +185,26 @@ struct nxt_process_s {
 
     /* The router has asked it to exit, see nxt_port_replace_sender(). */
     nxt_bool_t               replaced;
+
+    /*
+     * Whether and when the process was first told to quit.  The prototype
+     * also notes that it was killed for not exiting, see
+     * nxt_proto_child_quit(), and the router what is still to be sent, see
+     * nxt_router_app_quit_again().
+     */
+    nxt_msec_t               quit_time;
+    uint8_t                  quit_sent;      /* 1 bit */
+    uint8_t                  quit_killed;    /* 1 bit */
+    uint8_t                  quit_unsent;    /* 1 bit */
+
+    /*
+     * The shared queue that an application process reads, as in
+     * nxt_request_rpc_data_t.queue_number.  0: none.
+     */
+    uint32_t                 queue_number;
+
+    /* The prototype that the router had when the process registered, or 0. */
+    nxt_pid_t                proto_pid;
 
     const char               *name;
     nxt_port_t               *parent_port;
@@ -294,6 +314,8 @@ NXT_EXPORT void nxt_process_port_add(nxt_task_t *task, nxt_process_t *process,
     nxt_queue_loop
 
 nxt_process_t *nxt_process_new(nxt_runtime_t *rt);
+nxt_msec_t nxt_process_quit_clock(nxt_task_t *task);
+nxt_msec_t nxt_process_quit_elapsed(nxt_msec_t now, nxt_msec_t quit_time);
 void nxt_process_use(nxt_task_t *task, nxt_process_t *process, int i);
 nxt_int_t nxt_process_init_start(nxt_task_t *task, nxt_process_init_t init);
 nxt_int_t nxt_process_start(nxt_task_t *task, nxt_process_t *process);

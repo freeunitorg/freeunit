@@ -448,7 +448,6 @@ def test_port_truncated_worker(unitd, module):
 # segment of shared memory to the router.
 BUSY_APP = """
 import os
-import sys
 import threading
 import time
 
@@ -457,7 +456,8 @@ def application(environ, start_response):
         # Only the main thread of a worker keeps such a request.
         if threading.current_thread() is not threading.main_thread():
             os._exit(0)
-        print('long request in', os.getpid(), file=sys.stderr, flush=True)
+        # One write, so that no other log record cuts it in two.
+        os.write(2, b'long request in %d\\n' % os.getpid())
         # Until the test creates the file, for a minute at most.
         for _ in range(600):
             if os.path.exists(environ['HTTP_X_MAIN']):
@@ -473,12 +473,12 @@ def application(environ, start_response):
 BUSY_ASGI_APP = """
 import asyncio
 import os
-import sys
 
 async def application(scope, receive, send):
     headers = dict(scope['headers'])
     if b'x-main' in headers:
-        print('long request in', os.getpid(), file=sys.stderr, flush=True)
+        # One write, so that no other log record cuts it in two.
+        os.write(2, b'long request in %d\\n' % os.getpid())
         # Until the test creates the file, for a minute at most.
         for _ in range(600):
             if os.path.exists(headers[b'x-main']):
@@ -503,8 +503,8 @@ async def application(scope, receive, send):
 
 @pytest.mark.parametrize('module', ['wsgi', 'asgi'])
 def test_port_truncated_busy_worker(unitd, module, request):
-    """The lost worker still runs a long request.  Its slot is given back, so
-    with "processes": 1 the replacement starts beside it."""
+    """The lost worker still runs a long request.  It counts against
+    "processes": 1 until it exits, so the replacement starts after it."""
 
     if 'python' not in option.available['modules']:
         pytest.skip('requires the Python module')
@@ -623,23 +623,24 @@ def test_port_truncated_busy_worker(unitd, module, request):
         lambda: takes_requests() < before, 'the old worker stops taking requests'
     )
 
-    # The replacement starts beside the shortage and can lose a descriptor too.
-    # wait_for() counts polls, not time, so keep a deadline of its own here,
-    # well inside the minute of the long request.
-    deadline = time.monotonic() + 10
+    # The next request waits: the old worker takes none, and no process starts
+    # beside it.
+    waiting = http.get(
+        sock_type='unix',
+        addr=unitd.listener,
+        headers={'Host': 'x', 'Connection': 'close'},
+        no_recv=True,
+    )
+    assert not select.select([waiting, busy], [], [], 2)[0], 'both wait'
+    assert app_processes(unitd) == [worker], 'no replacement yet'
+    release.touch()
 
-    while get_app(unitd, read_timeout=10).get('status') != 200:
-        assert time.monotonic() < deadline, 'the replacement answers'
-        time.sleep(0.1)
+    assert http.recvall(waiting, read_timeout=15).startswith(b'HTTP/1.1 200')
+    waiting.close()
+    assert worker not in app_processes(unitd), 'after the old worker'
 
-    # The old worker takes no more requests, so the replacement serves these
-    # while the long request still runs.
     for _ in range(8):
         assert get_app(unitd, read_timeout=10)['status'] == 200
-
-    assert worker in app_processes(unitd), 'the long request still runs'
-    assert not select.select([busy], [], [], 0)[0], 'it is not answered yet'
-    release.touch()
 
     # It is answered, not cut.  The answer fails when it needs the segment that
     # the router has not got.

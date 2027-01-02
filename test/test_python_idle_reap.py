@@ -12,8 +12,9 @@ the test needs:
   "processes" does not wrap (#1103);
 - a request that arrives while such a process exits must wait for it, and
   not be answered 503 at once (#1103);
-- a process that does not exit after the QUIT gives its slot back after
-  NXT_ROUTER_IDLE_QUIT_WAIT (5 s), so a new request gets a new process.
+- a process that does not exit after the QUIT counts against "max".  A new
+  request gets a new process at once only if "max" allows it.  Otherwise it
+  waits until the process has exited or was killed ("quit_timeout").
 
 A client that leaves makes its process idle, but the script still runs:
 
@@ -93,6 +94,24 @@ def _get(name, **kwargs):
     return client.get(port=8080 if name == NAME else 8081, **kwargs)
 
 
+def _running_with(stopped, threads):
+    """The processes that ran beside the stopped ones, {name: pid}, while the
+    requests waited."""
+
+    pids = set()
+
+    while any(thread.is_alive() for thread in threads):
+        for name, pid in stopped.items():
+            pids_now = _app_pids(name)
+
+            if pid in pids_now:
+                pids |= pids_now
+
+        time.sleep(0.05)
+
+    return pids - set(stopped.values())
+
+
 def _load(threads):
     client.load(
         'threads',
@@ -111,9 +130,10 @@ def _start_one():
     return pids.pop()
 
 
-def _request(results):
+def _request(results, name):
     try:
-        resp = client.get(
+        resp = _get(
+            name,
             headers={'Host': 'localhost', 'Connection': 'close'},
             read_timeout=READ_TIMEOUT,
         )
@@ -123,9 +143,9 @@ def _request(results):
         results.append(repr(exc))
 
 
-def _start_request():
+def _start_request(name=NAME):
     results = []
-    thread = threading.Thread(target=_request, args=(results,))
+    thread = threading.Thread(target=_request, args=(results, name))
     thread.start()
 
     return thread, results
@@ -222,15 +242,14 @@ def test_python_idle_reap_other_context():
 def test_python_idle_reap_slow_exit(threads):
     """A process that the idle timer stopped has read the QUIT and takes long
     to exit, in an atexit handler here.  It takes no request any more, so a
-    request that comes then must get a new process at once, as before the
-    process kept its slot.  With "limits": {"timeout": 1} the request was
-    answered 503 while it waited for the exit."""
+    request that comes then must get a new process at once, if "max" allows
+    one."""
 
     client.load(
         'idle_slow_exit',
         name=NAME,
         threads=threads,
-        processes={"max": 1, "spare": 0, "idle_timeout": 1},
+        processes={"max": 2, "spare": 0, "idle_timeout": 1},
         limits={"timeout": 1},
     )
 
@@ -253,57 +272,113 @@ def test_python_idle_reap_slow_exit(threads):
     assert pid in _app_pids(), 'the process exited before the request'
 
 
-@pytest.mark.slow
-def test_python_idle_reap_stuck_process(skip_alert, wait_for_record):
-    """The process does not exit after the QUIT: a thread that is not a
-    daemon keeps the interpreter alive.  Its slot must be given back, so
-    that a request gets a new process instead of waiting for it.  Removing
-    the application while the process still lives must leave every count
-    at zero (a debug router asserts that in nxt_router_free_app()).  One
-    application has one thread, the other has four."""
+def test_python_idle_reap_slow_exit_max():
+    """As above, but "max" allows no other process.  The request must wait for
+    the exit and then be served, not be answered 503 at once."""
 
-    skip_alert(r'exited on signal 9')
+    client.load(
+        'idle_slow_exit',
+        name=NAME,
+        processes={"max": 1, "spare": 0, "idle_timeout": 1},
+    )
+
+    pid = _start_one()
+
+    _wait_stopped()
+
+    time.sleep(0.5)
+
+    assert pid in _app_pids(), 'the process has exited already'
+
+    thread, results = _start_request()
+
+    assert _running_with({NAME: pid}, [thread]) == set(), '"max" was passed'
+
+    _join(thread, results)
+
+
+def _load_stuck(maximum, quit_timeout):
+    """Two applications, with one thread and with four, whose processes do not
+    exit after the QUIT: a thread that is not a daemon keeps the interpreter
+    alive.  Returns the names with these processes."""
 
     client.load(
         'idle_stuck',
         name=NAME,
         threads=1,
-        processes={"max": 1, "spare": 0, "idle_timeout": 1},
+        processes={"max": maximum, "spare": 0, "idle_timeout": 1},
+        limits={"quit_timeout": quit_timeout},
     )
 
-    apps = _add_four_threads()
     stuck = {}
 
+    for name in _add_four_threads():
+        resp = _get(name, url='/?stuck')
+        assert resp['status'] == 200, name
+        stuck[name] = int(resp['headers']['X-Pid'])
+
+    for name, pid in stuck.items():
+        # The idle timeout, then the wait for the exit.
+        assert _wait(
+            lambda: _status(name)['processes']['running'] == 0, 10
+        ), f'the process still counts as running: {name} {_status(name)}'
+
+        assert pid in _app_pids(name), f'the process exited after all: {name}'
+
+    return stuck
+
+
+@pytest.mark.slow
+def test_python_idle_reap_stuck_process(skip_alert, wait_for_record):
+    """A process that does not exit after the QUIT counts against "max", so a
+    request waits.  It must be killed after "quit_timeout", and the request
+    must get a new process."""
+
+    skip_alert(r'exited on signal 9')
+
+    stuck = _load_stuck(maximum=1, quit_timeout=7)
+
+    requests = [_start_request(name) for name in stuck]
+
+    assert _running_with(stuck, [r[0] for r in requests]) == set(), (
+        '"max" was passed'
+    )
+
+    for thread, results in requests:
+        _join(thread, results)
+
+    for name, pid in stuck.items():
+        assert pid not in _app_pids(name), (
+            f'the stuck process was not killed: {name}'
+        )
+
+        assert wait_for_record(
+            fr'process {pid} has not exited 7000 ms after it was told to quit'
+        ) is not None, name
+
+
+@pytest.mark.slow
+def test_python_idle_reap_stuck_process_removed(skip_alert):
+    """The application can be removed while such a process still lives.  The
+    process must not be left in the counts that a debug router asserts to be
+    zero in nxt_router_free_app().  "quit_timeout" 0 lets it live."""
+
+    skip_alert(r'exited on signal 9')
+
+    stuck = _load_stuck(maximum=2, quit_timeout=0)
+
     try:
-        for name in apps:
-            resp = _get(name, url='/?stuck')
-            assert resp['status'] == 200, name
-            stuck[name] = int(resp['headers']['X-Pid'])
-
-        for name in apps:
-            # The idle timeout, then the wait for the exit.
-            assert _wait(
-                lambda: _status(name)['processes']['running'] == 0, 10
-            ), f'the slot was not given back: {name} {_status(name)}'
-
-            assert stuck[name] in _app_pids(name), (
-                f'the process exited after all: {name}'
-            )
-
+        for name, pid in stuck.items():
+            # "max" allows another process.
             resp = _get(name, read_timeout=READ_TIMEOUT)
             assert resp['status'] == 200, name
-            assert int(resp['headers']['X-Pid']) != stuck[name], (
+            assert int(resp['headers']['X-Pid']) != pid, (
                 f'the stuck process answered: {name}'
             )
 
-            assert wait_for_record(
-                fr"app '{name}' process {stuck[name]} "
-                r'has not exited 5000 ms after an idle QUIT'
-            ) is not None, name
-
-        assert wait_for_record(
-            r'runs 2 processes, more than "processes": \{"max": 1\}'
-        ) is not None, 'no warning about the passed limit'
+            assert pid in _app_pids(name), (
+                f'the process exited after all: {name}'
+            )
 
         assert 'success' in client.conf(
             {"listeners": {}, "applications": {}}
@@ -360,13 +435,15 @@ def _kill(pid, name=NAME):
         os.kill(pid, signal.SIGKILL)
 
 
+@pytest.mark.slow
 def test_python_idle_reap_abandoned_script(skip_alert):
-    """The only process runs a script whose client has left.  Requests that
-    wait must get a new process."""
+    """The only process runs a script whose client has left, and it does not
+    read the QUIT.  Requests that wait must get a new process once it was
+    killed."""
 
     skip_alert(r'exited on signal 9')
 
-    _load_stream('wsgi')
+    _load_stream('wsgi', limits={"quit_timeout": 2})
 
     pid = _stream_and_leave()
 
@@ -426,11 +503,14 @@ def test_python_idle_reap_unread_message(skip_alert):
         _kill(pid)
 
 
-def test_python_idle_reap_websocket():
+@pytest.mark.slow
+def test_python_idle_reap_websocket(skip_alert):
     """A context of the stopped process takes a WebSocket.  Other requests
     must not wait until it closes."""
 
-    _load_stream('asgi', 4)
+    skip_alert(r'exited on signal 9')
+
+    _load_stream('asgi', 4, limits={"quit_timeout": 4})
 
     pid = _start_one()
 
