@@ -1577,12 +1577,27 @@ static void
 nxt_tls_ticket_ring_push(nxt_tls_ticket_ring_t *ring, nxt_tls_ticket_t *ticket,
     uint64_t born, nxt_bool_t configured)
 {
+    nxt_uint_t                 i;
     nxt_tls_ticket_ring_key_t  *key;
 
     if (ring->count == NXT_TLS_TICKET_RING_KEYS) {
-        /* The oldest key gives way; its tickets get a full handshake. */
+        /*
+         * The last key that the configuration does not list gives way; its
+         * tickets get a full handshake.  There is one: at most
+         * NXT_TLS_TICKET_KEYS_MAX keys are listed.
+         */
+        i = NXT_TLS_TICKET_RING_KEYS - 1;
+
+        while (i != 0 && ring->keys[i].configured) {
+            i--;
+        }
+
+        nxt_tls_ticket_ring_bury(ring, &ring->keys[i]);
+
         ring->count--;
-        nxt_tls_ticket_ring_bury(ring, &ring->keys[ring->count]);
+
+        nxt_memmove(&ring->keys[i], &ring->keys[i + 1],
+                    (ring->count - i) * sizeof(nxt_tls_ticket_ring_key_t));
     }
 
     key = ring->keys;

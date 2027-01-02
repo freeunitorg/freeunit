@@ -8156,7 +8156,11 @@ components:
             Keys listed in `tickets`, at most 8, are aged from the
             configuration that first lists them, and a listed key that has
             expired is not used again: replace the newest one at least once
-            per lifetime, else a generated key takes over. With this option
+            per lifetime, else a generated key takes over. A key that left
+            `tickets` still decrypts for the rest of its two lifetimes; to
+            revoke a leaked key at once, change the configuration without
+            this option or restart. A listener keeps at most 16 keys; the
+            oldest one that is not listed gives way. With this option
             `timeout` also limits the lifetime of a ticket; keep it at or
             below this value. Without this option ticket keys do not
             expire. A new value takes effect at the first ticket of the new

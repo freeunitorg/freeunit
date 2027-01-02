@@ -1,3 +1,4 @@
+import base64
 import ssl
 import time
 
@@ -279,6 +280,35 @@ def test_tls_ticket_rotation_rejected_configuration(skip_alert):
 
     _, reused = client.get_session(ctx, old)
     assert reused, 'a ticket of the running configuration still resumes'
+
+
+def test_tls_ticket_rotation_many_keys():
+    # A ring has room for 16 keys.  A key that the configuration lists stays
+    # when more keys than that come and go beside it.
+
+    version = ssl.TLSVersion.TLSv1_3
+
+    configure({port_map.port(8080): rotation(KEY1, 300)})
+
+    ctx = client.context(version)
+
+    sess, reused = client.get_session(ctx)
+    assert not reused, 'new'
+
+    for i in range(17):
+        key = base64.b64encode(bytes([i + 1]) * 48).decode()
+
+        assert 'success' in client.conf(
+            [KEY1, key], 'listeners/*:8080/tls/session/tickets'
+        ), 'another key'
+
+        # A handshake puts the configuration to use.
+
+        _, reused = client.get_session(ctx)
+        assert not reused, 'new under another key'
+
+    _, reused = client.get_session(ctx, sess)
+    assert reused, 'the listed key still decrypts'
 
 
 def test_tls_ticket_rotation_invalid():
