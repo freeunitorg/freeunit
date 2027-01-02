@@ -36,6 +36,14 @@ bytes.
 </para>
 </change>
 
+<change type="change">
+<para>
+a second SIGTERM or SIGINT, sent 500 ms or more after the first, no longer
+ends the main process while other processes of unitd still run: it sends them
+SIGKILL.  After SIGQUIT a SIGTERM makes the graceful exit a fast one.
+</para>
+</change>
+
 <change type="feature">
 <para>
 the source tarball and the Debian packages attached to a release have a build
