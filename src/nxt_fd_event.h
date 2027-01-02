@@ -69,6 +69,19 @@ struct nxt_fd_event_s {
     uint8_t                   changing;
     uint8_t                   closed;
     uint8_t                   timedout;
+    /*
+     * Write or error handlers that an engine or the port read code has
+     * queued and that have not run yet.  Only nxt_port_close() reads it,
+     * for a port socket: the event state does not tell whether one is
+     * still in the work queue (eventport makes the event inactive as soon
+     * as it queues the handler, and a disable can clear it under a queued
+     * handler on the other engines).  The port handlers count it back
+     * down; for other sockets nobody reads it, and it wraps.  A port has
+     * only a few handlers queued at once, as the work queues are drained
+     * before the next poll.  It is in the byte of the flags below, so
+     * the structure does not grow.
+     */
+    uint8_t                   handler_queued:5;
     uint8_t                   shutdown:1;
 #if (NXT_HAVE_EPOLL)
     uint8_t                   epoll_eof:1;
@@ -94,6 +107,13 @@ struct nxt_fd_event_s {
 #if (NXT_HAVE_KQUEUE)
     uint8_t                   kq_eof:1;
 #endif
+
+    /*
+     * See the 64-bit layout.  A byte of its own: a thread that sends
+     * writes write_ready, and bit-fields next to each other are one
+     * memory location.
+     */
+    uint8_t                   handler_queued;
 #endif /* NXT_64BIT */
 
 #if (NXT_HAVE_KQUEUE)

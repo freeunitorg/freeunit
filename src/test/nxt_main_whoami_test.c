@@ -668,13 +668,24 @@ nxt_main_whoami_no_listener(nxt_thread_t *thr, nxt_mp_t *mp,
     msg.cmsg_pid = router->pid;
 #endif
 
-    /* No memory for the message with the reason. */
+    /*
+     * No memory for the message with the reason, nor for the bare
+     * answer after it: the first failure is spent on the message with
+     * the buffer, which cannot take a static one, and the second
+     * makes the bare RPC_ERROR take one (nxt_port_msg_reserve()).
+     * The router port needs a descriptor, or a closed port would
+     * refuse the static message.
+     */
+    router->pair[1] = dup(0);
 
-    nxt_port_test_msg_alloc_failures(1);
+    nxt_port_test_msg_alloc_failures(2);
 
     nxt_main_test_run_port_handler(thr->task, &msg);
 
     nxt_port_test_msg_alloc_failures(0);
+
+    nxt_fd_close(router->pair[1]);
+    router->pair[1] = -1;
 
     ret = NXT_ERROR;
 
