@@ -2,6 +2,7 @@ import subprocess
 import time
 
 import pytest
+from conftest import unit_ps
 from unit.applications.lang.wasm_component import ApplicationWasmComponent
 from unit.log import Log
 
@@ -208,9 +209,7 @@ def _reap_spinning(app):
     -- the same shape as test_app_start_timeout.py's _reap_stuck().
     """
 
-    out = subprocess.run(
-        ['ps', '-eo', 'pid,args'], capture_output=True, text=True, check=False
-    ).stdout
+    out = unit_ps('-eo', 'pid,args')
 
     for line in out.splitlines():
         if f'unit: "{app}" application' in line:

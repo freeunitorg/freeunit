@@ -7092,6 +7092,7 @@ nxt_unit_process_lhq_pid(nxt_lvlhsh_query_t *lhq, pid_t *pid)
     lhq->key.length = sizeof(*pid);
     lhq->key.start = (u_char *) pid;
     lhq->proto = &lvlhsh_processes_proto;
+    lhq->pool = NULL;
 }
 
 

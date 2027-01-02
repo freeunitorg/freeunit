@@ -178,7 +178,7 @@ jobs:
           set -eux
           make -C pkg/docker VERSIONS_php="$VERSION" \
             "CONTAINER_$VARIANT=$BASE" "Dockerfile.$VARIANT"
-          grep -m1 '^FROM' "pkg/docker/Dockerfile.$VARIANT"
+          grep '^FROM' "pkg/docker/Dockerfile.$VARIANT"
 
       - name: Build
         run: |

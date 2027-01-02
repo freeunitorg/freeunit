@@ -70,7 +70,7 @@ def test_asgi_websockets_tls_send_timeout_frame_header(interval, skip_alert):
     assert 'success' in client.conf(
         {
             'http': {
-                'send_timeout': 2,
+                'send_timeout': 1,
                 'websocket': {'keepalive_interval': interval},
             }
         },
@@ -89,7 +89,6 @@ def test_asgi_websockets_tls_send_timeout_frame_header(interval, skip_alert):
         # 9 MiB: more than the kernel holds for a client that does not
         # read, so that the send timer runs.
         ws.frame_write(sock, ws.OP_TEXT, '36 262144')
-        time.sleep(0.5)
 
         end = time.time() + 3.5
         sent = 0

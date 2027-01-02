@@ -88,6 +88,7 @@ static void nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg);
 static void nxt_proto_process_created_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 static void nxt_proto_quit_children(nxt_task_t *task);
+static void nxt_proto_exit(nxt_task_t *task);
 static void nxt_proto_report_child_pid(nxt_task_t *task,
     nxt_process_t *process, nxt_uint_t level);
 static void nxt_proto_kill_silent(nxt_task_t *task, void *obj, void *data);
@@ -1488,8 +1489,38 @@ nxt_proto_quit_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     nxt_proto_exiting = 1;
 
     if (nxt_queue_is_empty(&nxt_proto_children)) {
-        nxt_process_quit(task, 0);
+        nxt_proto_exit(task);
     }
+}
+
+
+/*
+ * The last child is gone.  A message about a child can still wait on a port
+ * of the router or of main, and nothing sends it after the quit.
+ */
+
+static void
+nxt_proto_exit(nxt_task_t *task)
+{
+    nxt_uint_t     i;
+    nxt_port_t     *port;
+    nxt_runtime_t  *rt;
+
+    static const nxt_process_type_t  types[] = {
+        NXT_PROCESS_MAIN, NXT_PROCESS_ROUTER,
+    };
+
+    rt = task->thread->runtime;
+
+    for (i = 0; i < nxt_nitems(types); i++) {
+        port = rt->port_by_type[types[i]];
+
+        if (port != NULL && port->pair[1] != -1) {
+            (void) nxt_port_socket_flush(task, port);
+        }
+    }
+
+    nxt_process_quit(task, 0);
 }
 
 
@@ -1701,7 +1732,7 @@ nxt_proto_sigterm_handler(nxt_task_t *task, void *obj, void *data)
     nxt_proto_exiting = 1;
 
     if (nxt_queue_is_empty(&nxt_proto_children)) {
-        nxt_process_quit(task, 0);
+        nxt_proto_exit(task);
     }
 }
 
@@ -1797,7 +1828,7 @@ nxt_proto_sigchld_handler(nxt_task_t *task, void *obj, void *data)
         }
 
         if (nxt_proto_exiting && nxt_queue_is_empty(&nxt_proto_children)) {
-            nxt_process_quit(task, 0);
+            nxt_proto_exit(task);
             return;
         }
     }

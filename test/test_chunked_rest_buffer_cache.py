@@ -64,6 +64,24 @@ def router_status_kb(field):
     return int(re.search(rf'{field}:\s+(\d+) kB', text).group(1))
 
 
+def wait_for_growth(base, bound, timeout=5):
+    """The growth of VmRSS, as soon as it is below the bound.
+
+    The router can still release buffers after the last response, but it
+    allocates no more of them.
+    """
+
+    deadline = time.monotonic() + timeout
+
+    while True:
+        growth = router_status_kb('VmRSS') - base
+
+        if growth < bound or time.monotonic() > deadline:
+            return growth
+
+        time.sleep(0.05)
+
+
 @pytest.fixture(autouse=True)
 def setup_method_fixture():
     assert 'success' in client.conf(
@@ -133,8 +151,7 @@ def test_chunked_rest_buffer_keepalive():
             assert data.startswith(b'HTTP/1.1 200 OK\r\n'), (i, data[:200])
             assert data.endswith(b'\r\n\r\n'), (i, data[:200])
 
-        time.sleep(1)
-        growth = router_status_kb('VmRSS') - base
+        growth = wait_for_growth(base, total // 1024 // 8)
 
     finally:
         sock.close()
@@ -212,8 +229,7 @@ def test_chunked_rest_buffer_cache():
     for size in SIZES:
         one_connection(size)
 
-    time.sleep(1)
-    growth = router_status_kb('VmRSS') - base
+    growth = wait_for_growth(base, BOUND_KB)
 
     print(
         f'chunked rest: {N} sizes {SIZES[0]}..{SIZES[-1]}, '

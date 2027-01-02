@@ -3741,10 +3741,14 @@ nxt_router_free_app(nxt_task_t *task, void *obj, void *data)
     nxt_thread_mutex_unlock(&app->mutex);
 
     if (proto_port != NULL) {
-        nxt_port_socket_write(task, proto_port, NXT_PORT_MSG_QUIT,
-                              -1, 0, 0, NULL);
-
-        nxt_port_close(task, proto_port);
+        /* Not closed here, as in nxt_router_app_restart_handler(). */
+        if (nxt_slow_path(nxt_port_socket_write(task, proto_port,
+                                                NXT_PORT_MSG_QUIT,
+                                                -1, 0, 0, NULL)
+                          != NXT_OK))
+        {
+            nxt_port_close(task, proto_port);
+        }
 
         nxt_port_use(task, proto_port, -1);
     }
@@ -4205,10 +4209,17 @@ nxt_router_app_restart_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
                            old_shared_port, NULL);
 
         if (proto_port != NULL) {
-            (void) nxt_port_socket_write(task, proto_port, NXT_PORT_MSG_QUIT,
-                                         -1, 0, 0, NULL);
-
-            nxt_port_close(task, proto_port);
+            /*
+             * The QUIT can wait on the port, and a close would drop it.  The
+             * port is closed when REMOVE_PID of the prototype comes.
+             */
+            if (nxt_slow_path(nxt_port_socket_write(task, proto_port,
+                                                    NXT_PORT_MSG_QUIT,
+                                                    -1, 0, 0, NULL)
+                              != NXT_OK))
+            {
+                nxt_port_close(task, proto_port);
+            }
 
             nxt_port_use(task, proto_port, -1);
         }

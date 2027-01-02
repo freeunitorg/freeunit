@@ -1,6 +1,7 @@
 import re
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from packaging import version
@@ -233,7 +234,12 @@ def test_asgi_application_header_before_body():
     # The response has no Content-Length, so it is chunked.  The empty
     # line that ends the header must come with the header, not with the
     # first chunk.
-    early, rest = get_header_then_body('/?delay=2&body=data')
+    # The second request has an empty body: the last chunk is the first
+    # chunk.  The application serves both in one time.
+    with ThreadPoolExecutor() as pool:
+        (early, rest), (early_empty, rest_empty) = pool.map(
+            get_header_then_body, ('/?delay=2&body=data', '/?delay=2')
+        )
 
     assert early.startswith('HTTP/1.1 200 OK\r\n'), 'status line'
     assert 'x-header: 1\r\n' in early, 'header field'
@@ -241,11 +247,8 @@ def test_asgi_application_header_before_body():
     assert early.endswith('\r\n\r\n'), 'header end before the body'
     assert rest == '4\r\ndata\r\n0\r\n\r\n', 'chunks after the sleep'
 
-    # An empty body: the last chunk is the first chunk.
-    early, rest = get_header_then_body('/?delay=2')
-
-    assert early.endswith('\r\n\r\n'), 'empty body: header end'
-    assert rest == '0\r\n\r\n', 'empty body: last chunk only'
+    assert early_empty.endswith('\r\n\r\n'), 'empty body: header end'
+    assert rest_empty == '0\r\n\r\n', 'empty body: last chunk only'
 
     # Two responses on one connection.  The first chunk of the second
     # response has no CRLF before it either.
@@ -346,7 +349,7 @@ def test_asgi_keepalive_body():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == body, 'keep-alive 1'
@@ -382,7 +385,7 @@ def test_asgi_keepalive_reconfigure():
             },
             start=True,
             body=body,
-            read_timeout=1,
+            framed=True,
         )
 
         assert resp['body'] == body, 'keep-alive open'
@@ -400,7 +403,7 @@ def test_asgi_keepalive_reconfigure():
             start=True,
             sock=socks[i],
             body=body,
-            read_timeout=1,
+            framed=True,
         )
 
         assert resp['body'] == body, 'keep-alive request'
@@ -430,7 +433,7 @@ def test_asgi_keepalive_reconfigure_2():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == body, 'reconfigure 2 keep-alive 1'
@@ -490,7 +493,7 @@ def test_asgi_process_switch():
         headers={
             'Host': 'localhost',
             'Content-Length': '0',
-            'X-Delay': '5',
+            'X-Delay': '2',
             'Connection': 'close',
         },
         no_recv=True,
@@ -523,7 +526,8 @@ def test_asgi_application_loading_error(skip_alert):
 
 def test_asgi_application_threading(wait_for_record):
     """wait_for_record() timeouts after 5s while every thread works at
-    least 3s.  So without releasing GIL test should fail.
+    least 0.6s, much longer than the requests take.  So without releasing
+    GIL test should fail.
     """
 
     client.load('threading')

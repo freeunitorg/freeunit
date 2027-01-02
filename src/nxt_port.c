@@ -168,10 +168,36 @@ nxt_port_close_post_handler(nxt_task_t *task, nxt_port_t *port, void *data)
 }
 
 
+/*
+ * The only way a descriptor of a port is closed here.  The event leaves the
+ * set first, while the number is still the port's.  Returns 1 if the set has
+ * nothing of the port left, so no event comes for what waits to be sent.
+ */
+
+static nxt_bool_t
+nxt_port_fd_close(nxt_task_t *task, nxt_port_t *port, nxt_fd_t *fd)
+{
+    nxt_bool_t  gone;
+
+    gone = 0;
+
+    if (port->engine != NULL && port->engine == task->thread->engine
+        && port->socket.fd == *fd)
+    {
+        gone = nxt_fd_event_forget(port->engine, &port->socket);
+    }
+
+    nxt_fd_close(*fd);
+    *fd = -1;
+
+    return gone;
+}
+
+
 void
 nxt_port_close(nxt_task_t *task, nxt_port_t *port)
 {
-    nxt_bool_t  queued;
+    nxt_bool_t  queued, gone;
 
     nxt_debug(task, "port %p %d:%d close, type %d", port, port->pid,
               port->id, port->type);
@@ -203,16 +229,26 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
         return;
     }
 
+#if (NXT_HAVE_EVENTPORT)
+    /*
+     * The eventport engine makes the event inactive as soon as it has queued
+     * the handler, so the state of the event does not tell.
+     */
+    queued = 1;
+#else
+    queued = nxt_fd_event_is_active(port->socket.write);
+#endif
+
+    gone = 0;
+
     if (port->pair[0] != -1) {
         nxt_port_rpc_close(task, port);
 
-        nxt_fd_close(port->pair[0]);
-        port->pair[0] = -1;
+        gone |= nxt_port_fd_close(task, port, &port->pair[0]);
     }
 
     if (port->pair[1] != -1) {
-        nxt_fd_close(port->pair[1]);
-        port->pair[1] = -1;
+        gone |= nxt_port_fd_close(task, port, &port->pair[1]);
 
         if (port->app != NULL) {
             nxt_router_app_port_close(task, port);
@@ -227,16 +263,6 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
      * reference to give.  Another engine gets the work in its locked queue,
      * and without memory for it the port is left in place.
      */
-
-#if (NXT_HAVE_EVENTPORT)
-    /*
-     * The eventport engine makes the event inactive as soon as it has queued
-     * the handler, so the state of the event does not tell.
-     */
-    queued = 1;
-#else
-    queued = nxt_fd_event_is_active(port->socket.write);
-#endif
 
     if (port->engine != NULL && nxt_atomic_load(&port->use_count) != 0
         && queued)
@@ -253,6 +279,15 @@ nxt_port_close(nxt_task_t *task, nxt_port_t *port)
         {
             nxt_port_inc_use(port);
         }
+    }
+
+    /*
+     * Nothing sends what waits here: not the removed event, and not a retry
+     * timer.  A forked child does not drop them here.
+     */
+
+    if (gone) {
+        nxt_port_drop_waiting(task, port);
     }
 
     /* The port can be released with its last static message. */
@@ -334,8 +369,7 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
     if (port->main_app_port != NULL) {
 
         if (port->pair[0] != -1) {
-            nxt_fd_close(port->pair[0]);
-            port->pair[0] = -1;
+            (void) nxt_port_fd_close(task, port, &port->pair[0]);
         }
 
         nxt_port_queue_unmap(port);
@@ -352,8 +386,8 @@ nxt_port_release(nxt_task_t *task, nxt_port_t *port)
      *
      * Unlike a connection, a port has no close handler to defer its own
      * teardown behind the next poll (nxt_conn_close_handler() does that with
-     * a zero timer), and it never deletes its event from the engine.  So the
-     * pending change is dropped instead.
+     * a zero timer).  nxt_port_fd_close() removes the event at once or drops
+     * its pending changes.  What is left pending is dropped here.
      *
      * A port with an engine is released on that engine's thread: the only
      * other path through nxt_port_use() carries the last drop across with a
@@ -712,8 +746,8 @@ nxt_port_refuse_new_port(nxt_task_t *task, nxt_port_recv_msg_t *msg)
     }
 
     /*
-     * The router has closed the port of a prototype that it stops.  The port
-     * stays in the runtime until the prototype exits.
+     * A port which the router has closed takes no message.  It can stay in
+     * the runtime for a while.
      */
     if (nxt_slow_path(port->pair[1] == -1)) {
         goto fail;
@@ -1184,13 +1218,11 @@ nxt_port_process_ready_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
          * PROCESS_CREATED first (nxt_process.c:918) and the
          * prototype sets the state when it handles it
          * (nxt_application.c:769).  Both messages travel the same
-         * socketpair, so READY cannot overtake CREATED.  It can
-         * however be LOST: if that write hits EAGAIN the message is
-         * buffered on the port (nxt_port_socket.c:331-359) and the
-         * worker then enters init->start and never returns to its
-         * loop to flush it, while libunit makes the descriptor
-         * blocking and sends READY regardless.  The record is then
-         * still CREATING here.
+         * socketpair, so READY cannot overtake CREATED: if that write
+         * hits EAGAIN, the worker waits in nxt_port_socket_flush()
+         * before it enters init->start.  It can however be LOST if
+         * the write fails, for lack of memory, and libunit sends
+         * READY regardless.  The record is then still CREATING here.
          *
          * Advancing it is what guarantees the REMOVE_PID that
          * carries the start stream; leaving it at CREATING would

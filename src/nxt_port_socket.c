@@ -51,6 +51,9 @@ typedef struct {
 #define NXT_PORT_RETRY_MIN_DELAY  1
 #define NXT_PORT_RETRY_MAX_DELAY  32
 
+/* The delay of nxt_port_socket_flush() in a shortage, in nanoseconds. */
+#define NXT_PORT_FLUSH_DELAY      1000000
+
 
 static uint8_t nxt_port_enqueue_buf(nxt_task_t *task, nxt_port_msg_t *pm,
     void *qbuf, nxt_buf_t *b);
@@ -77,6 +80,8 @@ nxt_inline void nxt_port_close_fds(nxt_fd_t *fd);
 static nxt_buf_t *nxt_port_buf_completion(nxt_task_t *task,
     nxt_port_t *port, nxt_buf_t *b, size_t sent, nxt_bool_t mmap_mode);
 static nxt_bool_t nxt_port_is_closed_app(nxt_port_t *port);
+static nxt_bool_t nxt_port_queue_closed(nxt_port_t *port);
+static nxt_bool_t nxt_port_can_rearm(nxt_port_t *port);
 static void nxt_port_unwatch(nxt_task_t *task, nxt_port_t *port);
 static nxt_port_send_msg_t *nxt_port_msg_insert_tail(nxt_port_t *port,
     nxt_port_send_msg_t *msg);
@@ -261,6 +266,11 @@ nxt_port_write_enable(nxt_task_t *task, nxt_port_t *port)
 void
 nxt_port_write_close(nxt_port_t *port)
 {
+    /*
+     * The descriptor closed here never has an event, and so has nothing to
+     * remove: the write end of a port before nxt_port_write_enable(), or of
+     * the process's own port, which is only read.
+     */
     nxt_socket_close(port->socket.task, port->pair[1]);
     port->pair[1] = -1;
 }
@@ -653,7 +663,7 @@ nxt_port_msg_chk_insert(nxt_task_t *task, nxt_port_t *port,
     {
         res = NXT_DECLINED;
 
-    } else if (nxt_slow_path(nxt_port_is_closed_app(port))) {
+    } else if (nxt_slow_path(nxt_port_queue_closed(port))) {
         /* The port is closed, a new message would only hold it. */
         res = NXT_ERROR;
 
@@ -813,7 +823,8 @@ nxt_port_msg_reserve(const nxt_port_send_msg_t *m)
 /*
  * Nothing sends the messages of a closed port any more.  The static ones are
  * given back.  A process also inherits them with the port at fork(): it gives
- * them back if it closes that port, and else they stay taken there.
+ * them back if it closes that port, and nxt_port_child_reset() does if it
+ * keeps the port.
  *
  * An application port in the router is not closed here, because another engine
  * can be writing to it.  It has a queue, so it does not take a static message.
@@ -833,7 +844,13 @@ nxt_port_release_reserved_msgs(nxt_task_t *task, nxt_port_t *port)
 
     nxt_queue_each(msg, &port->messages, nxt_port_send_msg_t, link) {
 
-        if (nxt_port_msg_is_reserved(msg)) {
+        /* A forked child has its own copies of the descriptors. */
+
+        if (nxt_port_msg_is_reserved(msg)
+            || (port->engine != NULL && port->engine->inherited))
+        {
+            nxt_port_msg_fd_uncount_locked(port, msg);
+            nxt_port_msg_close_fd(msg);
             nxt_queue_remove(&msg->link);
             use_delta--;
 
@@ -900,6 +917,26 @@ nxt_port_is_closed(nxt_port_t *port)
 
 
 /*
+ * Runs the error handler, which drops the messages, if any wait for an event
+ * that does not come.  It runs on port->engine.  A second drop queued before
+ * the first one runs has its own reference and finds no messages.
+ */
+
+void
+nxt_port_drop_waiting(nxt_task_t *task, nxt_port_t *port)
+{
+    if (nxt_port_msg_first(port) != NULL) {
+        nxt_port_inc_use(port);
+
+        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
+                           nxt_port_error_handler,
+                           &task->thread->engine->task, &port->socket,
+                           &port->socket);
+    }
+}
+
+
+/*
  * Close a port of a process that has exited.  Nothing can read the messages
  * that wait for an application port, and each of them holds the port, so
  * nxt_port_error_handler() drops them.
@@ -912,8 +949,6 @@ nxt_port_is_closed(nxt_port_t *port)
 void
 nxt_port_close_exited(nxt_task_t *task, nxt_port_t *port)
 {
-    nxt_bool_t  waiting;
-
     if (port->main_app_port == NULL) {
         nxt_port_close(task, port);
         return;
@@ -923,20 +958,10 @@ nxt_port_close_exited(nxt_task_t *task, nxt_port_t *port)
 
     nxt_port_close(task, port);
 
-    nxt_thread_mutex_lock(&port->write_mutex);
+    /* Nobody reads the shared queue, so a retry must not send the marker. */
+    nxt_atomic_store(&port->announce, 0);
 
-    waiting = !nxt_queue_is_empty(&port->messages);
-
-    nxt_thread_mutex_unlock(&port->write_mutex);
-
-    if (waiting) {
-        nxt_port_inc_use(port);
-
-        nxt_work_queue_add(&task->thread->engine->fast_work_queue,
-                           nxt_port_error_handler,
-                           &task->thread->engine->task, &port->socket,
-                           &port->socket);
-    }
+    nxt_port_drop_waiting(task, port);
 }
 
 
@@ -996,6 +1021,42 @@ static nxt_bool_t
 nxt_port_is_closed_app(nxt_port_t *port)
 {
     return port->main_app_port != NULL && port->pair[1] == -1;
+}
+
+
+/*
+ * A closed port which this process writes, so that nothing new is queued on
+ * it.  An application's port keeps its descriptor and its shared queue until
+ * it is released, so an inline send and an item for that queue still go out.
+ */
+
+static nxt_bool_t
+nxt_port_queue_closed(nxt_port_t *port)
+{
+    return port->pair[1] == -1
+           && (port->main_app_port != NULL
+               || port->socket.write_handler != NULL);
+}
+
+
+/*
+ * A closed port of a live application keeps its descriptor in pair[0], and
+ * what it has accepted before is still sent.  It runs on port->engine.
+ */
+
+static nxt_bool_t
+nxt_port_can_rearm(nxt_port_t *port)
+{
+    if (port->pair[1] != -1) {
+        return 1;
+    }
+
+    if (port->main_app_port == NULL || port->pair[0] == -1) {
+        return 0;
+    }
+
+    return nxt_atomic_load(&port->announce) != 0
+           || nxt_port_msg_first(port) != NULL;
 }
 
 
@@ -1065,14 +1126,13 @@ nxt_port_msg_dup_fds(nxt_port_send_msg_t *msg)
  * post that allocates, and whose failure would skip this, is not reached
  * from here.
  *
- * Both tests below are repeated from the caller, for the same reason
- * nxt_port_announce() repeats its own: the descriptor, because a port can
- * be closed while this item is in flight and nxt_port_write_close() leaves
- * socket.fd at the number it had, so the disable would go out on a closed
- * or already reused descriptor (see nxt_port_rearm_now()); the event state,
- * because nxt_fd_event_disable_write() carries no guard of its own, unlike
- * the nxt_fd_event_block_write() this replaced, and an EV_DISABLE on a
- * kqueue knote that was never added is ENOENT.
+ * Both tests below are repeated from the caller: the descriptor, because a
+ * port can be closed while this item is in flight and nxt_port_write_close()
+ * leaves socket.fd at the number it had, so the disable would go out on a
+ * closed or already reused descriptor (see nxt_port_rearm_now()); the event
+ * state, because nxt_fd_event_disable_write() carries no guard of its own,
+ * unlike the nxt_fd_event_block_write() this replaced, and an EV_DISABLE on
+ * a kqueue knote that was never added is ENOENT.
  */
 
 static void
@@ -1115,11 +1175,11 @@ nxt_port_fd_disable_write(nxt_task_t *task, nxt_port_t *port, void *data)
  * memory; the caller must delay the next attempt.  NXT_OK indicates the
  * port owes nothing, the marker was sent, or the write returned EAGAIN.
  * After EAGAIN, the socket buffer is full, so the next read by the peer
- * triggers a write event.  If the port is already closed (pair[1] is -1),
- * the function also returns NXT_OK.  NXT_ERROR indicates an unrecoverable
- * socket error.  In that case, the function transfers queued messages to
- * nxt_port_error_handler(), and the caller must neither enable the write
- * event nor schedule a retry.
+ * triggers a write event.  The caller has asked nxt_port_can_rearm(), so
+ * socket.fd is open, also when only pair[0] keeps it.  NXT_ERROR indicates
+ * an unrecoverable socket error.  In that case, the function transfers
+ * queued messages to nxt_port_error_handler(), and the caller must neither
+ * enable the write event nor schedule a retry.
  */
 
 static nxt_int_t
@@ -1130,16 +1190,7 @@ nxt_port_announce(nxt_task_t *task, nxt_port_t *port)
     struct iovec    iov;
     nxt_port_msg_t  msg;
 
-    /*
-     * pair[1], not socket.fd: nxt_port_write_close() clears the first and
-     * leaves the second at the number it had, so socket.fd tells you nothing
-     * about whether this port may still be written to.  The caller checks the
-     * same thing before it arms the event; this repeats it because the test
-     * is cheap and the consequence of getting it wrong is writing to somebody
-     * else's descriptor.
-     */
-
-    if (nxt_atomic_load(&port->announce) == 0 || port->pair[1] == -1) {
+    if (nxt_atomic_load(&port->announce) == 0) {
         return NXT_OK;
     }
 
@@ -1177,9 +1228,8 @@ nxt_port_announce(nxt_task_t *task, nxt_port_t *port)
     }
 
     /*
-     * port->socket.error is this send's and not a stale one: the tests above
-     * guarantee the send ran, and nxt_socketpair_send() writes the field on
-     * every outcome.
+     * port->socket.error is this send's and not a stale one:
+     * nxt_socketpair_send() writes the field on every outcome.
      */
 
     if (n == NXT_AGAIN) {
@@ -1227,7 +1277,7 @@ nxt_port_rearm_now(nxt_task_t *task, nxt_port_t *port)
 {
     nxt_int_t  ret;
 
-    if (port->pair[1] == -1) {
+    if (!nxt_port_can_rearm(port)) {
         return;
     }
 
@@ -1300,13 +1350,19 @@ nxt_port_retry_later(nxt_task_t *task, nxt_port_t *port)
 {
     nxt_event_engine_t  *engine;
 
-    if (port->retry_timer.enabled || port->pair[1] == -1) {
+    if (port->retry_timer.enabled || !nxt_port_can_rearm(port)) {
         return;
     }
 
     engine = port->engine;
 
-    nxt_port_fd_disable_write(task, port, NULL);
+    /*
+     * Not nxt_port_fd_disable_write(): for a closed application port it
+     * would arm the timer itself.
+     */
+    if (nxt_fd_event_is_active(port->socket.write)) {
+        nxt_fd_event_disable_write(engine, &port->socket);
+    }
 
     port->retry_delay = (port->retry_delay == 0)
                         ? NXT_PORT_RETRY_MIN_DELAY
@@ -1324,8 +1380,8 @@ nxt_port_retry_later(nxt_task_t *task, nxt_port_t *port)
      * handling: an armed timer cannot be cancelled from another engine, and
      * cancelling it here would leave nxt_timer_handler() with a pointer into
      * a pool this drop had just released.  So nothing cancels it.  The timer
-     * fires within the cap whatever became of the port, finds a closed one
-     * by its pair[1] and does nothing with it, and drops this reference.
+     * fires within the cap whatever became of the port, asks
+     * nxt_port_can_rearm() about a closed one, and drops this reference.
      *
      * The one case this does not cover is an engine that is freed with the
      * timer still in its tree: the handler never runs, and the port leaks
@@ -1865,7 +1921,101 @@ cleanup:
 static void
 nxt_port_write_handler(nxt_task_t *task, void *obj, void *data)
 {
+    nxt_port_t  *port;
+
+    port = nxt_container_of(obj, nxt_port_t, socket);
+
+    /*
+     * The handler was queued when the port was closed, and the number of the
+     * descriptor can be another socket by now.  What waits is dropped, as
+     * after a failed write.  An application's port keeps its descriptor until
+     * it is released.
+     */
+    if (port->pair[1] == -1 && port->main_app_port == NULL) {
+        nxt_port_unwatch(task, port);
+        nxt_port_drop_waiting(task, port);
+
+        return;
+    }
+
     (void) nxt_port_write_msgs(task, obj, data, NULL);
+}
+
+
+/*
+ * For a port that a forked child keeps.  The messages that wait there are the
+ * parent's, and the parent sends them.  The event is in the parent's set, so
+ * its state is wrong for the set that the child makes.  The child starts with
+ * an idle port, and its engine is still marked as inherited here.
+ */
+
+void
+nxt_port_child_reset(nxt_task_t *task, nxt_port_t *port)
+{
+    if (port->engine == NULL || port->pair[1] == -1) {
+        return;
+    }
+
+    nxt_port_release_reserved_msgs(task, port);
+
+    nxt_atomic_store(&port->announce, 0);
+
+    (void) nxt_fd_event_forget(port->engine, &port->socket);
+
+    /* A port which the parent reads is only written here. */
+    port->socket.read_ready = 0;
+
+    nxt_port_write_enable(task, port);
+}
+
+
+/*
+ * Sends the messages that wait on the port, and waits for room in the socket
+ * if there is none.  It is for a process that leaves its event loop for good:
+ * nothing sends them after that.  It runs on port->engine.  The peer must not
+ * wait for this process in its turn.
+ */
+
+nxt_int_t
+nxt_port_socket_flush(nxt_task_t *task, nxt_port_t *port)
+{
+    int            n;
+    nxt_bool_t     failed;
+    struct pollfd  pfd;
+
+    while (nxt_port_msg_first(port) != NULL) {
+
+        pfd.fd = port->socket.fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+
+        n = poll(&pfd, 1, -1);
+
+        if (nxt_slow_path(n == -1)) {
+            if (nxt_errno == NXT_EINTR) {
+                continue;
+            }
+
+            nxt_alert(task, "poll(%d) failed %E", port->socket.fd, nxt_errno);
+            return NXT_ERROR;
+        }
+
+        port->socket.write_ready = 1;
+
+        (void) nxt_port_write_msgs(task, &port->socket, NULL, &failed);
+
+        if (nxt_slow_path(failed)) {
+            /* The error handler drops the messages, if it still runs. */
+            return NXT_ERROR;
+        }
+
+        if (port->socket.error != 0 && port->socket.error != NXT_EAGAIN) {
+            /* poll() does not see that the kernel has no memory. */
+            nxt_nanosleep(NXT_PORT_FLUSH_DELAY);
+        }
+    }
+
+    return NXT_OK;
 }
 
 
@@ -2161,7 +2311,7 @@ nxt_port_msg_insert_tail(nxt_port_t *port, nxt_port_send_msg_t *msg)
 
     nxt_thread_mutex_lock(&port->write_mutex);
 
-    if (nxt_slow_path(nxt_port_is_closed_app(port))) {
+    if (nxt_slow_path(nxt_port_queue_closed(port))) {
         nxt_thread_mutex_unlock(&port->write_mutex);
 
         return NULL;
@@ -2233,6 +2383,11 @@ nxt_port_read_enable(nxt_task_t *task, nxt_port_t *port)
 void
 nxt_port_read_close(nxt_port_t *port)
 {
+    /*
+     * The descriptor closed here never has an event of this engine's set: the
+     * read end of a port which is only written, or of one before it is
+     * enabled, or in a child which has made its own set.
+     */
     port->socket.read_ready = 0;
     port->socket.read = NXT_EVENT_INACTIVE;
     nxt_socket_close(port->socket.task, port->pair[0]);

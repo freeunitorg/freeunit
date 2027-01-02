@@ -579,7 +579,11 @@ nxt_router_status_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
 
     } nxt_queue_loop;
 
-    b = nxt_buf_mem_alloc(port->mem_pool, alloc, 0);
+    /*
+     * Not the pool of the reply port: the port can be released before the
+     * completion of a dropped message runs.
+     */
+    b = nxt_buf_mem_alloc(task->thread->engine->mem_pool, alloc, 0);
     if (nxt_slow_path(b == NULL)) {
         type = NXT_PORT_MSG_RPC_ERROR;
         goto fail;
@@ -680,8 +684,7 @@ fail:
     {
         /*
          * Still ours: the port layer takes the buffer only on NXT_OK, and
-         * this one lives in the reply port's pool, so it would sit there
-         * until the controller's port is released.
+         * this one lives in the engine's pool.
          */
 
         nxt_work_queue_add(&task->thread->engine->fast_work_queue,
@@ -1554,6 +1557,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_router_t                *router;
     nxt_app_joint_t             *app_joint;
 #if (NXT_TLS)
+    double                      timeout;
     nxt_tls_init_t              *tls_init;
     nxt_conf_value_t            *certificate;
 #endif
@@ -2074,7 +2078,18 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
                 value = nxt_conf_get_path(listener, &conf_timeout_path);
                 if (value != NULL) {
-                    tls_init->timeout = nxt_conf_get_number(value);
+                    timeout = nxt_conf_get_number(value);
+
+                    /* It must fit in "long" and in a TLS 1.2 ticket. */
+                    if (timeout > NXT_INT32_T_MAX) {
+                        nxt_log(task, NXT_LOG_WARN, "listener \"%V\": the TLS "
+                                "session \"timeout\" is too large, %d is used",
+                                &name, NXT_INT32_T_MAX);
+
+                        timeout = NXT_INT32_T_MAX;
+                    }
+
+                    tls_init->timeout = timeout;
                 }
 
                 tls_init->conf_cmds = nxt_conf_get_path(listener,
