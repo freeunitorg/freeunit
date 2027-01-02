@@ -21,4 +21,3 @@ test/fake_upstream/target/
 test/fake_otlp/target/
 /pkg/eol/build.log
 /clang-ast/
-/AGENTS.md
