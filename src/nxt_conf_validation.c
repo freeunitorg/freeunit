@@ -809,7 +809,7 @@ static nxt_int_t
 nxt_conf_vldt_ticket_key_names(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *tickets)
 {
-    u_char      key[80], names[NXT_TLS_TICKET_KEYS_MAX][16];
+    u_char      names[NXT_TLS_TICKET_KEYS_MAX][16];
     nxt_str_t   value;
     nxt_uint_t  i, n, count;
 
@@ -818,8 +818,8 @@ nxt_conf_vldt_ticket_key_names(nxt_conf_validation_t *vldt,
     for (n = 0; n < count; n++) {
         nxt_conf_get_string(nxt_conf_get_array_element(tickets, n), &value);
 
-        (void) nxt_base64_decode(key, value.start, value.length);
-        nxt_memcpy(names[n], key, 16);
+        /* 22 digits are the 16 bytes; the secrets are not decoded here. */
+        (void) nxt_base64_decode(names[n], value.start, 22);
 
         for (i = 0; i < n; i++) {
             if (memcmp(names[i], names[n], 16) == 0) {
