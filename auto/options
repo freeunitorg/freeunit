@@ -25,6 +25,7 @@ NXT_REGEX_JIT=NO
 
 NXT_TLS=NO
 NXT_OPENSSL=NO
+NXT_RUSTLS=NO
 NXT_TLS_MODULE=NO
 
 NXT_ZLIB=NO
@@ -117,6 +118,7 @@ do
         --regex-jit)                     NXT_REGEX_JIT=YES                   ;;
 
         --openssl)                       NXT_OPENSSL=YES                     ;;
+        --rustls)                        NXT_RUSTLS=YES                      ;;
         --tls-module)                    NXT_TLS_MODULE=YES                  ;;
 
         --zlib)                          NXT_ZLIB=YES                        ;;
@@ -177,10 +179,13 @@ do
 
 done
 
-if [ $NXT_OPENSSL = YES ] && [ $NXT_TLS_MODULE = YES ]; then
-    $echo "$0: error: --openssl and --tls-module cannot be used together."
-    exit 1
-fi
+case $NXT_OPENSSL$NXT_RUSTLS$NXT_TLS_MODULE in
+    *YES*YES*)
+        $echo "$0: error: only one of --openssl, --rustls and --tls-module" \
+            "can be used."
+        exit 1
+    ;;
+esac
 
 if [ $NXT_REGEX_JIT = YES ] && [ $NXT_REGEX = NO ]; then
     $echo "$0: error: --regex-jit requires regex support."

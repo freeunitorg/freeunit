@@ -24,6 +24,11 @@ prerequisites = {'modules': {'python': 'any', 'openssl': 'any'}}
 client = ApplicationTLS()
 
 
+def tls_error(openssl, rustls):
+    """The log pattern of a TLS error, in the words of the library."""
+    return rustls if option.tls_backend == 'rustls' else openssl
+
+
 def server_cert(**kwargs):
     return ssl.get_server_certificate(
         ('127.0.0.1', port_map.port(8080)), **kwargs
@@ -864,6 +869,53 @@ def test_tls_certificate_update_long_name():
     assert 'error' in client.conf_get(f'/certificates/{name}a'), 'not stored'
 
 
+def test_tls_certificate_name_details():
+    path = f'{option.temp_dir}/details'
+
+    subprocess.check_output(
+        [
+            'openssl',
+            'req',
+            '-x509',
+            '-new',
+            '-nodes',
+            '-newkey',
+            'rsa:2048',
+            '-subj',
+            '/C=FR/ST=Paris/L=City/O=Org/OU=Dept/CN=details',
+            '-addext',
+            'subjectAltName=DNS:a.example.com,IP:127.0.0.1,DNS:*.example.com',
+            '-addext',
+            'issuerAltName=IP:127.0.0.1',
+            '-out',
+            f'{path}.crt',
+            '-keyout',
+            f'{path}.key',
+        ],
+        stderr=subprocess.STDOUT,
+    )
+
+    assert 'success' in client.certificate_load('details')
+
+    cert = client.conf_get('/certificates/details/chain/0')
+
+    name = {
+        "country": "FR",
+        "state_or_province": "Paris",
+        "locality": "City",
+        "organization": "Org",
+        "department": "Dept",
+    }
+
+    for member, alt_names in (
+        ('subject', ['a.example.com', '*.example.com']),
+        ('issuer', []),
+    ):
+        expect = {"common_name": "details", "alt_names": alt_names, **name}
+
+        assert list(cert[member].items()) == list(expect.items()), member
+
+
 def test_tls_certificate_fingerprint():
     client.certificate()
 
@@ -1495,12 +1547,18 @@ def test_tls_shutdown_after_fatal_error(version, wait_for_record, findall):
         os.write(sock.fileno(), b'\x17\x03\x03\x00\x20' + os.urandom(32))
 
         assert (
-            wait_for_record(r'\[info\].*SSL_read.*bad record mac')
+            wait_for_record(
+                r'\[info\].*'
+                + tls_error(
+                    r'SSL_read.*bad record mac',
+                    r'TLS connection failed.*cannot decrypt',
+                )
+            )
             is not None
         )
 
     assert client.get_ssl()['status'] == 200, 'router is alive'
-    assert not findall(r'\[alert\].*SSL_shutdown')
+    assert not findall(r'\[alert\].*(SSL_shutdown|rustls)')
 
 
 def test_tls_shutdown_close_notify():
@@ -1844,7 +1902,10 @@ def test_tls_handshake_old_version_log_level(wait_for_record, findall):
         except OSError:
             pass
 
-    pattern = r'SSL_do_handshake.*(unsupported protocol|version too low|wrong version number)'
+    pattern = tls_error(
+        r'SSL_do_handshake.*(unsupported protocol|version too low|wrong version number)',
+        r'TLS handshake failed.*peer is incompatible',
+    )
 
     assert wait_for_record(rf'\[info\].*{pattern}') is not None
     assert not findall(rf'\[alert\].*{pattern}')
@@ -1903,10 +1964,13 @@ def test_tls_handshake_no_supported_groups_log_level(wait_for_record, findall):
         except OSError:
             pass
 
-    pattern = r'SSL_do_handshake.*missing supported groups extension'
+    pattern = tls_error(
+        r'SSL_do_handshake.*missing supported groups extension',
+        r'TLS handshake failed.*peer is incompatible',
+    )
 
     # LibreSSL has no reason 209 and refuses the hello for another reason.
-    assert wait_for_record(r'SSL_do_handshake') is not None
+    assert wait_for_record(r'SSL_do_handshake|TLS handshake') is not None
     if not findall(pattern):
         pytest.skip('the TLS library has no "missing supported groups"')
 
@@ -1979,7 +2043,10 @@ def test_tls_handshake_bad_binder_log_level(temp_dir, wait_for_record, findall):
 
     s_client('-sess_in', bad)
 
-    pattern = r'SSL_do_handshake.*binder does not verify'
+    pattern = tls_error(
+        r'SSL_do_handshake.*binder does not verify',
+        r'TLS handshake failed.*peer misbehaved',
+    )
 
     assert wait_for_record(rf'\[info\].*{pattern}') is not None
     assert not findall(rf'\[alert\].*{pattern}')
@@ -2079,6 +2146,39 @@ def tls_alert_in_handshake(alert):
             pass
 
 
+# The names of the alerts in rustls.
+RUSTLS_ALERTS = {
+    10: 'UnexpectedMessage',
+    20: 'BadRecordMac',
+    21: 'DecryptionFailed',
+    22: 'RecordOverflow',
+    30: 'DecompressionFailure',
+    40: 'HandshakeFailure',
+    41: 'NoCertificate',
+    42: 'BadCertificate',
+    43: 'UnsupportedCertificate',
+    44: 'CertificateRevoked',
+    45: 'CertificateExpired',
+    46: 'CertificateUnknown',
+    47: 'IllegalParameter',
+    48: 'UnknownCA',
+    49: 'AccessDenied',
+    50: 'DecodeError',
+    51: 'DecryptError',
+    60: 'ExportRestriction',
+    70: 'ProtocolVersion',
+    71: 'InsufficientSecurity',
+    80: 'InternalError',
+    90: 'UserCanceled',
+    100: 'NoRenegotiation',
+    110: 'UnsupportedExtension',
+    111: 'CertificateUnobtainable',
+    112: 'UnrecognisedName',
+    113: 'BadCertificateStatusResponse',
+    114: 'BadCertificateHashValue',
+}
+
+
 def check_alerts_level(alerts, level, other):
     """Send each alert, and check the level of its log record.  The pattern
     has the number of the alert, so a record cannot stand for another one."""
@@ -2091,8 +2191,10 @@ def check_alerts_level(alerts, level, other):
     wrong = []
 
     for alert, text in alerts.items():
-        pattern = (
-            rf'SSL_do_handshake\(\d+\) failed \({1000 + alert}: [^)]*{text}'
+        pattern = tls_error(
+            rf'SSL_do_handshake\(\d+\) failed \({1000 + alert}: [^)]*{text}',
+            r'TLS handshake failed.*received fatal alert: '
+            + RUSTLS_ALERTS.get(alert, 'no such alert'),
         )
 
         if Log.wait_for_record(rf'\[{level}\].*{pattern}', wait=50) is None:
@@ -2193,7 +2295,10 @@ def test_tls_handshake_stalled_past_idle_timeout(findall):
         except ConnectionResetError:
             pass
 
-        assert time.monotonic() - start > 9, 'the write timer closed it'
+        # rustls takes the response before the handshake is done, so the
+        # router closes the connection without the write timer.
+        if option.tls_backend == 'openssl':
+            assert time.monotonic() - start > 9, 'the write timer closed it'
 
     assert client.get_ssl()['status'] == 200, 'router serves'
     assert not findall(r'exited on signal'), 'router survived'

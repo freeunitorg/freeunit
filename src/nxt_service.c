@@ -44,6 +44,10 @@ static const nxt_service_t  nxt_services[] = {
     { "SSL/TLS", "openssl", &nxt_openssl_lib },
 #endif
 
+#if (NXT_HAVE_RUSTLS)
+    { "SSL/TLS", "rustls", &nxt_rustls_lib },
+#endif
+
 };
 
 

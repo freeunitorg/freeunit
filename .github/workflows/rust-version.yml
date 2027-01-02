@@ -66,6 +66,7 @@ jobs:
           - dir: tools/unitctl
             setup: openapi
           - dir: src/otel
+          - dir: src/rustls
           - dir: src/wasm-wasi-component
             setup: libunit
           - dir: pkg/eol

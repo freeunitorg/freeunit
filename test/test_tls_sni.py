@@ -239,6 +239,20 @@ def test_tls_sni_wildcard():
     check_cert('www.alt.example.ru', bundles['localhost.com']['subj'], ctx)
 
 
+def test_tls_sni_exact_before_wildcard():
+    bundles = {
+        "wild": {"subj": "wild", "alt_names": ["*.example.com"]},
+        "www": {"subj": "www", "alt_names": ["www.example.com"]},
+    }
+    ctx = config_bundles(bundles)
+
+    for cert in (["wild", "www"], ["www", "wild"]):
+        add_tls(cert)
+
+        check_cert('www.example.com', 'www', ctx)
+        check_cert('blog.example.com', 'wild', ctx)
+
+
 def test_tls_sni_duplicated_bundle():
     bundles = {
         "localhost.com": {

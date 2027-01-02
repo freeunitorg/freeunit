@@ -9,6 +9,7 @@ class Options:
         'configure_flag': {},
         'is_privileged': os.geteuid() == 0,
         'skip_alerts': [],
+        'tls_backend': 'openssl',
         'system': platform.system(),
         'unsafe': False,
     }

@@ -185,7 +185,18 @@ const nxt_tls_lib_t *nxt_tls_module_load(nxt_task_t *task);
     nxt_tls_module_load(task)
 #else
 #define nxt_tls_lib_load(task)                                                \
-    nxt_service_get((task)->thread->runtime->services, "SSL/TLS", "OpenSSL")
+    nxt_service_get((task)->thread->runtime->services, "SSL/TLS", NULL)
+#endif
+
+
+#if (NXT_HAVE_RUSTLS)
+#if (NXT_HAVE_TLS_MODULE)
+/* As for NXT_HAVE_OPENSSL below. */
+#define nxt_rustls_lib  nxt_tls_module
+NXT_EXPORT extern const nxt_tls_lib_t  nxt_rustls_lib;
+#else
+extern const nxt_tls_lib_t        nxt_rustls_lib;
+#endif
 #endif
 
 

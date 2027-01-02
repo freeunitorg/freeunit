@@ -50,6 +50,7 @@ cat << END
   --regex-jit          try PCRE2 JIT, with interpreted fallback (off by default)
 
   --openssl            enable OpenSSL library usage
+  --rustls             enable TLS with the rustls library, built in; needs cargo
   --tls-module         enable TLS with a loadable TLS module; unitd is not
                        linked with a TLS library
 
@@ -81,6 +82,9 @@ cat << END
 
   openssl OPTIONS      configure OpenSSL TLS module (needs --tls-module)
                        run "./configure openssl --help" to see available options
+
+  rustls OPTIONS       configure rustls TLS module (needs --tls-module)
+                       run "./configure rustls --help" to see available options
 
   python OPTIONS       configure Python module
                        run "./configure python --help" to see available options

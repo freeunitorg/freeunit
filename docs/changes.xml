@@ -38,6 +38,16 @@ bytes.
 
 <change type="feature">
 <para>
+TLS with the rustls library instead of OpenSSL: "./configure --rustls" builds
+it into unitd, and "./configure rustls" makes a TLS module for a unitd that is
+configured with --tls-module.  It has TLS 1.2 and 1.3, and of "conf_commands"
+only "MinProtocol" and "MaxProtocol"; any other command is refused.  Cargo
+builds the library.
+</para>
+</change>
+
+<change type="feature">
+<para>
 the source tarball and the Debian packages attached to a release have a build
 provenance attestation, which names the workflow, the tag and the commit that
 built each file; "gh attestation verify FILE --repo freeunitorg/freeunit"

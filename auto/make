@@ -28,6 +28,8 @@ NXT_SHARED_LOCAL_LINK =	$NXT_SHARED_LOCAL_LINK $NXT_LD_OPT
 NXT_MODULE_LINK =	$NXT_MODULE_LINK
 
 NXT_OTEL_LIB_STATIC =
+NXT_RUSTLS_LIB_STATIC =
+NXT_RUST_LIBS_STATIC =	\$(NXT_OTEL_LIB_STATIC) \$(NXT_RUSTLS_LIB_STATIC)
 
 all: $NXT_DAEMON manpage
 
@@ -38,7 +40,8 @@ manpage: $NXT_BUILD_DIR/share/man/man8/unitd.8
 END
 
 
-if [ $NXT_OTEL = YES ]; then
+if [ $NXT_OTEL = YES ] || [ $NXT_RUSTLS = YES ] || [ $NXT_TLS_MODULE = YES ]
+then
 
 	cat << END >> $NXT_MAKEFILE
 
@@ -51,10 +54,17 @@ RUST_LOCKED =		--locked
 # reads.  Cargo splits RUSTFLAGS on whitespace, so the remap is skipped when
 # either path contains any.
 RUST_ENV =		env "\$\$(c=\$\${CARGO_HOME:-\$\$HOME/.cargo}; case "\$(CURDIR)\$\$c" in (*[[:space:]]*) r= ;; (*) r="--remap-path-prefix=\$(CURDIR)=. --remap-path-prefix=\$\$c=/cargo" ;; esac; if [ -n "\$\${CARGO_ENCODED_RUSTFLAGS+x}" ]; then printf "CARGO_ENCODED_RUSTFLAGS=%s" "\$\$CARGO_ENCODED_RUSTFLAGS"; if [ -n "\$\$r" ]; then [ -z "\$\$CARGO_ENCODED_RUSTFLAGS" ] || printf "\\037"; printf "%s" "\$\$r" | tr " " "\\037"; fi; else printf "RUSTFLAGS=%s" "\$\${RUSTFLAGS:+\$\$RUSTFLAGS\$\${r:+ }}\$\$r"; fi)"
-NXT_OTEL_LIB_STATIC =	$NXT_BUILD_DIR/lib/libotel.a
 
 END
 
+fi
+
+if [ $NXT_OTEL = YES ]; then
+    $echo "NXT_OTEL_LIB_STATIC =	$NXT_BUILD_DIR/lib/libotel.a" >> $NXT_MAKEFILE
+fi
+
+if [ $NXT_RUSTLS = YES ]; then
+    $echo "NXT_RUSTLS_LIB_STATIC =	$nxt_rustls_lib" >> $NXT_MAKEFILE
 fi
 
 
@@ -161,10 +171,10 @@ cat << END >> $NXT_MAKEFILE
 
 libnxt:	$NXT_BUILD_DIR/lib/$NXT_LIB_SHARED $NXT_BUILD_DIR/lib/$NXT_LIB_STATIC
 
-$NXT_BUILD_DIR/lib/$NXT_LIB_SHARED: \$(NXT_LIB_OBJS) \$(NXT_OTEL_LIB_STATIC)
+$NXT_BUILD_DIR/lib/$NXT_LIB_SHARED: \$(NXT_LIB_OBJS) \$(NXT_RUST_LIBS_STATIC)
 	\$(PP_LD) \$@
 	\$(v)\$(NXT_SHARED_LOCAL_LINK) -o \$@ \$(NXT_LIB_OBJS) \\
-		\$(NXT_OTEL_LIB_STATIC) \\
+		\$(NXT_RUST_LIBS_STATIC) \\
 		$NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS
 
 $NXT_BUILD_DIR/lib/$NXT_LIB_STATIC: \$(NXT_LIB_OBJS)
@@ -356,29 +366,29 @@ tests:		$NXT_BUILD_DIR/tests \\
 
 $NXT_BUILD_DIR/tests: \$(NXT_TEST_OBJS) \\
 			$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \\
-			\$(NXT_OTEL_LIB_STATIC)
+			\$(NXT_RUST_LIBS_STATIC)
 	\$(PP_LD) \$@
 	\$(v)\$(NXT_EXEC_LINK) -o $NXT_BUILD_DIR/tests \\
 		\$(CFLAGS) \$(NXT_TEST_OBJS) \\
-		$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \$(NXT_OTEL_LIB_STATIC) \\
+		$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \$(NXT_RUST_LIBS_STATIC) \\
 		$NXT_LD_OPT $NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS
 
 $NXT_BUILD_DIR/ncq_test: $NXT_BUILD_DIR/src/test/nxt_ncq_test.o \\
 			$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \\
-			\$(NXT_OTEL_LIB_STATIC)
+			\$(NXT_RUST_LIBS_STATIC)
 	\$(PP_LD) \$@
 	\$(v)\$(NXT_EXEC_LINK) -o $NXT_BUILD_DIR/ncq_test \\
 		\$(CFLAGS) $NXT_BUILD_DIR/src/test/nxt_ncq_test.o \\
-		$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \$(NXT_OTEL_LIB_STATIC) \\
+		$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \$(NXT_RUST_LIBS_STATIC) \\
 		$NXT_LD_OPT $NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS
 
 $NXT_BUILD_DIR/vbcq_test: $NXT_BUILD_DIR/src/test/nxt_vbcq_test.o \\
 			$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \\
-			\$(NXT_OTEL_LIB_STATIC)
+			\$(NXT_RUST_LIBS_STATIC)
 	\$(PP_LD) \$@
 	\$(v)\$(NXT_EXEC_LINK) -o $NXT_BUILD_DIR/vbcq_test \\
 		\$(CFLAGS) $NXT_BUILD_DIR/src/test/nxt_vbcq_test.o \\
-		$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \$(NXT_OTEL_LIB_STATIC) \\
+		$NXT_BUILD_DIR/lib/$NXT_LIB_TEST_STATIC \$(NXT_RUST_LIBS_STATIC) \\
 		$NXT_LD_OPT $NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS
 
 $NXT_BUILD_DIR/unit_app_test: $NXT_BUILD_DIR/src/test/nxt_unit_app_test.o \\
@@ -486,11 +496,11 @@ $echo >> $NXT_MAKEFILE
 cat << END >> $NXT_MAKEFILE
 
 $NXT_BUILD_DIR/sbin/$NXT_DAEMON:	$NXT_BUILD_DIR/lib/$NXT_LIB_STATIC \\
-				\$(NXT_OBJS) \$(NXT_OTEL_LIB_STATIC)
+				\$(NXT_OBJS) \$(NXT_RUST_LIBS_STATIC)
 	\$(PP_LD) \$@
 	\$(v)\$(NXT_EXEC_LINK) -o \$@ \$(CFLAGS) \\
 		\$(NXT_OBJS) $NXT_BUILD_DIR/lib/$NXT_LIB_STATIC \\
-		\$(NXT_OTEL_LIB_STATIC) \\
+		\$(NXT_RUST_LIBS_STATIC) \\
 		$NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS
 
 END
@@ -698,5 +708,18 @@ NXT_OTEL_DEPS=" \
 		cargo rustc \$(RUST_FLAGS) \$(RUST_LOCKED) \\
 		--manifest-path $NXT_OTEL_LIB_DIR/Cargo.toml \\
 		-- --emit link=../../$NXT_BUILD_DIR/lib/libotel.a
+END
+fi
+
+
+if [ $NXT_RUSTLS = YES ]; then
+
+    nxt_rustls_make_rule
+
+    # The library build also gives rustls.h.
+    cat << END >> $NXT_MAKEFILE
+
+$NXT_BUILD_DIR/src/nxt_rustls.o: $nxt_rustls_lib
+$NXT_BUILD_DIR/src/nxt_rustls.test.o: $nxt_rustls_lib
 END
 fi

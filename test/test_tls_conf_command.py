@@ -6,11 +6,17 @@ import subprocess
 import pytest
 
 from unit.applications.tls import ApplicationTLS
+from unit.option import option
 from unit import port as port_map
 
 prerequisites = {'modules': {'openssl': 'any'}}
 
 client = ApplicationTLS()
+
+# test_tls_rustls.py has the cases of rustls.
+openssl_only = pytest.mark.skipif(
+    option.tls_backend != 'openssl', reason='a command of OpenSSL only'
+)
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +53,7 @@ def client_context(maximum):
     return context
 
 
+@openssl_only
 def test_tls_conf_command():
     # sock.version() is the negotiated protocol.  sock.cipher()[1] is the
     # version that defines the cipher, which can be older (a TLS 1.2
@@ -172,7 +179,15 @@ def test_tls_conf_command_stale_error():
     if 'built without' in resp.get('detail', ''):
         pytest.skip('built without conf_commands support')
 
-    assert resp['detail'] == 'The "MinProtocol" command is refused: bad value.'
+    reason = (
+        'the TLS library is rustls, which has only TLSv1.2 and TLSv1.3'
+        if option.tls_backend == 'rustls'
+        else 'bad value'
+    )
+
+    assert (
+        resp['detail'] == f'The "MinProtocol" command is refused: {reason}.'
+    )
 
 
 # The TLS policy of a listener is "conf_commands": MinProtocol, MaxProtocol,
@@ -245,6 +260,7 @@ def s_client(*args):
     return found.group(1)
 
 
+@openssl_only
 @pytest.mark.filterwarnings('ignore:ssl.TLSVersion.TLSv1_1 is deprecated')
 def test_tls_conf_command_min_protocol():
     tls11 = pinned_context(ssl.TLSVersion.TLSv1_1, LEGACY)
@@ -291,6 +307,7 @@ def test_tls_conf_command_max_protocol():
     assert handshake()[0] == 'TLSv1.2', 'ceiling 1.2, default client'
 
 
+@openssl_only
 def test_tls_conf_command_ciphersuites():
     tls12 = pinned_context(ssl.TLSVersion.TLSv1_2)
     tls13 = pinned_context(ssl.TLSVersion.TLSv1_3)
@@ -311,6 +328,7 @@ def test_tls_conf_command_ciphersuites():
     assert handshake(tls12)[1] == default12, 'TLS 1.2 is not affected'
 
 
+@openssl_only
 def test_tls_conf_command_cipherstring_not_tls13():
     # "CipherString" alone leaves every default TLS 1.3 suite on offer.
 
@@ -335,6 +353,7 @@ def test_tls_conf_command_cipherstring_not_tls13():
         ), f'{suite} still served'
 
 
+@openssl_only
 def test_tls_conf_command_invalid_value():
     # A name or a value that only OpenSSL can judge is refused by the
     # validation, with the command in the location, and never reaches the
@@ -407,6 +426,7 @@ def test_tls_conf_command_bounds_order():
         assert 'success' in r, commands
 
 
+@openssl_only
 def test_tls_conf_command_server_info_file(temp_dir):
     # OpenSSL attaches the server info to the certificate, which only the
     # router has: the validation leaves file commands to it.

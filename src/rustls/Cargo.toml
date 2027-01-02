@@ -1,0 +1,28 @@
+[package]
+name = "nxt-rustls"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "nxt_rustls"
+crate-type = ["staticlib"]
+bench = false
+
+# The rustls library of the TLS backend in src/nxt_rustls.c: rustls-ffi, the
+# C API of rustls, and what that API does not have (src/lib.rs).
+#
+# The versions are exact: src/lib.rs relies on how rustls-ffi passes a
+# ServerConfig through C, so an update needs a look at nxt_rustls_config_mut().
+[dependencies]
+rustls-ffi = { version = "=0.15.8", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+] }
+rustls = { version = "=0.23.49", default-features = false, features = [
+    "std",
+    "tls12",
+    "aws-lc-rs",
+] }
+aws-lc-rs = { version = "1", default-features = false }
