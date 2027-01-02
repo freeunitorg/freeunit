@@ -112,6 +112,17 @@ What to know about it:
   directory, not of the names, and can change with the file system.
   Since 1.37.4 the entrypoint prints a warning that names the file that
   stays.
+- **A failed initial configuration is not repeated.**  The first error
+  stops the container, but what `unitd` has stored by then stays in
+  `/var/lib/unit/`, so the next start skips the initial configuration.
+  Since 1.38.0 that start prints a warning while the file
+  `/var/lib/unit/.initial-configuration-unfinished` exists.  Check the
+  configuration with the control API, or empty `/var/lib/unit/` to apply
+  `/docker-entrypoint.d/` again, which also drops the changes made through
+  the API.  After a check or a fix through the API, remove the file:
+  `docker exec <container> rm /var/lib/unit/.initial-configuration-unfinished`,
+  or delete it in the volume when the container is not running.
+  Unit 1.39 will not start while the file exists.
 - **Change parts of the configuration from a `.sh` script**, not from a
   wrapper around `unitd`.  The script sees the environment of the
   container, so it can set the optional values:

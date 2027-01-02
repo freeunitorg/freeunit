@@ -12,6 +12,17 @@
 
 <change type="change">
 <para>
+the Docker images now warn at the start of a container whose initial
+configuration from /docker-entrypoint.d/ did not finish; such a container
+starts with only a part of its configuration.  The warning is printed while
+/var/lib/unit/.initial-configuration-unfinished exists: check the
+configuration and remove the file.  Unit 1.39 will not start a container
+that has this file.
+</para>
+</change>
+
+<change type="change">
+<para>
 with a PCRE2 library built with Unicode support, route regexes match in UTF-8
 mode: "." and a character class match one whole UTF-8 character, not one byte,
 and "\xHH" is a code point, so "\xff" matches U+00FF (the bytes C3 BF).  So a
