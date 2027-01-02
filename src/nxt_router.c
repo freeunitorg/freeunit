@@ -701,6 +701,11 @@ nxt_queue_t  updating_sockets;
 nxt_queue_t  keeping_sockets;
 nxt_queue_t  deleting_sockets;
 
+#if (NXT_TLS)
+/* See nxt_tls_init_t.conf_seq. */
+static uint64_t  nxt_router_conf_seq = 1;
+#endif
+
 /*
  * Set while a configuration apply is in progress, until nxt_router_conf_ready()
  * or nxt_router_conf_error() ends it.  All applies share the socket queues
@@ -3274,6 +3279,11 @@ nxt_router_conf_apply(nxt_task_t *task, void *obj, void *data)
 
     nxt_router_engines_post(router, tmcf);
 
+#if (NXT_TLS)
+    /* The configuration can no longer be rejected. */
+    nxt_router_conf_seq++;
+#endif
+
     nxt_queue_add(&router->sockets, &updating_sockets);
     nxt_queue_add(&router->sockets, &creating_sockets);
 
@@ -4453,6 +4463,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
                 tls_init->ticket_lifetime = 0;
                 tls_init->listener = name;
+                tls_init->conf_seq = nxt_router_conf_seq;
 
                 value = nxt_conf_get_path(listener,
                                           &conf_ticket_lifetime_path);

@@ -140,13 +140,14 @@ struct nxt_tls_ticket_ring_s {
 
     /* The newest configuration of the ring; NULL after it is freed. */
     nxt_tls_tickets_t          *last;
+    uint64_t                   last_seq;
 
     /*
-     * The configured key that issued tickets aged out before a ticket
-     * operation found it stale: nxt_tls_ticket_ring_issue() still warns
-     * when it generates the key that takes over.
+     * The configuration lists keys, and nxt_tls_ticket_ring_issue() has not
+     * warned yet that a generated key issues.  One warning for each
+     * configuration.
      */
-    uint8_t                    expired_issuer;  /* 1 bit */
+    uint8_t                    warn;        /* 1 bit */
 
     /* The key that was added last is first; only it issues tickets. */
     nxt_uint_t                 count;
@@ -155,6 +156,9 @@ struct nxt_tls_ticket_ring_s {
     /*
      * The configured keys that are gone.  Such a key is not taken back
      * while the configuration lists it: its old tickets would work again.
+     * The whole key is kept, because a new key can have the old name.  The
+     * configuration that lists the key has it in memory as well, and a key
+     * that leaves the configuration is wiped here too.
      */
     nxt_uint_t                 ndead;
     nxt_tls_ticket_t           dead[NXT_TLS_TICKET_KEYS_MAX];
@@ -169,6 +173,15 @@ typedef enum {
 } nxt_openssl_io_t;
 
 
+/* What a digest in the session id context is the digest of. */
+
+typedef enum {
+    NXT_OPENSSL_SID_BUNDLE = 0,     /* The first certificate of a bundle. */
+    NXT_OPENSSL_SID_CERTIFICATE,    /* One more certificate of the bundle. */
+    NXT_OPENSSL_SID_CHAIN,
+} nxt_openssl_sid_cert_t;
+
+
 static nxt_int_t nxt_openssl_library_init(nxt_task_t *task);
 static void nxt_openssl_library_free(nxt_task_t *task);
 static nxt_int_t nxt_openssl_server_init(nxt_task_t *task, nxt_mp_t *mp,
@@ -177,6 +190,8 @@ static nxt_int_t nxt_openssl_chain_file(nxt_task_t *task, SSL_CTX *ctx,
     nxt_tls_conf_t *conf, nxt_mp_t *mp, nxt_bool_t single);
 static nxt_int_t nxt_openssl_session_id_context(nxt_task_t *task,
     nxt_tls_conf_t *conf);
+static nxt_int_t nxt_openssl_session_id_cert(EVP_MD_CTX *md, X509 *cert,
+    nxt_openssl_sid_cert_t type);
 #if (NXT_HAVE_OPENSSL_CONF_CMD)
 static nxt_int_t nxt_ssl_conf_commands_check(nxt_task_t *task,
     nxt_tls_init_t *tls_init, nxt_mp_t *mp);
@@ -297,7 +312,6 @@ static int   nxt_openssl_connection_index;
 static nxt_thread_mutex_t     nxt_tls_ticket_ring_mutex =
                                   PTHREAD_MUTEX_INITIALIZER;
 static nxt_tls_ticket_ring_t  *nxt_tls_ticket_rings;
-static uint64_t               nxt_tls_ticket_ring_seq;
 #endif
 
 
@@ -658,7 +672,9 @@ clean:
  * OpenSSL uses the context of the default bundle before the servername
  * callback selects another one, so every SSL_CTX of the listener gets the same
  * context: the SHA-256 digest, which is SSL_MAX_SID_CTX_LENGTH bytes, over the
- * certificate digests of all bundles in the order of the configuration.
+ * digests of the certificates and their chains of all bundles in the order of
+ * the configuration.  A byte before each digest says what it is, so the same
+ * certificates in another arrangement make another context.
  *
  * The client certificate is not asked for in a resumed handshake either.  So
  * if the listener verifies clients, random bytes join the digest, and no
@@ -668,14 +684,16 @@ clean:
 static nxt_int_t
 nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
 {
-    long                   more;
-    X509                   *cert;
-    SSL_CTX                *ctx;
-    EVP_MD_CTX             *md;
-    nxt_bool_t             verify;
-    unsigned int           len;
-    unsigned char          digest[EVP_MAX_MD_SIZE];
-    nxt_tls_bundle_conf_t  *bundle;
+    int                     i;
+    long                    more;
+    SSL_CTX                 *ctx;
+    EVP_MD_CTX              *md;
+    nxt_bool_t              verify;
+    unsigned int            len;
+    unsigned char           digest[EVP_MAX_MD_SIZE];
+    STACK_OF(X509)          *chain;
+    nxt_tls_bundle_conf_t   *bundle;
+    nxt_openssl_sid_cert_t  type;
 
     verify = 0;
 
@@ -697,27 +715,45 @@ nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
          * in conf_commands replaces the one of the bundle or adds another.
          */
 #ifdef SSL_CERT_SET_FIRST
-        more = SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_FIRST);
-#else
-        more = 1;
+        if (SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_FIRST) != 1) {
+            goto fail;
+        }
 #endif
 
-        while (more == 1) {
-            cert = SSL_CTX_get0_certificate(ctx);
+        type = NXT_OPENSSL_SID_BUNDLE;
 
-            if (cert == NULL
-                || X509_digest(cert, EVP_sha256(), digest, &len) != 1
-                || EVP_DigestUpdate(md, digest, len) != 1)
+        do {
+            if (nxt_openssl_session_id_cert(md, SSL_CTX_get0_certificate(ctx),
+                                            type)
+                != NXT_OK)
             {
                 goto fail;
             }
+
+            chain = NULL;
+
+            if (SSL_CTX_get0_chain_certs(ctx, &chain) != 1) {
+                goto fail;
+            }
+
+            /* sk_X509_num() of no chain is -1. */
+            for (i = 0; i < sk_X509_num(chain); i++) {
+                if (nxt_openssl_session_id_cert(md, sk_X509_value(chain, i),
+                                                NXT_OPENSSL_SID_CHAIN)
+                    != NXT_OK)
+                {
+                    goto fail;
+                }
+            }
+
+            type = NXT_OPENSSL_SID_CERTIFICATE;
 
 #ifdef SSL_CERT_SET_FIRST
             more = SSL_CTX_set_current_cert(ctx, SSL_CERT_SET_NEXT);
 #else
             more = 0;
 #endif
-        }
+        } while (more == 1);
     }
 
     if (verify
@@ -753,6 +789,28 @@ fail:
     EVP_MD_CTX_free(md);
 
     return NXT_ERROR;
+}
+
+
+static nxt_int_t
+nxt_openssl_session_id_cert(EVP_MD_CTX *md, X509 *cert,
+    nxt_openssl_sid_cert_t type)
+{
+    u_char         tag;
+    unsigned int   len;
+    unsigned char  digest[EVP_MAX_MD_SIZE];
+
+    tag = type;
+
+    if (cert == NULL
+        || X509_digest(cert, EVP_sha256(), digest, &len) != 1
+        || EVP_DigestUpdate(md, &tag, 1) != 1
+        || EVP_DigestUpdate(md, digest, len) != 1)
+    {
+        return NXT_ERROR;
+    }
+
+    return NXT_OK;
 }
 
 
@@ -987,7 +1045,7 @@ nxt_tls_ticket_keys(nxt_task_t *task, SSL_CTX *ctx, nxt_tls_init_t *tls_init,
 
 #ifdef NXT_OPENSSL_TICKET_KEY_CB
 
-    if (tls_init->ticket_lifetime != 0 && tls_init->conf->tickets != NULL) {
+    if (tls_init->conf->tickets != NULL) {
         /* Another certificate of the listener has set the keys up. */
         goto callback;
     }
@@ -1325,7 +1383,11 @@ nxt_tls_ticket_name_taken(nxt_tls_tickets_t *tickets,
 
 /*
  * Gives the configuration a reference to the ring of its listener.  The
- * ring itself does not change here: see nxt_tls_ticket_ring_apply().
+ * keys of the ring do not change here: see nxt_tls_ticket_ring_apply().
+ *
+ * Only the configuration right before this one hands its ring over.  An old
+ * connection can hold an older ring, from before a configuration without the
+ * listener or without "ticket_lifetime": its tickets do not work again.
  */
 
 static nxt_int_t
@@ -1346,7 +1408,9 @@ nxt_tls_ticket_ring_attach(nxt_task_t *task, nxt_tls_init_t *tls_init,
     nxt_thread_mutex_lock(&nxt_tls_ticket_ring_mutex);
 
     for (ring = nxt_tls_ticket_rings; ring != NULL; ring = ring->next) {
-        if (nxt_strstr_eq(&ring->listener, name)) {
+        if (ring->last_seq + 1 == tls_init->conf_seq
+            && nxt_strstr_eq(&ring->listener, name))
+        {
             break;
         }
     }
@@ -1370,7 +1434,7 @@ nxt_tls_ticket_ring_attach(nxt_task_t *task, nxt_tls_init_t *tls_init,
     ring->refs++;
 
     tickets->ring = ring;
-    tickets->seq = ++nxt_tls_ticket_ring_seq;
+    tickets->seq = tls_init->conf_seq;
     tickets->lifetime = (uint64_t) tls_init->ticket_lifetime * 1000;
     tickets->time = nxt_tls_ticket_ring_msec();
 
@@ -1384,6 +1448,7 @@ nxt_tls_ticket_ring_attach(nxt_task_t *task, nxt_tls_init_t *tls_init,
     }
 
     ring->last = tickets;
+    ring->last_seq = tickets->seq;
 
     nxt_thread_mutex_unlock(&nxt_tls_ticket_ring_mutex);
 
@@ -1402,6 +1467,12 @@ nxt_tls_ticket_ring_release(nxt_tls_tickets_t *tickets)
 
     if (ring->last == tickets) {
         ring->last = NULL;
+
+        /*
+         * If this configuration was rejected, the one before it is still in
+         * effect.  If it was applied, one without the ring replaced it.
+         */
+        ring->last_seq = tickets->seq - 1;
     }
 
     if (--ring->refs == 0) {
@@ -1486,13 +1557,9 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
      */
     nxt_tls_ticket_ring_prune(ring, nxt_min(tickets->time, now));
 
-    if (tickets->count == 0) {
-        /* A generated key is what the new configuration asks for. */
-        ring->expired_issuer = 0;
-    }
-
     ring->seq = tickets->seq;
     ring->lifetime = tickets->lifetime;
+    ring->warn = (tickets->count != 0);
 
     /* A dead key that left the configuration is forgotten. */
 
@@ -1624,10 +1691,6 @@ nxt_tls_ticket_ring_prune(nxt_tls_ticket_ring_t *ring, uint64_t now)
         key = &ring->keys[i];
 
         if (nxt_tls_ticket_ring_age(key, now) >= 2 * ring->lifetime) {
-            if (i == 0 && key->configured) {
-                ring->expired_issuer = 1;
-            }
-
             nxt_tls_ticket_ring_bury(ring, key);
             continue;
         }
@@ -1727,11 +1790,6 @@ nxt_tls_ticket_ring_issue(nxt_task_t *task, nxt_tls_tickets_t *tickets,
         || ring->keys[0].retired
         || nxt_tls_ticket_ring_age(ring->keys, now) >= ring->lifetime)
     {
-        stale = (ring->count != 0 && ring->keys[0].configured)
-                || ring->expired_issuer;
-
-        ring->expired_issuer = 0;
-
         ticket->size = 32;
 
         if (RAND_bytes(ticket->name, 16) == 1
@@ -1745,20 +1803,29 @@ nxt_tls_ticket_ring_issue(nxt_task_t *task, nxt_tls_tickets_t *tickets,
         }
     }
 
-    *ticket = ring->keys[0].ticket;
+    if (nxt_fast_path(ret == NXT_OK)) {
+        *ticket = ring->keys[0].ticket;
+
+        if (!ring->keys[0].configured) {
+            stale = ring->warn;
+            ring->warn = 0;
+        }
+    }
 
     nxt_thread_mutex_unlock(&nxt_tls_ticket_ring_mutex);
 
     if (nxt_slow_path(ret != NXT_OK)) {
+        OPENSSL_cleanse(ticket, sizeof(nxt_tls_ticket_t));
+
         nxt_openssl_log_error(task, NXT_LOG_ALERT, "RAND_bytes() failed");
         return NXT_ERROR;
     }
 
     if (stale) {
         nxt_log(task, NXT_LOG_WARN, "listener \"%V\": the newest configured "
-                "TLS session ticket key is older than \"ticket_lifetime\", "
-                "a generated key issues the tickets until a new key is "
-                "configured", &ring->listener);
+                "TLS session ticket key is too old to issue tickets, a "
+                "generated key issues them until a new key is configured",
+                &ring->listener);
     }
 
     return NXT_OK;

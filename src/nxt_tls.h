@@ -158,6 +158,11 @@ struct nxt_tls_init_s {
     nxt_time_t                    ticket_lifetime;
     /* The keys belong to the listener of this name. */
     nxt_str_t                     listener;
+    /*
+     * The place of the configuration in the order of the applied ones, from
+     * 1.  The one that follows a rejected configuration has the same place.
+     */
+    uint64_t                      conf_seq;
 
     nxt_tls_conf_t                *conf;
 

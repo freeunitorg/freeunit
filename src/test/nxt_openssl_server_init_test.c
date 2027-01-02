@@ -49,6 +49,7 @@ typedef struct {
     nxt_mp_t        *mp;
     nxt_tls_conf_t  *conf;
     nxt_tls_init_t  tls_init;
+    uint64_t        conf_seq;
     const char      *path;
 } nxt_openssl_si_test_t;
 
@@ -309,6 +310,7 @@ nxt_openssl_si_test_ring_conf(nxt_openssl_si_test_t *t, uint64_t msec,
     t->tls_init.conf = t->conf;
     t->tls_init.ticket_lifetime = lifetime;
     nxt_str_set(&t->tls_init.listener, "*:443");
+    t->tls_init.conf_seq = ++t->conf_seq;
 
     t->tls_init.tickets_conf = nxt_conf_json_parse_str(t->mp, &json);
     if (t->tls_init.tickets_conf == NULL) {
@@ -473,6 +475,7 @@ nxt_openssl_si_test_ring(nxt_openssl_si_test_t *t)
 
     nxt_openssl_lib.server_free(t->task, t->conf);
     t->conf = prev;
+    t->conf_seq--;
 
     if (nxt_openssl_si_test_ring_find(t, 21500, k2, NXT_DECLINED) != NXT_OK
         || nxt_openssl_si_test_ring_find(t, 30999, b, NXT_AGAIN) != NXT_OK
@@ -703,6 +706,22 @@ nxt_openssl_si_test_ring(nxt_openssl_si_test_t *t)
     NXT_TEST_CHECK(t->thr->log, memcmp(c, k1, 16) != 0,
                    "openssl ticket ring test: a retired key issues");
 
+    /*
+     * A configuration without the ring comes in between, while a connection
+     * still holds the one before it.  The old keys do not come back.
+     */
+
+    prev = t->conf;
+    t->conf_seq++;
+
+    if (nxt_openssl_si_test_ring_conf(t, 123000, 10, "true") != NXT_OK
+        || nxt_openssl_si_test_ring_find(t, 123000, c, NXT_DECLINED) != NXT_OK)
+    {
+        return NXT_ERROR;
+    }
+
+    nxt_openssl_lib.server_free(t->task, prev);
+
     nxt_openssl_test_ticket_msec = 0;
 
     return nxt_openssl_si_test_free(t, "ticket ring");
@@ -749,6 +768,7 @@ nxt_openssl_server_init_test(nxt_thread_t *thr)
     (void) close(ret);
 
     t.path = path;
+    t.conf_seq = 0;
 
     ret = NXT_ERROR;
 

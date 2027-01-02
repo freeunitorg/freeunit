@@ -108,6 +108,33 @@ def test_tls_ticket_rotation_reconfigure(version):
     assert reused, 'resumed after a change of the lifetime'
 
 
+def test_tls_ticket_rotation_returns():
+    # A configuration without "ticket_lifetime" drops the keys, also if an
+    # open connection still holds the old configuration.
+
+    rotating = {port_map.port(8080): rotation(True, 300)}
+
+    configure(rotating)
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+    sess, _ = client.get_session(ctx)
+
+    _, sock = client.get(
+        headers={'Host': 'localhost', 'Connection': 'keep-alive'},
+        start=True,
+        read_timeout=1,
+        wrapper=ctx.wrap_socket,
+    )
+
+    configure({port_map.port(8080): {"tickets": True}})
+    configure(rotating)
+
+    _, reused = client.get_session(ctx, sess)
+    assert not reused, 'the old ticket does not come back'
+
+    sock.close()
+
+
 @pytest.mark.parametrize('version', VERSIONS, ids=lambda v: v.name)
 def test_tls_ticket_rotation_configured_keys(version):
     # A key from the configuration is replaced.  8080 rotates; 8081 and 8082
@@ -267,7 +294,7 @@ def test_tls_ticket_rotation_configured_key_stale(wait_for_record):
     assert reused, 'a ticket of the generated key'
 
     assert (
-        wait_for_record(r'\[warn\].+key is older than "ticket_lifetime"')
+        wait_for_record(r'\[warn\].+key is too old to issue tickets')
         is not None
     ), 'the stale key is logged'
 
@@ -296,7 +323,56 @@ def test_tls_ticket_rotation_expired_key_still_listed(wait_for_record):
 
     client.get_session(ctx)
 
-    assert wait_for_record(r'older than "ticket_lifetime"') is not None
+    assert wait_for_record(r'too old to issue tickets') is not None
+
+
+def test_tls_ticket_rotation_retired_key_first(wait_for_record):
+    # The newer of two keys leaves the configuration, and the listed one is
+    # too old to issue.  A generated key takes over, with the warning.
+
+    configure({port_map.port(8080): rotation(KEY1, 3)})
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+    client.get_session(ctx)
+
+    time.sleep(2)
+
+    configure({port_map.port(8080): rotation([KEY1, KEY2], 3)})
+    client.get_session(ctx)
+
+    time.sleep(1.2)
+
+    configure({port_map.port(8080): rotation(KEY1, 3)})
+    client.get_session(ctx)
+
+    assert wait_for_record(r'too old to issue tickets') is not None
+
+
+@pytest.mark.parametrize('age', [0, 1])
+def test_tls_ticket_rotation_retired_key_dropped(age, wait_for_record):
+    # As above, but both keys are dropped before the next handshake.  With
+    # the age 1 the new configuration comes when KEY1 is dropped already.
+
+    configure({port_map.port(8080): rotation(KEY1, 1)})
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+    client.get_session(ctx)
+
+    time.sleep(age)
+
+    configure({port_map.port(8080): rotation([KEY1, KEY2], 1)})
+    client.get_session(ctx)
+
+    # KEY1 is too old to take the place of KEY2.
+    time.sleep(1.2)
+
+    configure({port_map.port(8080): rotation(KEY1, 1)})
+
+    time.sleep(1.2)
+
+    client.get_session(ctx)
+
+    assert wait_for_record(r'too old to issue tickets') is not None
 
 
 def test_tls_ticket_rotation_configured_to_generated(findall):
@@ -319,7 +395,31 @@ def test_tls_ticket_rotation_configured_to_generated(findall):
     _, reused = client.get_session(ctx)
     assert not reused, 'new under a generated key'
 
-    assert findall(r'older than "ticket_lifetime"') == [], 'no warning'
+    assert findall(r'too old to issue tickets') == [], 'no warning'
+
+
+def test_tls_ticket_rotation_generated_to_configured(findall, wait_for_record):
+    # KEY1 is listed again when it is too old to issue.  The generated key
+    # goes on, with one warning.
+
+    configure({port_map.port(8080): rotation(KEY1, 2)})
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+    client.get_session(ctx)
+
+    configure({port_map.port(8080): rotation(True, 2)})
+
+    time.sleep(2.2)
+
+    client.get_session(ctx)
+
+    configure({port_map.port(8080): rotation(KEY1, 2)})
+    client.get_session(ctx)
+    client.get_session(ctx)
+
+    pattern = r'too old to issue tickets'
+    assert wait_for_record(pattern) is not None
+    assert len(findall(pattern)) == 1, 'one warning'
 
 
 def test_tls_ticket_rotation_expired_configured_key():

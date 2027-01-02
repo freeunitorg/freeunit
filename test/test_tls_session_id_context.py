@@ -5,6 +5,7 @@ import pytest
 
 from unit import port as port_map
 from unit.applications.tls import ApplicationTLS
+from unit.option import option
 
 prerequisites = {'modules': {'openssl': 'any'}}
 
@@ -122,6 +123,49 @@ def test_tls_session_id_context_sni_certificate_replaced(version):
     assert 'success' in client.certificate_load('other')
 
     _, reused = client.get_session(ctx, sess, headers=headers)
+    assert not reused, 'full handshake after the replacement'
+
+
+@pytest.mark.parametrize('version', VERSIONS, ids=lambda v: v.name)
+def test_tls_session_id_context_chain(version):
+    # The certificate stays, and the rest of its chain changes.  A listener
+    # with the same two certificates in two bundles is another one too.
+
+    def load_chain(chain):
+        bundle = ''
+
+        for file in ('default.key', 'default.crt', f'{chain}.crt'):
+            with open(f'{option.temp_dir}/{file}', encoding='utf-8') as f:
+                bundle += f.read()
+
+        assert 'success' in client.conf(bundle, '/certificates/chained')
+
+    client.certificate('third', False)
+    load_chain('other')
+
+    session = {"tickets": KEY}
+
+    configure(
+        {
+            port_map.port(8080): ('chained', session),
+            port_map.port(8081): (['default', 'other'], session),
+        }
+    )
+
+    ctx = client.context(version)
+
+    sess, reused = client.get_session(ctx)
+    assert not reused, 'new'
+
+    _, reused = client.get_session(ctx, sess, port=8081)
+    assert not reused, 'full handshake with other bundles'
+
+    _, reused = client.get_session(ctx, sess)
+    assert reused, 'resumed before the replacement'
+
+    load_chain('third')
+
+    _, reused = client.get_session(ctx, sess)
     assert not reused, 'full handshake after the replacement'
 
 
