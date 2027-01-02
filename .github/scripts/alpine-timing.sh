@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build FreeUnit with the Python module on Alpine and run the tests that
-# depend on timing or on the word size, once normally and once on one CPU.
+# Build FreeUnit with the Python and Perl modules on Alpine and run the tests
+# that depend on timing or on the word size, once normally and once on one CPU.
 #
 # The 1.37.1 regressions (a WebSocket close frame lost when an exception
 # followed it, and the 32-bit shm limits) passed the x86 CI and failed on
@@ -14,7 +14,7 @@
 # child per language module, and these legs are the 32-bit ones (386, armv7)
 # that run pytest.
 #
-# The threads_stack test runs here for the small thread stack of musl.
+# The threads_stack tests run here for the small thread stack of musl.
 #
 # MODE=c runs the C tests and builds the Python module, with no pytest (for
 # emulated architectures, where the pytest process checks cannot see the
@@ -25,10 +25,12 @@ set -eu
 MODE=${MODE:-pytest}
 FILES=${FILES:-test/test_asgi_websockets.py test/test_python_shm_limit.py \
     test/test_discovery.py \
-    test/test_python_application.py::test_python_application_threads_stack}
+    test/test_python_application.py::test_python_application_threads_stack \
+    test/test_perl_application.py::test_perl_application_threads_stack}
 
 apk add --no-cache build-base linux-headers openssl-dev pcre2-dev \
-    python3-dev py3-pytest py3-openssl procps-ng util-linux-misc > /dev/null
+    perl-dev python3-dev py3-pytest py3-openssl procps-ng util-linux-misc \
+    > /dev/null
 
 echo "arch: $(uname -m), userland: $(apk --print-arch), cpus: $(nproc)"
 
@@ -45,6 +47,7 @@ if [ "$MODE" = c ]; then
     exit 0
 fi
 
+./configure perl
 ./configure python --config=python3-config
 make -j"$(nproc)"
 
