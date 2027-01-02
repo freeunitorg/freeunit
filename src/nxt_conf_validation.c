@@ -163,6 +163,8 @@ static nxt_int_t nxt_conf_vldt_compression_object(
     nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_compression(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value);
+static nxt_int_t nxt_conf_vldt_compressor(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value);
 static nxt_int_t nxt_conf_vldt_compression_level(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_compression_encoding(nxt_conf_validation_t *vldt,
@@ -586,6 +588,11 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_compressor_members[] = {
         .type       = NXT_CONF_VLDT_INTEGER,
         .validator  = nxt_conf_vldt_size,
         .u.string   = "min_length",
+    }, {
+        .name       = nxt_string("max_length"),
+        .type       = NXT_CONF_VLDT_INTEGER,
+        .validator  = nxt_conf_vldt_size,
+        .u.string   = "max_length",
     },
 
     NXT_CONF_VLDT_END
@@ -3188,7 +3195,7 @@ nxt_conf_vldt_compressors(nxt_conf_validation_t *vldt, nxt_conf_value_t *value,
 
     /* NXT_CONF_OBJECT */
 
-    return nxt_conf_vldt_object(vldt, value, nxt_conf_vldt_compressor_members);
+    return nxt_conf_vldt_compressor(vldt, value);
 }
 
 
@@ -3250,7 +3257,49 @@ nxt_conf_vldt_compression(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
                                    "only object values.");
     }
 
-    return nxt_conf_vldt_object(vldt, value, nxt_conf_vldt_compressor_members);
+    return nxt_conf_vldt_compressor(vldt, value);
+}
+
+
+/*
+ * One compressor, from the array or from the single object form.  A
+ * "max_length" below "min_length" would leave no length to compress.
+ */
+
+static nxt_int_t
+nxt_conf_vldt_compressor(nxt_conf_validation_t *vldt, nxt_conf_value_t *value)
+{
+    double            min, max;
+    nxt_int_t         ret;
+    nxt_conf_value_t  *min_value, *max_value;
+
+    static const nxt_str_t  min_str = nxt_string("min_length");
+    static const nxt_str_t  max_str = nxt_string("max_length");
+
+    ret = nxt_conf_vldt_object(vldt, value, nxt_conf_vldt_compressor_members);
+    if (ret != NXT_OK) {
+        return ret;
+    }
+
+    min_value = nxt_conf_get_object_member(value, &min_str, NULL);
+    max_value = nxt_conf_get_object_member(value, &max_str, NULL);
+
+    if (min_value == NULL || max_value == NULL) {
+        return NXT_OK;
+    }
+
+    min = nxt_conf_get_number(min_value);
+    max = nxt_conf_get_number(max_value);
+
+    /* 0 is no limit. */
+
+    if (max > 0 && max < min) {
+        return nxt_conf_vldt_error(vldt, "The \"max_length\" number must be "
+                                   "0 (no limit) or equal to or greater than "
+                                   "the \"min_length\" number.");
+    }
+
+    return NXT_OK;
 }
 
 
