@@ -119,6 +119,7 @@ typedef struct {
      * release their refs via nxt_router_listen_event_release().
      */
     uint8_t                       draining;  /* 1 bit */
+    uint8_t                       quit;      /* 1 bit, graceful quit */
 } nxt_listen_event_t;
 
 
