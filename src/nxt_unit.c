@@ -348,7 +348,7 @@ nxt_unit_response_buf_size(uint32_t max_fields_count,
 
 /*
  * nxt_unit_sptr_in_buf() moved to nxt_unit_sptr.h: the router's response
- * parser (src/nxt_router.c) needs the exact same bounds check against a
+ * parser (src/nxt_router_request.c) needs the exact same bounds check against a
  * peer-supplied buffer, on the other side of the trust boundary.
  */
 

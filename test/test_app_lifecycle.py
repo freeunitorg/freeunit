@@ -239,7 +239,7 @@ class LifecycleApp:
     def oversized_request(self, pool):
         """One POST the router's `pool` existing segments cannot serve.
 
-        nxt_router_prepare_msg() (src/nxt_router.c) copies the whole in-memory
+        nxt_router_prepare_msg() (src/nxt_router_request.c) copies the whole in-memory
         body into the router's outgoing segments for this application, filling
         a segment that has room and creating another when none has.  A body of
         `pool` whole segments is therefore always one chunk too large for the
@@ -645,7 +645,7 @@ def test_app_lifecycle_restart_control(app):
         app.restart()
 
         # Wait for the OLD generation to go before sampling the new one.
-        # nxt_router_app_restart_handler() (src/nxt_router.c) sends QUIT to
+        # nxt_router_app_restart_handler() (src/nxt_router_app.c) sends QUIT to
         # the old prototype and replies RPC_READY_LAST in the same handler,
         # so restart() returns while the old prototype and its workers are
         # normally still alive.  Sampling first would take the first set of

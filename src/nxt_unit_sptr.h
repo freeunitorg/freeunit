@@ -41,7 +41,7 @@ nxt_unit_sptr_get(nxt_unit_sptr_t *sptr)
  * NULL otherwise.  Shared by both directions of the trust boundary: libunit
  * vets every sptr of an nxt_unit_request_t before the application sees it
  * (src/nxt_unit.c), and the router vets an application's nxt_unit_response_t
- * (src/nxt_router.c).
+ * (src/nxt_router_request.c).
  *
  * sptr->base aliases the address of the sptr itself (the union encodes an
  * offset relative to that location), so this also implicitly checks that

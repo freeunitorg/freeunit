@@ -217,7 +217,7 @@ struct nxt_app_s {
      *
      * A slot leaves again when the process it stands for is finally
      * accounted for: it announces itself late, or it dies and the router is
-     * told.  See nxt_router_app_start_expired() in src/nxt_router.c.
+     * told.  See nxt_router_app_start_expired() in src/nxt_router_app.c.
      */
     nxt_atomic_t           unaccounted_processes;
 
@@ -250,7 +250,7 @@ struct nxt_app_s {
      * Bound on a START_PROCESS RPC: a worker that is forked but never calls
      * nxt_unit_init() sends no PROCESS_READY, so without this nothing ever
      * retires the RPC.  Zero disables the bound.  See
-     * nxt_router_start_timer_t in nxt_router.c.
+     * nxt_router_start_timer_t in nxt_router_app.c.
      */
     nxt_msec_t             start_timeout;
 

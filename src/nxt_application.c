@@ -1232,8 +1232,8 @@ nxt_proto_start(nxt_task_t *task, nxt_process_data_t *data)
  * Is the kernel-validated sender of this START_PROCESS allowed to make the
  * prototype fork a worker?
  *
- * Only the router ever sends one (nxt_router_start_app_process_handler(),
- * src/nxt_router.c:469, and nxt_router_app_prefork(), :3379), but every
+ * Only the router ever sends one (nxt_router_start_app_process_handler()
+ * and nxt_router_app_rpc_create(), src/nxt_router_app.c), but every
  * worker the prototype forks inherits the write end of the prototype's own
  * port socket -- nxt_proc_keep_matrix[] does not list it, and
  * nxt_process_close_ports() keeps the parent's port unconditionally -- and
@@ -1281,11 +1281,12 @@ nxt_proto_start(nxt_task_t *task, nxt_process_data_t *data)
  * cancel somebody else's RPC.  A forgery strands nothing: the router never
  * armed an RPC for a message it did not send.  A genuine start refused by
  * the router-port-is-NULL branch would be a different matter -- the router's
- * RPC is keyed on the prototype (nxt_port_rpc_ex_set_peer(), src/nxt_router.c),
- * so it would stay armed until the prototype dies -- but that branch is
- * reachable only once the router is already gone, and a restarted router
- * cannot address a pre-existing prototype at all: nxt_port_send_new_port()
- * announces a newcomer outward and never announces existing peers to it.
+ * RPC is keyed on the prototype (nxt_port_rpc_ex_set_peer(),
+ * src/nxt_router_app.c), so it would stay armed until the prototype dies --
+ * but that branch is reachable only once the router is already gone, and a
+ * restarted router cannot address a pre-existing prototype at all:
+ * nxt_port_send_new_port() announces a newcomer outward and never announces
+ * existing peers to it.
  */
 static nxt_bool_t
 nxt_proto_start_process_sender_ok(nxt_task_t *task, nxt_runtime_t *rt,
@@ -1329,7 +1330,7 @@ nxt_proto_start_process_handler(nxt_task_t *task, nxt_port_recv_msg_t *msg)
      * because this handler owns whatever the message carried -- the port
      * read loop does not reclaim them (src/nxt_port_socket.c:1381).  The
      * router's own START_PROCESS to a prototype carries none (both fds are
-     * -1 at src/nxt_router.c:469 and :3379; the shared port and queue only
+     * -1 in src/nxt_router_app.c; the shared port and queue only
      * travel in the one it sends main), so this is for what a forger
      * attaches, not for anything a legitimate message brings.
      */
@@ -1843,7 +1844,7 @@ nxt_proto_sigchld_handler(nxt_task_t *task, void *obj, void *data)
  * The case where the *prototype* dies part-way through an on-demand start is
  * closed elsewhere and no longer belongs on this list:
  * nxt_router_start_app_process_handler() keys that RPC on the prototype
- * (nxt_port_rpc_ex_set_peer(), src/nxt_router.c), so the REMOVE_PID for the
+ * (nxt_port_rpc_ex_set_peer(), src/nxt_router_app.c), so the REMOVE_PID for the
  * prototype reaches nxt_port_rpc_remove_peer() and fails the start, releasing
  * the app->pending_processes slot with it.
  *

@@ -12,7 +12,7 @@ the out-of-shared-memory condition to the router and blocks until it is
 acknowledged.
 
 Why that matters here: the OOSM message is the only thing that reaches
-``nxt_router_oosm_handler()`` (src/nxt_router.c), and the ACK the application
+``nxt_router_oosm_handler()`` (src/nxt_router_port.c), and the ACK the application
 waits for is the only thing that reaches ``nxt_process_broadcast_shm_ack()``
 (src/nxt_port_memory.c), which the router sends from the ``hdr->oosm`` branch
 of ``nxt_port_mmap_buf_completion()`` as it frees the chunks.  All three look

@@ -19,7 +19,7 @@
  *                                    is 0 and the count is 1
  *     -> nxt_router_app_start_failed()  gives that one slot back
  *
- * The handler is private to src/nxt_router.c; it is reached the way the
+ * The handler is private to src/nxt_router_port.c; it is reached the way the
  * port dispatcher reaches it, through the router's published handler table
  * in nxt_router_process.
  *
@@ -32,7 +32,7 @@
  * nxt_assert, so the check survives a non-debug build.
  *
  * The baselines alternate between 0 and a non-zero value because an
- * over-release at baseline 0 is the case that hides: nxt_router.c clamps
+ * over-release at baseline 0 is the case that hides: nxt_router_app.c clamps
  * the count to pending_processes rather than letting it wrap, so the
  * counter simply stays at 0 and an equality check against 0 cannot tell
  * the difference.  At a non-zero baseline the same bug shows up plainly.

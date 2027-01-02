@@ -9,7 +9,7 @@
  *
  * Only port_ready() cleared that counter, so once it was stranded every
  * later nxt_router_start_app_process_handler() call for the application
- * took the "wait for prototype process" branch at src/nxt_router.c:430 and
+ * took the "wait for prototype process" branch in src/nxt_router_app.c and
  * parked without sending anything.  Nothing was left to send a prototype
  * request, so no port_ready or port_error could fire to clear it: the
  * application could never start another process for the router's lifetime,

@@ -75,6 +75,23 @@ nxt_port_hash_count_pid(nxt_lvlhsh_t *port_hash, nxt_pid_t pid)
 }
 
 
+#if (NXT_DEBUG)
+
+/* The next port of the hash, NULL at the end.  Zero "lhe" starts the walk. */
+
+nxt_port_t *
+nxt_port_hash_each(nxt_lvlhsh_t *port_hash, nxt_lvlhsh_each_t *lhe)
+{
+    if (lhe->proto == NULL) {
+        nxt_lvlhsh_each_init(lhe, &lvlhsh_ports_proto);
+    }
+
+    return nxt_lvlhsh_each(port_hash, lhe);
+}
+
+#endif
+
+
 nxt_inline void
 nxt_port_hash_lhq(nxt_lvlhsh_query_t *lhq, nxt_pid_port_id_t *pid_port)
 {

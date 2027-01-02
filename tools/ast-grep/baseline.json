@@ -61,7 +61,7 @@
   },
   {
     "ruleId": "len-add-to-checked",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "dst_field->name_length = field->name_length + prefix->length;"
   },
@@ -133,43 +133,43 @@
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->method_length = r->method->length"
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->version_length = r->version.length"
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->remote_length = r->remote->address_length"
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->local_addr_length = r->local->address_length"
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->local_port_length = nxt_sockaddr_port_length(r->local)"
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "(uint32_t) r->path->length"
   },
   {
     "ruleId": "narrowing-to-proto",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "(uint32_t) r->args->length"
   },
@@ -253,19 +253,19 @@
   },
   {
     "ruleId": "shm-double-fetch",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->method_length = r->method->length;"
   },
   {
     "ruleId": "shm-double-fetch",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->remote_length = r->remote->address_length;"
   },
   {
     "ruleId": "shm-double-fetch",
-    "file": "src/nxt_router.c",
+    "file": "src/nxt_router_request.c",
     "function": "nxt_router_prepare_msg",
     "text": "req->local_addr_length = r->local->address_length;"
   },

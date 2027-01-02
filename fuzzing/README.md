@@ -108,9 +108,10 @@ the harness steers are described at the top of the file.
 `fuzz_router_app_response` (`nxt_router_app_response_fuzz.c`) is the other
 side of that trust boundary: the router decoding an `nxt_unit_response_t` an
 application handed back, through `nxt_router_response_header_parse()` in
-`src/nxt_router.c` (extracted from `nxt_router_response_ready_handler()` so
-it can be driven without a port message or a live application).  The fuzz
-input *is* the response buffer, byte for byte -- no framing on top.
+`src/nxt_router_request.c` (extracted from
+`nxt_router_response_ready_handler()` so it can be driven without a port
+message or a live application).  The fuzz input *is* the response buffer, byte
+for byte -- no framing on top.
 
 ## In CI
 
