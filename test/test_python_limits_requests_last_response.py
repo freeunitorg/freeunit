@@ -120,11 +120,12 @@ def test_python_limits_requests_last_response_engine_exit(findall):
     so the removal of the process must wait for it, too.  It must not wait for
     a thread that has ended.
 
-    A new connection of an engine that ends can get 408, so the test looks
-    only for a lost response.
+    A new connection of an engine that ends can get 408, and a request that
+    finds no process can get 503.  Every other request must get its own body
+    back, whole.
     """
     client.load(
-        'empty',
+        'mirror',
         limits={'requests': 2},
         processes={'spare': 0, 'max': 2},
     )
@@ -143,18 +144,29 @@ def test_python_limits_requests_last_response_engine_exit(findall):
 
     statuses = []
 
-    def get():
+    def post(n, i):
+        body = f'{n}-{i};' * 1000
+
         try:
-            statuses.append(client.get(read_timeout=10)['status'])
+            resp = client.post(body=body, read_timeout=10)
+            status = resp['status']
+
+            if status == 200 and resp['body'] != body:
+                status = f'200 with a wrong body, {len(resp["body"])} bytes'
 
         except BaseException as exc:  # noqa: BLE001
-            statuses.append(repr(exc))
+            status = repr(exc)
+
+        statuses.append(status)
 
     try:
         for n in range(ENGINE_ROUNDS):
             assert 'success' in client.conf({"listen_threads": 3}, 'settings')
 
-            threads = [threading.Thread(target=get) for _ in range(BURST)]
+            threads = [
+                threading.Thread(target=post, args=(n, i))
+                for i in range(BURST)
+            ]
 
             for t in threads:
                 t.start()
@@ -173,12 +185,16 @@ def test_python_limits_requests_last_response_engine_exit(findall):
             t.join()
 
     assert statuses.count(200) > 0, 'no request was answered'
-    assert statuses.count(500) == 0, 'lost response'
+    assert len(statuses) == ENGINE_ROUNDS * BURST, 'a request has no result'
+
+    bad = [s for s in statuses if s not in (200, 408, 503)]
+    assert not bad, f'{len(bad)} of {len(statuses)} requests failed: {bad[:5]}'
+
     assert not findall(r'failed to get mmap buffer'), 'lost response'
 
     # A removal that waits for ever keeps the exited process in the count.
     for _ in range(50):
-        status = client.conf_get('/status/applications/empty/processes')
+        status = client.conf_get('/status/applications/mirror/processes')
 
         if status['running'] == 0 and status['starting'] == 0:
             break
