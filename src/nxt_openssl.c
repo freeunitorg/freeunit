@@ -987,17 +987,9 @@ nxt_tls_ticket_keys(nxt_task_t *task, SSL_CTX *ctx, nxt_tls_init_t *tls_init,
 
 #ifdef NXT_OPENSSL_TICKET_KEY_CB
 
-    if (tls_init->ticket_lifetime != 0) {
-        /*
-         * Without a session cache the context keeps the two hours OpenSSL
-         * gives a ticket, which a rotated key cannot honour.
-         */
-        SSL_CTX_set_timeout(ctx, (long) tls_init->timeout);
-
-        if (tls_init->conf->tickets != NULL) {
-            /* Another certificate of the listener has set the keys up. */
-            goto callback;
-        }
+    if (tls_init->ticket_lifetime != 0 && tls_init->conf->tickets != NULL) {
+        /* Another certificate of the listener has set the keys up. */
+        goto callback;
     }
 
     tickets = nxt_mp_zget(mp, sizeof(nxt_tls_tickets_t)
@@ -1848,6 +1840,9 @@ nxt_openssl_test_ticket_key(nxt_task_t *task, nxt_tls_conf_t *conf,
 static void
 nxt_ssl_session_cache(SSL_CTX *ctx, size_t cache_size, time_t timeout)
 {
+    /* Session tickets have this timeout too, also without the cache. */
+    SSL_CTX_set_timeout(ctx, (long) timeout);
+
     if (cache_size == 0) {
         SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
         return;
@@ -1856,8 +1851,6 @@ nxt_ssl_session_cache(SSL_CTX *ctx, size_t cache_size, time_t timeout)
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
 
     SSL_CTX_sess_set_cache_size(ctx, cache_size);
-
-    SSL_CTX_set_timeout(ctx, (long) timeout);
 }
 
 

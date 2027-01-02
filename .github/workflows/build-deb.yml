@@ -114,22 +114,18 @@ jobs:
             cargo rustc
 
       - name: Build the core .deb package
-        env:
-          # The merged 1.35.6 otel stack (tonic 0.14 + icu 2.2) needs rustc >=
-          # 1.88, but Debian trixie's apt rust is 1.85. Pin the same toolchain
-          # pkg/deb/build-local.sh installs; bump deliberately when a dependency
-          # needs newer.
-          RUST_TOOLCHAIN: "1.88.0"
         run: |
           set -eux
           # debuild would otherwise gate the build on lintian findings
           echo 'DEBUILD_LINTIAN=no' > "$HOME/.devscripts"
 
-          # Install a pinned stable Rust toolchain via rustup and prepend it to
-          # PATH so it shadows the apt rustc (1.85) during the build, exactly as
-          # pkg/deb/build-local.sh does. The apt cargo/rustc stay only to satisfy
-          # the dpkg build-deps; debuild preserves PATH + RUSTUP_HOME (see
-          # pkg/deb/Makefile), so the newer toolchain reaches the otel crate.
+          # Install the Rust release of rust-toolchain.toml, which Debian
+          # trixie's apt rust is too old for, and prepend it to PATH, exactly
+          # as pkg/deb/build-local.sh does.  The apt cargo/rustc stay only to
+          # satisfy the dpkg build-deps; debuild preserves PATH + RUSTUP_HOME
+          # (see pkg/deb/Makefile), so the toolchain reaches the otel crate.
+          RUST_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          test -n "$RUST_TOOLCHAIN"
           export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
           rustup_init="$(mktemp)"
           curl --proto '=https' -sSf https://sh.rustup.rs -o "$rustup_init"

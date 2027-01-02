@@ -7,6 +7,7 @@ status with no 100.  The tests use raw sockets, because the client must wait
 for the 100 before it sends the body.
 """
 
+import select
 import socket
 import ssl
 import time
@@ -291,29 +292,37 @@ def test_expect_continue_tls():
         assert body == b'hello'
 
 
-@pytest.mark.parametrize(
-    'request_head',
-    [
+def test_expect_continue_ignored():
+    heads = [
         # RFC 9110: an HTTP/1.0 expectation is ignored.
         head(version='1.0', extra='Connection: close\r\n'),
         # Only "100-continue" is known; the others are ignored, as nginx
         # does.
         head(expect='100-continue-please', extra='Connection: close\r\n'),
         head(expect='foo', extra='Connection: close\r\n'),
-    ],
-    ids=['http10', 'other-value', 'unknown'],
-)
-def test_expect_continue_ignored(request_head):
-    with connect() as sock:
-        sock.sendall(request_head)
+    ]
 
-        assert recv_for(sock, SILENCE_WAIT) == b'', 'answered before the body'
+    socks = [connect() for _ in heads]
 
-        sock.sendall(b'hello')
+    try:
+        for sock, request_head in zip(socks, heads):
+            sock.sendall(request_head)
 
-        data = recv_all(sock)
-        assert data.startswith(b'HTTP/1.1 200'), data
-        assert CONTINUE not in data, data
+        # One wait for all of them.
+        early = select.select(socks, [], [], SILENCE_WAIT)[0]
+        early = [heads[socks.index(sock)] for sock in early]
+        assert not early, f'answered before the body: {early}'
+
+        for sock, request_head in zip(socks, heads):
+            sock.sendall(b'hello')
+
+            data = recv_all(sock)
+            assert data.startswith(b'HTTP/1.1 200'), (request_head, data)
+            assert CONTINUE not in data, (request_head, data)
+
+    finally:
+        for sock in socks:
+            sock.close()
 
 
 @pytest.mark.parametrize(

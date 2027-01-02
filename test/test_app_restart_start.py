@@ -2,9 +2,9 @@
 
 import os
 import signal
-import subprocess
 import time
 
+from conftest import unit_ps
 from unit.applications.lang.python import ApplicationPython
 
 prerequisites = {'modules': {'python': 'any'}}
@@ -13,8 +13,8 @@ client = ApplicationPython()
 
 
 def workers():
-    out = subprocess.check_output(['ps', 'ax', '-o', 'pid=,ppid=,args='])
-    rows = [line.split(None, 2) for line in out.decode().splitlines()]
+    out = unit_ps('ax', '-o', 'pid=,ppid=,args=')
+    rows = [line.split(None, 2) for line in out.splitlines()]
     proto = {r[0] for r in rows if 'unit: "empty" prototype' in r[-1]}
 
     return {int(r[0]) for r in rows if r[1] in proto}

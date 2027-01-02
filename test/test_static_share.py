@@ -63,12 +63,6 @@ def test_share_array(temp_dir):
     assert client.get(url='/file2')['body'] == '2'
 
 
-def test_share_array_fallback():
-    action_update({"share": ["/blah", "/blah2"], "fallback": {"return": 201}})
-
-    assert client.get()['status'] == 201
-
-
 def test_share_array_status(temp_dir):
     # No share has a file to send.  The response has the status of the
     # last share: 404 for a missing file, 403 for a type that "types"

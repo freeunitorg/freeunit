@@ -15,6 +15,7 @@ from packaging import version
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.websockets import ApplicationWebsocket
+from unit.status import Status
 
 prerequisites = {
     'modules': {'python': lambda v: version.parse(v) >= version.parse('3.5')}
@@ -93,6 +94,17 @@ def close_ws(sock):
     sock.close()
 
 
+def wait_connections(name, count):
+    for _ in range(300):
+        value = Status.get(f'/connections/{name}')
+        if value >= count:
+            return
+
+        time.sleep(0.1)
+
+    assert value >= count, f'{name} connections'
+
+
 def plain_request(sock, i, partial=False):
     head = (
         f'GET /zz-other-{i:04d}-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ HTTP/1.1\r\n'
@@ -160,6 +172,7 @@ def test_asgi_websockets_access_log_freed(temp_dir):
     the engine cache is full when the released buffer comes back: then it
     is freed, and the record reads freed heap (a report under ASan)."""
     setup_conf(temp_dir)
+    Status.init()
 
     sock = upgrade()
 
@@ -170,14 +183,14 @@ def test_asgi_websockets_access_log_freed(temp_dir):
         plain_request(s, i, partial=True)
         socks.append(s)
 
-    # Let the router read every partial header.
-    time.sleep(1)
+    # A connection is active when the router has read its partial header.
+    wait_connections('active', n + 1)
 
     for s in reversed(socks):
         s.close()
         time.sleep(0.005)
 
-    time.sleep(1)
+    wait_connections('closed', n)
 
     close_ws(sock)
 

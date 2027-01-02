@@ -44,6 +44,7 @@ import time
 
 import pytest
 
+from conftest import unit_ps
 from unit.applications.lang.php import ApplicationPHP
 from unit.log import Log
 from unit.shm_body import describe_mismatch, make_body
@@ -84,9 +85,7 @@ READ_TIMEOUT = 10
 
 def _app_pids():
     """PIDs currently serving the application, via ps (as conftest does)."""
-    out = subprocess.check_output(
-        ['ps', '-ax', '-o', 'pid', '-o', 'command']
-    ).decode()
+    out = unit_ps('-ax', '-o', 'pid', '-o', 'command')
 
     marker = f'unit: "{APP}" application'
 

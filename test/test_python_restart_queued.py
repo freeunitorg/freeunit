@@ -7,6 +7,7 @@ serve the waiting requests: each one gets 200 and runs once.
 import socket
 import threading
 import time
+from pathlib import Path
 
 from unit.applications.lang.python import ApplicationPython
 from unit.option import option
@@ -34,32 +35,36 @@ class Requests:
         self.results = {}
         self.threads = []
 
-    def _headers(self, tag, delay):
+    def _headers(self, tag, delay, gate=''):
         return {
             'Host': 'localhost',
             'X-Tag': tag,
             'X-Log': self.log,
             'X-Delay': str(delay),
+            'X-Gate': gate,
             'Connection': 'close',
         }
 
-    def _run(self, tag, delay):
+    def _run(self, tag, delay, gate):
         try:
             resp = client.get(
-                headers=self._headers(tag, delay), read_timeout=READ_TIMEOUT
+                headers=self._headers(tag, delay, gate),
+                read_timeout=READ_TIMEOUT * (2 if gate else 1),
             )
-            self.results[tag] = (resp['status'], resp['body'], time.time())
+            self.results[tag] = (resp['status'], resp['body'])
 
         except BaseException as exc:  # noqa: BLE001
-            self.results[tag] = (None, repr(exc), time.time())
+            self.results[tag] = (None, repr(exc))
 
-    def start(self, tag, delay=0):
-        thread = threading.Thread(target=self._run, args=(tag, delay))
+    def start(self, tag, delay=0, gate=''):
+        thread = threading.Thread(target=self._run, args=(tag, delay, gate))
         thread.start()
         self.threads.append(thread)
 
-    def start_busy(self, tag, delay):
-        self.start(tag, delay)
+        return thread
+
+    def start_busy(self, tag, delay=0, gate=''):
+        self.start(tag, delay, gate)
 
         for _ in range(100):
             if tag in _lines(self.log):
@@ -83,7 +88,7 @@ class Requests:
 
         ran = _lines(self.log)
 
-        for tag, (status, body, _) in self.results.items():
+        for tag, (status, body) in self.results.items():
             assert (status, body) == (200, tag), f'{tag}: {status} {body}'
             assert ran.count(tag) == 1, f'{tag} ran {ran.count(tag)} times'
 
@@ -122,19 +127,28 @@ def test_python_restart_queued_other_process():
     client.load('requeue_count', processes={"max": 2, "spare": 0})
 
     requests = Requests()
-    requests.start_busy('long', 5)
-    requests.start_busy('short', 1)
+    gate = f'{option.temp_dir}/long.gate'
 
-    for i in range(WAITING):
-        requests.start(f'w{i}')
+    # "long" runs until the gate opens.
+    requests.start_busy('long', gate=gate)
 
-    time.sleep(0.2)
+    try:
+        requests.start_busy('short', 1)
 
-    _restart()
+        waiting = [requests.start(f'w{i}') for i in range(WAITING)]
 
-    requests.check()
+        time.sleep(0.2)
 
-    for i in range(WAITING):
-        assert requests.results[f'w{i}'][2] < requests.results['long'][2], (
+        _restart()
+
+        for thread in waiting:
+            thread.join(READ_TIMEOUT)
+
+        assert not any(t.is_alive() for t in waiting), (
             'a request waited for the last old process'
         )
+
+    finally:
+        Path(gate).touch()
+
+    requests.check()

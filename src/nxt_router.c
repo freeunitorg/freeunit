@@ -3875,6 +3875,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_router_t                *router;
     nxt_app_joint_t             *app_joint;
 #if (NXT_TLS)
+    double                      timeout;
     nxt_tls_init_t              *tls_init;
     nxt_conf_value_t            *certificate;
 #endif
@@ -4430,7 +4431,18 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
                 value = nxt_conf_get_path(listener, &conf_timeout_path);
                 if (value != NULL) {
-                    tls_init->timeout = nxt_conf_get_number(value);
+                    timeout = nxt_conf_get_number(value);
+
+                    /* It must fit in "long" and in a TLS 1.2 ticket. */
+                    if (timeout > NXT_INT32_T_MAX) {
+                        nxt_log(task, NXT_LOG_WARN, "listener \"%V\": the TLS "
+                                "session \"timeout\" is too large, %d is used",
+                                &name, NXT_INT32_T_MAX);
+
+                        timeout = NXT_INT32_T_MAX;
+                    }
+
+                    tls_init->timeout = timeout;
                 }
 
                 tls_init->conf_cmds = nxt_conf_get_path(listener,

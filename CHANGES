@@ -47,6 +47,12 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        "opcache.restrict_api" is set, when the script is not cached, and on
        PHP older than 8.1.
 
+    *) Bugfix: with "cache_size" 0, the default, the TLS session "timeout"
+       did not apply to session tickets, and OpenSSL accepted them for two
+       hours. Now "timeout", 300 seconds by default, applies to them too, as
+       it does with a session cache; the TLS 1.3 standard allows seven days
+       at most. To keep two hours, set "timeout" to 7200.
+
     *) Bugfix: a "wasm" application whose "module" is a directory crashed at
        start; it is now refused with an error. An "access.filesystem"
        directory that cannot be opened is now logged.
