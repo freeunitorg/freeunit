@@ -8152,17 +8152,18 @@ components:
             A key issues tickets for this many seconds and decrypts them
             for as many more; then it is dropped, and its tickets get a
             full handshake. The keys survive a reconfiguration, not a
-            restart. With `tickets` set to `true` the keys are generated.
+            restart; the tickets of a listener that verifies clients
+            survive neither. With `tickets` set to `true` the keys are
+            generated.
             Keys listed in `tickets`, at most 8, are aged from the
             configuration that first lists them, and a listed key that has
             expired is not used again: replace the newest one at least once
             per lifetime, else a generated key takes over. A key that left
-            `tickets` still decrypts for the rest of its two lifetimes; to
-            revoke a leaked key at once, change the configuration without
-            this option or restart. A listener keeps at most 16 keys; the
-            oldest one that is not listed gives way. With this option
-            `timeout` also limits the lifetime of a ticket; keep it at or
-            below this value. Without this option ticket keys do not
+            `tickets` still decrypts for the rest of its two lifetimes; only
+            a restart revokes a leaked key at once. A listener keeps at most
+            16 keys; the oldest one that is not listed gives way. With this
+            option `timeout` also limits the lifetime of a ticket; keep it
+            at or below this value. Without this option ticket keys do not
             expire. A new value takes effect at the first ticket of the new
             configuration: until then, a handshake that started before the
             change still uses the old value."

@@ -1,3 +1,4 @@
+import socket
 import ssl
 
 import pytest
@@ -122,6 +123,43 @@ def test_tls_session_id_context_sni_certificate_replaced(version):
 
     _, reused = client.get_session(ctx, sess, headers=headers)
     assert not reused, 'full handshake after the replacement'
+
+
+@pytest.mark.parametrize('version', VERSIONS, ids=lambda v: v.name)
+def test_tls_session_id_context_client_verification(version, skip_alert):
+    # A session of a client without a certificate must not let it in after
+    # the listener starts to ask for one.
+
+    skip_alert(r'SSL_do_handshake.+failed')
+
+    def answered(sess=None):
+        try:
+            with (
+                socket.create_connection(
+                    ('127.0.0.1', port_map.port(8080)), timeout=10
+                ) as sock,
+                ctx.wrap_socket(sock, session=sess) as tls,
+            ):
+                tls.sendall(b'GET / HTTP/1.1\r\nHost: a\r\n\r\n')
+                return tls.recv(64).startswith(b'HTTP/1.1 200')
+
+        except OSError:
+            return False
+
+    configure({port_map.port(8080): ('default', {"tickets": KEY})})
+
+    ctx = client.context(version)
+
+    sess, reused = client.get_session(ctx)
+    assert not reused, 'new'
+    assert answered(sess), 'resumed'
+
+    assert 'success' in client.conf(
+        {"VerifyMode": "Require"}, 'listeners/*:8080/tls/conf_commands'
+    ), 'verify the clients'
+
+    assert not answered(), 'new, without a certificate'
+    assert not answered(sess), 'resumed, without a certificate'
 
 
 def test_tls_session_id_context_cache():

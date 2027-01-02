@@ -208,6 +208,29 @@ def test_tls_ticket_rotation_configured_key_stale(wait_for_record):
     ), 'the stale key is logged'
 
 
+def test_tls_ticket_rotation_configured_to_generated(findall):
+    # The configured key has expired when the configuration changes to
+    # generated keys.  That is no reason for a warning.
+
+    configure({port_map.port(8080): rotation(KEY1, 1)})
+
+    ctx = client.context(ssl.TLSVersion.TLSv1_3)
+
+    _, reused = client.get_session(ctx)
+    assert not reused, 'new'
+
+    time.sleep(2.2)
+
+    assert 'success' in client.conf(
+        'true', 'listeners/*:8080/tls/session/tickets'
+    ), 'generated keys'
+
+    _, reused = client.get_session(ctx)
+    assert not reused, 'new under a generated key'
+
+    assert findall(r'older than "ticket_lifetime"') == [], 'no warning'
+
+
 def test_tls_ticket_rotation_expired_configured_key():
     # A configured key that expired is not taken back by a reconfiguration
     # that still lists it: its old tickets would work again.

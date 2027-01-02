@@ -660,6 +660,10 @@ clean:
  * callback selects another one, so every SSL_CTX of the listener gets the same
  * context: the SHA-256 digest, which is SSL_MAX_SID_CTX_LENGTH bytes, over the
  * certificate digests of all bundles in the order of the configuration.
+ *
+ * The client certificate is not asked for in a resumed handshake either.  So
+ * if the listener verifies clients, random bytes join the digest, and no
+ * session outlives the configuration: the next one can have other CAs.
  */
 
 static nxt_int_t
@@ -669,9 +673,12 @@ nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
     X509                   *cert;
     SSL_CTX                *ctx;
     EVP_MD_CTX             *md;
+    nxt_bool_t             verify;
     unsigned int           len;
     unsigned char          digest[EVP_MAX_MD_SIZE];
     nxt_tls_bundle_conf_t  *bundle;
+
+    verify = 0;
 
     md = EVP_MD_CTX_new();
 
@@ -681,6 +688,10 @@ nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
 
     for (bundle = conf->bundle; bundle != NULL; bundle = bundle->next) {
         ctx = bundle->ctx;
+
+        if (SSL_CTX_get_verify_mode(ctx) != SSL_VERIFY_NONE) {
+            verify = 1;
+        }
 
         /*
          * An SSL_CTX can serve a certificate of each key type: "Certificate"
@@ -708,6 +719,13 @@ nxt_openssl_session_id_context(nxt_task_t *task, nxt_tls_conf_t *conf)
             more = 0;
 #endif
         }
+    }
+
+    if (verify
+        && (RAND_bytes(digest, 32) != 1
+            || EVP_DigestUpdate(md, digest, 32) != 1))
+    {
+        goto fail;
     }
 
     if (EVP_DigestFinal_ex(md, digest, &len) != 1) {
@@ -1444,6 +1462,11 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
      */
     ring->expired_issuer = 0;
     nxt_tls_ticket_ring_prune(ring, nxt_min(tickets->time, now));
+
+    if (tickets->count == 0) {
+        /* A generated key is what the new configuration asks for. */
+        ring->expired_issuer = 0;
+    }
 
     ring->seq = tickets->seq;
     ring->lifetime = tickets->lifetime;
