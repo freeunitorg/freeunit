@@ -103,6 +103,12 @@ NXT_EXPORT nxt_uint_t nxt_mp_test_cluster_alloc_count(void);
  */
 NXT_EXPORT nxt_uint_t nxt_mp_test_cluster_drain_count(void);
 
+/*
+ * Returns the size of a block descriptor, which follows the data of a large
+ * allocation and counts toward the limits of the cache.
+ */
+NXT_EXPORT size_t nxt_mp_test_block_size(void);
+
 #if (NXT_MP_CLUSTER_CACHE)
 /*
  * Gives the cluster memory "p" of the pool "mp" to the cache of the calling
