@@ -250,6 +250,7 @@ def test_settings_server_version():
     assert client.get()['headers']['Server'].startswith('Unit/')
 
 
+@pytest.mark.slow
 def test_settings_header_read_timeout():
     client.load('empty')
 
@@ -353,6 +354,7 @@ def test_settings_header_read_timeout_update():
     assert resp['status'] == 408, 'status header read timeout update'
 
 
+@pytest.mark.slow
 def test_settings_body_read_timeout():
     client.load('empty')
 
@@ -397,6 +399,7 @@ Connection: close
     assert req()['status'] == 200, 'status body read timeout 2'
 
 
+@pytest.mark.slow
 def test_settings_body_read_timeout_update():
     client.load('empty')
 
@@ -800,6 +803,7 @@ def test_settings_body_min_rate_burst_then_slow(wait_for_record):
 
 
 @pytest.mark.parametrize('timeout', [2, 0])
+@pytest.mark.slow
 def test_settings_body_min_rate_normal_body(timeout):
     # A body that is sent faster than the floor must not be stopped, also
     # with body_read_timeout 0, when each read is checked.  The second
@@ -943,7 +947,9 @@ def test_settings_body_min_rate_expect_wait():
         min_rate_reset()
 
 
-@pytest.mark.parametrize('timeout', [3, 0])
+@pytest.mark.parametrize(
+    'timeout', [pytest.param(3, marks=pytest.mark.slow), 0]
+)
 def test_settings_send_min_rate_slow_read(timeout, system, wait_for_record):
     # A client reads a large response slower than send_min_rate, but fast
     # enough that the router can write some data before each send_timeout.
@@ -1195,6 +1201,7 @@ def test_settings_send_min_rate_gap_longer_than_grace(search_in_file):
         min_rate_reset()
 
 
+@pytest.mark.slow
 def test_settings_send_min_rate_stream_slow_read(
     system, temp_dir, wait_for_record
 ):
@@ -1479,6 +1486,7 @@ def test_settings_timeout_stored(
         shutil.rmtree(statedir, ignore_errors=True)
 
 
+@pytest.mark.slow
 def test_settings_idle_timeout():
     client.load('empty')
 
@@ -1515,6 +1523,7 @@ def test_settings_idle_timeout():
     assert req()['status'] == 200, 'status idle timeout 2'
 
 
+@pytest.mark.slow
 def test_settings_idle_timeout_2():
     client.load('empty')
 

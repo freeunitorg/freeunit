@@ -5,8 +5,9 @@
 # /usr/local/lib, and the ini directory in /usr/local/etc/php.  The FreeUnit
 # Dockerfile generated from pkg/docker/template.Dockerfile builds on top.
 #
-# The configure line follows the official 8.6 image (thread safe, embed,
-# no Zend signals), with mbstring added back, and so do the hardening flags
+# The configure line follows the official 8.6 image (thread safe, embed),
+# with mbstring added back and without --disable-zend-signals, because
+# php-src master has no Zend signals any more.  So do the hardening flags
 # (PHP_CFLAGS, PHP_LDFLAGS), --enable-option-checking=fatal and the cleanup:
 # an option that php-src removes or renames fails the build instead of
 # being ignored, the binaries are stripped, and the build packages are
@@ -14,6 +15,12 @@
 # also prints "diversion by ..." lines for the merged /usr, and a package
 # list "a, b: path" for a shared path; both are filtered before apt-mark.  It has no
 # docker-php-ext-install helpers.  Not for production.
+#
+# unitd loads libphp.so with dlopen().  For the embed SAPI php-src keeps the
+# ZTS globals in static TLS, too large for that ("cannot allocate memory in
+# static TLS block"), so TSRM_TLS_MODEL_USE_DEFAULT, which configure defines
+# only for the apache2handler SAPI, goes into php_config.h.  The installed
+# header gives the PHP module the same TLS model.
 
 FROM debian:trixie-slim
 
@@ -62,8 +69,8 @@ RUN set -eux; \
         --with-zlib \
         --enable-mbstring \
         --enable-embed \
-        --enable-zts \
-        --disable-zend-signals; \
+        --enable-zts; \
+    echo '#define TSRM_TLS_MODEL_USE_DEFAULT 1' >> main/php_config.h; \
     make -j "$(nproc)"; \
     find -type f -name '*.a' -delete; \
     make install; \

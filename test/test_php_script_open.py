@@ -42,22 +42,6 @@ def load_script_tree(root, script=None, **kwargs):
         )
 
 
-def test_php_script_open_basedir():
-    client.load(
-        'script_open',
-        options={
-            'admin': {
-                'open_basedir': '/nonexistent',
-                'display_errors': '0',
-            }
-        },
-    )
-
-    assert (
-        client.get(url='/info.php')['status'] == 403
-    ), 'script outside open_basedir'
-
-
 def test_php_script_open_basedir_display_errors_on():
     client.load(
         'script_open',

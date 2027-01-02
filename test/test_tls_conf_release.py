@@ -1,6 +1,7 @@
 import socket
 import time
 
+import pytest
 from conftest import pid_by_name
 
 from unit import port as port_map
@@ -42,6 +43,7 @@ def _open(port, wrap=None):
     return sock
 
 
+@pytest.mark.slow
 def test_tls_conf_release_two_threads():
     """
     A configuration with a TLS listener and a plain listener is replaced, and

@@ -50,6 +50,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import unit_ps
 from unit.applications.lang.go import ApplicationGo
 from unit.applications.lang.java import ApplicationJava
 from unit.applications.lang.node import ApplicationNode
@@ -279,9 +280,7 @@ class LifecycleApp:
         # (built in src/nxt_main_process.c) survives for every runtime, and
         # its children are the workers.  ppid is read from ps rather than
         # via `--ppid`, which is procps-specific.
-        output = subprocess.check_output(
-            ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
-        ).decode()
+        output = unit_ps('ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=')
 
         rows = []
         for line in output.splitlines():
@@ -593,6 +592,7 @@ def shm_segments(pid):
     return segments
 
 
+@pytest.mark.slow
 def test_app_lifecycle_process_churn(app):
     """Scale the worker pool up and down with traffic in between.
 
