@@ -32,9 +32,7 @@ against the matching `unit` formula. The PHP module formulas use the
 `php-embed` formulas of the tap.
 
 Between releases the `unit` formula can track the head of the release
-branch. Since
-[#4](https://github.com/freeunitorg/homebrew-unit/pull/4) it builds the
-`1.37` branch as `1.37.3`, with the `unitctl` 1.37.2 binaries. A release
+branch. A release
 moves it back to the release tag.
 
 Install:
