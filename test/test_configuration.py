@@ -861,3 +861,9 @@ def test_unknown_variable_long_name():
     # A NUL ends the text in the first buffer, so its last byte in the second
     # buffer is the space of ' in the "location" value.'.
     assert resp['detail'] == prefix + 'b' * (2047 - len(prefix)) + ' '
+
+
+def test_restart_without_application_name():
+    assert client.conf_get('/control/applications/restart') == {
+        'error': "Value doesn't exist."
+    }
