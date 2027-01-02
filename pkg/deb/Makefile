@@ -291,7 +291,12 @@ debuild/$(BRAND)_$(VERSION).orig.tar.gz: | debuild/$(SRCDIR)/debian
 	cd ../.. && \
 	files="LICENSE NOTICE CHANGES README.md CONTRIBUTING.md configure auto src \
 		test tools version go pkg/contrib docs/man/man8/unitd.8.in" && \
-	epoch=$${SOURCE_DATE_EPOCH:-`git log -1 --format=%ct 2>/dev/null || echo 0`} && \
+	epoch=$${SOURCE_DATE_EPOCH:-} && \
+	if [ -z "$$epoch" ] && [ -e .git ]; then \
+		epoch=`git log -1 --format=%ct` || \
+		{ echo "$@: no commit time, set SOURCE_DATE_EPOCH" >&2; exit 1; }; \
+	fi && \
+	epoch=$${epoch:-0} && \
 	out=pkg/deb/debuild/$(SRCDIR).tar.gz && list=$$out.list && rm -f $$out $$list && \
 	( git ls-files -z -- $$files 2>/dev/null || \
 	  find $$files ! -type d -print0 | LC_ALL=C sort -z ) > $$list && \

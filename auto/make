@@ -639,7 +639,7 @@ $NXT_BUILD_DIR/share/pkgconfig/unit.pc: src/unit.pc.in
 		-e "s|@LIBDIR@|$NXT_LIBDIR|" \\
 		-e "s|@CFLAGS@|-I$NXT_INCLUDEDIR|" \\
 		-e "s|@VERSION@|\$(NXT_VERSION)|" \\
-		-e "s|@EXTRA_LIBS@|$NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS|" \\
+		-e "s|@EXTRA_LIBS@|$NXT_LIBM $NXT_LIBS|" \\
 		-e "s|@CONFARGS@|$(echo $NXT_CONFIGURE_OPTIONS | sed -e 's| -pie||' -e 's| --njs||')|" \\
 		-e "s|@MODULESDIR@|$NXT_MODULESDIR|" \\
 	< src/unit.pc.in > \$@
@@ -650,7 +650,7 @@ $NXT_BUILD_DIR/share/pkgconfig/unit-uninstalled.pc: src/unit.pc.in
 		-e "s|@LIBDIR@|$(pwd)/$NXT_BUILD_DIR/lib|" \\
 		-e "s|@CFLAGS@|-I$(pwd)/src -I$(pwd)$NXT_BUILD_DIR/include|" \\
 		-e "s|@VERSION@|\$(NXT_VERSION)|" \\
-		-e "s|@EXTRA_LIBS@|$NXT_LIBM $NXT_LIBS $NXT_LIB_AUX_LIBS|" \\
+		-e "s|@EXTRA_LIBS@|$NXT_LIBM $NXT_LIBS|" \\
 		-e "s|@CONFARGS@|$(echo $NXT_CONFIGURE_OPTIONS | sed -e 's| -pie||' -e 's| --njs||')|" \\
 	< src/unit.pc.in > \$@
 

@@ -21,5 +21,6 @@ njs: njs-$(NJS_VERSION).tar.gz .sum-njs
 		--no-quickjs \
 		--no-libxml2 \
 		--no-zlib \
+		--cc-opt="$(PREFIX_MAP)" \
 		&& $(MAKE) libnjs
 	touch $@

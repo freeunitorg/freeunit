@@ -63,6 +63,13 @@ endif
 #
 # Common helpers
 #
+# A compiler flag that maps this directory to ".", so that the objects do
+# not depend on where the tree is.  Empty if the compiler has no such flag.
+PREFIX_MAP = $(shell for f in -ffile-prefix-map -fdebug-prefix-map; do \
+	$(CC) $$f=a=b -E -x c /dev/null >/dev/null 2>&1 && \
+	{ echo "$$f=$(patsubst %/,%,$(TOPSRC))=."; break; }; \
+	done)
+
 download_git = \
 	rm -Rf -- "$(@:.tar.xz=)" && \
 	$(GIT) init --bare "$(@:.tar.xz=)" && \
