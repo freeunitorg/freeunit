@@ -12,7 +12,6 @@ from conftest import unit_run, unit_stop
 from unit.control import Control
 from unit.log import Log
 from unit import port as port_map
-from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}}
 
@@ -353,50 +352,40 @@ def test_applications_cstring_nul():
     ), 'valid values'
 
 
-@pytest.mark.parametrize('value', ['', 'app\0x'])
-@pytest.mark.parametrize('field', ['module', 'callable'])
-@pytest.mark.parametrize('target', [False, True])
 def test_applications_python_name_stored(
-    requires_restart, monkeypatch, wait_for_record, target, field, value
+    requires_restart, skip_alert, wait_for_record
 ):
-    """Earlier versions accepted these values.  unitd still loads a stored
-    configuration with one, and the control API refuses a new one."""
+    """Earlier versions accepted an empty "module" or "callable", or one with
+    a null character.  A stored configuration with one is not loaded.  The
+    values are checked as the control API checks them, see
+    test_applications_cstring_nul.  The valid application next to it is not
+    loaded either."""
 
-    names = {'module': 'wsgi', 'callable': 'app', field: value}
-    app = {'type': 'python', 'processes': {'spare': 0}}
-    app.update({'targets': {'t': names}} if target else names)
-
-    conf = {
-        'listeners': {},
-        'routes': [{'action': {'return': 204}}],
-        'applications': {'app': app},
+    good = {'type': 'python', 'processes': {'spare': 0}, 'module': 'wsgi'}
+    app = {
+        'type': 'python',
+        'processes': {'spare': 0},
+        'targets': {'t': {'module': 'wsgi', 'callable': 'app\0x'}},
     }
 
+    reason = (
+        'the previous configuration is invalid at '
+        '"/applications/app/targets/t/callable": The "callable" value'
+    )
+
+    skip_alert(reason)
     unit_stop()
 
     statedir = Path(tempfile.mkdtemp(prefix='unit-state-'))
-    (statedir / 'conf.json').write_text(json.dumps(conf))
-
-    # unit_run() checks that /status lists no application.  The stored
-    # configuration has one.
-    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+    (statedir / 'conf.json').write_text(
+        json.dumps({'applications': {'good': good, 'app': app}})
+    )
 
     try:
         unit_run(state_dir=str(statedir))
 
-        assert client.conf_get('applications/app') == app, 'stored'
-
-        path = '/applications/app/' + ('targets/t/' if target else '') + field
-
-        assert wait_for_record(
-            rf'\[warn\].+the restored configuration has a "{field}" value at '
-            rf'"{path}"'
-        ), 'warning'
-
-        # The control API validates the whole configuration.
-        resp = client.conf([{'action': {'return': 200}}], 'routes')
-        assert 'error' in resp, 'update refused'
-        assert resp['location']['path'] == path, 'pointer'
+        assert wait_for_record(reason)
+        assert client.conf_get('applications') == {}
 
     finally:
         unit_stop()
