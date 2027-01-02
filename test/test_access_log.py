@@ -45,7 +45,8 @@ def test_access_log_keepalive(wait_for_record):
         },
         start=True,
         body='01234',
-        read_timeout=1,
+        read_timeout=5,
+        framed=True,
     )
 
     assert (
@@ -187,9 +188,7 @@ def test_access_log_partial(wait_for_record):
 
     assert client.post()['status'] == 200, 'init'
 
-    _ = client.http(b"""GE""", raw=True, read_timeout=1)
-
-    time.sleep(1)
+    _ = client.http(b"""GE""", raw=True, read_timeout=0.2)
 
     assert (
         wait_for_record(r'"-" 400 0 "-" "-"', 'access.log') is not None
@@ -213,9 +212,7 @@ def test_access_log_partial_3(wait_for_record):
 
     assert client.post()['status'] == 200, 'init'
 
-    _ = client.http(b"""GET / HTTP/1.1""", raw=True, read_timeout=1)
-
-    time.sleep(1)
+    _ = client.http(b"""GET / HTTP/1.1""", raw=True, read_timeout=0.2)
 
     assert (
         wait_for_record(r'"-" 400 0 "-" "-"', 'access.log') is not None
@@ -227,9 +224,7 @@ def test_access_log_partial_4(wait_for_record):
 
     assert client.post()['status'] == 200, 'init'
 
-    _ = client.http(b"""GET / HTTP/1.1\n""", raw=True, read_timeout=1)
-
-    time.sleep(1)
+    _ = client.http(b"""GET / HTTP/1.1\n""", raw=True, read_timeout=0.2)
 
     assert (
         wait_for_record(r'"-" 400 0 "-" "-"', 'access.log') is not None
@@ -286,6 +281,24 @@ def test_access_log_change(temp_dir, wait_for_record):
         wait_for_record(r'"GET / HTTP/1.1" 200 0 "-" "-"', 'new.log')
         is not None
     ), 'change'
+
+
+def test_access_log_long_path(skip_alert, temp_dir, wait_for_record):
+    skip_alert(r'File name too long', r'failed to apply new conf')
+
+    load('empty')
+
+    # Main gets such a path in several buffers.
+    assert 'error' in client.conf(
+        f'"{temp_dir}/{"a" * 20000}"', 'access_log'
+    )
+
+    # The next change is applied.
+    assert 'success' in client.conf(f'"{temp_dir}/new.log"', 'access_log')
+
+    client.get()
+
+    assert wait_for_record(r'"GET / HTTP/1.1" 200', 'new.log')
 
 
 def test_access_log_format(wait_for_record):

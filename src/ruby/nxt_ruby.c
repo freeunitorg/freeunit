@@ -1225,7 +1225,7 @@ nxt_ruby_rack_result_body_file_write(nxt_unit_request_info_t *req,
 
     ri.read_info.read = nxt_ruby_rack_file_read;
     ri.read_info.eof = ruby_file.rest == 0;
-    ri.read_info.buf_size = ruby_file.rest;
+    ri.read_info.buf_size = nxt_min(ruby_file.rest, (off_t) INT32_MAX);
     ri.read_info.data = &ruby_file;
     ri.req = req;
 

@@ -111,6 +111,12 @@ typedef struct {
      * while it sent a retracted request again.
      */
     uint16_t                resend_retries;
+
+    /*
+     * How many processes died while they held the request and had not started
+     * it.  See nxt_router_app_redispatch().
+     */
+    uint8_t                 redispatched;
 } nxt_request_rpc_data_t;
 
 

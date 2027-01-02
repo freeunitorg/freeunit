@@ -106,6 +106,23 @@ nxt_http_route_addr_test(nxt_thread_t *thr)
         { nxt_string("\"127.0.0.1:-8\""),   0 },   /* leading dash */
         { nxt_string("\"11.0.0.0/33\""),    0 },   /* CIDR out of range */
         { nxt_string("\"256.0.0.1\""),      0 },   /* invalid octet */
+        { nxt_string("\"127.0.0.1/8\""),    1 },
+        { nxt_string("\"0.0.0.0/0\""),      1 },
+        { nxt_string("\"127.0.0.300/1\""),  0 },   /* bad octet, prefix */
+        { nxt_string("\"256.0.0.0/8\""),    0 },
+        /* With the prefix 0 the address is not compared, as before. */
+        { nxt_string("\"0/0\""),            1 },
+        { nxt_string("\"!0.0/0\""),         1 },
+        { nxt_string("\"example/0\""),      1 },
+        { nxt_string("\"0/1\""),            0 },
+        { nxt_string("\"/8\""),             0 },
+        { nxt_string("\"255.255.255.255/31\""), 1 },   /* INADDR_NONE */
+        { nxt_string("\"255.255.255.255/0\""),  1 },
+        /*
+         * 2^32 + 1 wraps around where nxt_uint_t is 32-bit, as on amd64.
+         * A stored configuration can hold it there.
+         */
+        { nxt_string("\"127.0.0.4294967297\""), NXT_INT_T_SIZE == 4 },
     };
 
     nxt_thread_time_update(thr);
@@ -126,15 +143,19 @@ nxt_http_route_addr_test(nxt_thread_t *thr)
             return NXT_ERROR;
         }
 
-        nxt_memzero(&pattern, sizeof(nxt_http_route_addr_pattern_t));
+        /* The router does not clear the memory of a pattern. */
+        nxt_memset(&pattern, 0xFF, sizeof(nxt_http_route_addr_pattern_t));
 
         ret = nxt_http_route_addr_pattern_parse(mp, &pattern, cv);
-        ok = (ret == NXT_OK);
+        /* The validator warns about a malformed pattern. */
+        ok = (ret == NXT_OK && !pattern.base.malformed);
 
         if (ok != tests[i].ok) {
             nxt_log_alert(thr->log, "nxt_http_route_addr_pattern_parse(%V) "
-                          "test failed: ret=%d, expected %s", &tests[i].json,
-                          (int) ret, tests[i].ok ? "NXT_OK" : "error");
+                          "test failed: ret=%d, malformed=%d, expected %s",
+                          &tests[i].json, (int) ret,
+                          (int) pattern.base.malformed,
+                          tests[i].ok ? "NXT_OK" : "error");
             nxt_mp_destroy(mp);
             return NXT_ERROR;
         }

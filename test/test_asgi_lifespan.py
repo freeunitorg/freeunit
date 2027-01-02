@@ -1,3 +1,5 @@
+import os
+import time
 from pathlib import Path
 
 from packaging import version
@@ -123,3 +125,34 @@ def test_asgi_lifespan_error_auto(wait_for_record):
     client.get()
 
     assert wait_for_record(r'AssertionError') is not None, 'assertion'
+
+
+def test_asgi_lifespan_returned():
+    # The application returns after "lifespan.startup.complete", so it never
+    # answers "lifespan.shutdown".  Its process must exit all the same.
+    client.load('lifespan/returned')
+
+    resp = client.get()
+    assert resp['status'] == 204
+
+    pid = int(resp['headers']['x-pid'])
+
+    def running():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+
+        return True
+
+    assert running(), 'process'
+
+    assert 'success' in client.conf({"listeners": {}, "applications": {}})
+
+    for _ in range(50):
+        if not running():
+            break
+
+        time.sleep(0.1)
+
+    assert not running(), 'process exit'

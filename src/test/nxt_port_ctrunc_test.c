@@ -759,6 +759,7 @@ nxt_port_ctrunc_test_queue(nxt_thread_t *thr)
     nxt_mp_t                  *mp;
     int                        notify;
     nxt_int_t                  ret;
+    nxt_uint_t                 i;
     nxt_port_t                *port;
     nxt_task_t                *task;
     nxt_runtime_t             *rt, *saved_rt;
@@ -909,6 +910,29 @@ nxt_port_ctrunc_test_queue(nxt_thread_t *thr)
     }
 
     /*
+     * A refused wake-up has no marker.  Counted as a message, it took the
+     * marker of the next one.
+     */
+    port_msg.type = _NXT_PORT_MSG_READ_QUEUE;
+
+    if (nxt_slow_path(nxt_port_ctrunc_test_send_bad(thr, port->pair[1],
+                                                    &port_msg) != NXT_OK))
+    {
+        goto done;
+    }
+
+    port_msg.type = _NXT_PORT_MSG_QUIT;
+
+    port->socket.read_ready = 1;
+    port->socket.read_handler(task, &port->socket, NULL);
+
+    if (port->from_socket != 0) {
+        nxt_log_alert(thr->log, "port ctrunc test: a refused wake-up set "
+                      "from_socket to %d", (int) port->from_socket);
+        goto done;
+    }
+
+    /*
      * The point of the counter: the very next message still has to arrive.
      */
     if (nxt_slow_path(nxt_port_ctrunc_test_send_good(thr, port->pair[1],
@@ -1003,6 +1027,37 @@ nxt_port_ctrunc_test_queue(nxt_thread_t *thr)
         goto done;
     }
 
+    /*
+     * Two messages with no marker, then two with one.  The second message
+     * read ahead was dropped, and after it every second message of the port.
+     * Now all are delivered but the last, which waits for a marker.
+     */
+    nxt_port_ctrunc_test_delivered = 0;
+
+    for (i = 0; i < 4; i++) {
+        if (nxt_slow_path(nxt_port_ctrunc_test_send_good(thr, port->pair[1],
+                                                         &port_msg) != NXT_OK))
+        {
+            goto done;
+        }
+
+        if (i >= 2
+            && nxt_slow_path(nxt_port_ctrunc_test_notify(thr, queue) != NXT_OK))
+        {
+            goto done;
+        }
+
+        port->socket.read_ready = 1;
+        port->socket.read_handler(task, &port->socket, NULL);
+    }
+
+    if (nxt_port_ctrunc_test_delivered != 3) {
+        nxt_log_alert(thr->log, "port ctrunc test: %ui of 3 messages "
+                      "delivered after two with no marker",
+                      nxt_port_ctrunc_test_delivered);
+        goto done;
+    }
+
     ret = NXT_OK;
 
 done:
@@ -1030,6 +1085,175 @@ done:
     thr->engine = saved_engine;
 
     nxt_thread_mutex_destroy(&rt->processes_mutex);
+    nxt_mp_destroy(mp);
+
+    return ret;
+}
+
+
+/*
+ * The main port of a process answers a request with truncated control data with
+ * an error.  The port of a router thread must not: the answer needs rt->ports,
+ * which only the main thread may read.
+ *
+ * A worker that has lost a segment of shared memory gets a graceful QUIT, on
+ * any port of the router: the main thread sends it.
+ */
+
+static nxt_int_t
+nxt_port_ctrunc_test_answer(nxt_thread_t *thr, nxt_port_id_t id,
+    uint8_t type, uint8_t answer)
+{
+    char                *control;
+    size_t              size;
+    ssize_t             n;
+    nxt_mp_t            *mp;
+    nxt_int_t           ret;
+    nxt_port_t          *port, *reply;
+    nxt_task_t          *task;
+    struct iovec        iov;
+    struct msghdr       mh;
+    nxt_runtime_t       *rt, *saved_rt;
+    nxt_port_msg_t      port_msg;
+    nxt_process_t       *process;
+    struct cmsghdr      *cmsg;
+    nxt_event_engine_t  *engine, *saved_engine;
+
+    struct {
+        nxt_port_msg_t  msg;
+        uint8_t         mode;
+    } nxt_packed got;
+
+    static const int    fds[3] = { 0, 0, 0 };
+
+    task = thr->task;
+    reply = NULL;
+    ret = NXT_ERROR;
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (nxt_slow_path(mp == NULL)) {
+        return NXT_ERROR;
+    }
+
+    size = CMSG_SPACE(sizeof(fds));
+
+    rt = nxt_mp_zalloc(mp, sizeof(nxt_runtime_t));
+    engine = nxt_mp_zalloc(mp, sizeof(nxt_event_engine_t));
+    control = nxt_mp_zalloc(mp, size);
+    process = nxt_mp_zalloc(mp, sizeof(nxt_process_t));
+
+    if (nxt_slow_path(rt == NULL || engine == NULL || control == NULL
+                      || process == NULL))
+    {
+        nxt_mp_destroy(mp);
+        return NXT_ERROR;
+    }
+
+    saved_rt = thr->runtime;
+    saved_engine = thr->engine;
+
+    thr->runtime = rt;
+    thr->engine = engine;
+
+    engine->event.enable_read = nxt_port_ctrunc_test_enable_read_stub;
+    engine->mem_pool = mp;
+
+    nxt_work_queue_cache_create(&engine->work_queue_cache, 0);
+    engine->fast_work_queue.cache = &engine->work_queue_cache;
+
+    port = nxt_port_new(task, id, nxt_pid, NXT_PROCESS_ROUTER);
+    if (nxt_slow_path(port == NULL)) {
+        goto done;
+    }
+
+    reply = nxt_port_new(task, id == 0, nxt_pid, NXT_PROCESS_APP);
+    if (nxt_slow_path(reply == NULL)) {
+        goto done;
+    }
+
+    if (nxt_slow_path(nxt_port_socket_init(task, port, 1024) != NXT_OK
+                      || nxt_port_socket_init(task, reply, 1024) != NXT_OK
+                      || nxt_port_hash_add(&rt->ports, reply) != NXT_OK))
+    {
+        goto done;
+    }
+
+    nxt_port_write_enable(task, reply);
+    nxt_port_enable(task, port, &nxt_port_ctrunc_test_handlers);
+
+    rt->port_by_type[NXT_PROCESS_ROUTER] = port;
+    reply->process = process;
+
+    nxt_memzero(&port_msg, sizeof(nxt_port_msg_t));
+    port_msg.type = type;
+    port_msg.pid = nxt_pid;
+    port_msg.reply_port = reply->id;
+    port_msg.stream = 1;
+    port_msg.last = 1;
+
+    iov.iov_base = &port_msg;
+    iov.iov_len = sizeof(nxt_port_msg_t);
+
+    nxt_memzero(&mh, sizeof(struct msghdr));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = control;
+    mh.msg_controllen = size;
+
+    cmsg = CMSG_FIRSTHDR(&mh);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
+    nxt_memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
+
+    if (nxt_slow_path(sendmsg(port->pair[1], &mh, 0)
+                      != (ssize_t) sizeof(nxt_port_msg_t)))
+    {
+        nxt_log_alert(thr->log, "port ctrunc test sendmsg failed %E",
+                      nxt_errno);
+        goto done;
+    }
+
+    port->socket.read_ready = 1;
+    port->socket.read_handler(task, &port->socket, NULL);
+
+    n = recv(reply->pair[0], &got, sizeof(got), MSG_DONTWAIT);
+
+    if ((n > 0) != (answer != _NXT_PORT_MSG_DATA)
+        || (n > 0 && got.msg.type != answer)
+        || (answer == _NXT_PORT_MSG_QUIT
+            && (n != (ssize_t) sizeof(got)
+                || got.mode != NXT_PORT_QUIT_GRACEFUL)))
+    {
+        nxt_log_alert(thr->log, "port ctrunc test: a cut message of type %d "
+                      "to port %d: %z bytes of answer, expected type %d",
+                      (int) type, (int) id, n, (int) answer);
+        goto done;
+    }
+
+    ret = NXT_OK;
+
+done:
+
+    if (reply != NULL) {
+        reply->process = NULL;
+
+        (void) nxt_port_hash_remove(&rt->ports, reply);
+
+        nxt_port_close(task, reply);
+        nxt_port_use(task, reply, -1);
+    }
+
+    if (port != NULL) {
+        nxt_port_close(task, port);
+        nxt_port_use(task, port, -1);
+    }
+
+    nxt_work_queue_cache_destroy(&engine->work_queue_cache);
+
+    thr->runtime = saved_rt;
+    thr->engine = saved_engine;
+
     nxt_mp_destroy(mp);
 
     return ret;
@@ -1189,7 +1413,10 @@ nxt_port_ctrunc_test(nxt_thread_t *thr)
 {
     nxt_int_t      ret;
     nxt_task_t     *task;
+    nxt_bool_t     reported;
     nxt_socket_t   pair[2];
+
+    reported = 1;
 
     nxt_thread_time_update(thr);
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "port ctrunc test started");
@@ -1269,6 +1496,7 @@ nxt_port_ctrunc_test(nxt_thread_t *thr)
                           "%uz flags 0x%04Xd; one of two: used %uz flags "
                           "0x%04Xd)", drop_used, (unsigned) drop_flags,
                           partial_used, (unsigned) partial_flags);
+            reported = 0;
             goto done;
         }
     }
@@ -1315,10 +1543,30 @@ done:
     nxt_socket_close(task, pair[0]);
     nxt_socket_close(task, pair[1]);
 
+    (void) reported;
+
 #if (NXT_HAVE_UCRED)
 
     if (ret == NXT_OK) {
         ret = nxt_port_ctrunc_test_queue(thr);
+    }
+
+    /* The cases below need the kernel to report the truncation. */
+
+    if (ret == NXT_OK && reported) {
+        ret = nxt_port_ctrunc_test_answer(thr, 0, _NXT_PORT_MSG_DATA,
+                                          _NXT_PORT_MSG_RPC_ERROR);
+    }
+
+    if (ret == NXT_OK && reported) {
+        /* DATA as the answer stands for no answer. */
+        ret = nxt_port_ctrunc_test_answer(thr, 1, _NXT_PORT_MSG_DATA,
+                                          _NXT_PORT_MSG_DATA);
+    }
+
+    if (ret == NXT_OK && reported) {
+        ret = nxt_port_ctrunc_test_answer(thr, 1, _NXT_PORT_MSG_MMAP,
+                                          _NXT_PORT_MSG_QUIT);
     }
 
 #else

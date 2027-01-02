@@ -469,8 +469,11 @@ nxt_strvers_match(u_char *version, u_char *prefix, size_t length)
         return 1;
     }
 
-    if (nxt_strncmp(version, prefix, length) == 0) {
+    /* The prefix can have a null character, where nxt_strncmp() stops. */
 
+    if (length <= nxt_strlen(version)
+        && memcmp(version, prefix, length) == 0)
+    {
         next = version[length];
 
         if (next == '\0') {

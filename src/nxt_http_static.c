@@ -590,6 +590,14 @@ nxt_http_static_iterate(nxt_task_t *task, nxt_http_request_t *r,
                 ctx->status = NXT_HTTP_NOT_FOUND;
                 return NXT_DECLINED;
             }
+
+            /* An empty "chroot" must not turn the confinement off. */
+            if (nxt_slow_path(ctx->chroot.length == 0)) {
+                nxt_log(task, NXT_LOG_ERR, "rejected empty \"chroot\" path");
+                ctx->share_idx = conf->nshares - 1;
+                ctx->status = NXT_HTTP_NOT_FOUND;
+                return NXT_DECLINED;
+            }
         }
 #endif
 
@@ -719,8 +727,11 @@ nxt_http_static_send(nxt_task_t *task, nxt_http_request_t *r,
 
         share = &conf->shares[ctx->share_idx];
 
-        /* NULL if the path is not under "chroot". */
-        fname = share->is_const
+        /*
+         * NULL if the path is not under "chroot".  share->fname is without
+         * the index that is appended above.
+         */
+        fname = (share->is_const && fname == ctx->share.start)
                 ? share->fname
                 : nxt_http_static_chroot_match(ctx->chroot.start, file.name);
     }

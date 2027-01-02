@@ -426,9 +426,11 @@ nxt_runtime_initial_start(nxt_task_t *task, nxt_uint_t status)
         }
     }
 
-    ret = nxt_runtime_pid_file_create(task, rt);
-    if (ret != NXT_OK) {
-        goto fail;
+    if (rt->pid_file != NULL) {
+        ret = nxt_runtime_pid_file_create(task, rt);
+        if (ret != NXT_OK) {
+            goto fail;
+        }
     }
 
     if (nxt_runtime_event_engine_change(task, rt) != NXT_OK) {
@@ -715,37 +717,23 @@ nxt_runtime_exit(nxt_task_t *task, void *obj, void *data)
 
 #if (NXT_HAVE_UNIX_DOMAIN)
         {
-            size_t           i;
             nxt_sockaddr_t   *sa;
             nxt_file_name_t  *name;
 
             sa = rt->controller_listen;
 
-            /* As below: an abstract socket has no file to remove. */
+            /* An abstract socket has no file to remove. */
 
-            if (sa->u.sockaddr.sa_family == AF_UNIX
+            if (sa != NULL
+                && sa->u.sockaddr.sa_family == AF_UNIX
                 && sa->u.sockaddr_un.sun_path[0] != '\0')
             {
                 name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
                 (void) nxt_file_delete(name);
             }
-
-            for (i = 0; i < rt->listen_sockets->nelts; i++) {
-                nxt_listen_socket_t  *ls;
-
-                ls = (nxt_listen_socket_t *) rt->listen_sockets->elts + i;
-                sa = ls->sockaddr;
-
-                if (sa->u.sockaddr.sa_family != AF_UNIX
-                    || sa->u.sockaddr_un.sun_path[0] == '\0')
-                {
-                    continue;
-                }
-
-                name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
-                (void) nxt_file_delete(name);
-            }
         }
+
+        nxt_runtime_listen_sockets_unlink(rt);
 #endif
     }
 
@@ -827,9 +815,12 @@ nxt_runtime_thread_pool_create(nxt_thread_t *thr, nxt_runtime_t *rt,
                                          thr->engine,
                                          nxt_runtime_thread_pool_exit);
 
-    if (nxt_fast_path(thread_pool != NULL)) {
-        *tp = thread_pool;
+    if (nxt_slow_path(thread_pool == NULL)) {
+        nxt_array_remove_last(rt->thread_pools);
+        return NXT_ERROR;
     }
+
+    *tp = thread_pool;
 
     return NXT_OK;
 }
@@ -964,12 +955,14 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
 
     rt->engine = interface->name;
 
-    ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z", rt->pid);
-    if (nxt_slow_path(ret != NXT_OK)) {
-        return NXT_ERROR;
-    }
+    if (rt->pid != NULL) {
+        ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z", rt->pid);
+        if (nxt_slow_path(ret != NXT_OK)) {
+            return NXT_ERROR;
+        }
 
-    rt->pid_file = file_name.start;
+        rt->pid_file = file_name.start;
+    }
 
     ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%Z", rt->log);
     if (nxt_slow_path(ret != NXT_OK)) {
@@ -1031,6 +1024,19 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
 
     rt->conf_tmp = (char *) file_name.start;
 
+    /*
+     * With "--config" nothing is read from or written to the state
+     * directory, so it is not created and may be read-only or absent.
+     */
+
+    if (rt->config_file != NULL) {
+        if (nxt_controller_config_load(task, rt) != NXT_OK) {
+            return NXT_ERROR;
+        }
+
+        goto state_done;
+    }
+
     ret = nxt_file_name_create(rt->mem_pool, &file_name, "%s%scerts/%Z",
                                rt->state, slash);
     if (nxt_slow_path(ret != NXT_OK)) {
@@ -1061,6 +1067,12 @@ nxt_runtime_conf_init(nxt_task_t *task, nxt_runtime_t *rt)
     } else {
         nxt_alert(task, "Unable to create scripts storage directory: "
                   "mkdir(%s) failed %E", file_name.start, nxt_errno);
+    }
+
+state_done:
+
+    if (rt->control == NULL) {
+        return NXT_OK;
     }
 
     control.length = nxt_strlen(rt->control);
@@ -1096,6 +1108,8 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
     static const char  no_control[] =
                        "option \"--control\" requires socket address\n";
+    static const char  no_config[] =
+                       "option \"--config\" requires filename\n";
     static const char  no_control_mode[] =
                         "option \"--control-mode\" requires a mode\n";
     static const char  no_control_user[] =
@@ -1129,6 +1143,7 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
         "\n"
         "  --control ADDRESS    set address of control API socket\n"
         "                       default: \"" NXT_CONTROL_SOCK "\"\n"
+        "                       \"none\" disables the control API\n"
         "\n"
         "  --control-mode MODE  set mode of the control API socket\n"
         "                       default: 0600\n"
@@ -1137,7 +1152,11 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
         "\n"
         "  --control-group GROUP  set the group of the control API socket\n"
         "\n"
-        "  --pid FILE           set pid filename\n"
+        "  --config FILE        load the configuration from FILE; unitd\n"
+        "                       exits if it does not run, and the control\n"
+        "                       API is read-only\n"
+        "\n"
+        "  --pid FILE           set pid filename; \"none\" writes no pid file\n"
         "                       default: \"" NXT_PID "\"\n"
         "\n"
         "  --log FILE           set log filename\n"
@@ -1180,7 +1199,20 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
             p = *argv++;
 
-            rt->control = p;
+            rt->control = (nxt_strcmp(p, "none") == 0) ? NULL : p;
+
+            continue;
+        }
+
+        if (nxt_strcmp(p, "--config") == 0) {
+            if (*argv == NULL) {
+                write(STDERR_FILENO, no_config, nxt_length(no_config));
+                return NXT_ERROR;
+            }
+
+            p = *argv++;
+
+            rt->config_file = p;
 
             continue;
         }
@@ -1261,7 +1293,7 @@ nxt_runtime_conf_read_cmd(nxt_task_t *task, nxt_runtime_t *rt)
 
             p = *argv++;
 
-            rt->pid = p;
+            rt->pid = (nxt_strcmp(p, "none") == 0) ? NULL : p;
 
             continue;
         }
@@ -1404,6 +1436,39 @@ nxt_runtime_listen_socket_add(nxt_runtime_t *rt, nxt_sockaddr_t *sa)
 }
 
 
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+/* Removes the files of the Unix domain listeners that main has bound. */
+
+void
+nxt_runtime_listen_sockets_unlink(nxt_runtime_t *rt)
+{
+    size_t               i;
+    nxt_sockaddr_t       *sa;
+    nxt_file_name_t      *name;
+    nxt_listen_socket_t  *ls;
+
+    ls = rt->listen_sockets->elts;
+
+    for (i = 0; i < rt->listen_sockets->nelts; i++) {
+        sa = ls[i].sockaddr;
+
+        if (sa->u.sockaddr.sa_family != AF_UNIX
+            || sa->u.sockaddr_un.sun_path[0] == '\0')
+        {
+            continue;
+        }
+
+        name = (nxt_file_name_t *) sa->u.sockaddr_un.sun_path;
+        (void) nxt_file_delete(name);
+    }
+
+    rt->listen_sockets->nelts = 0;
+}
+
+#endif
+
+
 static nxt_int_t
 nxt_runtime_hostname(nxt_task_t *task, nxt_runtime_t *rt)
 {
@@ -1475,6 +1540,13 @@ nxt_runtime_log_files_create(nxt_task_t *task, nxt_runtime_t *rt)
                             NXT_FILE_OWNER_ACCESS);
 
         if (ret != NXT_OK) {
+            /* This goes to stderr: there is no log file yet. */
+            nxt_alert(task, "unable to open the log file: open(\"%FN\") "
+                      "failed %E", file->name, file->error);
+
+            /* The pid file is not created yet: nothing to remove at exit. */
+            rt->pid_file = NULL;
+
             return NXT_ERROR;
         }
 
@@ -1482,7 +1554,19 @@ nxt_runtime_log_files_create(nxt_task_t *task, nxt_runtime_t *rt)
 
     file = nxt_list_first(rt->log_files);
 
-    return nxt_file_stderr(file);
+    ret = nxt_file_stderr(file);
+    if (ret != NXT_OK) {
+        return ret;
+    }
+
+    /* Only now a notice about a refused size goes to the log. */
+    nxt_list_each(file, rt->log_files) {
+
+        nxt_file_pipe_grow(task, file);
+
+    } nxt_list_loop;
+
+    return NXT_OK;
 }
 
 

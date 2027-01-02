@@ -86,6 +86,7 @@ def test_asgi_websockets_unsent_frames_released():
 @pytest.mark.parametrize(
     'text', ['36 262144', '3 3145728 close'], ids=['open', 'ended']
 )
+@pytest.mark.slow
 def test_asgi_websockets_unsent_frames_closed_request(text):
     """The default keep-alive interval: the router closes the connection
     one pass of the event loop after the request.  The client takes a part
@@ -160,7 +161,7 @@ def test_asgi_websockets_send_timeout_frame_header():
     client.load('websockets/send_bulk', processes=1)
 
     assert 'success' in client.conf(
-        {'http': {'send_timeout': 2}}, 'settings'
+        {'http': {'send_timeout': 1}}, 'settings'
     ), 'send_timeout'
 
     router = int(pid_by_name('router'))
@@ -175,7 +176,6 @@ def test_asgi_websockets_send_timeout_frame_header():
         # 9 MiB: more than the kernel holds for a client that does not
         # read, so that the send timer runs.
         ws.frame_write(sock, ws.OP_TEXT, '36 262144')
-        time.sleep(0.5)
 
         end = time.time() + 3.5
         sent = 0

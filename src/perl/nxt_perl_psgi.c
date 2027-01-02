@@ -1393,25 +1393,15 @@ nxt_perl_psgi_init_threads(nxt_perl_app_conf_t *c)
         return NXT_UNIT_OK;
     }
 
-    if (c->thread_stack_size > 0) {
-        rc = pthread_attr_init(&attr);
-        if (nxt_slow_path(rc != 0)) {
-            nxt_unit_alert(NULL, "thread attr init failed: %s (%d)",
-                           strerror(rc), rc);
+    rc = nxt_app_thread_attr_init(&attr, c->thread_stack_size);
+    if (nxt_slow_path(rc != 0)) {
+        nxt_unit_alert(NULL, "thread attr init failed: %s (%d)",
+                       strerror(rc), rc);
 
-            return NXT_UNIT_ERROR;
-        }
-
-        rc = pthread_attr_setstacksize(&attr, c->thread_stack_size);
-        if (nxt_slow_path(rc != 0)) {
-            nxt_unit_alert(NULL, "thread attr set stack size failed: %s (%d)",
-                           strerror(rc), rc);
-
-            return NXT_UNIT_ERROR;
-        }
-
-        nxt_perl_psgi_thread_attr = &attr;
+        return NXT_UNIT_ERROR;
     }
+
+    nxt_perl_psgi_thread_attr = &attr;
 
     nxt_perl_psgi_ctxs = nxt_unit_malloc(NULL, sizeof(nxt_perl_psgi_ctx_t)
                                                * (c->threads - 1));

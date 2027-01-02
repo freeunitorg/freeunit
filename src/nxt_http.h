@@ -200,6 +200,10 @@ typedef struct {
      * seven bytes of padding.
      */
     uint8_t                         num_inline_fields;
+    /* A read of the upstream runs, or its result is not handled yet. */
+    uint8_t                         reading;          /* 1 bit  */
+    /* body buffers read from the upstream and not sent yet */
+    uint32_t                        num_buffers;
 } nxt_http_peer_t;
 
 
@@ -523,6 +527,8 @@ nxt_buf_t *nxt_http_buf_mem(nxt_task_t *task, nxt_http_request_t *r,
     size_t size);
 nxt_buf_t *nxt_http_buf_last(nxt_http_request_t *r);
 void nxt_http_request_error_handler(nxt_task_t *task, void *obj, void *data);
+void nxt_http_request_body_cancel(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_buf_t *out);
 void nxt_http_request_close_handler(nxt_task_t *task, void *obj, void *data);
 
 nxt_int_t nxt_http_request_host(void *ctx, nxt_http_field_t *field,
@@ -567,9 +573,18 @@ nxt_int_t nxt_http_route_test_regex(nxt_http_request_t *r, nxt_regex_t *re,
     u_char *start, size_t length);
 #endif
 
+#if (NXT_TESTS)
+/* For src/test/nxt_http_proxy_send_test.c. */
+extern nxt_uint_t  nxt_http_test_buf_mem_failures;
+
+void nxt_http_proxy_test_send_body(nxt_task_t *task, nxt_http_request_t *r);
+#endif
+
 nxt_int_t nxt_http_action_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *cv, nxt_http_action_t *action);
 void nxt_http_request_action(nxt_task_t *task, nxt_http_request_t *r,
+    nxt_http_action_t *action);
+void nxt_http_request_action_run(nxt_task_t *task, nxt_http_request_t *r,
     nxt_http_action_t *action);
 
 nxt_int_t nxt_upstreams_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
@@ -635,6 +650,7 @@ void nxt_h1p_websocket_first_frame_start(nxt_task_t *task,
 void nxt_h1p_websocket_frame_start(nxt_task_t *task, nxt_http_request_t *r,
     nxt_buf_t *ws_frame);
 void nxt_h1p_websocket_start(nxt_task_t *task, nxt_http_request_t *r);
+void nxt_h1p_websocket_pong_next(nxt_task_t *task, nxt_http_request_t *r);
 void nxt_h1p_complete_buffers(nxt_task_t *task, nxt_h1proto_t *h1p,
     nxt_bool_t all);
 nxt_msec_t nxt_h1p_conn_request_timer_value(nxt_conn_t *c, uintptr_t data);

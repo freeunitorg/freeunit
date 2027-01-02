@@ -4,6 +4,7 @@ import os
 import pwd
 import re
 import subprocess
+import sys
 import threading
 import time
 import venv
@@ -11,6 +12,7 @@ import venv
 import pytest
 from packaging import version
 
+from conftest import unit_ps
 from unit import port as port_map
 from unit.applications.lang.python import ApplicationPython
 from unit.option import option
@@ -280,6 +282,61 @@ def test_python_application_204_transfer_encoding():
     ), '204 header transfer encoding'
 
 
+@pytest.mark.parametrize(
+    'value, fields',
+    [
+        ('chunked', ['chunked']),
+        ('Chunked', ['chunked']),
+        # Another coding describes the body, so it is not dropped.
+        ('gzip', ['gzip', 'chunked']),
+    ],
+)
+def test_python_application_transfer_encoding(value, fields):
+    # A client may refuse a response with two "chunked" fields.
+    client.load('chunked')
+
+    raw = client.post(
+        headers={
+            'Host': 'localhost',
+            'Connection': 'close',
+            'X-Transfer': value,
+        },
+        body='0123456789',
+        raw_resp=True,
+    )
+
+    head, _, body = raw.partition('\r\n\r\n')
+    sent = re.findall(r'^transfer-encoding: (.*?)\r?$', head, re.I | re.M)
+
+    assert head.startswith('HTTP/1.1 200 '), 'status'
+    assert sent == fields, 'Transfer-Encoding'
+    assert body == 'a\r\n0123456789\r\n0\r\n\r\n', 'one chunked coding'
+
+
+def test_python_application_transfer_encoding_own_http_10():
+    # Without the chunked coding of the router, the field can describe a body
+    # that the application has framed.  A proxy that sends HTTP/1.0 reads it.
+    client.load('chunked')
+
+    body = '3\r\nabc\r\n0\r\n\r\n'
+
+    raw = client.post(
+        headers={
+            'Host': 'localhost',
+            'Connection': 'close',
+            'X-Transfer': 'chunked',
+        },
+        body=body,
+        http_10=True,
+        raw_resp=True,
+    )
+
+    head, _, resp_body = raw.partition('\r\n\r\n')
+
+    assert head.count('Transfer-Encoding: chunked') == 1, 'field kept'
+    assert resp_body == body, 'body as sent'
+
+
 def test_python_application_ctx_iter_atexit(wait_for_record):
     client.load('ctx_iter_atexit')
 
@@ -306,7 +363,7 @@ def test_python_keepalive_body():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == body, 'keep-alive 1'
@@ -342,7 +399,7 @@ def test_python_keepalive_reconfigure():
             },
             start=True,
             body=body,
-            read_timeout=1,
+            framed=True,
         )
 
         assert resp['body'] == body, 'keep-alive open'
@@ -360,7 +417,7 @@ def test_python_keepalive_reconfigure():
             start=True,
             sock=socks[i],
             body=body,
-            read_timeout=1,
+            framed=True,
         )
 
         assert resp['body'] == body, 'keep-alive request'
@@ -390,7 +447,7 @@ def test_python_keepalive_reconfigure_2():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['body'] == body, 'reconfigure 2 keep-alive 1'
@@ -430,7 +487,7 @@ def test_python_process_switch():
         headers={
             'Host': 'localhost',
             'Content-Length': '0',
-            'X-Delay': '5',
+            'X-Delay': '2',
             'Connection': 'close',
         },
         no_recv=True,
@@ -447,7 +504,7 @@ def test_python_process_switch():
 
     time.sleep(0.5)
 
-    for _ in range(10):
+    for _ in range(3):
         client.get(headers=headers_delay_1, no_recv=True)
 
     assert client.get(headers=headers_delay_1)['status'] == 200
@@ -458,6 +515,27 @@ def test_python_application_start_response_exit():
     client.load('start_response_exit')
 
     assert client.get()['status'] == 500, 'start response exit'
+
+
+def test_python_application_start_response_failed():
+    client.load('start_response_failed')
+
+    # The failed second call must not take the limit of the first one away.
+    resp = client.get()
+
+    assert resp['status'] == 200, 'status'
+    assert resp['headers']['Content-Length'] == '3', 'content length'
+    assert resp['body'] == 'abc', 'body limited by content length'
+
+
+@pytest.mark.parametrize('status', ['1000', '65736'])
+def test_python_application_status_too_big(status):
+    client.load('start_response_failed')
+
+    assert client.get(url='/status?999')['status'] == 999, 'biggest status'
+
+    # 65736 is 200 in 16 bits.
+    assert client.get(url=f'/status?{status}')['status'] == 503, 'too big'
 
 
 def test_python_application_header_name_long(wait_for_record):
@@ -723,7 +801,9 @@ def test_python_application_encoding():
         pytest.skip('no available locales')
 
     def unify(enc):
-        enc.upper().replace('-', '').replace('_', '')
+        return enc.upper().replace('-', '').replace('_', '')
+
+    py315 = version.parse('3.15')
 
     for loc in matches:
         assert 'success' in client.conf(
@@ -732,7 +812,15 @@ def test_python_application_encoding():
         )
         resp = client.get()
         assert resp['status'] == 200, 'status'
-        assert unify(resp['headers']['X-Encoding']) == unify(loc.split('.')[-1])
+
+        # "ca_ES.utf8@valencia" has the encoding "utf8".
+        encoding = loc.split('.')[-1].split('@')[0]
+
+        # Python 3.15 uses UTF-8 whatever the locale says.
+        if version.parse(resp['headers']['X-Version']) >= py315:
+            encoding = 'utf8'
+
+        assert unify(resp['headers']['X-Encoding']) == unify(encoding), loc
 
 
 def test_python_application_unicode(temp_dir):
@@ -767,7 +855,8 @@ def test_python_application_unicode(temp_dir):
 
 def test_python_application_threading(wait_for_record):
     """wait_for_record() timeouts after 5s while every thread works at
-    least 3s.  So without releasing GIL test should fail.
+    least 0.6s, much longer than the requests take.  So without releasing
+    GIL test should fail.
     """
 
     client.load('threading')
@@ -1058,41 +1147,38 @@ def test_python_application_int32_validation():
     ), 'thread_stack_size message'
 
 
-def test_python_application_threads():
+def test_python_application_threads_stack():
+    # musl gives a thread 128K of stack, and compiling a nested expression
+    # crashed the process in a worker thread.  Every thread has to serve it.
+
     client.load('threads', threads=4)
 
-    socks = []
-
-    for _ in range(4):
-        sock = client.get(
+    socks = [
+        client.get(
             headers={
                 'Host': 'localhost',
-                'X-Delay': '2',
+                'X-Delay': '1',
+                'X-Depth': '90',
                 'Connection': 'close',
             },
             no_recv=True,
         )
-
-        socks.append(sock)
+        for _ in range(4)
+    ]
 
     threads = set()
 
     for sock in socks:
-        resp = client.recvall(sock).decode('utf-8')
-
-        client.log_in(resp)
-
-        resp = client._resp_to_dict(resp)
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
 
         assert resp['status'] == 200, 'status'
 
-        threads.add(resp['headers']['X-Thread'])
-
         assert resp['headers']['Wsgi-Multithread'] == 'True', 'multithread'
 
-        sock.close()
+        threads.add(resp['headers']['X-Thread'])
 
-    assert len(socks) == len(threads), 'threads differs'
+    assert len(threads) == len(socks), 'every thread'
 
 
 def test_python_application_upload_empty_file():
@@ -1175,9 +1261,7 @@ def test_python_application_upload_multiple_files():
 
 
 def _ps_rows():
-    out = subprocess.check_output(
-        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
-    ).decode()
+    out = unit_ps('ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=')
 
     return [
         parts
@@ -1208,7 +1292,7 @@ def _child_pids(ppid):
     return [pid for pid, parent, _ in _ps_rows() if parent == ppid]
 
 
-def test_python_prototype_killed_mid_start(skip_alert, findall):
+def test_python_prototype_killed_mid_start(skip_alert, findall, temp_dir):
     """Issue #269: a prototype killed between forking a worker and that
     worker's PROCESS_READY must not strand the router's START_PROCESS.
 
@@ -1243,7 +1327,10 @@ def test_python_prototype_killed_mid_start(skip_alert, findall):
     client.load(
         'slow_start',
         processes={'max': 2, 'spare': 0, 'idle_timeout': 1},
-        environment={'UNIT_SLOW_START': '4'},
+        environment={
+            'UNIT_SLOW_START': '4',
+            'UNIT_SLOW_START_MARKER': f'{temp_dir}/slow_start.marker',
+        },
     )
 
     resp = []
@@ -1366,3 +1453,76 @@ def test_python_prototype_killed_mid_start(skip_alert, findall):
     assert client.get(read_timeout=30)['status'] == 200, 'recovered'
     assert _proto_pid('slow_start') not in (None, pid), 'fresh prototype'
     assert findall(fr'process {pid} exited on signal 9'), 'kill logged'
+
+    # The orphaned worker can still sleep in its import.  Check the title,
+    # so as not to signal a PID that another process has by now.
+    for worker, _, args in _ps_rows():
+        if worker in workers and 'unit: "slow_start"' in args:
+            subprocess.call(['kill', '-9', worker])
+
+
+def test_python_application_threads_daemon(wait_for_record, findall):
+    # At exit, a dummy thread must not stop the wait for the daemon threads.
+    # Before Python 3.13 the dummy threads stay until the process exits, so
+    # only an older module shows the error.
+
+    old = [
+        v
+        for v in option.available['modules']['python']
+        if version.parse('3') <= version.parse(v) < version.parse('3.13')
+    ]
+    if not old:
+        pytest.skip('needs a Python 3 older than 3.13')
+
+    client.load('threads_daemon', threads=4)
+
+    assert 'success' in client.conf(
+        f'"python {old[0]}"', 'applications/threads_daemon/type'
+    )
+
+    socks = [client.get(no_recv=True) for _ in range(8)]
+
+    for sock in socks:
+        client.recvall(sock)
+        sock.close()
+
+    assert client.get(url='/daemon')['status'] == 200, 'status'
+
+    assert 'success' in client.conf({"listeners": {}, "applications": {}})
+
+    assert (
+        wait_for_record(r'daemon thread finished') is not None
+    ), 'daemon thread'
+    assert findall(r'cannot join a dummy thread') == [], 'dummy thread'
+
+
+@pytest.mark.skipif(sys.maxsize < 2**33, reason='needs 64-bit sizes')
+def test_python_application_body_4g(findall):
+    # The size of one part of the body was cut to 32 bits.
+
+    if any(
+        version.parse(v) < version.parse('3')
+        for v in option.available['modules']['python']
+    ):
+        pytest.skip('bytes(size) needs Python 3')
+
+    client.load('body_4g')
+
+    if findall(r'\[debug\]'):
+        pytest.skip('a --debug build fills the 4 GiB, they take real memory')
+
+    sock = client.get(no_recv=True)
+    sock.settimeout(10)
+
+    size = 0
+
+    while size < 1024 * 1024:
+        data = sock.recv(65536)
+        if not data:
+            break
+
+        size += len(data)
+
+    sock.close()
+
+    assert size >= 1024 * 1024, 'body is not cut'

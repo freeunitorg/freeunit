@@ -239,6 +239,15 @@ def test_control_socket_abstract(unitd, args):
     assert _alerts(tmp) == [], 'no alerts'
 
 
+def test_control_socket_abstract_title(unitd):
+    name, proc, _ = unitd()
+
+    # unitctl finds the control socket in the title of the main process.
+    title = Path(f'/proc/{proc.pid}/cmdline').read_bytes().rstrip(b'\0')
+
+    assert f'--control unix:@{name}'.encode() in title, title
+
+
 def test_control_socket_abstract_in_use(unitd):
     name, _, _ = unitd()
 

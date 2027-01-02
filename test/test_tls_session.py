@@ -174,9 +174,15 @@ def test_tls_session_timeout():
     _, _, _, reused = connect(ctx, sess)
     assert reused, 'cached before timeout'
 
-    time.sleep(5)
+    # A resumption does not extend the life of the session.
+    for _ in range(12):
+        time.sleep(0.5)
 
-    _, _, _, reused = connect(ctx, sess)
+        _, _, _, reused = connect(ctx, sess)
+
+        if not reused:
+            break
+
     assert not reused, 'timeout'
 
 

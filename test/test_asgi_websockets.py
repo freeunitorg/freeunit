@@ -160,19 +160,81 @@ def test_asgi_websockets_disconnect_pending_receive(wait_for_record):
     client.load('websockets/disconnect_twice')
 
     # The client drops the connection while receive() waits.  That receive()
-    # gets websocket.disconnect, and so does the next one at once, and
-    # send() refuses.
+    # gets websocket.disconnect, and so does the next one at once.  send()
+    # and close() do not fail.
     _, sock, _ = ws.upgrade()
     time.sleep(0.2)
     sock.close()
 
     assert (
         wait_for_record(
-            r'disconnect: websocket.disconnect websocket.disconnect '
-            r'WebSocket disconnected'
+            r'disconnect: websocket.disconnect websocket.disconnect sent'
         )
         is not None
     ), 'state after disconnect'
+
+
+def test_asgi_websockets_disconnect_send(wait_for_record):
+    client.load('websockets/disconnect_send')
+
+    # No receive() waits, so send() tells that the client left.
+    _, sock, _ = ws.upgrade()
+    sock.close()
+
+    assert (
+        wait_for_record(r'send: WebSocket disconnected') is not None
+    ), 'send after disconnect'
+
+
+def test_asgi_websockets_receive_overlap(wait_for_record):
+    client.load('websockets/receive_overlap')
+
+    # The newest receive() gets the message.  At the disconnect, the older
+    # one that still waits gets it too.
+    _, sock, _ = ws.upgrade()
+    time.sleep(0.5)
+
+    ws.frame_write(sock, ws.OP_TEXT, 'hello')
+    check_frame(ws.frame_read(sock), True, ws.OP_TEXT, 'hello')
+
+    sock.close()
+
+    assert (
+        wait_for_record(r'overlap: websocket.disconnect websocket.disconnect')
+        is not None
+    ), 'disconnect'
+
+
+def test_asgi_websockets_receive_close_frame(wait_for_record):
+    client.load('websockets/receive_close_frame')
+
+    # The router reads nothing after a CLOSE frame, so this frame must end
+    # each receive(): the waiting ones and a later one.
+    for mode in ['wait', 'cancel']:
+        _, sock, _ = ws.upgrade()
+        ws.frame_write(sock, ws.OP_TEXT, mode)
+        check_frame(ws.frame_read(sock), True, ws.OP_TEXT, 'ready')
+
+        ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close(code=1003))
+        check_close(sock, 1000, no_close=True)
+        sock.close()
+
+        assert (
+            wait_for_record(rf'{mode}: \[1003, 1003, 1003\]') is not None
+        ), mode
+
+
+def test_asgi_websockets_receive_at_end(wait_for_record):
+    client.load('websockets/receive_at_end')
+
+    _, sock, _ = ws.upgrade()
+    ws.frame_write(sock, ws.OP_TEXT, 'go')
+    check_close(sock)
+
+    assert (
+        wait_for_record(r'end: websocket.disconnect websocket.disconnect')
+        is not None
+    ), 'receive at the end of the request'
 
 
 def test_asgi_websockets_subprotocol():
@@ -207,6 +269,16 @@ def test_asgi_websockets_subprotocol_field_name():
 
     assert resp['status'] == 101, 'status'
     assert resp['headers']['x-subprotocols'] == "('chat',)", 'subprotocols'
+
+
+def test_asgi_websockets_accept_header_iterator():
+    client.load('websockets/accept_header_iterator')
+
+    resp, sock, _ = ws.upgrade()
+    sock.close()
+
+    assert resp['status'] == 101, 'status'
+    assert resp['headers']['x-iterator'] == 'value', 'header'
 
 
 def test_asgi_websockets_subprotocol_utf8():
@@ -1246,15 +1318,13 @@ def test_asgi_websockets_5_1__5_20():
     ws.frame_write(sock, ws.OP_CONT, 'fragment2', fin=False)
     ws.frame_write(sock, ws.OP_PING, 'pongme 1!')
 
-    time.sleep(1)
+    frame = ws.frame_read(sock)
+    check_frame(frame, True, ws.OP_PONG, 'pongme 1!')
 
     ws.frame_write(sock, ws.OP_CONT, 'fragment3', fin=False)
     ws.frame_write(sock, ws.OP_CONT, 'fragment4', fin=False)
     ws.frame_write(sock, ws.OP_PING, 'pongme 2!')
     ws.frame_write(sock, ws.OP_CONT, 'fragment5')
-
-    frame = ws.frame_read(sock)
-    check_frame(frame, True, ws.OP_PONG, 'pongme 1!')
 
     frame = ws.frame_read(sock)
     check_frame(frame, True, ws.OP_PONG, 'pongme 2!')
@@ -1274,8 +1344,6 @@ def test_asgi_websockets_5_1__5_20():
 
     frame = ws.frame_read(sock)
     check_frame(frame, True, ws.OP_PONG, 'pongme 1!')
-
-    time.sleep(1)
 
     ws.frame_write(sock, ws.OP_CONT, 'fragment3', fin=False)
     ws.frame_write(sock, ws.OP_CONT, 'fragment4', fin=False)
@@ -1832,29 +1900,50 @@ def test_asgi_websockets_message_over_buffer_limit():
 
 
 def test_asgi_websockets_app_queue_full(wait_for_record):
-    client.load('websockets/stall')
+    gate = f'{option.temp_dir}/stall-gate'
+    # The load replaces the settings too.  The default "read_timeout" of
+    # 60 s must not close the connection while the application is held.
+    client.load(
+        'websockets/stall',
+        environment={'UNIT_TEST_STALL_GATE': gate},
+        settings={
+            'http': {
+                'websocket': {'read_timeout': 0, 'keepalive_interval': 0}
+            }
+        },
+    )
 
     _, sock, _ = ws.upgrade()
 
-    # The application blocks for 2 s on "stall" and reads nothing.  The
-    # router puts each frame of the next message in the application port
-    # queue, 16384 items, so 20000 one-byte frames fill it.  The router must
-    # wait for room, not close the connection.  The bytes differ, so a frame
-    # out of order shows.
-    ws.frame_write(sock, ws.OP_TEXT, 'stall')
+    # The application blocks on "hold" and reads nothing.  The router puts
+    # each frame of the next message in the application port queue, 16384
+    # items, so 17000 one-byte frames fill it.  The router must wait for
+    # room, not close the connection.  The bytes differ, so a frame out of
+    # order shows.  A fixed sleep would not do: sending the frames can take
+    # longer than it on a slow CPU, and then the queue never fills.
+    ws.frame_write(sock, ws.OP_TEXT, 'hold')
 
-    payload = bytes(i % 251 for i in range(20000))
-    ws.message(sock, ws.OP_BINARY, payload, fragmention_size=1)
+    # Not many more than the queue takes: the rest waits in the socket
+    # buffers while the application is held.
+    payload = bytes(i % 251 for i in range(17000))
+
+    try:
+        assert waitforfiles(gate + '.started', timeout=150), 'application held'
+        ws.message(sock, ws.OP_BINARY, payload, fragmention_size=1)
+
+        assert wait_for_record(
+            r'websocket: the application queue is full, reading from the '
+            r'client paused',
+            wait=1500,
+        ), 'paused'
+
+    finally:
+        Path(gate + '.release').touch()
 
     frame = ws.message_read(sock, read_timeout=30)
 
     assert frame['opcode'] == ws.OP_BINARY, 'opcode'
     assert frame['data'] == payload, 'payload'
-
-    assert wait_for_record(
-        r'websocket: the application queue is full, reading from the '
-        r'client paused'
-    ), 'paused'
 
     close_connection(sock)
 
@@ -2031,7 +2120,7 @@ def test_asgi_websockets_shm_segment_failure_after_app_close(
         assert data == b'', 'no frame after the application CLOSE'
 
 
-def test_asgi_websockets_second_frame_over_buffer_limit():
+def test_asgi_websockets_after_frame_over_buffer_limit():
     client.load('websockets/mirror')
 
     assert 'success' in client.conf(
@@ -2047,12 +2136,14 @@ def test_asgi_websockets_second_frame_over_buffer_limit():
     ), 'increase max_frame_size'
 
     _, sock, _ = ws.upgrade()
+    _, sock_close, _ = ws.upgrade()
 
     # The floor admits one over-limit frame into an empty queue and no more,
     # so the connection holds at most one.  Non-final, so it is suspended
     # whatever the application is doing.  Also a property test: an unfixed
     # build refuses the 12 MiB frame itself.
     ws.frame_write(sock, ws.OP_TEXT, '*' * 12 * 2**20, fin=False)
+    ws.frame_write(sock_close, ws.OP_TEXT, '*' * 12 * 2**20, fin=False)
 
     # Without this pause the CONT frame can reach the application before the
     # 12 MiB frame has been processed; on CI that failed with "Invalid state:
@@ -2063,38 +2154,82 @@ def test_asgi_websockets_second_frame_over_buffer_limit():
 
     check_close(sock, 1009)  # 1009 - CLOSE_TOO_LARGE
 
-
-def test_asgi_websockets_close_after_frame_over_buffer_limit():
-    client.load('websockets/mirror')
-
-    assert 'success' in client.conf(
-        {
-            'http': {
-                'websocket': {
-                    'max_frame_size': 33554432,
-                    'keepalive_interval': 0,
-                }
-            }
-        },
-        'settings',
-    ), 'increase max_frame_size'
-
-    _, sock, _ = ws.upgrade()
-
-    ws.frame_write(sock, ws.OP_TEXT, '*' * 12 * 2**20, fin=False)
-
-    # The same pause as above: let the 12 MiB frame be processed first.
-    time.sleep(2)
-
     # CLOSE is exempt from the accumulation limit: it is at most 125 bytes and
     # refusing it would replace the disconnect the application is owed with a
     # 1009.  Drop the exemption and this returns 1009 instead of 1000.
+    ws.frame_write(sock_close, ws.OP_CLOSE, ws.serialize_close())
+
+    check_close(sock_close)
+
+
+@pytest.mark.parametrize('delay', ['0', '1'])
+def test_asgi_websockets_close_between_fragments(wait_for_record, delay):
+    client.load('websockets/slow_receive')
+
+    _, sock, _ = ws.upgrade(
+        headers={
+            'Host': 'localhost',
+            'Upgrade': 'websocket',
+            'Connection': 'Upgrade',
+            'Sec-WebSocket-Key': ws.key(),
+            'Sec-WebSocket-Version': 13,
+            'X-Delay': delay,
+        }
+    )
+
+    # A client can close the connection before the last fragment.  The
+    # application gets the whole message before it and then the disconnect,
+    # not a message made of the fragment and the data of CLOSE.
+    ws.frame_write(sock, ws.OP_TEXT, 'whole')
+    ws.frame_write(sock, ws.OP_TEXT, 'part', fin=False)
     ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close())
 
-    check_close(sock)
+    assert (
+        wait_for_record(
+            r"events: \['websocket.receive', \"'whole'\", "
+            r"'websocket.disconnect'\] 1000"
+        )
+        is not None
+    ), 'message, then disconnect'
+
+    sock.close()
 
 
 # settings
+
+
+def test_asgi_websockets_handshake_body():
+    client.load('websockets/mirror')
+
+    # More than "body_buffer_size": the body comes after the request starts.
+    body = 'a' * 256 * 1024
+
+    sock = client.get(
+        headers={
+            'Host': 'localhost',
+            'Upgrade': 'websocket',
+            'Connection': 'Upgrade',
+            'Sec-WebSocket-Key': ws.key(),
+            'Sec-WebSocket-Version': 13,
+            'Content-Length': len(body),
+        },
+        no_recv=True,
+    )
+    time.sleep(0.2)
+    sock.sendall(body.encode())
+
+    resp = b''
+    while b'\r\n\r\n' not in resp:
+        data = sock.recv(4096)
+        assert data, 'connection closed'
+        resp += data
+
+    assert resp.startswith(b'HTTP/1.1 101'), 'handshake'
+
+    ws.frame_write(sock, ws.OP_TEXT, 'blah')
+    assert ws.frame_read(sock)['data'].decode() == 'blah', 'mirror'
+
+    sock.close()
 
 
 def test_asgi_websockets_max_frame_size():
@@ -2124,15 +2259,13 @@ def test_asgi_websockets_read_timeout():
     client.load('websockets/mirror')
 
     assert 'success' in client.conf(
-        {'http': {'websocket': {'read_timeout': 5}}}, 'settings'
+        {'http': {'websocket': {'read_timeout': 1}}}, 'settings'
     ), 'configure read_timeout'
 
     _, sock, _ = ws.upgrade()
 
     frame = ws.frame_to_send(ws.OP_TEXT, 'blah')
     sock.sendall(frame[:2])
-
-    time.sleep(2)
 
     check_close(sock, 1001)  # 1001 - CLOSE_GOING_AWAY
 
@@ -2141,15 +2274,13 @@ def test_asgi_websockets_keepalive_interval():
     client.load('websockets/mirror')
 
     assert 'success' in client.conf(
-        {'http': {'websocket': {'keepalive_interval': 5}}}, 'settings'
+        {'http': {'websocket': {'keepalive_interval': 1}}}, 'settings'
     ), 'configure keepalive_interval'
 
     _, sock, _ = ws.upgrade()
 
     frame = ws.frame_to_send(ws.OP_TEXT, 'blah')
     sock.sendall(frame[:2])
-
-    time.sleep(2)
 
     frame = ws.frame_read(sock)
     check_frame(frame, True, ws.OP_PING, '')  # PING frame
@@ -2173,3 +2304,23 @@ def test_asgi_websockets_client_locks_app():
     assert message == frame['data'].decode('utf-8'), 'client'
 
     sock.close()
+
+
+def test_asgi_websockets_send_surrogate():
+    client.load('websockets/json')
+
+    _, sock, _ = ws.upgrade()
+    _, sock2, _ = ws.upgrade()
+
+    # A valid JSON string that Python cannot encode to UTF-8.
+
+    ws.frame_write(sock2, ws.OP_TEXT, '"\\ud800"')
+
+    # The send() raises an exception, and only this connection is closed.
+
+    check_close(sock2, 1011)
+
+    ws.frame_write(sock, ws.OP_TEXT, '"blah"')
+    check_frame(ws.frame_read(sock), True, ws.OP_TEXT, 'blah')
+
+    close_connection(sock)

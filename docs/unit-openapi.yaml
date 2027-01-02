@@ -1,6 +1,6 @@
 openapi: 3.0.0
 info:
-  title: "FreeUnit 1.37.3 (ex NGINX Unit)"
+  title: "FreeUnit 1.37.4 (ex NGINX Unit)"
   description: "FreeUnit (ex NGINX Unit) is a lightweight and versatile application runtime
     that provides the essential components for your web application as a
     single open-source server: running application code, serving static assets,
@@ -8148,7 +8148,9 @@ components:
 
         timeout:
           type: integer
-          description: "Session timeout for the TLS session cache in seconds."
+          description: "Session timeout in seconds, for the TLS session cache
+            and for session tickets. The largest value is 2147483647; a larger
+            one is accepted and cut to it, with a warning in the log."
           default: 300
 
         tickets:

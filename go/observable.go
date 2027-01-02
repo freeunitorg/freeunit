@@ -8,25 +8,42 @@ import (
 	"sync"
 )
 
+// observable counts events, so that an event which comes between the read of
+// the count and the wait is not lost.
 type observable struct {
 	sync.Mutex
-	observers []chan int
+	cond  *sync.Cond
+	count uint64
 }
 
-func (o *observable) attach(c chan int) {
+func (o *observable) current() uint64 {
 	o.Lock()
 	defer o.Unlock()
 
-	o.observers = append(o.observers, c)
+	return o.count
 }
 
-func (o *observable) notify(e int) {
+// wait returns when an event came after current() returned seen.
+func (o *observable) wait(seen uint64) {
 	o.Lock()
 	defer o.Unlock()
 
-	for _, v := range o.observers {
-		v <- e
+	if o.cond == nil {
+		o.cond = sync.NewCond(&o.Mutex)
 	}
 
-	o.observers = nil
+	for o.count == seen {
+		o.cond.Wait()
+	}
+}
+
+func (o *observable) notify() {
+	o.Lock()
+	defer o.Unlock()
+
+	o.count++
+
+	if o.cond != nil {
+		o.cond.Broadcast()
+	}
 }

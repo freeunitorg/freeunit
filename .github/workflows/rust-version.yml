@@ -2,11 +2,15 @@ name: "Rust (rust-version)"
 
 # Builds every crate with the Rust release its "rust-version" declares.
 # The other pull request jobs build the crates with stable Rust only.
-# build-deb.yml pins Rust 1.88.0, but it does not run on pull requests.  So
-# a dependency update that raises a crate's floor could pass its pull
-# request and then break the deb build.  There is one leg per directory
+# A distribution with an older rustc needs that release to work, so a
+# dependency update that raises a crate's floor must fail here.  There is one leg per directory
 # with its own Cargo.lock, the same directories as the cargo entries in
 # .github/dependabot.yml.  A package without "rust-version" fails its leg.
+#
+# The workflow also runs when Rust sources change: a change can use an API
+# that is newer than the floor without touching a Cargo file.  The policy
+# job checks the floors against .dependencies.rust in pkg/eol.json and
+# against rust-toolchain.toml.
 
 on:
   pull_request:
@@ -14,9 +18,12 @@ on:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - '**/rust-toolchain.toml'
+      - '**/*.rs'
       - 'tools/unitctl/unit-openapi/openapi-templates/**'
       - 'docs/unit-openapi.yaml'
+      - 'pkg/eol.json'
       - '.github/scripts/check-rust-version.py'
+      - '.github/scripts/check-rust-policy.py'
       - '.github/workflows/rust-version.yml'
   push:
     branches: master
@@ -24,9 +31,12 @@ on:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - '**/rust-toolchain.toml'
+      - '**/*.rs'
       - 'tools/unitctl/unit-openapi/openapi-templates/**'
       - 'docs/unit-openapi.yaml'
+      - 'pkg/eol.json'
       - '.github/scripts/check-rust-version.py'
+      - '.github/scripts/check-rust-policy.py'
       - '.github/workflows/rust-version.yml'
 
 concurrency:
@@ -37,6 +47,15 @@ permissions:
   contents: read
 
 jobs:
+  policy:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+
+      - name: Check the Rust floors against pkg/eol.json
+        run: python3 .github/scripts/check-rust-policy.py
+
   check:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -53,6 +72,8 @@ jobs:
           - dir: test/fake_otlp
           - dir: test/fake_upstream
           - dir: test/wasm_component/hello_world
+            target: wasm32-wasip1
+          - dir: test/wasm_component/large_response
             target: wasm32-wasip1
           - dir: test/wasm_component/spin_loop
             target: wasm32-wasip1

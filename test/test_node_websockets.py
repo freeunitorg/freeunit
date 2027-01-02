@@ -1,5 +1,6 @@
 import struct
 import time
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +8,7 @@ from unit.applications.lang.node import ApplicationNode
 from unit.applications.websockets import ApplicationWebsocket
 from unit.control import Control
 from unit.option import option
+from unit.utils import waitforfiles
 
 prerequisites = {'modules': {'node': 'any'}}
 
@@ -1355,30 +1357,55 @@ def test_node_websockets_9_1_1__9_6_6(system):
 
 
 def test_node_websockets_app_queue_full(wait_for_record):
-    client.load('websockets/stall')
+    gate = f'{option.temp_dir}/stall-gate'
+
+    # The load replaces the settings too.  The default "read_timeout" of
+    # 60 s must not close the connection while the application is held.
+    client.load(
+        'websockets/stall',
+        settings={
+            'http': {
+                'websocket': {'read_timeout': 0, 'keepalive_interval': 0}
+            }
+        },
+    )
+    assert 'success' in client.conf(
+        {'UNIT_TEST_STALL_GATE': gate},
+        'applications/websockets%2Fstall/environment',
+    ), 'gate'
 
     _, sock, _ = ws.upgrade()
 
-    # The application blocks for 2 s on "stall" and reads nothing.  The
-    # router puts each frame of the next message in the application port
-    # queue, 16384 items, so 20000 one-byte frames fill it.  The router must
-    # wait for room, not close the connection.  This is what 9_3_1 in the
-    # test above does when the application falls behind the client.  The
-    # bytes differ, so a frame out of order shows.
+    # The application blocks on "stall" and reads nothing.  The router puts
+    # each frame of the next message in the application port queue, 16384
+    # items, so 17000 one-byte frames fill it.  The router must wait for
+    # room, not close the connection.  This is what 9_3_1 in the test above
+    # does when the application falls behind the client.  The bytes differ,
+    # so a frame out of order shows.  A fixed sleep would not do: sending
+    # the frames can take longer than it on a slow CPU.
     ws.frame_write(sock, ws.OP_TEXT, 'stall')
 
-    payload = bytes(i % 251 for i in range(20000))
-    ws.message(sock, ws.OP_BINARY, payload, fragmention_size=1)
+    # Not many more than the queue takes: the rest waits in the socket
+    # buffers while the application is held.
+    payload = bytes(i % 251 for i in range(17000))
+
+    try:
+        assert waitforfiles(gate + '.started', timeout=150), 'application held'
+        ws.message(sock, ws.OP_BINARY, payload, fragmention_size=1)
+
+        assert wait_for_record(
+            r'websocket: the application queue is full, reading from the '
+            r'client paused',
+            wait=1500,
+        ), 'paused'
+
+    finally:
+        Path(gate + '.release').touch()
 
     frame = ws.message_read(sock, read_timeout=30)
 
     assert frame['opcode'] == ws.OP_BINARY, 'opcode'
     assert frame['data'] == payload, 'payload'
-
-    assert wait_for_record(
-        r'websocket: the application queue is full, reading from the '
-        r'client paused'
-    ), 'paused'
 
     close_connection(sock)
 
@@ -1546,3 +1573,40 @@ def test_node_websockets_worker_idle_after_close():
 
     assert processes['running'] == 1, 'running after close'
     assert processes['idle'] == 1, 'idle after close'
+
+
+def test_node_websockets_server_close(wait_for_record):
+    client.load('websockets/close')
+
+    _, sock, _ = ws.upgrade()
+
+    ws.frame_write(sock, ws.OP_TEXT, 'close')
+
+    frame = ws.frame_read(sock)
+    assert frame['opcode'] == ws.OP_CLOSE, 'close opcode'
+    assert frame['code'] == 1000, 'close code'
+
+    # The reply of the client completes the handshake, so the connection
+    # must not stay open until closeTimeout (2 seconds).
+    ws.frame_write(sock, ws.OP_CLOSE, ws.serialize_close())
+
+    assert client.recvall(sock, read_timeout=1) == b'', 'no more data'
+    assert (
+        wait_for_record(r'close event 1000 bye', wait=5) is not None
+    ), 'close event'
+
+    sock.close()
+
+
+def test_node_websockets_server_close_timeout(wait_for_record):
+    client.load('websockets/close')
+
+    _, sock, _ = ws.upgrade()
+
+    ws.frame_write(sock, ws.OP_TEXT, 'close')
+    assert ws.frame_read(sock)['opcode'] == ws.OP_CLOSE, 'close opcode'
+
+    # No reply from the client: the event comes with the timeout.
+    assert wait_for_record(r'close event 1000 bye') is not None, 'close event'
+
+    sock.close()

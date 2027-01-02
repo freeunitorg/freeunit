@@ -35,6 +35,13 @@ enum {
 
 #define NXT_UNIT_INIT_ENV  "NXT_UNIT_INIT"
 
+/*
+ * Set by a unitd whose router reads the sender's pid in a queue mark.  A
+ * language module can be newer than the unitd that loads it, and then the
+ * mark must stay the one byte that this unitd knows.
+ */
+#define NXT_UNIT_PID_MARK_ENV  "NXT_UNIT_PID_MARK"
+
 #define NXT_UNIT_SHARED_PORT_ID  ((uint16_t) 0xFFFFu)
 
 /*
@@ -312,6 +319,14 @@ void nxt_unit_request_group_dup_fields(nxt_unit_request_info_t *req);
 int nxt_unit_response_init(nxt_unit_request_info_t *req,
     uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size);
 
+/*
+ * The same, but does not wait for shared memory: returns NXT_UNIT_AGAIN when
+ * there is not enough of it now.  The shm_ack_handler callback is called when
+ * the router frees some, but call again after a while in any case.
+ */
+int nxt_unit_response_init_nb(nxt_unit_request_info_t *req,
+    uint16_t status, uint32_t max_fields_count, uint32_t max_fields_size);
+
 int nxt_unit_response_realloc(nxt_unit_request_info_t *req,
     uint32_t max_fields_count, uint32_t max_fields_size);
 
@@ -500,6 +515,8 @@ nxt_unit_port_t  *nxt_unit_test_ctx_read_port(nxt_unit_ctx_t *ctx);
 void     *nxt_unit_test_port_queue(nxt_unit_port_t *port);
 int      nxt_unit_test_wait_shm_ack(nxt_unit_ctx_t *ctx, size_t *held);
 size_t   nxt_unit_test_parked_rbufs(nxt_unit_ctx_t *ctx);
+int      nxt_unit_test_port_awaited(nxt_unit_ctx_t *ctx, pid_t pid,
+    uint16_t id);
 uint64_t nxt_unit_test_detached_now(void);
 uint8_t  nxt_unit_test_ctx_online(nxt_unit_ctx_t *ctx);
 void     nxt_unit_test_ctx_set_quit_pending(nxt_unit_ctx_t *ctx,

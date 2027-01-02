@@ -18,6 +18,7 @@ async def application(scope, receive, send):
 
     try:
         await send({'type': 'websocket.send', 'text': 'late'})
+        await send({'type': 'websocket.close'})
         sent = 'sent'
     except RuntimeError as e:
         sent = str(e)

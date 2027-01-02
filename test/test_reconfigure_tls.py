@@ -6,6 +6,7 @@ import pytest
 
 from unit.applications.tls import ApplicationTLS
 from unit.option import option
+from unit.status import Status
 from unit import port as port_map
 
 prerequisites = {'modules': {'openssl': 'any'}}
@@ -46,6 +47,18 @@ def create_socket():
     ssl_sock.connect(('127.0.0.1', port_map.port(8080)))
 
     return ssl_sock
+
+
+def wait_for_connections(name, count, timeout=50):
+    # Linux gives a connection with no data to accept(2) only after
+    # TCP_DEFER_ACCEPT (nxt_socket_defer_accept()), about 1 second.
+    for _ in range(timeout):
+        if Status.get(f'/connections/{name}') == count:
+            return
+
+        time.sleep(0.1)
+
+    pytest.fail(f'{name} connections: {Status.get("/connections")}')
 
 
 def clear_conf():
@@ -91,11 +104,11 @@ def test_reconfigure_tls():
 
 
 def test_reconfigure_tls_2():
+    Status.init()
+
     ssl_sock = create_socket()
 
-    # Waiting for connection completion.
-    # Delay should be more than TCP_DEFER_ACCEPT.
-    time.sleep(1.5)
+    wait_for_connections('accepted', 1)
 
     clear_conf()
 
@@ -118,11 +131,11 @@ def test_reconfigure_tls_removed_idle():
     # configuration of the listener again, found none and called through a
     # null pointer: the router process exited on SIGSEGV, which the fixture
     # reports as a changed router pid.
+    Status.init()
+
     ssl_sock = create_socket()
 
-    # Waiting for connection completion.
-    # Delay should be more than TCP_DEFER_ACCEPT.
-    time.sleep(1.5)
+    wait_for_connections('accepted', 1)
 
     assert 'success' in client.conf({"pass": "routes"}, 'listeners/*:8080')
 
@@ -162,10 +175,12 @@ def test_reconfigure_tls_keepalive_close(close):
             {'http': {'idle_timeout': 1}}, 'settings'
         )
 
+    Status.init()
+
     (resp, sock) = client.get_ssl(
         headers={'Host': 'localhost', 'Connection': 'keep-alive'},
         start=True,
-        read_timeout=1,
+        framed=True,
     )
 
     assert resp['status'] == 200, 'keep-alive request'
@@ -189,8 +204,8 @@ def test_reconfigure_tls_keepalive_close(close):
             # An SSL error or a reset: the router closed it.
             pass
 
-    # Let the router run the TLS shutdown of the closed connection; it must
-    # still be alive and serve the new configuration.
-    time.sleep(0.5)
+    # The router counts the close after the TLS shutdown of the connection.
+    # It must still be alive and serve the new configuration.
+    wait_for_connections('closed', 1)
 
     assert client.get_ssl()['status'] == 201, 'router alive'

@@ -1,7 +1,12 @@
 import io
+import os
 import re
+import signal
+import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 from unit.applications.lang.java import ApplicationJava
 from unit.option import option
@@ -896,6 +901,77 @@ def test_java_application_server_name():
     assert resp['headers']['X-Server-Name'] == 'localhost', 'no host name'
 
 
+def test_java_application_local_port(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    assert 'success' in client.conf(
+        {
+            "*:8080": {"pass": "applications/addresses"},
+            "*:8081": {"pass": "applications/addresses"},
+            f"unix:{sock}": {"pass": "applications/addresses"},
+        },
+        'listeners',
+    )
+
+    for port in (port_map.port(8080), port_map.port(8081)):
+        headers = client.get(port=port)['headers']
+        assert headers['X-Local-Port'] == headers['X-Server-Port']
+        assert headers['X-Local-Port'] == str(port)
+        assert headers['X-Local-Addr'] == '127.0.0.1'
+        assert headers['X-Local-Name'] == '127.0.0.1'
+
+    headers = client.get(sock_type='unix', addr=sock)['headers']
+    assert headers['X-Local-Port'] == '0'
+    assert headers['X-Local-Name'] == 'unix'
+
+
+def test_java_application_remote_host(temp_dir):
+    client.load('addresses')
+
+    sock = f'{temp_dir}/sock'
+    listener = {
+        "pass": "applications/addresses",
+        "forwarded": {
+            "client_ip": "X-Forwarded-For",
+            "source": ["127.0.0.1", "unix"],
+        },
+    }
+    assert 'success' in client.conf(
+        {"*:8080": listener, f"unix:{sock}": listener}, 'listeners'
+    )
+
+    def remote(xff=None, **kwargs):
+        headers = {'Host': 'localhost', 'Connection': 'close'}
+        if xff is not None:
+            headers['X-Forwarded-For'] = xff
+
+        headers = client.get(headers=headers, **kwargs)['headers']
+        return headers['X-Remote-Addr'], headers['X-Remote-Host']
+
+    assert remote() == ('127.0.0.1', '127.0.0.1')
+
+    for addr in ('192.0.2.7', '2001:db8::7', '::1', '1:2:3:4:5:6:7:8'):
+        assert remote(addr) == (addr, addr)
+
+    assert remote(sock_type='unix', addr=sock) == ('unix:', 'unix')
+
+
+def test_java_application_local_name_ipv6():
+    client.load('addresses')
+
+    assert 'success' in client.conf(
+        {"[::1]:8080": {"pass": "applications/addresses"}}, 'listeners'
+    )
+
+    headers = client.get(sock_type='ipv6')['headers']
+
+    assert headers['X-Local-Addr'] == '::1'
+    assert headers['X-Local-Name'] == '::1'
+    assert headers['X-Remote-Host'] == '::1'
+    assert headers['X-Local-Port'] == str(port_map.port(8080))
+
+
 def test_java_application_get_header():
     client.load('get_header')
 
@@ -1052,6 +1128,72 @@ def test_java_application_get_header_names():
     ), 'get header names not equal'
 
 
+def test_java_application_get_header_names_each():
+    client.load('get_header_names')
+
+    def names(**kwargs):
+        headers = client.get(
+            headers={'Host': 'localhost', 'Connection': 'close', **kwargs}
+        )['headers']
+
+        return [
+            headers[f'X-Reply-{i}'].lower()
+            for i in range(len(headers))
+            if f'X-Reply-{i}' in headers
+        ]
+
+    base = ['host', 'connection']
+
+    assert names(**{'x-aba': '1', 'x-aar': '2'}) == base + ['x-aba', 'x-aar']
+    assert names(**{'x-aar': '1', 'x-aba': '2'}) == base + ['x-aar', 'x-aba']
+
+    # The same name gives one element, also when the case differs.
+    assert names(**{'X-Same': ['1', '2'], 'x-same': '3'}) == base + ['x-same']
+
+
+def test_java_application_response_headers():
+    client.load('response_headers')
+
+    headers = client.get()['headers']
+
+    # What the application reads back is what the client gets.
+    for name in ('X-Short', 'X-Long', 'X-Apart'):
+        sent = headers[name]
+        sent = sent if isinstance(sent, list) else [sent]
+
+        assert headers[f'Values-{name}'] == ','.join(sent), name
+
+    assert headers['X-Short'] == '3'
+    assert headers['X-Long'] == '33'
+    assert headers['X-Apart'] == ['1', '2']
+
+    assert 'X-Removed' not in headers
+    assert headers['Values-X-Removed'] == ''
+
+    assert headers['Names'] == 'X-Short,X-Apart,X-Long,X-Case,X-Between'
+
+
+def test_java_application_log(findall, wait_for_record):
+    client.load('log')
+
+    assert client.get()['status'] == 200
+
+    assert wait_for_record(r'ASCII text, end') is not None
+    assert (
+        wait_for_record(r'Текст не из ASCII, конец') is not None
+    )
+    assert wait_for_record(r'Request.isUserInRole: роль, конец') is not None
+
+    assert len(findall(r'Request.login: user-name$')) == 1
+    assert len(findall(r'Request.login: WARNING: .* is deprecated, in 1.38 ')) == 1
+    assert len(findall(r'second-argument')) == 0
+
+    assert len(findall(r'failed to send redirect: .* at index 15$')) == 1
+
+    # A debug build traces the calls of the application.
+    assert len(findall(r'^(?!.*\[debug\]).*/link\?value=')) == 0
+
+
 def test_java_application_header_int():
     client.load('header_int')
 
@@ -1170,6 +1312,46 @@ def test_java_application_threads():
     assert len(socks) == len(threads), 'threads differs'
 
 
+def test_java_application_threads_stack():
+    # musl gives a thread 128K of stack, and the JVM keeps most of it as
+    # guard zones: a worker thread answered 500 with a StackOverflowError.
+
+    client.load('threads')
+
+    assert 'success' in client.conf(
+        '4', 'applications/threads/threads'
+    ), 'configure 4 threads'
+
+    socks = []
+
+    for _ in range(4):
+        sock = client.get(
+            headers={
+                'Host': 'localhost',
+                'X-Delay': '2',
+                'X-Depth': '2000',
+                'Connection': 'close',
+            },
+            no_recv=True,
+        )
+
+        socks.append(sock)
+
+        time.sleep(0.25)  # required to avoid greedy request reading
+
+    threads = set()
+
+    for sock in socks:
+        resp = client._resp_to_dict(client.recvall(sock).decode('utf-8'))
+        sock.close()
+
+        assert resp['status'] == 200, 'status'
+
+        threads.add(resp['headers']['X-Thread'])
+
+    assert len(threads) == len(socks), 'every thread'
+
+
 def test_java_input_readline_bounds():
     client.load('input_readline_bounds')
 
@@ -1191,6 +1373,167 @@ def test_java_input_readline_bounds():
         )['status']
         == 200
     ), 'worker survived'
+
+
+@pytest.mark.parametrize('buffer_size', [1024, 16])
+def test_java_input_skip(buffer_size):
+    # With the small buffer the body is in a file, not in shared memory.
+    client.load('input_skip')
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': buffer_size}}, 'settings'
+    )
+
+    body = '0123456789' * 8
+
+    def check(skip, skipped):
+        resp = client.post(
+            headers={
+                'Host': 'localhost',
+                'X-Skip': str(skip),
+                'Connection': 'close',
+            },
+            body=body,
+        )
+
+        assert resp['status'] == 200, f'status {skip}'
+        assert resp['headers']['X-Skipped'] == str(skipped), f'skipped {skip}'
+        assert resp['body'] == body[skipped:], f'body {skip}'
+
+    check(5, 5)
+    check(79, 79)
+    check(80, 80)
+    check(1000, 80)
+    check(0, 0)
+    check(-1, 0)
+
+
+def test_java_upgrade_error():
+    client.load('upgrade_error', processes=1)
+
+    # The service() call fails after the upgrade, and the client gets a 500.
+    # The request must end: the router sends no frames and no close for it.
+    resp = client.get(url='/error')
+    assert resp['status'] == 500, 'error status'
+    assert 'after upgrade' in resp['body'], 'error body'
+
+    for _ in range(50):
+        active = client.conf_get(
+            '/status/applications/upgrade_error/requests/active'
+        )
+        if active == 0:
+            break
+
+        time.sleep(0.1)
+
+    assert active == 0, 'no active requests'
+
+
+def test_java_quit_body_pending(skip_alert, unit_pid, wait_for_record):
+    # The application gets the headers of a request and then QUIT, but no body.
+    # libunit calls the close handler for the request, which the request
+    # handler has not seen.
+    skip_alert(r'.*')
+
+    client.load('threads', processes=1)
+
+    assert 'success' in client.conf(
+        {'http': {'body_buffer_size': 16}}, 'settings'
+    )
+    assert client.get()['status'] == 200, 'init'
+
+    ps = subprocess.check_output(
+        ['ps', 'ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'args=']
+    ).decode()
+
+    def child(ppid, name):
+        m = re.search(fr'^\s*(\d+)\s+{ppid}\s+unit: {name}', ps, re.M)
+        assert m is not None, name
+        return int(m.group(1))
+
+    def stop(pid):
+        # A process with several threads still runs for a moment after kill().
+        os.kill(pid, signal.SIGSTOP)
+
+        for _ in range(100):
+            try:
+                states = {
+                    stat.read_text().rpartition(')')[2].split()[0]
+                    for stat in Path(f'/proc/{pid}/task').glob('*/stat')
+                }
+
+                if states == {'T'}:
+                    return
+
+            except (FileNotFoundError, ProcessLookupError):
+                pass  # A thread has just exited.
+
+            time.sleep(0.05)
+
+        pytest.fail(f'process {pid} did not stop')
+
+    router = child(unit_pid, 'router')
+    prototype = child(unit_pid, '"threads" prototype')
+    app = child(prototype, '"threads" application')
+
+    # The router queues both requests while the application is stopped.
+    try:
+        stop(app)
+
+        socks = [
+            client.post(
+                headers={'Host': 'localhost', 'Connection': 'close'},
+                body='0123456789' * 8,
+                no_recv=True,
+            )
+        ]
+
+        # Different threads of the router can serve the two connections, and
+        # the application must read this request first.
+        time.sleep(0.3)
+
+        socks.append(
+            client.get(
+                headers={
+                    'Host': 'localhost',
+                    'X-Delay': '2',
+                    'Connection': 'close',
+                },
+                no_recv=True,
+            )
+        )
+        time.sleep(0.3)
+
+        # The router does not run any more, so it does not send the body.
+        stop(router)
+        os.kill(app, signal.SIGCONT)
+        time.sleep(0.7)
+
+        os.kill(prototype, signal.SIGTERM)
+
+        assert (
+            wait_for_record(r'active request on ctx quit') is not None
+        ), 'the request is active'
+
+        # The application exits after the slow request.
+        for _ in range(50):
+            if not Path(f'/proc/{app}').exists():
+                break
+
+            time.sleep(0.1)
+
+    finally:
+        os.kill(router, signal.SIGCONT)
+
+        if Path(f'/proc/{app}').exists():
+            os.kill(app, signal.SIGCONT)
+
+    for sock in socks:
+        sock.close()
+
+    assert (
+        wait_for_record(fr'process {app} exited on signal', wait=10) is None
+    ), 'the application did not crash'
 
 
 def test_java_cstring_nul():

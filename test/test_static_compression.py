@@ -1,7 +1,10 @@
 import gzip
 import os
 import random
+import subprocess
+import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -257,85 +260,88 @@ def test_static_compression_vary():
     ), 'Vary on the identity response too'
 
 
-@pytest.mark.parametrize(
-    ('configured', 'expected'),
-    [
-        # No "Vary" of its own: the generated field stands unchanged.
-        (None, 'Accept-Encoding'),
-        # An empty value has no tokens to append to, so it is replaced
-        # rather than appended to -- otherwise ", Accept-Encoding".
-        ('', 'Accept-Encoding'),
-        # A different header still needs the coding added: the response
-        # varies on both.  An operator writing "Origin" is adding CORS and
-        # is almost never aware Unit generates the field at all.
-        ('Origin', 'Origin, Accept-Encoding'),
-        ('a, b, c', 'a, b, c, Accept-Encoding'),
-        # Already named: left exactly as written, and compared per token so
-        # that "X-Accept-Encoding" does not count as a match.
-        ('Accept-Encoding', 'Accept-Encoding'),
-        ('a, Accept-Encoding', 'a, Accept-Encoding'),
-        ('X-Accept-Encoding', 'X-Accept-Encoding, Accept-Encoding'),
-        # The token scan compares case-insensitively, as a field name must
-        # be.  With nxt_strncasecmp() swapped for nxt_strncmp() every other
-        # case here still passes; this one appends and fails.
-        ('accept-encoding', 'accept-encoding'),
-        ('a, ACCEPT-ENCODING', 'a, ACCEPT-ENCODING'),
-        # "*" varies on everything already; adding to it would say less.
-        ('*', '*'),
-        # A trailing separator is appended after the last real token, not
-        # after the comma: "Origin,," is legal but pointless.
-        ('Origin,', 'Origin, Accept-Encoding'),
-        ('Origin, ', 'Origin, Accept-Encoding'),
-        # Optional whitespace is trimmed before the comparisons, and the
-        # value itself is left alone.  "response_headers" is the one source
-        # measured to deliver an untrimmed value: it passes the configured
-        # string through verbatim, where PHP normalises trailing whitespace
-        # before libunit sees it.  Whether any other language module also
-        # delivers one is untested, so treat the trim's wider rationale as
-        # unverified and this case as the reason it stays.
-        #
-        # Without the trim around the wildcard test, "* " appends and emits
-        # "*, Accept-Encoding", narrowing a header that varied on
-        # everything.  The last case is trimmed per token instead, by the
-        # "already listed?" scan.
-        #
-        # The leading-space case also depends on the test client preserving
-        # leading OWS in a field value, which some parsers strip; it is
-        # asserting Unit's behaviour through a client that happens not to.
-        ('* ', '* '),
-        (' * ', ' * '),
-        ('Accept-Encoding ', 'Accept-Encoding '),
-    ],
-)
-def test_static_compression_vary_merge(temp_dir, configured, expected):
+VARY_MERGE = [
+    # An empty value has no tokens to append to, so it is replaced
+    # rather than appended to -- otherwise ", Accept-Encoding".
+    ('', 'Accept-Encoding'),
+    # A different header still needs the coding added: the response
+    # varies on both.  An operator writing "Origin" is adding CORS and
+    # is almost never aware Unit generates the field at all.
+    ('Origin', 'Origin, Accept-Encoding'),
+    ('a, b, c', 'a, b, c, Accept-Encoding'),
+    # Already named: left exactly as written, and compared per token so
+    # that "X-Accept-Encoding" does not count as a match.
+    ('Accept-Encoding', 'Accept-Encoding'),
+    ('a, Accept-Encoding', 'a, Accept-Encoding'),
+    ('X-Accept-Encoding', 'X-Accept-Encoding, Accept-Encoding'),
+    # The token scan compares case-insensitively, as a field name must
+    # be.  With nxt_strncasecmp() swapped for nxt_strncmp() every other
+    # case here still passes; this one appends and fails.
+    ('accept-encoding', 'accept-encoding'),
+    ('a, ACCEPT-ENCODING', 'a, ACCEPT-ENCODING'),
+    # "*" varies on everything already; adding to it would say less.
+    ('*', '*'),
+    # A trailing separator is appended after the last real token, not
+    # after the comma: "Origin,," is legal but pointless.
+    ('Origin,', 'Origin, Accept-Encoding'),
+    ('Origin, ', 'Origin, Accept-Encoding'),
+    # Optional whitespace is trimmed before the comparisons, and the
+    # value itself is left alone.  "response_headers" is the one source
+    # measured to deliver an untrimmed value: it passes the configured
+    # string through verbatim, where PHP normalises trailing whitespace
+    # before libunit sees it.  Whether any other language module also
+    # delivers one is untested, so treat the trim's wider rationale as
+    # unverified and this case as the reason it stays.
+    #
+    # Without the trim around the wildcard test, "* " appends and emits
+    # "*, Accept-Encoding", narrowing a header that varied on
+    # everything.  The last case is trimmed per token instead, by the
+    # "already listed?" scan.
+    #
+    # The leading-space case also depends on the test client preserving
+    # leading OWS in a field value, which some parsers strip; it is
+    # asserting Unit's behaviour through a client that happens not to.
+    ('* ', '* '),
+    (' * ', ' * '),
+    ('Accept-Encoding ', 'Accept-Encoding '),
+]
+
+
+def test_static_compression_vary_merge(temp_dir):
     # "response_headers" runs after the field is generated and replaces or
     # removes a field it names outright.  A response chosen by negotiation
     # varies on Accept-Encoding whatever an operator wrote there, so the
     # merge is re-asserted afterwards; without that, a "Vary: Origin" in the
     # configuration silently drops the coding from every shared cache key.
-    action = {"share": f'{temp_dir}/assets$uri'}
+    # test_static_compression_vary() has the case with no "Vary" configured.
+    for configured, expected in VARY_MERGE:
+        assert 'success' in client.conf(
+            {
+                "share": f'{temp_dir}/assets$uri',
+                "response_headers": {"Vary": configured},
+            },
+            'routes/0/action',
+        ), f'configure {configured!r}'
 
-    if configured is not None:
-        action["response_headers"] = {"Vary": configured}
+        resp = client.get(
+            url='/big.css',
+            headers={
+                'Host': 'localhost',
+                'Connection': 'close',
+                'Accept-Encoding': 'gzip',
+            },
+        )
 
-    assert 'success' in client.conf(action, 'routes/0/action'), 'configure'
-
-    resp = client.get(
-        url='/big.css',
-        headers={
-            'Host': 'localhost',
-            'Connection': 'close',
-            'Accept-Encoding': 'gzip',
-        },
-    )
-
-    assert resp['status'] == 200, 'status 200'
-    assert resp['headers']['Content-Encoding'] == 'gzip', 'compressed'
-    assert resp['headers']['Vary'] == expected, 'merged Vary'
+        assert resp['status'] == 200, f'status 200: {configured!r}'
+        assert (
+            resp['headers']['Content-Encoding'] == 'gzip'
+        ), f'compressed: {configured!r}'
+        assert (
+            resp['headers']['Vary'] == expected
+        ), f'merged Vary: {configured!r}'
 
 
-@pytest.mark.parametrize('coding', ['gzip', None])
-def test_static_compression_vary_merge_removed(temp_dir, coding):
+def test_static_compression_vary_merge_removed(temp_dir):
     # "response_headers" can remove a field outright by setting it to null,
     # and removal is f->skip = 1 rather than an erasure.  The merge scan
     # filters on !f->skip, so a removed Vary is invisible to it: "vary" stays
@@ -354,16 +360,16 @@ def test_static_compression_vary_merge_removed(temp_dir, coding):
         'routes/0/action',
     ), 'configure'
 
-    headers = {'Host': 'localhost', 'Connection': 'close'}
+    for coding in ({'Accept-Encoding': 'gzip'}, {}):
+        resp = client.get(
+            url='/big.css',
+            headers={'Host': 'localhost', 'Connection': 'close', **coding},
+        )
 
-    if coding is not None:
-        headers['Accept-Encoding'] = coding
-
-    resp = client.get(url='/big.css', headers=headers)
-
-    assert resp['status'] == 200, 'status 200'
-    assert resp['headers']['Vary'] == 'Accept-Encoding', 're-added'
-    assert isinstance(resp['headers']['Vary'], str), 'exactly one Vary'
+        assert resp['status'] == 200, f'status 200: {coding}'
+        assert (
+            resp['headers']['Vary'] == 'Accept-Encoding'
+        ), f're-added, exactly one Vary: {coding}'
 
 
 def test_static_compression_vary_merge_field_name_case(temp_dir):
@@ -399,36 +405,37 @@ def test_static_compression_vary_merge_field_name_case(temp_dir):
     assert resp['headers']['Vary'] == 'Origin, Accept-Encoding', 'merged'
 
 
-@pytest.mark.parametrize(
-    ('configured', 'expected'),
-    [
-        ('Origin', 'Origin, Accept-Encoding'),
-        ('*', '*'),
-        ('Accept-Encoding', 'Accept-Encoding'),
-    ],
-)
-def test_static_compression_vary_merge_identity(temp_dir, configured, expected):
+def test_static_compression_vary_merge_identity(temp_dir):
     # r->resp.vary_accept_encoding is set in nxt_http_comp_check_acceptable()
     # before any coding is chosen, so the merge and the re-assert both run for
     # an identity response too.  The identity response is precisely the one a
     # cache must not reuse for a gzip-capable client, so a merge that only
     # worked on the coded path would leave the hole open from the other side.
-    assert 'success' in client.conf(
-        {
-            "share": f'{temp_dir}/assets$uri',
-            "response_headers": {"Vary": configured},
-        },
-        'routes/0/action',
-    ), 'configure'
+    for configured, expected in (
+        ('Origin', 'Origin, Accept-Encoding'),
+        ('*', '*'),
+        ('Accept-Encoding', 'Accept-Encoding'),
+    ):
+        assert 'success' in client.conf(
+            {
+                "share": f'{temp_dir}/assets$uri',
+                "response_headers": {"Vary": configured},
+            },
+            'routes/0/action',
+        ), f'configure {configured!r}'
 
-    resp = client.get(
-        url='/big.css',
-        headers={'Host': 'localhost', 'Connection': 'close'},
-    )
+        resp = client.get(
+            url='/big.css',
+            headers={'Host': 'localhost', 'Connection': 'close'},
+        )
 
-    assert resp['status'] == 200, 'status 200'
-    assert 'Content-Encoding' not in resp['headers'], 'not compressed'
-    assert resp['headers']['Vary'] == expected, 'merged on identity too'
+        assert resp['status'] == 200, f'status 200: {configured!r}'
+        assert (
+            'Content-Encoding' not in resp['headers']
+        ), f'not compressed: {configured!r}'
+        assert (
+            resp['headers']['Vary'] == expected
+        ), f'merged on identity too: {configured!r}'
 
 
 # Uncovered by design, recorded so the gap is not mistaken for coverage:
@@ -1265,3 +1272,106 @@ def test_static_compression_incompressible_multi_piece(temp_dir):
     assert status == 200, 'status'
     assert hdrs.get('Content-Encoding') == 'gzip', 'coded'
     assert gzip.decompress(body) == data, 'complete gzip stream'
+
+
+def get_gzip(url):
+    return client.get(
+        url=url,
+        headers={
+            'Host': 'localhost',
+            'Accept-Encoding': 'gzip',
+            'Connection': 'close',
+        },
+    )
+
+
+def test_static_compression_file_truncated(skip_alert, temp_dir):
+    # Another process truncates the file while the router compresses it.
+    # The router must refuse the request, not die of SIGBUS.
+    skip_alert(r'process \d+ exited on signal')
+
+    path = Path(f'{temp_dir}/assets/truncated.css')
+    data = random.Random(0).randbytes(1024 * 1024) * 64
+    path.write_bytes(data)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(get_gzip, '/truncated.css')
+
+        # The compression of 64 MiB takes longer than this.
+        time.sleep(0.3)
+        os.truncate(path, 4096)
+
+        assert future.result().get('status') == 500, 'truncated'
+
+    assert get_gzip('/big.css')['status'] == 200, 'next request'
+
+
+def test_static_compression_tmpdir_full(
+    require, skip_alert, temp_dir, tmp_path
+):
+    # The file system of the temporary files has no space left.
+    require({'privileged_user': True})
+
+    skip_alert(
+        r'process \d+ exited on signal',
+        r'write to temporary file .* failed',
+        r'pwrite\(.*No space left',
+    )
+
+    # A small file system over temp_dir hides what is there, also the assets.
+    # So this file is in another directory, and unitd is configured before.
+    for path in (tmp_path, *tmp_path.parents[:2]):
+        path.chmod(0o755)
+
+    path = tmp_path / 'random.css'
+    path.write_bytes(random.Random(0).randbytes(1024 * 1024))
+
+    assert 'success' in client.conf(
+        f'"{tmp_path}$uri"', 'routes/0/action/share'
+    ), 'share'
+
+    mounted = subprocess.run(
+        ['mount', '-t', 'tmpfs', '-o', 'size=64k,mode=1777', 'tmpfs', temp_dir],
+        check=False,
+        capture_output=True,
+    )
+
+    if mounted.returncode != 0:
+        pytest.skip(f'could not mount a tmpfs: {mounted.stderr.decode()}')
+
+    try:
+        assert get_gzip('/random.css').get('status') == 500, 'no space'
+
+    finally:
+        subprocess.check_call(['umount', '-l', temp_dir])
+
+    assert get_gzip('/random.css')['status'] == 200, 'next request'
+
+
+@pytest.mark.parametrize('repeats', range(1, 7))
+def test_static_compression_repeated_compressors(repeats):
+    # "compressors" can repeat an encoding, so the index of an entry can be
+    # equal to any small number.  One of these positions was read as "not
+    # enabled"; which one depends on the libraries in the build.
+    compressors = [{"encoding": "deflate"}] * repeats + [{"encoding": "gzip"}]
+
+    assert 'success' in client.conf(
+        compressors, 'settings/http/compression/compressors'
+    )
+
+    def get(accept_encoding):
+        return client.get(
+            url='/big.css',
+            headers={
+                'Host': 'localhost',
+                'Accept-Encoding': accept_encoding,
+                'Connection': 'close',
+            },
+        )
+
+    resp = get('gzip, identity;q=0')
+    assert resp['status'] == 200, 'named'
+    assert resp['headers']['Content-Encoding'] == 'gzip', 'named coding'
+
+    resp = get('gzip;q=0, deflate;q=0, identity;q=0, *')
+    assert resp['headers'].get('Content-Encoding') != 'gzip', 'refused'

@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <nxt_unit.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "nxt_jni.h"
 #include "nxt_jni_InputStream.h"
@@ -216,6 +217,11 @@ nxt_java_InputStream_skip(JNIEnv *env, jclass cls, jlong req_info_ptr, jlong n)
 
     req = nxt_jlong2ptr(req_info_ptr);
 
+    if (n <= 0) {
+        return 0;
+    }
+
+    n = n < (jlong) req->content_length ? n : (jlong) req->content_length;
     rest = n;
 
     buf = req->content_buf;
@@ -238,7 +244,17 @@ nxt_java_InputStream_skip(JNIEnv *env, jclass cls, jlong req_info_ptr, jlong n)
         buf = nxt_unit_buf_next(buf);
     }
 
-    n = n < (jlong) req->content_length ? n : (jlong) req->content_length;
+    /* What the buffers do not hold is in the file. */
+
+    if (rest > 0) {
+        if (req->content_fd == -1
+            || lseek(req->content_fd, rest, SEEK_CUR) == -1)
+        {
+            nxt_unit_req_warn(req, "failed to skip %d bytes of the request "
+                              "body", (int) rest);
+            n -= rest;
+        }
+    }
 
     req->content_length -= n;
 
