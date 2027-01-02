@@ -264,11 +264,45 @@ nxt_otel_propagate_header(nxt_task_t *task, nxt_http_request_t *r)
 }
 
 
+/* The method, the query and the Host header, which Rust processes. */
+static void
+nxt_otel_span_add_request_line(nxt_http_request_t *r)
+{
+    nxt_str_t         host, *server;
+    nxt_http_field_t  *f;
+
+    server = NULL;
+
+    if (r->host.length != 0) {
+        /* r->host has no port, so take the header as it was sent. */
+        nxt_http_fields_each(f, r->inline_fields, r->num_inline_fields,
+                             r->fields)
+        {
+            if (f->name_length == nxt_length("Host")
+                && nxt_memcasecmp(f->name, "Host", nxt_length("Host")) == 0)
+            {
+                host.start = f->value;
+                host.length = f->value_length;
+                server = &host;
+                /* A second Host header is an error, r->host is the first. */
+                break;
+            }
+
+        } nxt_http_fields_loop;
+    }
+
+    nxt_otel_rs_set_request(r->otel->trace, r->method, r->args, server,
+                            r->tls);
+}
+
+
 static void
 nxt_otel_span_add_request_attrs(nxt_http_request_t *r)
 {
     nxt_str_t              val;
     nxt_otel_attr_batch_t  batch;
+
+    nxt_otel_span_add_request_line(r);
 
     /*
      * Record only well-defined semconv attributes. We deliberately do NOT
@@ -277,7 +311,6 @@ nxt_otel_span_add_request_attrs(nxt_http_request_t *r)
      */
     nxt_otel_attr_batch_init(&batch);
 
-    nxt_otel_attr_str(&batch, NXT_OTEL_ATTR_METHOD, r->method);
     nxt_otel_attr_str(&batch, NXT_OTEL_ATTR_PATH, r->path);
 
     nxt_otel_attr_static(&batch, NXT_OTEL_ATTR_SCHEME,
@@ -427,7 +460,7 @@ nxt_otel_span_add_status(nxt_task_t *task, nxt_http_request_t *r)
 
     /* Flag server errors so the span shows Status::Error in the collector. */
     if (r->status >= NXT_HTTP_INTERNAL_SERVER_ERROR) {
-        nxt_otel_rs_set_error(r->otel->trace);
+        nxt_otel_rs_set_error(r->otel->trace, r->status);
     }
 }
 
@@ -498,7 +531,7 @@ nxt_otel_span_pool_cleanup(nxt_task_t *task, void *obj, void *data)
      * the span, which enqueues it on the Rust-side batch processor; the actual
      * OTLP export runs later on that processor's own thread.
      */
-    nxt_otel_rs_set_error(state->trace);
+    nxt_otel_rs_set_error(state->trace, 0);
     nxt_otel_rs_send_trace(state->trace);
 
     state->trace = NULL;

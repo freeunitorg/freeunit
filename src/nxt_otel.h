@@ -26,8 +26,7 @@
  * to ATTR_KEYS in src/otel/src/lib.rs in the same commit.
  */
 typedef enum {
-    NXT_OTEL_ATTR_METHOD = 0,
-    NXT_OTEL_ATTR_PATH,
+    NXT_OTEL_ATTR_PATH = 0,
     NXT_OTEL_ATTR_SCHEME,
     NXT_OTEL_ATTR_FLAVOR,
     NXT_OTEL_ATTR_USER_AGENT,
@@ -147,7 +146,15 @@ extern void nxt_otel_rs_init(
 extern size_t nxt_otel_rs_copy_traceparent(u_char *buffer, void *span);
 extern size_t nxt_otel_rs_add_attrs(void *trace,
     const nxt_otel_attr_t *attrs, size_t n);
-extern void nxt_otel_rs_set_error(void *trace);
+/* status is the 5xx response status, or 0 for a request with no response. */
+extern void nxt_otel_rs_set_error(void *trace, uint16_t status);
+/*
+ * The method, the query and the Host header of the request.  The Rust side
+ * names the span, redacts the query and takes the port from the Host header;
+ * host is NULL when there is no server address.
+ */
+extern void nxt_otel_rs_set_request(void *trace, const nxt_str_t *method,
+    const nxt_str_t *query, const nxt_str_t *host, uint8_t tls);
 extern uint8_t nxt_otel_rs_is_recording(void *trace);
 extern uint8_t nxt_otel_rs_is_init(void);
 extern void nxt_otel_rs_uninit(void);

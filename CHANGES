@@ -1,6 +1,18 @@
 
 Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
+    *) Change: OpenTelemetry spans follow the HTTP semantic conventions more
+       closely. A span is named after the request method, such as "GET", and
+       not "request". An unknown method is reported as "_OTHER", with the
+       method as sent in "http.request.method_original";
+       OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS replaces the list of known
+       methods. Spans carry "server.port", "url.query" and, for a 5xx or an
+       unfinished request, "error.type". The values in "url.query" are all
+       written as "REDACTED", only the parameter names are sent. A parameter
+       without a value, which can be a secret itself, is "REDACTED" too.
+       OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES can set
+       "service.name".
+
     *) Change: with a PCRE2 library built with Unicode support, route
        regexes match in UTF-8 mode: "." and a character class match one
        whole UTF-8 character, not one byte, and "\xHH" is a code point, so
