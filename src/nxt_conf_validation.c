@@ -114,11 +114,11 @@ static nxt_int_t nxt_conf_vldt_tls_cache_size(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_tls_session(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
-static nxt_int_t nxt_conf_vldt_tls_ticket_lifetime(nxt_conf_validation_t *vldt,
-    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_tls_timeout(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 #if (NXT_HAVE_OPENSSL_TLSEXT)
+static nxt_int_t nxt_conf_vldt_tls_ticket_lifetime(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_ticket_key(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_ticket_key_element(nxt_conf_validation_t *vldt,
@@ -3971,7 +3971,7 @@ nxt_conf_vldt_object_conf_commands(nxt_conf_validation_t *vldt,
 
     ret = tls->server_init(thread->task, vldt->pool, &tls_init, 0);
 
-    if (ret == NXT_DECLINED && tls_init.check_name.length == 0) {
+    if (ret == NXT_DECLINED && tls_init.check_name.start == NULL) {
         /* The commands together, not one of them, are refused. */
         ret = nxt_conf_vldt_error(vldt, "The \"conf_commands\" are refused: "
                                   "%s.", tls_init.check_error);

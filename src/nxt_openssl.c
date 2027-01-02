@@ -153,12 +153,11 @@ struct nxt_tls_ticket_ring_s {
     nxt_tls_ticket_ring_key_t  keys[NXT_TLS_TICKET_RING_KEYS];
 
     /*
-     * The names of the configured keys that are gone.  Such a key is not
-     * taken back while the configuration lists it: its old tickets would
-     * work again.
+     * The configured keys that are gone.  Such a key is not taken back
+     * while the configuration lists it: its old tickets would work again.
      */
     nxt_uint_t                 ndead;
-    u_char                     dead[NXT_TLS_TICKET_KEYS_MAX][16];
+    nxt_tls_ticket_t           dead[NXT_TLS_TICKET_KEYS_MAX];
 };
 
 
@@ -204,7 +203,7 @@ static uint64_t nxt_tls_ticket_ring_lock(nxt_tls_tickets_t *tickets);
 static void nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets,
     uint64_t now);
 static nxt_bool_t nxt_tls_ticket_ring_has(nxt_tls_ticket_ring_t *ring,
-    const u_char *name);
+    const nxt_tls_ticket_t *ticket);
 static void nxt_tls_ticket_ring_prune(nxt_tls_ticket_ring_t *ring,
     uint64_t now);
 static void nxt_tls_ticket_ring_push(nxt_tls_ticket_ring_t *ring,
@@ -1285,13 +1284,27 @@ nxt_tls_ticket_ring_age(nxt_tls_ticket_ring_key_t *key, uint64_t now)
 }
 
 
+/*
+ * The same key has the same secrets too, not only the name: a new key can be
+ * listed under the name of an old one.  All members are bytes, so there is
+ * no padding, and the unused bytes of a short key are zeros.
+ */
+
 nxt_inline nxt_bool_t
-nxt_tls_ticket_configured(nxt_tls_tickets_t *tickets, const u_char *name)
+nxt_tls_ticket_same(const nxt_tls_ticket_t *a, const nxt_tls_ticket_t *b)
+{
+    return memcmp(a, b, sizeof(nxt_tls_ticket_t)) == 0;
+}
+
+
+nxt_inline nxt_bool_t
+nxt_tls_ticket_configured(nxt_tls_tickets_t *tickets,
+    const nxt_tls_ticket_t *ticket)
 {
     nxt_uint_t  i;
 
     for (i = 0; i < tickets->count; i++) {
-        if (memcmp(tickets->tickets[i].name, name, 16) == 0) {
+        if (nxt_tls_ticket_same(&tickets->tickets[i], ticket)) {
             return 1;
         }
     }
@@ -1391,6 +1404,7 @@ nxt_tls_ticket_ring_release(nxt_tls_tickets_t *tickets)
         *link = ring->next;
 
         OPENSSL_cleanse(ring->keys, sizeof(ring->keys));
+        OPENSSL_cleanse(ring->dead, sizeof(ring->dead));
         nxt_free(ring);
     }
 
@@ -1475,17 +1489,19 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
     n = 0;
 
     for (i = 0; i < ring->ndead; i++) {
-        if (nxt_tls_ticket_configured(tickets, ring->dead[i])) {
-            nxt_memmove(ring->dead[n++], ring->dead[i], 16);
+        if (nxt_tls_ticket_configured(tickets, &ring->dead[i])) {
+            ring->dead[n++] = ring->dead[i];
         }
     }
 
+    OPENSSL_cleanse(&ring->dead[n],
+                    (ring->ndead - n) * sizeof(nxt_tls_ticket_t));
     ring->ndead = n;
 
     for (i = 0; i < ring->count; i++) {
         key = &ring->keys[i];
 
-        configured = nxt_tls_ticket_configured(tickets, key->ticket.name);
+        configured = nxt_tls_ticket_configured(tickets, &key->ticket);
 
         /* A generated key was never configured, so it is never retired. */
         key->retired = !configured && (key->configured || key->retired);
@@ -1497,7 +1513,7 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
     for (i = tickets->count; i != 0; i--) {
         ticket = &tickets->tickets[i - 1];
 
-        if (!nxt_tls_ticket_ring_has(ring, ticket->name)) {
+        if (!nxt_tls_ticket_ring_has(ring, ticket)) {
             nxt_tls_ticket_ring_push(ring, ticket, tickets->time, 1);
         }
     }
@@ -1519,7 +1535,7 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
     for (i = 1; i < ring->count; i++) {
         key = &ring->keys[i];
 
-        if (memcmp(key->ticket.name, tickets->tickets[0].name, 16) != 0) {
+        if (!nxt_tls_ticket_same(&key->ticket, &tickets->tickets[0])) {
             continue;
         }
 
@@ -1538,21 +1554,22 @@ nxt_tls_ticket_ring_apply(nxt_tls_tickets_t *tickets, uint64_t now)
 }
 
 
-/* True if the ring has a key of the name, alive or dead. */
+/* True if the ring has the key, alive or dead. */
 
 static nxt_bool_t
-nxt_tls_ticket_ring_has(nxt_tls_ticket_ring_t *ring, const u_char *name)
+nxt_tls_ticket_ring_has(nxt_tls_ticket_ring_t *ring,
+    const nxt_tls_ticket_t *ticket)
 {
     nxt_uint_t  i;
 
     for (i = 0; i < ring->count; i++) {
-        if (memcmp(ring->keys[i].ticket.name, name, 16) == 0) {
+        if (nxt_tls_ticket_same(&ring->keys[i].ticket, ticket)) {
             return 1;
         }
     }
 
     for (i = 0; i < ring->ndead; i++) {
-        if (memcmp(ring->dead[i], name, 16) == 0) {
+        if (nxt_tls_ticket_same(&ring->dead[i], ticket)) {
             return 1;
         }
     }
@@ -1643,14 +1660,14 @@ nxt_tls_ticket_ring_push(nxt_tls_ticket_ring_t *ring, nxt_tls_ticket_t *ticket,
 }
 
 
-/* Wipes a key.  The name of a configured key is kept: see "dead". */
+/* Wipes a key.  A copy of a configured key is kept: see "dead". */
 
 static void
 nxt_tls_ticket_ring_bury(nxt_tls_ticket_ring_t *ring,
     nxt_tls_ticket_ring_key_t *key)
 {
     if (key->configured && ring->ndead < NXT_TLS_TICKET_KEYS_MAX) {
-        nxt_memcpy(ring->dead[ring->ndead++], key->ticket.name, 16);
+        ring->dead[ring->ndead++] = key->ticket;
     }
 
     OPENSSL_cleanse(key, sizeof(nxt_tls_ticket_ring_key_t));

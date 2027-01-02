@@ -8157,13 +8157,15 @@ components:
             generated.
             Keys listed in `tickets`, at most 8, are aged from the
             configuration that first lists them, and a listed key that has
-            expired is not used again: replace the newest one at least once
-            per lifetime, else a generated key takes over. A key that left
+            expired is not used again while it stays listed: replace the
+            newest one at least once per lifetime, else a generated key takes
+            over. An expired key that is removed and then listed again counts
+            as a new one, so do not list a leaked key again. A key that left
             `tickets` still decrypts for the rest of its two lifetimes; only
             a restart revokes a leaked key at once. A listener keeps at most
             16 keys; the oldest one that is not listed gives way. With this
-            option `timeout` also limits the lifetime of a ticket; keep it
-            at or below this value. Without this option ticket keys do not
+            option `timeout` also limits the lifetime of a ticket; keep it at
+            or below this value. Without this option ticket keys do not
             expire. A new value takes effect at the first ticket of the new
             configuration: until then, a handshake that started before the
             change still uses the old value."

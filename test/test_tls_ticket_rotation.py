@@ -174,6 +174,42 @@ def test_tls_ticket_rotation_issuing_key(version):
     assert issued_by(port=8082), 'the remaining key issues'
 
 
+@pytest.mark.parametrize('version', VERSIONS, ids=lambda v: v.name)
+def test_tls_ticket_rotation_same_name(version):
+    # A new key is listed under the name of the old one, its first 16 bytes.
+    # The new secrets are in effect, not those of the old key.
+
+    def same_name(key):
+        raw = base64.b64decode(KEY1)[:16] + base64.b64decode(key)[16:]
+        return base64.b64encode(raw).decode()
+
+    new_key = same_name(KEY2)
+
+    configure(
+        {
+            port_map.port(8080): rotation(KEY1, 300),
+            port_map.port(8081): {"tickets": new_key},
+        }
+    )
+
+    ctx = client.context(version)
+
+    old, reused = client.get_session(ctx)
+    assert not reused, 'new'
+
+    assert 'success' in client.conf(
+        f'"{new_key}"', 'listeners/*:8080/tls/session/tickets'
+    ), 'replace the key'
+
+    _, reused = client.get_session(ctx, old)
+    assert not reused, 'the ticket of the old secrets gets a full handshake'
+
+    new, _ = client.get_session(ctx)
+
+    _, reused = client.get_session(ctx, new, port=8081)
+    assert reused, 'the new secrets issue'
+
+
 def test_tls_ticket_rotation_configured_key_stale(wait_for_record):
     # A configured key that nobody replaces stops issuing after one lifetime
     # like any other key.  A generated key takes over, with a warning.

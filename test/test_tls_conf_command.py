@@ -362,6 +362,7 @@ def test_tls_conf_command_invalid_value():
     check({"MinProtocol": "TLSv9"}, 'MinProtocol', 'bad value')
     check({"CipherSuites": "TLS_NOPE"}, 'CipherSuites', 'no cipher match')
     check({"MinProtocl": "TLSv1.2"}, 'MinProtocl', 'unknown cmd name')
+    check({"": ""}, '', 'The "" command is refused')
     check(
         {"MinProtocol": "TLSv1.2", "MaxProtocol": "TLSv1.3", "Nope": "x"},
         'Nope',
