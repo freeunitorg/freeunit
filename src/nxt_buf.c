@@ -267,6 +267,9 @@ nxt_buf_ts_handle(nxt_task_t *task, void *obj, void *data)
         ts->work.obj = obj;
         ts->work.data = data;
 
+        /* The task of the allocation can be gone by now. */
+        ts->work.task = &ts->engine->task;
+
         nxt_event_engine_post(ts->engine, &ts->work);
 
         return 1;

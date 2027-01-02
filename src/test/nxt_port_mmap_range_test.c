@@ -42,6 +42,48 @@
 #endif
 
 
+/*
+ * nxt_port_mmap_chk_set_chunk_busy() takes a free chunk once, refuses a busy
+ * one, and leaves the other bits of the word alone.  The chunks are the first
+ * and the last one of a word, and the first one of the next word.
+ */
+
+static nxt_int_t
+nxt_port_mmap_chunk_busy_test(nxt_thread_t *thr)
+{
+    nxt_uint_t      i, n;
+    nxt_bool_t      first, second;
+    nxt_free_map_t  map[2], expected[2];
+
+    static const nxt_chunk_id_t  chunks[] = { 0, FREE_BITS - 1, FREE_BITS };
+
+    for (i = 0; i < nxt_nitems(chunks); i++) {
+
+        for (n = 0; n < 2; n++) {
+            map[n] = (nxt_free_map_t) -1;
+            expected[n] = (nxt_free_map_t) -1;
+        }
+
+        expected[FREE_IDX(chunks[i])] &= ~FREE_MASK(chunks[i]);
+
+        first = nxt_port_mmap_chk_set_chunk_busy(map, chunks[i]);
+        second = nxt_port_mmap_chk_set_chunk_busy(map, chunks[i]);
+
+        if (!first || second
+            || map[0] != expected[0] || map[1] != expected[1])
+        {
+            nxt_log_alert(thr->log,
+                          "nxt_port_mmap_chk_set_chunk_busy() test failed: "
+                          "chunk %uD: first %d, second %d",
+                          chunks[i], (int) first, (int) second);
+            return NXT_ERROR;
+        }
+    }
+
+    return NXT_OK;
+}
+
+
 nxt_int_t
 nxt_port_mmap_range_test(nxt_thread_t *thr)
 {
@@ -153,6 +195,10 @@ nxt_port_mmap_range_test(nxt_thread_t *thr)
                           tests[i].nchunks);
             return NXT_ERROR;
         }
+    }
+
+    if (nxt_port_mmap_chunk_busy_test(thr) != NXT_OK) {
+        return NXT_ERROR;
     }
 
     nxt_log_error(NXT_LOG_NOTICE, thr->log,

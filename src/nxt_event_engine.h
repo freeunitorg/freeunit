@@ -87,15 +87,11 @@ typedef struct {
      * kernel told must delete the event before it closes, which is what
      * nxt_fd_event_close() is for.
      *
-     * For epoll and kqueue that leaves nothing behind: the kernel drops a
-     * descriptor from its set when the descriptor is closed.  The poll,
-     * devpoll and pollset engines instead keep the set in user space, in
-     * ->fd_hash and the engine's own array, and only an applied delete
-     * removes an entry from it.  Dropping a pending delete there leaves a
-     * stale entry pointing at the freed event -- the same entry those
-     * engines are already left with whenever an event is freed without a
-     * delete, which is the common case for a port.  Not committing is still
-     * the safer half: committing dereferences the freed event first.
+     * What is in the set already stays there.  kqueue drops a descriptor
+     * when it is closed, epoll only if nothing else holds the file, and the
+     * poll, devpoll and pollset engines keep the set in user space, in
+     * ->fd_hash and the engine's own array.  Before a close,
+     * nxt_fd_event_forget() removes the event for any of them.
      *
      * Runs on the engine's own thread, like every other operation here.
      */
@@ -254,6 +250,11 @@ typedef struct {
 } nxt_epoll_engine_t;
 
 
+/* nxt_fd_event_forget() calls the nxt_*_fd_delete() function of an engine. */
+nxt_bool_t nxt_epoll_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev,
+    nxt_bool_t closing);
+
+
 #if (NXT_HAVE_SIGNALFD)
 
 /*
@@ -332,6 +333,8 @@ typedef struct {
 
 extern const nxt_event_interface_t  nxt_devpoll_engine;
 
+void nxt_devpoll_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev);
+
 #endif
 
 
@@ -359,6 +362,8 @@ typedef struct {
 
 extern const nxt_event_interface_t  nxt_pollset_engine;
 
+void nxt_pollset_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev);
+
 #endif
 
 
@@ -384,6 +389,8 @@ typedef struct {
 
 extern const nxt_event_interface_t  nxt_poll_engine;
 
+void nxt_poll_fd_delete(nxt_event_engine_t *engine, nxt_fd_event_t *ev);
+
 
 typedef struct {
     int                           nfds;
@@ -399,6 +406,17 @@ typedef struct {
 
 extern const nxt_event_interface_t  nxt_select_engine;
 
+
+/*
+ * Takes the event out of the set at once, without the change queue, and drops
+ * its pending changes, so that the caller can close the descriptor: another
+ * process can hold the file, and then the close alone removes nothing.  The
+ * state of the event is not consulted.  Returns 1 if the set has nothing of
+ * the descriptor after the close.  A forked child gets 0: the set is the
+ * parent's, and it stays as it is.
+ */
+NXT_EXPORT nxt_bool_t nxt_fd_event_forget(nxt_event_engine_t *engine,
+    nxt_fd_event_t *ev);
 
 nxt_int_t nxt_fd_event_hash_add(nxt_lvlhsh_t *lvlhsh, nxt_fd_t fd,
     nxt_fd_event_t *ev);
@@ -528,6 +546,12 @@ struct nxt_event_engine_s {
     uint32_t                   id;
 
     uint8_t                    shutdown;  /* 1 bit */
+
+    /*
+     * Set in a forked child until it makes its own event set.  The set is
+     * the parent's one.  A pid does not tell: a pid namespace repeats them.
+     */
+    uint8_t                    inherited;  /* 1 bit */
 
     uint32_t                   batch;
     uint32_t                   connections;

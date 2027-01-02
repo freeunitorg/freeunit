@@ -48,6 +48,20 @@
 #endif
 
 
+#if (NXT_HAVE_MEMFD_CREATE)
+
+static void
+nxt_router_new_port_test_rpc_handler(nxt_task_t *task,
+    nxt_port_recv_msg_t *msg, void *data)
+{
+    nxt_uint_t  *calls = data;
+
+    (*calls)++;
+}
+
+#endif
+
+
 nxt_int_t
 nxt_router_new_port_test(nxt_thread_t *thr)
 {
@@ -65,7 +79,11 @@ nxt_router_new_port_test(nxt_thread_t *thr)
     nxt_buf_t                buf;
     nxt_task_t               *task;
     nxt_int_t                ret;
+    nxt_uint_t               calls;
     nxt_port_t               *port, *port2, *reply_port;
+#if (NXT_USE_CMSG_PID)
+    nxt_port_t               *main_port;
+#endif
     nxt_runtime_t            *rt, *saved_rt;
     nxt_event_engine_t       engine;
     nxt_port_recv_msg_t      msg;
@@ -129,10 +147,9 @@ nxt_router_new_port_test(nxt_thread_t *thr)
 
     /*
      * The port the message arrived on.  An application NEW_PORT that answers
-     * a pending start carries a stream, and the handler dispatches such a
-     * message through nxt_port_rpc_handler(), which reads this port; the
-     * fixture registers no stream, so the dispatch is a lookup that finds
-     * nothing and returns.
+     * a pending start carries a stream, and the handler refuses its port with
+     * nxt_port_refuse_new_port().  The message has no known sender here, so
+     * the refusal finds no port to write to and does nothing.
      *
      * The stream is what keeps the path under test short.  With stream 0 a
      * handler that took the queue would run on into the main app port lookup
@@ -193,10 +210,38 @@ nxt_router_new_port_test(nxt_thread_t *thr)
     msg.fd[1] = queue;
 
     msg.port = reply_port;
-    msg.port_msg.stream = 1;
     msg.port_msg.pid = new_port.pid;
 
+#if (NXT_USE_CMSG_PID)
+    /* Not main and not a prototype: a refusal must not end the start. */
+    msg.cmsg_pid = reply_port->pid;
+#endif
+
+    calls = 0;
+
+    /* An RPC needs a port that can be read.  Nothing reads this one. */
+    reply_port->pair[0] = 0;
+
+    msg.port_msg.stream = nxt_port_rpc_register_handler(task, reply_port,
+                                          nxt_router_new_port_test_rpc_handler,
+                                          nxt_router_new_port_test_rpc_handler,
+                                          -1, &calls);
+
+    reply_port->pair[0] = -1;
+
+    if (msg.port_msg.stream == 0) {
+        goto done;
+    }
+
     nxt_router_new_port_handler(task, &msg);
+
+    nxt_port_rpc_cancel(task, reply_port, msg.port_msg.stream);
+
+    if (calls != 0) {
+        nxt_log_alert(thr->log, "router new port test: a queue of an unknown "
+                      "sender ended a start");
+        goto done;
+    }
 
     if (msg.fd[1] != -1 || nxt_test_fd_is_open(queue)) {
         nxt_log_alert(thr->log, "router new port test: a refused queue "
@@ -232,6 +277,58 @@ nxt_router_new_port_test(nxt_thread_t *thr)
                       "installed on the port");
         goto done;
     }
+
+#if (NXT_USE_CMSG_PID)
+    /*
+     * The same port again, now from main.  The port of main is closed here,
+     * so the refusal cannot be sent, and it ends the start with an error.
+     */
+    main_port = nxt_runtime_process_port_create(task, rt, nxt_pid + 4, 0,
+                                                NXT_PROCESS_MAIN);
+    if (nxt_slow_path(main_port == NULL)) {
+        goto done;
+    }
+
+    main_port->pair[0] = -1;
+    main_port->pair[1] = -1;
+    main_port->socket.fd = -1;
+
+    queue = syscall(SYS_memfd_create, "nxt_router_new_port_test", MFD_CLOEXEC);
+
+    if (queue != -1 && ftruncate(queue, nxt_pagesize) == 0) {
+        buf.mem.pos = (u_char *) &new_port;
+        buf.mem.free = buf.mem.pos + sizeof(nxt_port_msg_new_port_t);
+
+        msg.fd[0] = -1;
+        msg.fd[1] = queue;
+        msg.cmsg_pid = main_port->pid;
+
+        reply_port->pair[0] = 0;
+
+        msg.port_msg.stream = nxt_port_rpc_register_handler(task, reply_port,
+                                          nxt_router_new_port_test_rpc_handler,
+                                          nxt_router_new_port_test_rpc_handler,
+                                          -1, &calls);
+
+        reply_port->pair[0] = -1;
+
+        nxt_router_new_port_handler(task, &msg);
+
+        nxt_port_rpc_cancel(task, reply_port, msg.port_msg.stream);
+
+        /* The handler closes it. */
+        queue = msg.fd[1];
+    }
+
+    nxt_port_close(task, main_port);
+    nxt_runtime_port_remove(task, main_port);
+
+    if (calls != 1) {
+        nxt_log_alert(thr->log, "router new port test: a refused queue of "
+                      "main did not end the start");
+        goto done;
+    }
+#endif
 
     /*
      * An application's main port (id 0) announced with no start stream.  The

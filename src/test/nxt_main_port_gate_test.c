@@ -21,6 +21,14 @@
  *
  * nxt_port_new_port_msg() must refuse a process type out of range, because
  * the receiver uses the type as an index.
+ *
+ * A message that a prototype sent before it exited can be read after its
+ * SIGCHLD.  Main then drops it with no alert, unless a WHOAMI that was read
+ * late has added the named worker again.
+ *
+ * SOCKET_UNLINK from the router removes only the file of a listener that
+ * main has bound.  ACCESS_LOG must have a path that ends with a null
+ * character.
  */
 
 #include <nxt_main.h>
@@ -531,11 +539,465 @@ nxt_main_gate_new_port_msg(nxt_main_gate_ctx_t *ctx)
 }
 
 
+/* Sends a message of the router with "size" bytes of "body". */
+
+static nxt_int_t
+nxt_main_gate_router_msg(nxt_main_gate_ctx_t *ctx, nxt_uint_t type,
+    const void *body, size_t size)
+{
+    nxt_buf_t            *buf;
+    nxt_port_recv_msg_t  msg;
+
+    buf = nxt_buf_mem_alloc(ctx->mp, size, 0);
+    if (nxt_slow_path(buf == NULL)) {
+        return NXT_ERROR;
+    }
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, body, size);
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.buf = buf;
+    msg.port = ctx->main_port;
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port_msg.type = type;
+    msg.port_msg.pid = nxt_main_gate_pid(NXT_MAIN_GATE_ROUTER);
+
+    /* No such port: an answer would stay in the queue of the router port. */
+    msg.port_msg.reply_port = 1;
+
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = msg.port_msg.pid;
+#endif
+
+    nxt_main_test_run_port_handler(ctx->task, &msg);
+
+    nxt_mp_free(ctx->mp, buf);
+
+    return NXT_OK;
+}
+
+
+/*
+ * Main refuses an empty message and a path without the null character.  It
+ * takes a path with it: open() fails and logs, but not as an alert.
+ */
+
+static nxt_int_t
+nxt_main_gate_access_log(nxt_main_gate_ctx_t *ctx)
+{
+    nxt_int_t   ret;
+    nxt_uint_t  i, alerts;
+
+    static const char    path[] = "/nonexistent/access.log";
+    static const size_t  sizes[] = { 0, sizeof(path) - 1, sizeof(path) };
+
+    for (i = 0; i < nxt_nitems(sizes); i++) {
+        alerts = nxt_main_gate_alerts;
+
+        ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_ACCESS_LOG, path,
+                                       sizes[i]);
+
+        NXT_TEST_CHECK(ctx->thr->log,
+                       ret == NXT_OK && nxt_main_gate_alerts - alerts
+                                        == (sizes[i] != sizeof(path)),
+                       "main port gate test: ACCESS_LOG of %uz bytes got %ui "
+                       "alerts", sizes[i], nxt_main_gate_alerts - alerts);
+    }
+
+    return NXT_OK;
+}
+
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+
+/*
+ * The first file is not in the list of the listeners that main has bound,
+ * the second one is.
+ */
+
+static nxt_int_t
+nxt_main_gate_unlink(nxt_main_gate_ctx_t *ctx)
+{
+    int                  fd, exists;
+    nxt_int_t            ret;
+    nxt_uint_t           i, alerts;
+    nxt_sockaddr_t       *sa;
+    struct sockaddr_un   un;
+    nxt_listen_socket_t  *ls;
+
+    ctx->rt->listen_sockets = nxt_array_create(ctx->mp, 1,
+                                               sizeof(nxt_listen_socket_t));
+
+    NXT_TEST_CHECK(ctx->thr->log, ctx->rt->listen_sockets != NULL,
+                   "main port gate test: no array");
+
+    nxt_memzero(&un, sizeof(struct sockaddr_un));
+    un.sun_family = AF_UNIX;
+
+    (void) nxt_sprintf((u_char *) un.sun_path,
+                       (u_char *) un.sun_path + sizeof(un.sun_path),
+                       "/tmp/nxt_main_gate_test.%PI%Z", nxt_pid);
+
+    sa = nxt_sockaddr_create(ctx->mp, (struct sockaddr *) &un, sizeof(un), 0);
+
+    NXT_TEST_CHECK(ctx->thr->log, sa != NULL,
+                   "main port gate test: no address");
+
+    fd = open(un.sun_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+    NXT_TEST_CHECK(ctx->thr->log, fd != -1,
+                   "main port gate test: open() failed");
+
+    (void) close(fd);
+
+    for (i = 0; i < 2; i++) {
+
+        if (i == 1) {
+            ls = nxt_array_zero_add(ctx->rt->listen_sockets);
+
+            NXT_TEST_CHECK(ctx->thr->log, ls != NULL,
+                           "main port gate test: no listener");
+
+            ls->sockaddr = sa;
+        }
+
+        ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_SOCKET_UNLINK, sa,
+                                       nxt_sockaddr_size(sa));
+
+        exists = (access(un.sun_path, F_OK) == 0);
+
+        if (exists && i == 1) {
+            (void) unlink(un.sun_path);
+        }
+
+        NXT_TEST_CHECK(ctx->thr->log, ret == NXT_OK && exists == (i == 0),
+                       "main port gate test: SOCKET_UNLINK %s the file of %s",
+                       exists ? "kept" : "removed",
+                       (i == 0) ? "no listener" : "a listener");
+    }
+
+    NXT_TEST_CHECK(ctx->thr->log, ctx->rt->listen_sockets->nelts == 0,
+                   "main port gate test: SOCKET_UNLINK kept the listener");
+
+    alerts = nxt_main_gate_alerts;
+
+    ret = nxt_main_gate_router_msg(ctx, _NXT_PORT_MSG_SOCKET_UNLINK, sa, 1);
+
+    NXT_TEST_CHECK(ctx->thr->log,
+                   ret == NXT_OK && nxt_main_gate_alerts == alerts + 1,
+                   "main port gate test: a short SOCKET_UNLINK was accepted");
+
+    return NXT_OK;
+}
+
+#endif
+
+
+/*
+ * A prototype sends REMOVE_PID for its worker and exits, and main handles
+ * the SIGCHLD before it reads the message.  Queued work can hold a port
+ * after the port is closed, so main still has both records then.  The extra
+ * port references stand for that work.
+ *
+ * Runs in a child, because the SIGCHLD handler reaps any child.
+ */
+static int
+nxt_main_gate_reaped(void *data)
+{
+    pid_t                proto_pid;
+    nxt_mp_t             *mp;
+    nxt_buf_t            *buf;
+    nxt_pid_t            worker_pid, late_pid;
+    nxt_port_t           *main_port, *proto_port, *child_port;
+    nxt_task_t           *task;
+    nxt_uint_t           dropped, alerted;
+    siginfo_t            info;
+    nxt_thread_t         *thr;
+    nxt_runtime_t        *rt;
+    nxt_event_engine_t   engine;
+    nxt_port_recv_msg_t  msg;
+
+    int                      pair[2];
+    nxt_port_msg_whoami_t    whoami;
+    nxt_port_msg_new_port_t  new_port;
+
+    int                      fds[2], queue_fds[2];
+    void                     *obj, *work_data;
+    nxt_uint_t               alerts;
+    nxt_task_t               *work_task;
+    nxt_work_handler_t       handler;
+
+    thr = data;
+    task = thr->task;
+    task->thread = thr;
+
+    proto_pid = fork();
+
+    if (proto_pid == 0) {
+        _exit(0);
+    }
+
+    if (proto_pid == -1) {
+        return 1;
+    }
+
+    /* Wait for the exit and leave the status to the handler. */
+
+    if (waitid(P_PID, proto_pid, &info, WEXITED | WNOWAIT) != 0) {
+        return 2;
+    }
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (mp == NULL) {
+        return 3;
+    }
+
+    rt = nxt_mp_zalloc(mp, sizeof(nxt_runtime_t));
+    if (rt == NULL
+        || nxt_thread_mutex_create(&rt->processes_mutex) != NXT_OK)
+    {
+        return 3;
+    }
+
+    rt->mem_pool = mp;
+
+    nxt_memzero(&engine, sizeof(engine));
+    nxt_work_queue_cache_create(&engine.work_queue_cache, 1024);
+    engine.fast_work_queue.cache = &engine.work_queue_cache;
+    nxt_work_queue_name(&engine.fast_work_queue, "fast");
+    engine.mem_pool = mp;
+    engine.task.thread = thr;
+    engine.task.log = thr->log;
+
+    thr->runtime = rt;
+    thr->engine = &engine;
+    rt->main_engine = &engine;
+
+    /* A pid that is not the one of the prototype or of main. */
+    for (worker_pid = 1000000;
+         worker_pid == proto_pid || worker_pid == nxt_pid;
+         worker_pid++)
+    { /* void */ }
+
+    main_port = nxt_runtime_process_port_create(task, rt, nxt_pid, 0,
+                                                NXT_PROCESS_MAIN);
+    proto_port = nxt_runtime_process_port_create(task, rt, proto_pid, 0,
+                                                 NXT_PROCESS_PROTOTYPE);
+    child_port = nxt_runtime_process_port_create(task, rt, worker_pid, 0,
+                                                 NXT_PROCESS_APP);
+
+    if (main_port == NULL || proto_port == NULL || child_port == NULL) {
+        return 3;
+    }
+
+    main_port->pair[0] = -1;
+    main_port->pair[1] = -1;
+    proto_port->pair[0] = -1;
+    proto_port->pair[1] = -1;
+
+    /* Main sends QUIT to the worker. */
+
+    if (nxt_port_socket_init(task, child_port, 0) != NXT_OK) {
+        return 3;
+    }
+
+    nxt_port_write_enable(task, child_port);
+
+    nxt_queue_insert_tail(&proto_port->process->children,
+                          &child_port->process->link);
+
+    nxt_port_inc_use(proto_port);
+    nxt_port_inc_use(child_port);
+
+    nxt_main_test_run_sigchld_handler(task);
+
+    /* Without the two records the message would not reach the check. */
+
+    if (nxt_runtime_process_find(rt, proto_pid) != proto_port->process
+        || nxt_queue_is_empty(&proto_port->process->ports)
+        || nxt_runtime_process_find(rt, worker_pid) != child_port->process
+        || nxt_queue_is_empty(&child_port->process->ports)
+        || !nxt_queue_is_empty(&proto_port->process->children))
+    {
+        nxt_log_alert(thr->log, "main port gate test: the SIGCHLD of the "
+                      "prototype did not leave the expected records");
+        return 4;
+    }
+
+    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_pid_t), 0);
+    if (buf == NULL) {
+        return 3;
+    }
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &worker_pid, sizeof(nxt_pid_t));
+
+    nxt_memzero(&msg, sizeof(nxt_port_recv_msg_t));
+
+    msg.buf = buf;
+    msg.port = main_port;
+    msg.fd[0] = -1;
+    msg.fd[1] = -1;
+    msg.port_msg.type = _NXT_PORT_MSG_REMOVE_PID;
+    msg.port_msg.pid = proto_pid;
+
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = proto_pid;
+#endif
+
+    /* The child exits with its own log handler, so it is not restored. */
+
+    nxt_main_gate_next_handler = task->log->handler;
+    task->log->handler = nxt_main_gate_log;
+
+    alerts = nxt_main_gate_alerts;
+    dropped = nxt_main_test_port_dropped();
+    alerted = nxt_main_test_port_alerted();
+
+    nxt_main_test_run_port_handler(task, &msg);
+
+    dropped = nxt_main_test_port_dropped() - dropped;
+    alerted = nxt_main_test_port_alerted() - alerted;
+
+    if (dropped != 1 || alerted != 0 || nxt_main_gate_alerts != alerts) {
+        nxt_log_alert(thr->log, "main port gate test: REMOVE_PID from a "
+                      "reaped prototype was dropped %ui times and refused "
+                      "%ui times; expected one silent drop", dropped, alerted);
+        return 5;
+    }
+
+    /* NEW_PORT of the reaped prototype is dropped the same way. */
+
+    nxt_memzero(&new_port, sizeof(nxt_port_msg_new_port_t));
+    new_port.pid = worker_pid;
+    new_port.type = NXT_PROCESS_APP;
+
+    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_port_msg_new_port_t), 0);
+    if (buf == NULL) {
+        return 3;
+    }
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &new_port, sizeof(new_port));
+
+    /* NEW_PORT brings the descriptors of a socket and of a queue. */
+
+    if (pipe(fds) != 0 || pipe(queue_fds) != 0) {
+        return 3;
+    }
+
+    msg.buf = buf;
+    msg.fd[0] = fds[0];
+    msg.fd[1] = queue_fds[0];
+    msg.port_msg.type = _NXT_PORT_MSG_NEW_PORT;
+
+    alerts = nxt_main_gate_alerts;
+    dropped = nxt_main_test_port_dropped();
+    alerted = nxt_main_test_port_alerted();
+
+    nxt_main_test_run_port_handler(task, &msg);
+
+    dropped = nxt_main_test_port_dropped() - dropped;
+    alerted = nxt_main_test_port_alerted() - alerted;
+
+    if (dropped != 1 || alerted != 0 || nxt_main_gate_alerts != alerts
+        || fcntl(fds[0], F_GETFD) != -1
+        || fcntl(queue_fds[0], F_GETFD) != -1)
+    {
+        nxt_log_alert(thr->log, "main port gate test: NEW_PORT from a "
+                      "reaped prototype was dropped %ui times and refused "
+                      "%ui times; expected one silent drop", dropped, alerted);
+        return 6;
+    }
+
+    /*
+     * A worker sent WHOAMI before the prototype exited, and main reads it
+     * now.  The REMOVE_PID for that worker must still remove it.
+     */
+
+    for (late_pid = worker_pid + 1;
+         late_pid == proto_pid || late_pid == nxt_pid;
+         late_pid++)
+    { /* void */ }
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+        return 3;
+    }
+
+    nxt_memzero(&whoami, sizeof(nxt_port_msg_whoami_t));
+    whoami.ppid = proto_pid;
+
+    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_port_msg_whoami_t), 0);
+    if (buf == NULL) {
+        return 3;
+    }
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &whoami, sizeof(whoami));
+
+    msg.buf = buf;
+    msg.fd[0] = pair[1];
+    msg.fd[1] = -1;
+    msg.port_msg.type = _NXT_PORT_MSG_WHOAMI;
+    msg.port_msg.pid = late_pid;
+
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = late_pid;
+#endif
+
+    nxt_main_test_run_whoami_handler(task, &msg);
+
+    if (nxt_queue_is_empty(&proto_port->process->children)) {
+        nxt_log_alert(thr->log, "main port gate test: the late WHOAMI did "
+                      "not add the worker");
+        return 7;
+    }
+
+    buf = nxt_buf_mem_alloc(mp, sizeof(nxt_pid_t), 0);
+    if (buf == NULL) {
+        return 3;
+    }
+
+    buf->mem.free = nxt_cpymem(buf->mem.free, &late_pid, sizeof(nxt_pid_t));
+
+    msg.buf = buf;
+    msg.fd[0] = -1;
+    msg.port_msg.type = _NXT_PORT_MSG_REMOVE_PID;
+    msg.port_msg.pid = proto_pid;
+
+#if (NXT_USE_CMSG_PID)
+    msg.cmsg_pid = proto_pid;
+#endif
+
+    nxt_main_test_run_port_handler(task, &msg);
+
+    /* With event ports, a closed port is released by queued work. */
+
+    while (engine.fast_work_queue.head != NULL) {
+        handler = nxt_work_queue_pop(&engine.fast_work_queue, &work_task,
+                                     &obj, &work_data);
+        handler(work_task, obj, work_data);
+    }
+
+    if (!nxt_queue_is_empty(&proto_port->process->children)
+        || nxt_runtime_port_find(rt, late_pid, 0) != NULL
+        || nxt_runtime_process_find(rt, late_pid) != NULL
+        || fcntl(pair[1], F_GETFD) != -1
+        || nxt_main_gate_alerts != alerts)
+    {
+        nxt_log_alert(thr->log, "main port gate test: the worker of a late "
+                      "WHOAMI was not removed by its REMOVE_PID");
+        return 8;
+    }
+
+    return 0;
+}
+
+
 nxt_int_t
 nxt_main_port_gate_test(nxt_thread_t *thr)
 {
     nxt_mp_t             *mp;
-    nxt_int_t            ret;
+    nxt_int_t            ret, res;
     nxt_port_t           *port, *proto_port, *child_port, *proto2_port;
     nxt_port_t           *other_port, *router_port, *rchild_port;
     nxt_port_t           *child2_port;
@@ -548,6 +1010,13 @@ nxt_main_port_gate_test(nxt_thread_t *thr)
     nxt_log_error(NXT_LOG_NOTICE, thr->log, "main port gate test started");
 
     ret = NXT_ERROR;
+
+    if (nxt_test_in_child(thr, "main port gate test: reaped prototype",
+                          nxt_main_gate_reaped, thr)
+        != 0)
+    {
+        return NXT_ERROR;
+    }
 
     mp = nxt_mp_create(1024, 128, 256, 32);
     if (nxt_slow_path(mp == NULL)) {
@@ -641,9 +1110,19 @@ nxt_main_port_gate_test(nxt_thread_t *thr)
         }
     }
 
+    rt->port_by_type[NXT_PROCESS_ROUTER] = router_port;
+
+    res = nxt_main_gate_access_log(&ctx);
+
+#if (NXT_HAVE_UNIX_DOMAIN)
+    if (res == NXT_OK) {
+        res = nxt_main_gate_unlink(&ctx);
+    }
+#endif
+
     ctx.task->log->handler = nxt_main_gate_next_handler;
 
-    if (i != nxt_nitems(nxt_main_gate_cases)) {
+    if (i != nxt_nitems(nxt_main_gate_cases) || res != NXT_OK) {
         goto done;
     }
 

@@ -14,6 +14,16 @@
 
 #define NXT_UNIT_NONE_FIELD  0xFFFFFFFFU
 
+/*
+ * A bit of ->tls, set while libunit holds the request: acknowledged, but no
+ * application code has seen it.  The router writes ->tls without it.  libunit
+ * sets it before the acknowledgement, and clears it right before it passes
+ * the request to the application or releases it.  If the process dies in
+ * between, the router sends the request to another process, see
+ * nxt_router_app_redispatch().
+ */
+#define NXT_UNIT_REQUEST_HELD  0x80
+
 struct nxt_unit_request_s {
     uint8_t               method_length;
     uint8_t               version_length;

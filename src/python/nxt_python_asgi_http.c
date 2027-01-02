@@ -850,6 +850,8 @@ nxt_py_asgi_http_done(PyObject *self, PyObject *future)
 
     nxt_unit_req_debug(http->req, "asgi_http_done");
 
+    nxt_py_asgi_task_done(http->req->ctx->data, future);
+
     /*
      * Get Future.result() and it raises an exception, if coroutine exited
      * with exception.

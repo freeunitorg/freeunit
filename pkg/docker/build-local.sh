@@ -143,7 +143,7 @@ if ! command -v docker &>/dev/null; then
     err "docker not found in PATH"; exit 1
 fi
 if ! docker buildx version &>/dev/null; then
-    warn "docker buildx not available — falling back to plain 'docker build'"
+    warn "docker buildx not available — falling back to plain 'docker build', which builds only the -b variants"
     USE_BUILDX=false
 else
     USE_BUILDX=true
@@ -176,9 +176,9 @@ ensure_builder() {
     # silently fall back to a local build.
     local IMG BDF
     case "$VARIANT" in
-        minimal|wasm) IMG="ghcr.io/freeunitorg/freeunit-builder:trixie-rust1.95.0"
+        minimal|wasm) IMG="ghcr.io/freeunitorg/freeunit-builder:trixie-rust1.101.0"
                       BDF="${SCRIPT_DIR}/Dockerfile.builder-trixie" ;;
-        php-8.5)      IMG="ghcr.io/freeunitorg/freeunit-builder:php8.5-rust1.95.0"
+        php-8.5)      IMG="ghcr.io/freeunitorg/freeunit-builder:php8.5-rust1.101.0"
                       BDF="${SCRIPT_DIR}/Dockerfile.builder-php8.5" ;;
         *)            return 0 ;;  # no builder for this variant
     esac

@@ -90,6 +90,7 @@ void nxt_main_test_run_port_handler(nxt_task_t *task,
     nxt_port_recv_msg_t *msg);
 nxt_uint_t nxt_main_test_port_dropped(void);
 nxt_uint_t nxt_main_test_port_alerted(void);
+void nxt_main_test_run_sigchld_handler(nxt_task_t *task);
 #if (NXT_USE_CMSG_PID)
 void nxt_main_test_run_name_child(nxt_task_t *task, nxt_process_t *pprocess,
     nxt_process_t *process, nxt_pid_t ns_pid);

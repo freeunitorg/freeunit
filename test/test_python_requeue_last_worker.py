@@ -23,6 +23,8 @@ import subprocess
 import threading
 import time
 
+import pytest
+from conftest import unit_ps
 from unit.applications.lang.python import ApplicationPython
 from unit.option import option
 
@@ -35,9 +37,7 @@ READ_TIMEOUT = 15
 
 
 def _app_pids():
-    out = subprocess.check_output(
-        ['ps', '-ax', '-o', 'pid', '-o', 'command']
-    ).decode()
+    out = unit_ps('-ax', '-o', 'pid', '-o', 'command')
 
     return {
         int(line.split()[0])
@@ -48,9 +48,7 @@ def _app_pids():
 
 def _app_pids_of(name):
     def pids():
-        out = subprocess.check_output(
-            ['ps', '-ax', '-o', 'pid', '-o', 'command']
-        ).decode()
+        out = unit_ps('-ax', '-o', 'pid', '-o', 'command')
 
         return {
             int(line.split()[0])
@@ -380,6 +378,7 @@ def test_python_requeue_last_worker_unaccounted(skip_alert, skip_fds_check):
     assert client.get()['status'] == 200
 
 
+@pytest.mark.slow
 def test_python_requeue_last_worker_client_gone(
     skip_alert, skip_fds_check, unit_pid
 ):

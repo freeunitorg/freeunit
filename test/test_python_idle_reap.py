@@ -25,13 +25,13 @@ A client that leaves makes its process idle, but the script still runs:
 import os
 import re
 import signal
-import subprocess
 import threading
 import time
 
 import pytest
 from packaging import version
 
+from conftest import unit_ps
 from unit.applications.lang.python import ApplicationPython
 from unit.applications.websockets import ApplicationWebsocket
 from unit.option import option
@@ -44,15 +44,13 @@ NAME = 'idle_reap'
 READ_TIMEOUT = 10
 
 
-def _app_pids():
-    out = subprocess.check_output(
-        ['ps', '-ax', '-o', 'pid', '-o', 'command']
-    ).decode()
+def _app_pids(name=NAME):
+    out = unit_ps('-ax', '-o', 'pid', '-o', 'command')
 
     return {
         int(line.split()[0])
         for line in out.splitlines()
-        if f'unit: "{NAME}" application' in line
+        if f'unit: "{name}" application' in line
     }
 
 
@@ -70,8 +68,29 @@ def _wait(predicate, timeout=10):
     return None
 
 
-def _status():
-    return client.conf_get(f'/status/applications/{NAME}')
+def _status(name=NAME):
+    return client.conf_get(f'/status/applications/{name}')
+
+
+def _add_four_threads():
+    """Adds a copy of the application with four threads on port 8081, so that
+    one wait for the idle timer serves both.  Returns the two names."""
+
+    app = client.conf_get(f'applications/{NAME}')
+    name = f'{NAME}_4'
+
+    assert 'success' in client.conf(
+        {**app, "threads": 4}, f'applications/{name}'
+    )
+    assert 'success' in client.conf(
+        {"pass": f"applications/{name}"}, 'listeners/*:8081'
+    )
+
+    return NAME, name
+
+
+def _get(name, **kwargs):
+    return client.get(port=8080 if name == NAME else 8081, **kwargs)
 
 
 def _load(threads):
@@ -155,8 +174,10 @@ def test_python_idle_reap_queued_request():
 
 
 def test_python_idle_reap_other_context():
-    """Another context of the stopped process takes a request and answers
-    it.  The timer must not stop the process a second time."""
+    """A request arrives after the timer stopped a process of four contexts.
+    It must wait for the process, not be answered 503 at once, and another
+    context takes it and answers it.  The timer must not stop the process a
+    second time."""
 
     _load(4)
 
@@ -172,6 +193,11 @@ def test_python_idle_reap_other_context():
         thread, results = _start_request()
 
         time.sleep(0.5)
+
+        assert results == [], f'the request was answered at once: {results}'
+
+        running = _status()['processes']['running']
+        assert running == 1, f'running processes: {running}'
 
     finally:
         os.kill(pid, signal.SIGCONT)
@@ -192,72 +218,92 @@ def test_python_idle_reap_other_context():
     assert 'success' in client.conf({"listeners": {}, "applications": {}})
 
 
-def test_python_idle_reap_no_503():
-    """A request that arrives after the timer stopped a process of four
-    contexts must wait for the process to exit, not be answered 503."""
+@pytest.mark.parametrize('threads', [1, 4])
+def test_python_idle_reap_slow_exit(threads):
+    """A process that the idle timer stopped has read the QUIT and takes long
+    to exit, in an atexit handler here.  It takes no request any more, so a
+    request that comes then must get a new process at once, as before the
+    process kept its slot.  With "limits": {"timeout": 1} the request was
+    answered 503 while it waited for the exit."""
 
-    _load(4)
+    client.load(
+        'idle_slow_exit',
+        name=NAME,
+        threads=threads,
+        processes={"max": 1, "spare": 0, "idle_timeout": 1},
+        limits={"timeout": 1},
+    )
 
     pid = _start_one()
 
-    os.kill(pid, signal.SIGSTOP)
+    _wait_stopped()
 
-    try:
-        _wait_stopped()
+    # The process reads the QUIT and sleeps in its atexit handler.
+    time.sleep(0.5)
 
-        thread, results = _start_request()
+    assert pid in _app_pids(), 'the process has exited already'
 
-        time.sleep(0.5)
+    start = time.time()
+    status = client.get()['status']
+    elapsed = time.time() - start
 
-        assert results == [], f'the request was answered at once: {results}'
+    assert status == 200, f'answered {status} after {elapsed:.2f} s'
+    assert elapsed < 0.9, f'the request waited {elapsed:.2f} s'
 
-        running = _status()['processes']['running']
-        assert running == 1, f'running processes: {running}'
-
-    finally:
-        os.kill(pid, signal.SIGCONT)
-
-    _join(thread, results)
+    assert pid in _app_pids(), 'the process exited before the request'
 
 
-@pytest.mark.parametrize('threads', [1, 4])
-def test_python_idle_reap_stuck_process(threads, skip_alert, wait_for_record):
+@pytest.mark.slow
+def test_python_idle_reap_stuck_process(skip_alert, wait_for_record):
     """The process does not exit after the QUIT: a thread that is not a
     daemon keeps the interpreter alive.  Its slot must be given back, so
     that a request gets a new process instead of waiting for it.  Removing
     the application while the process still lives must leave every count
-    at zero (a debug router asserts that in nxt_router_free_app())."""
+    at zero (a debug router asserts that in nxt_router_free_app()).  One
+    application has one thread, the other has four."""
 
     skip_alert(r'exited on signal 9')
 
     client.load(
         'idle_stuck',
         name=NAME,
-        threads=threads,
+        threads=1,
         processes={"max": 1, "spare": 0, "idle_timeout": 1},
     )
 
-    resp = client.get(url='/?stuck')
-    assert resp['status'] == 200
-    stuck = int(resp['headers']['X-Pid'])
+    apps = _add_four_threads()
+    stuck = {}
 
     try:
-        # The idle timeout, then the wait for the exit.
-        assert _wait(lambda: _status()['processes']['running'] == 0, 10), (
-            f'the slot was not given back: {_status()}'
-        )
+        for name in apps:
+            resp = _get(name, url='/?stuck')
+            assert resp['status'] == 200, name
+            stuck[name] = int(resp['headers']['X-Pid'])
 
-        assert stuck in _app_pids(), 'the process exited after all'
+        for name in apps:
+            # The idle timeout, then the wait for the exit.
+            assert _wait(
+                lambda: _status(name)['processes']['running'] == 0, 10
+            ), f'the slot was not given back: {name} {_status(name)}'
 
-        resp = client.get(read_timeout=READ_TIMEOUT)
-        assert resp['status'] == 200
-        assert int(resp['headers']['X-Pid']) != stuck, (
-            'the stuck process answered'
-        )
+            assert stuck[name] in _app_pids(name), (
+                f'the process exited after all: {name}'
+            )
+
+            resp = _get(name, read_timeout=READ_TIMEOUT)
+            assert resp['status'] == 200, name
+            assert int(resp['headers']['X-Pid']) != stuck[name], (
+                f'the stuck process answered: {name}'
+            )
+
+            assert wait_for_record(
+                fr"app '{name}' process {stuck[name]} "
+                r'has not exited 5000 ms after an idle QUIT'
+            ) is not None, name
 
         assert wait_for_record(
-            r'has not exited 5000 ms after an idle QUIT'
-        ) is not None
+            r'runs 2 processes, more than "processes": \{"max": 1\}'
+        ) is not None, 'no warning about the passed limit'
 
         assert 'success' in client.conf(
             {"listeners": {}, "applications": {}}
@@ -270,11 +316,13 @@ def test_python_idle_reap_stuck_process(threads, skip_alert, wait_for_record):
 
     finally:
         # Only a signal ends it.
-        os.kill(stuck, signal.SIGKILL)
+        for pid in stuck.values():
+            os.kill(pid, signal.SIGKILL)
 
-    assert _wait(lambda: stuck not in _app_pids()), (
-        'the stuck process did not exit'
-    )
+    for name, pid in stuck.items():
+        assert _wait(lambda: pid not in _app_pids(name)), (
+            f'the stuck process did not exit: {name}'
+        )
 
 
 def _load_stream(module, threads=1, **kwargs):
@@ -295,8 +343,8 @@ def _load_stream(module, threads=1, **kwargs):
     )
 
 
-def _stream_and_leave(url='/stream'):
-    sock = client.get(url=url, no_recv=True)
+def _stream_and_leave(url='/stream', name=NAME):
+    sock = _get(name, url=url, no_recv=True)
 
     resp = b''
     while b'\r\n\r\n' not in resp:
@@ -307,8 +355,8 @@ def _stream_and_leave(url='/stream'):
     return int(re.search(rb'X-Pid: (\d+)', resp, re.I).group(1))
 
 
-def _kill(pid):
-    if pid in _app_pids():
+def _kill(pid, name=NAME):
+    if pid in _app_pids(name):
         os.kill(pid, signal.SIGKILL)
 
 
@@ -332,26 +380,33 @@ def test_python_idle_reap_abandoned_script(skip_alert):
         _kill(pid)
 
 
-@pytest.mark.parametrize('threads', [1, 4])
-def test_python_idle_reap_asgi_ignores_disconnect(threads, skip_alert):
+@pytest.mark.slow
+def test_python_idle_reap_asgi_ignores_disconnect(skip_alert):
     """The graceful QUIT waits for a request that never ends.  The process
-    must get a QUIT that does not wait."""
+    must get a QUIT that does not wait.  One application has one thread, the
+    other has four."""
 
     skip_alert(r'exited on signal 9')
 
-    _load_stream('asgi', threads)
+    _load_stream('asgi')
 
-    pid = _stream_and_leave()
+    pids = {}
 
     try:
-        assert _wait(lambda: pid not in _app_pids(), 15), (
-            f'the process did not exit: {_status()}'
-        )
+        for name in _add_four_threads():
+            pids[name] = _stream_and_leave(name=name)
+
+        for name, pid in pids.items():
+            assert _wait(lambda: pid not in _app_pids(name), 15), (
+                f'the process did not exit: {name} {_status(name)}'
+            )
 
     finally:
-        _kill(pid)
+        for name, pid in pids.items():
+            _kill(pid, name)
 
 
+@pytest.mark.slow
 def test_python_idle_reap_unread_message(skip_alert):
     """Shared memory is short, so the router sends SHM_ACK to each context.
     The one that has stopped never reads it.  The process must exit."""

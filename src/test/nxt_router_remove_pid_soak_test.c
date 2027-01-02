@@ -200,14 +200,15 @@ nxt_router_remove_pid_soak_test(nxt_thread_t *thr)
 
     /*
      * nxt_router_remove_pid_handler() forwards the removal to every router
-     * engine before it reaches the RPC, and dereferences the nxt_router
-     * global to find them.  An empty list is the honest arrangement here:
-     * this fixture runs no worker engines, and what the forwarding does --
-     * dropping the dead process from each engine's app port hash -- is not
-     * part of the pending_processes accounting under test.
+     * engine before it reaches the RPC, and finds them in the runtime.  An
+     * empty list is the honest arrangement here: this fixture runs no worker
+     * engines, and what the forwarding does -- dropping the dead process from
+     * each engine's app port hash -- is not part of the pending_processes
+     * accounting under test.
      */
     nxt_memzero(&router, sizeof(nxt_router_t));
     nxt_queue_init(&router.engines);
+    nxt_queue_init(&rt->engines);
 
     saved_router = nxt_router;
     saved_rt = thr->runtime;

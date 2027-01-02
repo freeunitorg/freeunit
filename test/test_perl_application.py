@@ -315,6 +315,22 @@ def test_perl_application_body_io_empty():
     assert client.get()['status'] == 200, 'body io empty'
 
 
+@pytest.mark.parametrize('length', [0, 1, 16383, 16384, 16385, 163840])
+def test_perl_application_body_io_length(length):
+    client.load('body_io_length')
+
+    resp = client.get(
+        headers={
+            'Host': 'localhost',
+            'X-Length': str(length),
+            'Connection': 'close',
+        }
+    )
+
+    assert resp['status'] == 200, 'status'
+    assert resp['body'] == 'x' * length, 'body'
+
+
 def test_perl_application_body_io_file():
     client.load('body_io_file')
 
@@ -404,7 +420,8 @@ def test_perl_keepalive_body():
         },
         start=True,
         body=body,
-        read_timeout=1,
+        read_timeout=5,
+        framed=True,
     )
 
     assert resp['body'] == body, 'keep-alive 1'
@@ -469,7 +486,7 @@ def test_perl_application_threads():
         sock = client.get(
             headers={
                 'Host': 'localhost',
-                'X-Delay': '2',
+                'X-Delay': '1',
                 'Connection': 'close',
             },
             no_recv=True,

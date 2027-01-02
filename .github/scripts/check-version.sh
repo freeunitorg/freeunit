@@ -95,7 +95,7 @@ dockerfiles() {
     tmp=$(mktemp -d)
 
     mkdir -p "$tmp/$d"
-    cp version "$tmp/"
+    cp version rust-toolchain.toml "$tmp/"
     cp pkg/eol.json pkg/shasum.mak "$tmp/pkg/"
     cp "$d/Makefile" "$d/template.Dockerfile" "$tmp/$d/"
 
