@@ -4,11 +4,25 @@
 #
 # Architecture:
 #   setup -> build (variants x 2 native archs, max 20 parallel;
-#                   or a filtered subset when `inputs.variants` is passed)
+#                   or a filtered subset when `inputs.variants` is passed;
+#                   pushes to GHCR only)
 #         -> merge (per variant: combines -amd64 and -arm64 into multi-arch
 #                   manifests for `<version>-<variant>`, `latest-<variant>`,
-#                   and immutable `<version>-<variant>-<YYYYMMDD>`)
-#         -> cleanup (deletes temporary per-arch tags from both registries)
+#                   and immutable `<version>-<variant>-<YYYYMMDD>` on GHCR,
+#                   then copies the finished index to Docker Hub)
+#         -> cleanup (deletes temporary per-arch tags from GHCR)
+#
+# Docker Hub pull limit:
+#   The Docker Hub account may request 200 manifests in 6 hours, and a release
+#   has about 33 variants.  So nothing but the final copy uses that account:
+#   - The build job does not log in to Docker Hub.  It pulls the base images,
+#     BuildKit and the SBOM scanner anonymously, and Docker Hub does not limit
+#     anonymous pulls of public images from GitHub-hosted runners.
+#   - The merge job reads only from GHCR and only writes to Docker Hub.  Such a
+#     copy sends HEAD, POST and PUT requests, which are not pulls.  Do not add
+#     an `imagetools inspect` of a Docker Hub tag: every manifest it reads is
+#     a pull.  Do not add docker/setup-buildx-action there either: it pulls
+#     the BuildKit image from Docker Hub, and `imagetools` needs no builder.
 #
 # Why native runners instead of QEMU:
 #   Building arm64 via QEMU emulation on amd64 takes 30-45 minutes per image
@@ -217,12 +231,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -282,7 +290,6 @@ jobs:
           push: true
           tags: |
             ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}:${{ needs.setup.outputs.version }}-${{ matrix.variant }}-${{ matrix.arch.name }}
-            ${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}:${{ needs.setup.outputs.version }}-${{ matrix.variant }}-${{ matrix.arch.name }}
           labels: |
             org.opencontainers.image.source=https://github.com/freeunitorg/freeunit
             org.opencontainers.image.version=${{ needs.setup.outputs.version }}
@@ -346,9 +353,6 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
       - name: Create and push multi-arch manifest
         env:
           VERSION: ${{ needs.setup.outputs.version }}
@@ -370,72 +374,67 @@ jobs:
             EXTRA_ANNOTATIONS+=(--annotation "index:org.freeunit.runtime.version=${RUNTIME_VER}")
           fi
 
-          # Per-arch images live in both registries; build a manifest in each.
-          for REPO in \
-            "${GHCR_REPO}" \
-            "${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}"; do
-            # The old-style tags exist on GHCR only.
-            EXTRA_TAGS=()
-            if [ "${REPO}" = "${GHCR_REPO}" ] && [ -n "${LEGACY}" ]; then
-              EXTRA_TAGS=(--tag "${REPO}:${LEGACY}")
-            fi
-            docker buildx imagetools create \
-              --tag "${REPO}:${VERSION}-${VARIANT}" \
-              --tag "${REPO}:${VERSION}-${VARIANT}-${BUILD_DATE}" \
-              --tag "${REPO}:latest-${VARIANT}" \
-              "${EXTRA_TAGS[@]}" \
-              --annotation "index:org.opencontainers.image.description=FreeUnit ${VERSION} (${VARIANT}) — community LTS fork of the NGINX Unit application server" \
-              --annotation "index:org.opencontainers.image.title=FreeUnit (${VARIANT})" \
-              --annotation "index:org.opencontainers.image.url=https://freeunit.org" \
-              --annotation "index:org.opencontainers.image.source=https://github.com/freeunitorg/freeunit" \
-              --annotation "index:org.opencontainers.image.vendor=FreeUnit Community" \
-              --annotation "index:org.opencontainers.image.version=${VERSION}" \
-              --annotation "index:org.opencontainers.image.revision=${REVISION}" \
-              "${EXTRA_ANNOTATIONS[@]}" \
-              "${REPO}:${VERSION}-${VARIANT}-amd64" \
-              "${REPO}:${VERSION}-${VARIANT}-arm64"
-            docker buildx imagetools inspect "${REPO}:${VERSION}-${VARIANT}"
-          done
+          # The old-style tags exist on GHCR only.
+          EXTRA_TAGS=()
+          if [ -n "${LEGACY}" ]; then
+            EXTRA_TAGS=(--tag "${GHCR_REPO}:${LEGACY}")
+          fi
+          docker buildx imagetools create \
+            --tag "${GHCR_REPO}:${VERSION}-${VARIANT}" \
+            --tag "${GHCR_REPO}:${VERSION}-${VARIANT}-${BUILD_DATE}" \
+            --tag "${GHCR_REPO}:latest-${VARIANT}" \
+            "${EXTRA_TAGS[@]}" \
+            --annotation "index:org.opencontainers.image.description=FreeUnit ${VERSION} (${VARIANT}) — community LTS fork of the NGINX Unit application server" \
+            --annotation "index:org.opencontainers.image.title=FreeUnit (${VARIANT})" \
+            --annotation "index:org.opencontainers.image.url=https://freeunit.org" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/freeunitorg/freeunit" \
+            --annotation "index:org.opencontainers.image.vendor=FreeUnit Community" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${REVISION}" \
+            "${EXTRA_ANNOTATIONS[@]}" \
+            "${GHCR_REPO}:${VERSION}-${VARIANT}-amd64" \
+            "${GHCR_REPO}:${VERSION}-${VARIANT}-arm64"
 
-          # Check both published indexes before removing the per-arch tags.
-          for REPO in "${GHCR_REPO}" "${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}"; do
-            image="${REPO}:${VERSION}-${VARIANT}"
-            docker buildx imagetools inspect --format '{{json .SBOM}}' "${image}" |
-              jq -e 'all(.["linux/amd64", "linux/arm64"].SPDX.packages;
-                type == "array" and length > 0)' ||
-              { echo "::error::Missing or unreadable SPDX package list for ${image}"; exit 1; }
-          done
+          # Check the index before it is copied to Docker Hub and before the
+          # per-arch tags are removed.
+          image="${GHCR_REPO}:${VERSION}-${VARIANT}"
+          docker buildx imagetools inspect "${image}"
+          docker buildx imagetools inspect --format '{{json .SBOM}}' "${image}" |
+            jq -e 'all(.["linux/amd64", "linux/arm64"].SPDX.packages;
+              type == "array" and length > 0)' ||
+            { echo "::error::Missing or unreadable SPDX package list for ${image}"; exit 1; }
+
+      # One source that is already an index is copied as it is: Docker Hub
+      # gets the same digest, with the same platforms, annotations and
+      # attestations.  The step reads nothing from Docker Hub, and it can be
+      # run again: what Docker Hub already has is not uploaded twice.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Copy the image to Docker Hub
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          BUILD_DATE: ${{ needs.setup.outputs.build_date }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          HUB_REPO="${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}"
+          docker buildx imagetools create \
+            --tag "${HUB_REPO}:${VERSION}-${VARIANT}" \
+            --tag "${HUB_REPO}:${VERSION}-${VARIANT}-${BUILD_DATE}" \
+            --tag "${HUB_REPO}:latest-${VARIANT}" \
+            "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}:${VERSION}-${VARIANT}"
 
   # ---------------------------------------------------------------------------
-  # 4. Delete temporary per-arch tags (-amd64, -arm64) from both registries
+  # 4. Delete temporary per-arch tags (-amd64, -arm64) from GHCR
   # ---------------------------------------------------------------------------
   cleanup:
     needs: [setup, merge]
     if: always() && needs.merge.result == 'success'
     runs-on: ubuntu-26.04
     steps:
-      - name: Delete temporary tags from Docker Hub
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          VERSION: ${{ needs.setup.outputs.version }}
-          VARIANTS: ${{ needs.setup.outputs.variants }}
-        run: |
-          TOKEN=$(curl -sf -X POST https://hub.docker.com/v2/users/login \
-            -H "Content-Type: application/json" \
-            -d "{\"username\": \"${DOCKERHUB_USERNAME}\", \"password\": \"${DOCKERHUB_TOKEN}\"}" \
-            | jq -r '.token')
-
-          for variant in $(echo "${VARIANTS}" | jq -r '.[]'); do
-            for arch in amd64 arm64; do
-              tag="${VERSION}-${variant}-${arch}"
-              echo "Deleting Docker Hub tag: ${tag}"
-              curl -sf -X DELETE \
-                "https://hub.docker.com/v2/repositories/${DOCKERHUB_IMAGE_NAME}/tags/${tag}/" \
-                -H "Authorization: JWT ${TOKEN}" || echo "Warning: failed to delete ${tag}"
-            done
-          done
-
       - name: Delete temporary tags from GHCR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
